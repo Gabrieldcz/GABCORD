@@ -16,6 +16,12 @@ Software nativo de voz, chat por servidores e compartilhamento de tela até **4K
 - **Compartilhamento de tela até 4K @ 120 FPS (Zero-Copy GPU)**:
   - Quem transmite escolhe monitor, resolução (**HD 720p**, **Full HD 1080p**, **2K 1440p**, **4K 2160p** ou **Nativo**), FPS (**30 / 60 / 90 / 120**), codec (**H.264** ou **HEVC**) e bitrate.
 
+## Segurança
+- **Conexão criptografada (TLS 1.2)** entre o app e o servidor, com a chave do servidor oficial conferida pelo app (ninguém se passa pelo servidor no meio do caminho).
+- **Voz e vídeo criptografados (AES-256-GCM)** com chave própria de cada sessão e bloqueio de pacotes repetidos ou falsos.
+- **Login obrigatório**: sem conta não se vê nada; mensagens, arquivos e transmissões só para quem é membro do servidor.
+- **Banco (Supabase) com RLS**: e-mails não ficam visíveis para outros usuários; cada um só lê os dados dos servidores de que participa.
+
 ## Compilação (Windows x64 — CMake + Ninja + MinGW-w64 ou MSVC)
 ```powershell
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
