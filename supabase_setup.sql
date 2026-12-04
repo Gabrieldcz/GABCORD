@@ -53,7 +53,7 @@ revoke all on function public.is_gabcord_owner(uuid) from public, anon, authenti
 create or replace function public.enforce_gabcord_owner()
 returns trigger language plpgsql security definer set search_path = public as $$
 begin
-    new.handle := lower(regexp_replace(trim(new.handle), '[^a-z0-9_.-]', '', 'g'));
+    new.handle := left(regexp_replace(trim(new.handle), '[^A-Za-z0-9_.-]', '', 'g'), 24);
     if length(new.handle) < 3 then
         new.handle := 'user_' || substr(replace(new.id::text, '-', ''), 1, 8);
     end if;
@@ -72,11 +72,11 @@ declare
     suffix integer := 0;
 begin
     raw_handle := coalesce(new.raw_user_meta_data->>'handle', split_part(lower(new.email), '@', 1));
-    base_handle := lower(regexp_replace(raw_handle, '[^a-z0-9_.-]', '', 'g'));
+    base_handle := regexp_replace(raw_handle, '[^A-Za-z0-9_.-]', '', 'g');
     if length(base_handle) < 3 then base_handle := 'user'; end if;
     base_handle := left(base_handle, 18);
     final_handle := base_handle;
-    while exists (select 1 from public.profiles where handle = final_handle) loop
+    while exists (select 1 from public.profiles where lower(handle) = lower(final_handle)) loop
         suffix := suffix + 1;
         final_handle := base_handle || suffix::text;
     end loop;
@@ -114,6 +114,19 @@ language sql stable security definer set search_path = public as $$
 $$;
 revoke all on function public.find_profile_by_email(text) from public, anon;
 grant execute on function public.find_profile_by_email(text) to authenticated;
+
+-- @ aceita maiúsculas (ex.: @GabrielDVD), mas é único e buscado sem diferenciar maiúsculas/minúsculas
+create unique index if not exists profiles_handle_lower_key on public.profiles (lower(handle));
+
+create or replace function public.find_profile_by_handle(p_handle text)
+returns table (id uuid, handle text, display_name text)
+language sql stable security definer set search_path = public as $$
+    select p.id, p.handle, p.display_name from public.profiles p
+    where auth.uid() is not null and lower(p.handle) = lower(trim(leading '@' from trim(p_handle)))
+    limit 1;
+$$;
+revoke all on function public.find_profile_by_handle(text) from public, anon;
+grant execute on function public.find_profile_by_handle(text) to authenticated;
 
 -- Row Level Security (RLS): cada usuário só edita o próprio perfil e gerencia suas amizades
 alter table public.profiles enable row level security;

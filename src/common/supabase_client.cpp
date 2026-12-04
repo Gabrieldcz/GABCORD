@@ -1096,9 +1096,9 @@ bool SupabaseSendFriendRequest(const AuthServerConfig& cfg,
         hr = SupabaseHttp(cfg, "POST", "/rest/v1/rpc/find_profile_by_email",
                           nlohmann::json{{"p_email", norm_email}}.dump(), access_token);
     } else if (!norm_handle.empty()) {
-        hr = SupabaseHttp(cfg, "GET",
-                          "/rest/v1/profiles?handle=eq." + UrlEnc(norm_handle) + "&select=id,handle,display_name",
-                          "", access_token);
+        // @ aceita maiúsculas (ex.: @GabrielDVD); a busca no banco ignora maiúsculas/minúsculas
+        hr = SupabaseHttp(cfg, "POST", "/rest/v1/rpc/find_profile_by_handle",
+                          nlohmann::json{{"p_handle", norm_handle}}.dump(), access_token);
     } else {
         out_message = "Digite um @usuario ou e-mail válido.";
         return false;
