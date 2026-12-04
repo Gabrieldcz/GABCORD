@@ -2817,7 +2817,17 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         if (kind != "avatar" && kind != "banner") return;
         if (data_b64.size() > 4u * 1024u * 1024u) return;
 
-        if (!hash.empty() && !data_b64.empty()) {
+        if (msg.value("hash_only", false)) {
+            // Reconexão: o app só avisa o hash; se a imagem não estiver aqui, pede o envio completo
+            if (hash.empty()) return;
+            if (media_blobs_.find(hash) == media_blobs_.end()) {
+                SendToClient(session, nlohmann::json{{"type", "profile_media_needed"}, {"kind", kind}});
+                return;
+            }
+            const std::string& cur = (kind == "avatar") ? session->info.avatar_hash : session->info.banner_hash;
+            if (cur == hash) return; // nada mudou: nem grava em disco nem avisa ninguém
+            data_b64.clear();
+        } else if (!hash.empty() && !data_b64.empty()) {
             StoreMediaBlobLocked(hash, std::move(data_b64));
         } else {
             hash.clear();
@@ -3869,6 +3879,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                 {"guild_id", gid},
                 {"channel_id", cid},
                 {"append", false},
+                {"merge", msg.value("merge", false)},
                 {"chunk_index", 0},
                 {"total_count", 0},
                 {"done", true},
@@ -3877,6 +3888,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             return;
         }
 
+        const bool merge = msg.value("merge", false);
         const auto& dq = it->second;
         const size_t start = (!fetch_all && dq.size() > req_limit) ? (dq.size() - req_limit) : 0u;
         const size_t total = dq.size() - start;
@@ -3894,6 +3906,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                 {"guild_id", gid},
                 {"channel_id", cid},
                 {"append", chunk_idx > 0},
+                {"merge", merge && chunk_idx == 0},
                 {"chunk_index", chunk_idx},
                 {"total_count", total},
                 {"done", end >= dq.size()},

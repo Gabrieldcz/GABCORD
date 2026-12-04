@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <random>
 
 namespace velox {
 
@@ -2188,7 +2189,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
             reconnect_waiting_ = true;
             reconnect_target_link_ = raw_link;
             reconnect_target_name_ = target_nm;
-            next_reconnect_ms_ = NowSteadyMs() + 3000;
+            next_reconnect_ms_ = NowSteadyMs() + NextReconnectDelayMsLocked();
             status_message_ = "Reconectando em " + target_nm + "...";
             if (!is_auto_reconnect) {
                 pending_notifications_.push_back(target_nm + " ainda não está sincronizado na nuvem — tentando novamente automaticamente.");
@@ -3110,7 +3111,19 @@ void ClientCore::SendTypingIndicator(uint64_t guild_id, uint64_t channel_id) {
     });
 }
 
-void ClientCore::RequestHistory(uint64_t guild_id, uint64_t channel_id) {
+void ClientCore::RequestHistory(uint64_t guild_id, uint64_t channel_id, bool tail_only) {
+    bool have_local = false;
+    if (tail_only) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auto it = messages_.find(channel_id);
+        have_local = it != messages_.end() && !it->second.empty();
+    }
+    if (have_local) {
+        // Já tem o canal na memória: só as 100 últimas (pega novas, editadas e apagadas recentes)
+        SendControl({{"type", "fetch_history"}, {"guild_id", guild_id}, {"channel_id", channel_id},
+                     {"limit", 100}, {"merge", true}});
+        return;
+    }
     SendControl({
         {"type", "fetch_history"},
         {"guild_id", guild_id},
@@ -3118,6 +3131,15 @@ void ClientCore::RequestHistory(uint64_t guild_id, uint64_t channel_id) {
         {"all", true},
         {"limit", 0}
     });
+}
+
+uint32_t ClientCore::NextReconnectDelayMsLocked() {
+    const uint32_t step = std::min<uint32_t>(reconnect_attempts_, 5u);
+    reconnect_attempts_ = std::min<uint32_t>(reconnect_attempts_ + 1u, 64u);
+    const uint32_t base = std::min<uint32_t>(1500u << step, 30000u);
+    static thread_local std::mt19937 rng{std::random_device{}()};
+    std::uniform_int_distribution<int> jit(-20, 20);
+    return static_cast<uint32_t>(static_cast<int64_t>(base) * (100 + jit(rng)) / 100);
 }
 
 void ClientCore::StopAllFileTransfers() {
@@ -4000,7 +4022,8 @@ void ClientCore::TcpRecvLoop() {
                 if (reconnect_target_name_.empty()) {
                     reconnect_target_name_ = server_name_.empty() ? std::string(kCompiledDedicatedServerName) : server_name_;
                 }
-                next_reconnect_ms_ = NowSteadyMs() + 1500;
+                reconnect_attempts_ = 0;
+                next_reconnect_ms_ = NowSteadyMs() + NextReconnectDelayMsLocked();
                 status_message_ = "Reconectando automaticamente em " + reconnect_target_name_ + "...";
                 pending_notifications_.push_back("Conexão oscilou — reconectando automaticamente na call...");
                 drop_log = "[Client] Queda inesperada em " + reconnect_target_name_ +
@@ -4193,6 +4216,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
                 ApplySavedPeerAudioPrefsLocked();
             }
             reconnect_waiting_ = false;
+            reconnect_attempts_ = 0;
             if (!active_remote_link_.empty() && !guilds_.empty()) {
                 const GuildInfo* best_g = &guilds_[0];
                 if (!auto_code.empty()) {
@@ -4235,21 +4259,12 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
                 bn_h = self_banner_hash_;
                 bn_b = self_banner_bytes_;
             }
+            // Manda só o hash; o servidor pede a imagem (profile_media_needed) apenas se ainda não tiver
             if (!av_h.empty() && !av_b.empty()) {
-                SendControl({
-                    {"type", "set_profile_media"},
-                    {"kind", "avatar"},
-                    {"hash", av_h},
-                    {"data_b64", MediaBase64Encode(av_b.data(), av_b.size())}
-                });
+                SendControl({{"type", "set_profile_media"}, {"kind", "avatar"}, {"hash", av_h}, {"hash_only", true}});
             }
             if (!bn_h.empty() && !bn_b.empty()) {
-                SendControl({
-                    {"type", "set_profile_media"},
-                    {"kind", "banner"},
-                    {"hash", bn_h},
-                    {"data_b64", MediaBase64Encode(bn_b.data(), bn_b.size())}
-                });
+                SendControl({{"type", "set_profile_media"}, {"kind", "banner"}, {"hash", bn_h}, {"hash_only", true}});
             }
         }
 
@@ -4265,7 +4280,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
             }
         }
         for (const auto& [gid, cid] : channels_to_fetch) {
-            RequestHistory(gid, cid);
+            RequestHistory(gid, cid, true);
         }
 
         // Se está reconectando depois de uma queda curta, volta automaticamente para o mesmo canal de voz!
@@ -4578,7 +4593,20 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         const bool append = msg.value("append", false);
         std::lock_guard<std::mutex> lk(state_mtx_);
         auto& dst = messages_[cid];
-        if (!append) {
+        if (msg.value("merge", false)) {
+            // Janela das últimas mensagens: tudo daqui pra frente passa a ser o que o servidor mandou
+            if (incoming.empty()) {
+                if (msg.value("total_count", 0) == 0) dst.clear();
+            } else {
+                uint64_t min_id = incoming.front().id;
+                for (const auto& m : incoming) if (m.id != 0) min_id = std::min(min_id, m.id);
+                dst.erase(std::remove_if(dst.begin(), dst.end(), [&](const ChatMessage& m) { return m.id >= min_id; }),
+                          dst.end());
+                for (auto& nm : incoming) dst.push_back(std::move(nm));
+                std::stable_sort(dst.begin(), dst.end(),
+                                 [](const ChatMessage& a, const ChatMessage& b) { return a.id < b.id; });
+            }
+        } else if (!append) {
             dst = std::move(incoming);
         } else if (!incoming.empty()) {
             std::unordered_set<uint64_t> existing_ids;
@@ -4594,6 +4622,23 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         }
         InvalidateChannelMsgCacheLocked(cid);
         BumpStateVersion();
+        return;
+    }
+
+    if (type == "profile_media_needed") {
+        // O servidor não tem nossa imagem guardada: manda a completa uma vez
+        const std::string kind = msg.value("kind", std::string{});
+        std::string h;
+        std::vector<uint8_t> b;
+        {
+            std::lock_guard<std::mutex> lk(media_mtx_);
+            if (kind == "avatar") { h = self_avatar_hash_; b = self_avatar_bytes_; }
+            else if (kind == "banner") { h = self_banner_hash_; b = self_banner_bytes_; }
+        }
+        if (!h.empty() && !b.empty()) {
+            SendControl({{"type", "set_profile_media"}, {"kind", kind}, {"hash", h},
+                         {"data_b64", MediaBase64Encode(b.data(), b.size())}});
+        }
         return;
     }
 
@@ -5595,7 +5640,7 @@ void ClientCore::TickUi() {
             if (authenticated_ && reconnect_waiting_ && conn_state_ == ConnectionState::Disconnected &&
                 !reconnect_target_link_.empty() && now_ms >= next_reconnect_ms_) {
                 retry_link = reconnect_target_link_;
-                next_reconnect_ms_ = now_ms + 4000;
+                next_reconnect_ms_ = now_ms + 15000; // trava de segurança; a falha remarca com a espera crescente
             }
         }
         if (!retry_link.empty()) {

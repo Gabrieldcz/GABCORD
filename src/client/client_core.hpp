@@ -223,7 +223,8 @@ public:
     void PinChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id);
     void ToggleMessageReaction(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& emoji);
     void SendTypingIndicator(uint64_t guild_id, uint64_t channel_id);
-    void RequestHistory(uint64_t guild_id, uint64_t channel_id);
+    // tail_only: na reconexão pede só as últimas mensagens e mescla com o que já está na tela
+    void RequestHistory(uint64_t guild_id, uint64_t channel_id, bool tail_only = false);
 
     // Transferências de arquivo no chat por streaming, sem limite de tamanho (stream binário de 256 KiB com RAM O(1) sobre 'VLF1')
     std::string UploadChatFile(uint64_t guild_id, uint64_t channel_id, const std::string& local_path,
@@ -365,6 +366,9 @@ private:
     std::string reconnect_target_link_;
     std::string reconnect_target_name_;
     uint32_t next_reconnect_ms_ = 0;
+    uint32_t reconnect_attempts_ = 0;
+    // Espera até a próxima tentativa: cresce 1,5 s → 3 → 6 → 12 → 24 → 30 s, com variação aleatória (±20%)
+    uint32_t NextReconnectDelayMsLocked();
     bool has_saved_local_server_ = false;
     std::atomic<bool> auto_resume_pending_{false};
     uint32_t self_peer_id_ = 0;

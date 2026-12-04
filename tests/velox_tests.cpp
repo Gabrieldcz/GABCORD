@@ -4179,6 +4179,21 @@ void TestV31SecurityHardening() {
               "New roles start at the bottom and can be reordered only by role managers");
     }
 
+    // 2d3. Reconexão leve: foto por hash (só manda a imagem se o servidor pedir) e histórico só das últimas mensagens
+    {
+        ca.SendJsonFrame({{"type", "set_profile_media"}, {"kind", "avatar"}, {"hash", "abcdef0123456789"}, {"hash_only", true}});
+        nlohmann::json need;
+        const bool asked = wait_type(ca, "profile_media_needed", need, 20) && need.value("kind", std::string{}) == "avatar";
+        ca.SendJsonFrame({{"type", "fetch_history"}, {"guild_id", priv.id}, {"channel_id", priv_text}, {"limit", 100}, {"merge", true}});
+        nlohmann::json hm;
+        bool merged = false;
+        for (int i = 0; i < 10 && !merged; ++i) {
+            if (wait_type(ca, "chat_history", hm, 10) && hm.value("merge", false) && hm["messages"].is_array() &&
+                !hm["messages"].empty()) merged = true;
+        }
+        CHECK(asked && merged, "Reconnect sends avatar by hash only and fetches just the recent history window");
+    }
+
     // 2e. UDP: SFU ignora pacote em texto puro e responde só ao envelope cifrado
     {
         Endpoint srv_ep;
