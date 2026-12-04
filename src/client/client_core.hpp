@@ -205,6 +205,7 @@ public:
     void CreateRole(uint64_t guild_id, const std::string& name, uint32_t color, uint32_t permissions, bool hoist);
     void UpdateRole(uint64_t guild_id, const RoleInfo& role);
     void DeleteRole(uint64_t guild_id, uint64_t role_id);
+    void MoveRole(uint64_t guild_id, uint64_t role_id, int direction); // +1 sobe, -1 desce
     void AssignRole(uint64_t guild_id, uint64_t target_account_id, uint64_t role_id, bool assign);
     void ModerateMember(uint64_t guild_id, uint32_t target_peer_id, uint64_t target_account_id,
                         const std::string& action, const std::string& reason = "");

@@ -4159,6 +4159,24 @@ void TestV31SecurityHardening() {
         const bool denied_after = wait_type(cb, "error", err2, 20);
         CHECK(bob_aid != 0 && bob_in && denied_before && role_applied && created && denied_after,
               "Role permissions edited by the owner take effect for the member (and stop when the role is removed)");
+
+        // Cargo novo entra no fim da hierarquia e sobe com move_role (troca de lugar com o de cima)
+        const bool starts_lowest = role.position == 1;
+        ca.SendJsonFrame({{"type", "move_role"}, {"guild_id", priv.id}, {"role_id", role.id}, {"direction", 1}});
+        const bool moved = find_guild(ca, [&](const GuildInfo& g) {
+            int32_t mine = -1, lowest_other = 1 << 30;
+            for (const auto& r : g.roles) {
+                if (r.is_default) continue;
+                if (r.id == role.id) mine = r.position;
+                else lowest_other = std::min(lowest_other, r.position);
+            }
+            return mine == 2 && lowest_other == 1;
+        }, 40);
+        cb.SendJsonFrame({{"type", "move_role"}, {"guild_id", priv.id}, {"role_id", role.id}, {"direction", -1}});
+        nlohmann::json err3;
+        const bool bob_cant_move = wait_type(cb, "error", err3, 20);
+        CHECK(starts_lowest && moved && bob_cant_move,
+              "New roles start at the bottom and can be reordered only by role managers");
     }
 
     // 2e. UDP: SFU ignora pacote em texto puro e responde só ao envelope cifrado

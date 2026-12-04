@@ -1739,7 +1739,20 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
 
             const RoleInfo* live_sel = nullptr;
             ImDrawList* rdl = ImGui::GetWindowDrawList();
-            for (const auto& r : active_guild->roles) {
+            // Lista na ordem de hierarquia (mais alto no topo, @everyone por último)
+            std::vector<const RoleInfo*> ordered;
+            for (const auto& r : active_guild->roles) ordered.push_back(&r);
+            std::sort(ordered.begin(), ordered.end(), [](const RoleInfo* a, const RoleInfo* b) {
+                if (a->is_default != b->is_default) return b->is_default;
+                if (a->position != b->position) return a->position > b->position;
+                return a->id < b->id;
+            });
+            const int32_t my_top = GetHighestRolePosition(*active_guild, snap.self_account.account_id, snap.self_account.is_app_owner);
+            int non_default = 0;
+            for (const RoleInfo* r : ordered) if (!r->is_default) ++non_default;
+            int idx_nd = 0;
+            for (const RoleInfo* rp_role : ordered) {
+                const RoleInfo& r = *rp_role;
                 if (r.id == selected_role_id_) live_sel = &r;
                 ImGui::PushID(static_cast<int>(r.id));
                 ImGui::SetCursorPosX(S(8.0f));
@@ -1747,7 +1760,13 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
                 const float rw = list_w - S(16.0f);
                 const float rh = S(32.0f);
                 bool sel = (r.id == selected_role_id_);
-                if (ImGui::InvisibleButton("##r_sel", ImVec2(rw, rh))) {
+                const bool movable = can_manage_roles && !r.is_default &&
+                                     (snap.self_account.is_app_owner || r.position < my_top);
+                const bool can_up = movable && idx_nd > 0 &&
+                                    (snap.self_account.is_app_owner || ordered[idx_nd - 1]->position < my_top);
+                const bool can_down = movable && idx_nd + 1 < non_default;
+                const float arrows_w = (sel && (can_up || can_down)) ? S(48.0f) : 0.0f;
+                if (ImGui::InvisibleButton("##r_sel", ImVec2(rw - arrows_w, rh))) {
                     selected_role_id_ = r.id;
                     live_sel = &r;
                     draft_role_loaded_ = false;
@@ -1762,9 +1781,36 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
                     rdl->AddRectFilled(rp, ImVec2(rp.x + rw, rp.y + rh), kColHoverRow, S(7.0f));
                 }
                 rdl->AddCircleFilled(ImVec2(rp.x + S(14.0f), rp.y + rh * 0.5f), S(5.0f), RgbToImU32(r.color));
-                std::string rname = TruncateToWidth(r.name, rw - S(34.0f));
+                std::string rname = TruncateToWidth(r.name, rw - S(34.0f) - arrows_w);
                 rdl->AddText(ImVec2(rp.x + S(26.0f), std::round(rp.y + (rh - ImGui::GetTextLineHeight()) * 0.5f)),
                              sel ? kColTextPrimary : kColTextSecondary, rname.c_str());
+                if (arrows_w > 0.0f) {
+                    // Setinhas para subir/descer o cargo na hierarquia
+                    auto arrow_btn = [&](const char* id, bool up, bool enabled, float x) {
+                        ImGui::SetCursorScreenPos(ImVec2(x, rp.y + S(5.0f)));
+                        const ImVec2 bsz(S(22.0f), S(22.0f));
+                        bool clicked = ImGui::InvisibleButton(id, bsz) && enabled;
+                        bool h = ImGui::IsItemHovered() && enabled;
+                        ImVec2 b0 = ImGui::GetItemRectMin();
+                        if (h) {
+                            rdl->AddRectFilled(b0, ImVec2(b0.x + bsz.x, b0.y + bsz.y), kColHoverRow, S(5.0f));
+                            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                            ImGui::SetTooltip(up ? "Subir cargo" : "Descer cargo");
+                        }
+                        const ImU32 col = enabled ? (h ? kColTextPrimary : kColTextSecondary) : WithAlpha(kColTextMuted, 90);
+                        const ImVec2 c(b0.x + bsz.x * 0.5f, b0.y + bsz.y * 0.5f);
+                        const float a = S(4.5f);
+                        if (up) rdl->AddTriangleFilled(ImVec2(c.x, c.y - a), ImVec2(c.x - a, c.y + a * 0.6f), ImVec2(c.x + a, c.y + a * 0.6f), col);
+                        else    rdl->AddTriangleFilled(ImVec2(c.x, c.y + a), ImVec2(c.x + a, c.y - a * 0.6f), ImVec2(c.x - a, c.y - a * 0.6f), col);
+                        return clicked;
+                    };
+                    const float ax = rp.x + rw - arrows_w;
+                    if (arrow_btn("##r_up", true, can_up, ax)) core_->MoveRole(active_guild->id, r.id, +1);
+                    if (arrow_btn("##r_dn", false, can_down, ax + S(24.0f))) core_->MoveRole(active_guild->id, r.id, -1);
+                    ImGui::SetCursorScreenPos(ImVec2(rp.x, rp.y + rh + ImGui::GetStyle().ItemSpacing.y));
+                    ImGui::Dummy(ImVec2(0, 0));
+                }
+                if (!r.is_default) ++idx_nd;
                 ImGui::PopID();
             }
             ImGui::EndChild();

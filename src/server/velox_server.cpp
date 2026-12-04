@@ -3139,14 +3139,50 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         r.permissions = msg.value("permissions", kDefaultEveryonePerms) & kAllRolePerms;
         r.hoist = msg.value("hoist", false);
         r.is_default = false;
-        int32_t max_pos = 1;
-        for (const auto& er : it->second.info.roles) {
-            if (!er.is_default && er.position >= max_pos) max_pos = er.position + 1;
+        // Cargo novo entra no fim da fila (logo acima do @everyone), como no Discord; o gestor sobe depois
+        for (auto& er : it->second.info.roles) {
+            if (!er.is_default) er.position += 1;
         }
-        int32_t actor_pos = GetHighestRolePosition(it->second.info, session->account_id, session->info.is_app_owner);
-        r.position = session->info.is_app_owner ? max_pos : std::min(max_pos, std::max<int32_t>(1, actor_pos - 1));
+        r.position = 1;
         it->second.info.roles.push_back(r);
         EnsureDefaultRolesLocked(it->second.info);
+        MarkGuildCloudDirtyLocked(gid);
+        SaveStateLocked();
+        BroadcastStateSyncLocked();
+        return;
+    }
+
+    if (type == "move_role") {
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        uint64_t rid = msg.value("role_id", uint64_t{0});
+        const int dir = msg.value("direction", 0) > 0 ? 1 : -1; // +1 sobe, -1 desce
+        auto it = guilds_.find(gid);
+        if (it == guilds_.end()) return;
+        GuildInfo& gi = it->second.info;
+        if (!GuildMemberHasPermission(gi, session->account_id, session->info.is_app_owner, Perm_ManageRoles)) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para reordenar cargos."}});
+            return;
+        }
+        std::vector<RoleInfo*> order;
+        for (auto& r : gi.roles) if (!r.is_default) order.push_back(&r);
+        std::sort(order.begin(), order.end(), [](const RoleInfo* a, const RoleInfo* b) {
+            if (a->position != b->position) return a->position < b->position;
+            return a->id < b->id;
+        });
+        size_t idx = order.size();
+        for (size_t i = 0; i < order.size(); ++i) if (order[i]->id == rid) { idx = i; break; }
+        if (idx == order.size()) return;
+        const size_t other = dir > 0 ? idx + 1 : idx - 1;
+        if ((dir < 0 && idx == 0) || other >= order.size()) return;
+        // Só mexe em cargos abaixo do seu (o de cima também precisa estar abaixo de você)
+        const int32_t actor_pos = GetHighestRolePosition(gi, session->account_id, session->info.is_app_owner);
+        const RoleInfo* top = order[std::max(idx, other)];
+        if (!session->info.is_app_owner && top->position >= actor_pos) {
+            SendToClient(session, {{"type", "error"}, {"message", "Você só pode reordenar cargos abaixo do seu."}});
+            return;
+        }
+        std::swap(order[idx], order[other]);
+        for (size_t i = 0; i < order.size(); ++i) order[i]->position = static_cast<int32_t>(i + 1);
         MarkGuildCloudDirtyLocked(gid);
         SaveStateLocked();
         BroadcastStateSyncLocked();

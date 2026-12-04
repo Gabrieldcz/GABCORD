@@ -2958,6 +2958,10 @@ void ClientCore::UpdateRole(uint64_t guild_id, const RoleInfo& role) {
     });
 }
 
+void ClientCore::MoveRole(uint64_t guild_id, uint64_t role_id, int direction) {
+    SendControl({{"type", "move_role"}, {"guild_id", guild_id}, {"role_id", role_id}, {"direction", direction}});
+}
+
 void ClientCore::DeleteRole(uint64_t guild_id, uint64_t role_id) {
     SendControl({
         {"type", "delete_role"},
