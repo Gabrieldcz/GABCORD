@@ -2389,8 +2389,8 @@ void VeloxServer::HandleAuthGoogle(const std::shared_ptr<ClientSession>& session
         acc.email = g.email;
         acc.google_sub = g.google_sub;
         acc.email_verified = true;
-        std::string email_prefix = g.email.substr(0, g.email.find('@'));
-        acc.handle = MakeUniqueHandleLocked(!desired_handle.empty() ? desired_handle : email_prefix);
+        // Sem @ escolhido: nome neutro (o começo do e-mail nunca vira @ público)
+        acc.handle = MakeUniqueHandleLocked(!desired_handle.empty() ? desired_handle : "user_" + std::to_string(new_id));
         acc.display_name = SanitizeName(g.display_name, 32, acc.handle);
         accounts_[new_id] = std::move(acc);
         found = &accounts_[new_id];

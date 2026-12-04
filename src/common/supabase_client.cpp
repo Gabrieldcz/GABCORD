@@ -271,9 +271,11 @@ void ParseSupabaseUserObject(const AuthServerConfig& cfg, const nlohmann::json& 
             out.handle = NormalizeHandle(md.value("handle", std::string{}));
         }
     }
-    if (out.handle.empty() && !out.email.empty()) {
-        out.handle = NormalizeHandle(out.email.substr(0, out.email.find('@')));
-        if (out.handle.size() < 3) out.handle = "user";
+    if (out.handle.size() < 3) {
+        // Nunca monta o @ a partir do e-mail (vazaria o endereço): usa um @ neutro baseado no id da conta
+        std::string hex;
+        for (char c : out.user_uuid) if (c != '-' && hex.size() < 8) hex.push_back(c);
+        out.handle = "user_" + (hex.empty() ? std::string("novo") : hex);
     }
     if (out.display_name.empty()) out.display_name = out.handle;
     out.is_app_owner = false; // vem do perfil no banco (SupabaseFetchOwnProfile)

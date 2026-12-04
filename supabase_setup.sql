@@ -71,7 +71,7 @@ declare
     raw_name text;
     suffix integer := 0;
 begin
-    raw_handle := coalesce(new.raw_user_meta_data->>'handle', split_part(lower(new.email), '@', 1));
+    raw_handle := coalesce(new.raw_user_meta_data->>'handle', 'user_' || substr(replace(new.id::text, '-', ''), 1, 8));
     base_handle := regexp_replace(raw_handle, '[^A-Za-z0-9_.-]', '', 'g');
     if length(base_handle) < 3 then base_handle := 'user'; end if;
     base_handle := left(base_handle, 18);
