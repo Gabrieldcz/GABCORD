@@ -1055,6 +1055,9 @@ std::string ClientCore::GetSelfBannerHash() const {
     return self_banner_hash_;
 }
 
+// Orçamento total de vídeo que o servidor repassa (somando todos os espectadores de uma transmissão)
+static constexpr uint32_t kServerVideoBudgetKbps = 36000u;
+
 // Cache em disco das fotos/banners dos outros: %LOCALAPPDATA%\GABCORD\media\peers\<hash>.bin
 static std::filesystem::path PeerMediaCacheFile(const std::string& hash) {
     for (char c : hash) {
@@ -5406,6 +5409,13 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
 
             if (has_viewers) {
                 effective_max_kbps = in_relay ? std::min(user_max_kbps, 3800u) : user_max_kbps;
+                // O servidor repassa o vídeo uma vez por espectador e a VM grátis tem ~50 Mbps de rede no total:
+                // divide um orçamento de 36 Mbps entre quem assiste (mínimo 2,5 Mbps, que ainda é 1080p decente)
+                {
+                    const uint32_t viewers = std::max<uint32_t>(1u, remote_stream_viewers_.load(std::memory_order_relaxed));
+                    const uint32_t share_kbps = std::max<uint32_t>(2500u, kServerVideoBudgetKbps / viewers);
+                    effective_max_kbps = std::min(effective_max_kbps, share_kbps);
+                }
                 effective_max_fps = in_relay ? std::min(user_max_fps, 60u) : user_max_fps;
                 const uint32_t floor_kbps = std::max<uint32_t>(800u, std::min<uint32_t>(effective_max_kbps / 3u, 1800u));
 
