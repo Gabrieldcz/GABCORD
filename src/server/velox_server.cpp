@@ -1789,11 +1789,28 @@ void VeloxServer::ReapRetiredWorkersLocked() {
 
 void VeloxServer::AcceptLoop() {
     uint32_t last_reap_ms = NowSteadyMs();
+    // Pulso no Supabase logo ao subir e depois a cada 12 h (mantém o projeto grátis acordado mesmo sem ninguém entrar)
+    uint32_t last_keepalive_ms = NowSteadyMs() - 12u * 3600u * 1000u + 60u * 1000u;
     while (running_.load()) {
         TcpSocket client_sock;
         Endpoint ep;
         if (!tcp_listener_.Accept(client_sock, &ep, 100)) {
             const uint32_t now_ms = NowSteadyMs();
+            if (now_ms - last_keepalive_ms >= 12u * 3600u * 1000u) {
+                last_keepalive_ms = now_ms;
+                AuthServerConfig cfg_copy;
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    cfg_copy = auth_config_;
+                }
+                if (cfg_copy.HasSupabaseConfigured() && !allow_guests_for_testing_) {
+                    std::thread([this, cfg_copy]() {
+                        int st = 0;
+                        const bool ok = SupabaseKeepalivePing(cfg_copy, &st);
+                        Log(std::string("[Supabase] Pulso de atividade: ") + (ok ? "ok" : "falhou") + " (HTTP " + std::to_string(st) + ")");
+                    }).detach();
+                }
+            }
             if (now_ms - last_reap_ms >= 1500u) {
                 last_reap_ms = now_ms;
                 {

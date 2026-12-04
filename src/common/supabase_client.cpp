@@ -1698,4 +1698,11 @@ bool SupabaseFetchCloudMessages(const AuthServerConfig& cfg,
     return true;
 }
 
+
+bool SupabaseKeepalivePing(const AuthServerConfig& cfg, int* out_status) {
+    SbHttpResp r = SupabaseHttp(cfg, "GET", "/rest/v1/profiles?select=id&limit=1", "");
+    if (out_status) *out_status = static_cast<int>(r.status);
+    return r.ok && r.status >= 200 && r.status < 300;
+}
+
 } // namespace velox

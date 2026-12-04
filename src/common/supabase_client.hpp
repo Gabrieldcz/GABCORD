@@ -45,6 +45,9 @@ struct SupabaseFriendsResult {
 // ID numérico de 64 bits, determinístico e diferente de zero, derivado de uma string UUID do Supabase
 uint64_t UuidToAccountId(const std::string& uuid);
 
+// "Pulso" leve no banco: o plano grátis do Supabase pausa o projeto depois de 7 dias sem uso
+bool SupabaseKeepalivePing(const AuthServerConfig& cfg, int* out_status = nullptr);
+
 // Helper puro de parse de URL (testável sem rede)
 bool ParseHttpsHostAndBasePath(const std::string& url, std::string& out_host,
                                uint16_t& out_port, std::string& out_base_path);
