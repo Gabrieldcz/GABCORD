@@ -3,8 +3,8 @@
 101 ICON "gabcord.ico"
 
 1 VERSIONINFO
-FILEVERSION 3,0,0,0
-PRODUCTVERSION 3,0,0,0
+FILEVERSION 1,2,0,0
+PRODUCTVERSION 1,2,0,0
 FILEOS 0x40004L
 FILETYPE 0x1L
 BEGIN
@@ -12,13 +12,14 @@ BEGIN
     BEGIN
         BLOCK "041604B0"
         BEGIN
-            VALUE "CompanyName", "GABCORD"
-            VALUE "FileDescription", "GABCORD v3.0 - Recorte de Perfil, Audio no Chat, Tela Multi-Viewer & Loopback Sem Eco"
-            VALUE "FileVersion", "3.0.0.0"
+            VALUE "CompanyName", "Gabriel David"
+            VALUE "LegalCopyright", "Gabriel David - github.com/Gabrieldcz/GABCORD"
+            VALUE "FileDescription", "GABCORD - voz, chat e tela entre amigos"
+            VALUE "FileVersion", "1.2.0.0"
             VALUE "InternalName", "GABCORD"
             VALUE "OriginalFilename", "GABCORD.exe"
             VALUE "ProductName", "GABCORD"
-            VALUE "ProductVersion", "3.0.0.0"
+            VALUE "ProductVersion", "1.2.0.0"
         END
     END
     BLOCK "VarFileInfo"
