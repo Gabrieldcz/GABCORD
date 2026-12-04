@@ -69,11 +69,11 @@ private:
     void RenderToast(const ImGuiViewport* vp);
     void RenderImageLightbox();
 
-    // Auth Screen & Config Modal
+    // Tela de login e modal de configuração
     void RenderAuthScreen(const ClientSnapshot& snap);
     void RenderAuthConfigModal();
 
-    // Main Views
+    // Telas principais
     void RenderServerRail(const ClientSnapshot& snap);
     void RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* active_guild);
     void RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h);
@@ -85,7 +85,7 @@ private:
     void RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active_guild);
     void RenderPeerContextMenu(const PeerInfo& peer, const GuildInfo* active_guild, const ClientSnapshot& snap, bool is_self);
 
-    // Clean Static Modals (all support X, ESC, and click-outside backdrop close)
+    // Modais estáticos limpos (todos aceitam fechar pelo X, pelo ESC e clicando no fundo fora)
     void RenderCreateOrJoinModal(const ClientSnapshot& snap);
     void RenderInviteModal(const ClientSnapshot& snap, const GuildInfo* active_guild);
     void RenderCreateChannelModal(const GuildInfo* active_guild);
@@ -156,11 +156,11 @@ private:
     uint32_t last_rendered_stream_key_ = 0;
     uint32_t last_audio_topo_ver_ = 0;
 
-    // Collapsible sidebar categories
+    // Categorias recolhíveis da barra lateral
     bool collapse_text_channels_ = false;
     bool collapse_voice_channels_ = false;
 
-    // Chat v2 state: Reply, Edit, Search (Ctrl+F), Pinned popover, @Mentions, Quick Switcher (Ctrl+K)
+    // Estado do chat v2: resposta, edição, busca (Ctrl+F), popover de fixadas, @menções, seletor rápido (Ctrl+K)
     uint64_t replying_to_msg_id_ = 0;
     std::string replying_to_author_;
     std::string replying_to_preview_;
@@ -201,10 +201,10 @@ private:
     bool stream_audio_muted_ = false;
     float saved_stream_vol_ = 0.85f;
 
-    // Smooth per-guild server rail hover/selection lerp
+    // Interpolação suave por guild do hover/seleção na barra de servidores
     std::unordered_map<uint64_t, float> rail_anim_;
 
-    // Modal triggers & state
+    // Gatilhos e estado dos modais
     bool open_create_join_modal_ = false;
     int create_join_tab_ = 0; // 0 = Criar servidor, 1 = Entrar com convite
     bool open_invite_modal_ = false;
@@ -218,11 +218,11 @@ private:
     uint32_t copied_btn_until_ms_ = 0;
     uint32_t modal_ignore_outside_until_ms_ = 0;
 
-    // Chat Image Lightbox state
+    // Estado do lightbox de imagens do chat
     bool open_lightbox_ = false;
     ChatAttachment lightbox_att_{};
 
-    // Discord-style Interactive Avatar & Banner Crop/Zoom Modal state
+    // Estado do modal interativo de recorte/zoom de avatar e banner estilo Discord
     bool open_crop_modal_ = false;
     bool crop_modal_active_ = false;
     bool crop_is_banner_ = false;
@@ -235,11 +235,11 @@ private:
     ID3D11Texture2D* crop_tex_ = nullptr;
     ID3D11ShaderResourceView* crop_srv_ = nullptr;
     float crop_zoom_ = 1.0f;
-    float crop_pan_x_ = 0.0f; // pixel offset in unscaled stage coordinates
+    float crop_pan_x_ = 0.0f; // deslocamento em pixels nas coordenadas do palco sem escala
     float crop_pan_y_ = 0.0f;
     bool crop_dragging_ = false;
 
-    // Chat Voice Message cache & pending autoplay (decoded 48 kHz mono PCM + 32 waveform bars per file_id)
+    // Cache de mensagens de voz do chat e autoplay pendente (PCM mono 48 kHz decodificado + 32 barras de forma de onda por file_id)
     struct CachedVoiceNote {
         bool ready = false;
         bool failed = false;
@@ -251,8 +251,8 @@ private:
     uint64_t voice_rec_guild_id_ = 0;
     uint64_t voice_rec_channel_id_ = 0;
 
-    // Auth screen buffers & UX toggles
-    int auth_mode_ = 0; // 0 = Login, 1 = Register
+    // Buffers da tela de login e opções de UX
+    int auth_mode_ = 0; // 0 = Login, 1 = Cadastro
     bool auth_show_pw_ = false;
     bool auth_show_pw2_ = false;
     char buf_auth_email_[128]{};
@@ -262,11 +262,11 @@ private:
     char buf_auth_handle_[40]{};
     char buf_auth_code_[16]{};
 
-    // Cloud auth setup buffers (only shown while Supabase URL/Key are not yet compiled into binary)
+    // Buffers de configuração do login na nuvem (só aparecem enquanto a URL/Key do Supabase ainda não foram compiladas no binário)
     char buf_cfg_sb_url_[192]{};
     char buf_cfg_sb_key_[256]{};
 
-    // Friends & Roles editor buffers
+    // Buffers do editor de amigos e cargos
     char buf_add_friend_[128]{};
     int roles_modal_tab_ = 0; // 0 = Cargos, 1 = Banidos
     uint64_t selected_role_id_ = 0;
@@ -274,7 +274,7 @@ private:
     bool draft_role_loaded_ = false;
     char buf_role_name_[48]{};
 
-    // Discord-style User Profile Popout Card state
+    // Estado do card de popout de perfil de usuário estilo Discord
     bool profile_popout_just_opened_ = false;
     bool profile_popout_is_self_ = false;
     uint32_t profile_popout_peer_id_ = 0;
@@ -283,7 +283,7 @@ private:
     bool profile_popout_prefer_left_ = false;
     float profile_popout_last_h_ = 330.0f;
 
-    // Form buffers
+    // Buffers dos formulários
     char buf_username_[64]{};
     char buf_custom_status_[96]{};
     char buf_bio_[256]{};

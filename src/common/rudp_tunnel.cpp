@@ -252,8 +252,8 @@ SOCKET RudpPeer::OpenLoopbackTargetSocket(uint16_t target_port) {
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) return INVALID_SOCKET;
 
-    // Bind explicitly to 127.0.0.1:0 FIRST so we know the exact local source port BEFORE connect()
-    // -> guarantees VeloxServer marks this bridged connection as non-loopback with ZERO race!
+    // Faz bind explícito em 127.0.0.1:0 PRIMEIRO, para sabermos a porta de origem local exata ANTES do connect()
+    // -> garante que o VeloxServer marque esta conexão em ponte como não-loopback, SEM nenhuma condição de corrida!
     sockaddr_in local_addr{};
     local_addr.sin_family = AF_INET;
     local_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -401,7 +401,7 @@ void RudpPeer::ProcessIncoming(const IncomingDatagram& dg, uint32_t now_ms) {
     const uint8_t* payload = dg.bytes.data() + kRudpHeaderSize;
     const size_t payload_len = hdr.payload_len;
 
-    // Handle RST
+    // Trata RST
     if (hdr.flags & kRudpFlagRst) {
         auto it = streams_.find(hdr.stream_id);
         if (it != streams_.end()) {
@@ -414,7 +414,7 @@ void RudpPeer::ProcessIncoming(const IncomingDatagram& dg, uint32_t now_ms) {
 
     auto it = streams_.find(hdr.stream_id);
     if (it == streams_.end()) {
-        // Host creates a new bridged local TCP socket ONLY on SYN (seq == 1)
+        // O host cria um novo socket TCP local em ponte SÓ no SYN (seq == 1)
         if (!is_host_ || !(hdr.flags & kRudpFlagSyn) || hdr.seq != 1) {
             if ((hdr.flags & (kRudpFlagData | kRudpFlagFin)) && hdr.seq > 64u) {
                 SendRudpFrame(kRudpFlagRst, hdr.stream_id, 0, 0, 0, nullptr, 0);
@@ -429,7 +429,7 @@ void RudpPeer::ProcessIncoming(const IncomingDatagram& dg, uint32_t now_ms) {
         Stream st{};
         st.id = hdr.stream_id;
         st.tcp = local_s;
-        st.rx_next_seq = 2; // SYN (seq=1) consumed!
+        st.rx_next_seq = 2; // SYN (seq=1) consumido!
         if (payload_len > 0) {
             st.tcp_write_q.emplace_back(payload, payload + payload_len);
         }
@@ -440,7 +440,7 @@ void RudpPeer::ProcessIncoming(const IncomingDatagram& dg, uint32_t now_ms) {
 
     Stream& s = it->second;
 
-    // 1. Process cumulative ACK + SACK bitmask (with Karn's algorithm RTT sampling)
+    // 1. Processa o ACK cumulativo + máscara de bits do SACK (com amostragem de RTT pelo algoritmo de Karn)
     if ((hdr.flags & kRudpFlagAck) || hdr.ack_seq > 0) {
         if (hdr.ack_seq > s.tx_acked_seq) {
             s.tx_acked_seq = hdr.ack_seq;
@@ -459,8 +459,8 @@ void RudpPeer::ProcessIncoming(const IncomingDatagram& dg, uint32_t now_ms) {
             uint32_t highest_sacked = hdr.ack_seq;
             for (uint32_t bit = 0; bit < 32; ++bit) {
                 if (hdr.sack_bits & (1u << bit)) {
-                    // ack_seq is received; ack_seq+1 is the first missing packet (rx_next_seq);
-                    // therefore bit 0 represents ack_seq+2 (rx_next_seq+1).
+                    // ack_seq foi recebido; ack_seq+1 é o primeiro pacote faltando (rx_next_seq);
+                    // portanto o bit 0 representa ack_seq+2 (rx_next_seq+1).
                     uint32_t sseq = hdr.ack_seq + 2u + bit;
                     auto sit = s.unacked.find(sseq);
                     if (sit != s.unacked.end()) {
@@ -472,7 +472,7 @@ void RudpPeer::ProcessIncoming(const IncomingDatagram& dg, uint32_t now_ms) {
                     if (sseq > highest_sacked) highest_sacked = sseq;
                 }
             }
-            // Fast retransmit gaps below highest_sacked (capped per burst to avoid router queue flood)
+            // Retransmissão rápida das lacunas abaixo de highest_sacked (limitada por rajada para não inundar a fila do roteador)
             int fast_rtx = 0;
             for (auto& [useq, tp] : s.unacked) {
                 if (useq >= highest_sacked || fast_rtx >= 16) break;
@@ -488,11 +488,11 @@ void RudpPeer::ProcessIncoming(const IncomingDatagram& dg, uint32_t now_ms) {
         }
     }
 
-    // 2. Process sequenced SYN / DATA / FIN
+    // 2. Processa SYN / DATA / FIN em sequência
     const bool has_seq = (hdr.flags & (kRudpFlagSyn | kRudpFlagData | kRudpFlagFin)) != 0;
     if (has_seq && hdr.seq > 0) {
         if (hdr.seq < s.rx_next_seq) {
-            // Duplicate packet -> re-ACK immediately so peer clears its window
+            // Pacote duplicado -> manda o ACK de novo na hora para o peer liberar a janela
             FlushStreamAck(s, now_ms);
         } else if (hdr.seq == s.rx_next_seq) {
             s.rx_next_seq++;
@@ -509,7 +509,7 @@ void RudpPeer::ProcessIncoming(const IncomingDatagram& dg, uint32_t now_ms) {
                 FlushStreamAck(s, now_ms);
             }
         } else if (hdr.seq < s.rx_next_seq + static_cast<uint32_t>(kRudpMaxWindow) + 64u) {
-            // Out-of-order packet -> buffer & send immediate SACK!
+            // Pacote fora de ordem -> guarda no buffer e manda SACK na hora!
             if (s.rx_ooo.find(hdr.seq) == s.rx_ooo.end()) {
                 RxPacket rp{};
                 rp.flags = hdr.flags;
@@ -531,7 +531,7 @@ void RudpPeer::PumpLoop() {
     while (running_.load()) {
         const uint32_t now_ms = NowSteadyMs();
 
-        // 1. Drain all queued incoming UDP datagrams
+        // 1. Esvazia todos os datagramas UDP recebidos na fila
         std::deque<IncomingDatagram> local_rx;
         {
             std::lock_guard<std::mutex> lk(rx_mtx_);
@@ -541,7 +541,7 @@ void RudpPeer::PumpLoop() {
             ProcessIncoming(dg, now_ms);
         }
 
-        // 2. Client mode: accept new local loopback TCP connections
+        // 2. Modo cliente: aceita novas conexões TCP locais de loopback
         if (!is_host_ && listen_sock_ != INVALID_SOCKET) {
             for (int acc = 0; acc < 8; ++acc) {
                 SOCKET cs = accept(listen_sock_, nullptr, nullptr);
@@ -553,17 +553,17 @@ void RudpPeer::PumpLoop() {
                 st.id = sid;
                 st.tcp = cs;
                 auto [it, _] = streams_.emplace(sid, std::move(st));
-                // Send SYN (seq=1) right away so host opens loopback socket immediately
+                // Envia o SYN (seq=1) na hora para o host abrir o socket de loopback imediatamente
                 QueueTxPacket(it->second, kRudpFlagSyn, nullptr, 0, now_ms);
             }
         }
 
-        // 3. Pump all active streams: write ordered RX bytes to local TCP, read new TX bytes from local TCP
+        // 3. Bombeia todos os streams ativos: grava os bytes RX ordenados no TCP local, lê os bytes TX novos do TCP local
         bool any_work = !local_rx.empty();
         for (auto it = streams_.begin(); it != streams_.end(); ) {
             Stream& s = it->second;
 
-            // 3a. Flush ordered receive queue to local loopback TCP socket
+            // 3a. Descarrega a fila de recebimento ordenada no socket TCP local de loopback
             while (s.tcp != INVALID_SOCKET && !s.tcp_write_q.empty()) {
                 const auto& front = s.tcp_write_q.front();
                 const size_t rem = front.size() - s.tcp_write_off;
@@ -578,7 +578,7 @@ void RudpPeer::PumpLoop() {
                     }
                 } else {
                     if (RudpWouldBlock()) break;
-                    // Local socket closed/broken
+                    // Socket local fechado/quebrado
                     SendRudpFrame(kRudpFlagRst, s.id, 0, 0, 0, nullptr, 0);
                     CloseStreamSocket(s);
                     s.rst_or_dead = true;
@@ -591,7 +591,7 @@ void RudpPeer::PumpLoop() {
                 s.shutdown_sent = true;
             }
 
-            // 3b. Read from local TCP socket into sliding window (client waits for SYN ACK first)
+            // 3b. Lê do socket TCP local para a janela deslizante (o cliente espera primeiro o ACK do SYN)
             const size_t max_win = is_relay_ ? 48u : kRudpMaxWindow;
             const bool tx_ready = is_host_ || (s.tx_acked_seq >= 1u);
             if (s.tcp != INVALID_SOCKET && tx_ready && !s.fin_sent && !s.rst_or_dead) {
@@ -620,7 +620,7 @@ void RudpPeer::PumpLoop() {
                 }
             }
 
-            // 3c. Retransmit timed-out packets (adaptive Jacobson/Karels SRTT+RTTVAR RTO)
+            // 3c. Retransmite os pacotes com timeout (RTO adaptativo Jacobson/Karels SRTT+RTTVAR)
             const uint32_t base_rto = ComputeBaseRtoMs();
             const uint32_t step_rto = is_relay_ ? 140u : 55u;
             const uint32_t max_rto  = is_relay_ ? 1600u : 800u;
@@ -630,7 +630,7 @@ void RudpPeer::PumpLoop() {
                 uint32_t rto = std::min<uint32_t>(max_rto, base_rto + tp.retransmits * step_rto);
                 if (now_ms - tp.last_sent_ms >= rto) {
                     if (now_ms - tp.first_sent_ms >= max_life) {
-                        // Stream timed out without ACK
+                        // Stream estourou o tempo sem ACK
                         CloseStreamSocket(s);
                         s.rst_or_dead = true;
                         break;
@@ -646,12 +646,12 @@ void RudpPeer::PumpLoop() {
                 }
             }
 
-            // 3d. Flush delayed ACK every 10ms
+            // 3d. Descarrega o ACK atrasado a cada 10ms
             if (!s.rst_or_dead && s.ack_dirty && (now_ms - s.last_ack_sent_ms) >= 10u) {
                 FlushStreamAck(s, now_ms);
             }
 
-            // 3e. Reap cleanly finished or reset streams
+            // 3e. Recolhe os streams finalizados normalmente ou resetados
             if (s.rst_or_dead) {
                 CloseStreamSocket(s);
                 it = streams_.erase(it);
@@ -669,13 +669,13 @@ void RudpPeer::PumpLoop() {
             ++it;
         }
 
-        // 4. Keep NAT pinhole & relay session warm with periodic session PING
+        // 4. Mantém o furo do NAT e a sessão do relay aquecidos com PING periódico de sessão
         if (now_ms - last_ping_ms >= 3000u) {
             last_ping_ms = now_ms;
             SendRudpFrame(kRudpFlagPing, 0, 0, 0, 0, nullptr, 0);
         }
 
-        // 5. Wait briefly via select() on active loopback sockets when idle (~0% CPU)
+        // 5. Espera um pouco via select() nos sockets de loopback ativos quando ocioso (~0% de CPU)
         if (!any_work) {
             fd_set rfds, wfds;
             FD_ZERO(&rfds);
@@ -712,7 +712,7 @@ void RudpPeer::PumpLoop() {
                 }
             }
             if (has_fd) {
-                // Crisp 3ms poll when traffic is in flight, relaxed 10ms when idle for near-0% CPU
+                // Poll ágil de 3ms quando há tráfego em andamento, 10ms mais folgado quando ocioso, para quase 0% de CPU
                 timeval tv{0, any_pending ? 3000 : 10000};
 #ifdef _WIN32
                 select(0, &rfds, &wfds, nullptr, &tv);

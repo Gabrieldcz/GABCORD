@@ -14,7 +14,7 @@ namespace velox {
 
 namespace {
 
-// Define CODECAPI GUIDs directly from STATIC_CODECAPI_* macros to guarantee zero linker issues on MinGW & MSVC
+// Define os GUIDs de CODECAPI direto a partir das macros STATIC_CODECAPI_* para garantir zero problema de linker no MinGW e no MSVC
 const GUID kGuidAvLowLatencyMode = { STATIC_CODECAPI_AVLowLatencyMode };
 const GUID kGuidAvEncRateControlMode = { STATIC_CODECAPI_AVEncCommonRateControlMode };
 const GUID kGuidAvEncMeanBitRate = { STATIC_CODECAPI_AVEncCommonMeanBitRate };
@@ -94,15 +94,15 @@ bool MfVideoEncoder::Init(VideoCodec codec, uint32_t width, uint32_t height, uin
     bitrate_kbps_ = std::clamp(bitrate_kbps, 1000u, 100000u);
     cached_param_sets_.clear();
 
-    // 1. Try Hardware Encoder MFT first (NVENC / AMF / QuickSync)
+    // 1. Tenta primeiro o MFT de encoder de hardware (NVENC / AMF / QuickSync)
     if (TryActivateAndConfigure(true, codec_, d3d_device)) {
         return true;
     }
-    // 2. Fallback to Software Encoder MFT for chosen codec
+    // 2. Alternativa: MFT de encoder de software para o codec escolhido
     if (TryActivateAndConfigure(false, codec_, nullptr)) {
         return true;
     }
-    // 3. If HEVC failed completely, fall back to H.264 HW then SW
+    // 3. Se o HEVC falhou por completo, cai para H.264 de hardware e depois de software
     if (codec_ == VideoCodec::HEVC) {
         codec_ = VideoCodec::H264;
         if (TryActivateAndConfigure(true, VideoCodec::H264, d3d_device)) return true;
@@ -182,7 +182,7 @@ bool MfVideoEncoder::TryActivateAndConfigure(bool hardware, VideoCodec codec, ID
             }
         }
 
-        // Configure output media type
+        // Configura o tipo de mídia de saída
         IMFMediaType* out_type = nullptr;
         MFCreateMediaType(&out_type);
         out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
@@ -198,12 +198,12 @@ bool MfVideoEncoder::TryActivateAndConfigure(bool hardware, VideoCodec codec, ID
 
         hr = cand_mft->SetOutputType(0, out_type, 0);
         if (FAILED(hr) && codec == VideoCodec::H264) {
-            // Retry with Main profile (wider level support on some encoders)
+            // Tenta de novo com o perfil Main (suporte a mais níveis em alguns encoders)
             out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
             hr = cand_mft->SetOutputType(0, out_type, 0);
         }
         if (FAILED(hr)) {
-            // Retry without explicit profile
+            // Tenta de novo sem perfil explícito
             out_type->DeleteItem(MF_MT_MPEG2_PROFILE);
             hr = cand_mft->SetOutputType(0, out_type, 0);
         }
@@ -220,7 +220,7 @@ bool MfVideoEncoder::TryActivateAndConfigure(bool hardware, VideoCodec codec, ID
             continue;
         }
 
-        // Configure input media type (NV12)
+        // Configura o tipo de mídia de entrada (NV12)
         IMFMediaType* in_type = nullptr;
         MFCreateMediaType(&in_type);
         in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
@@ -243,15 +243,15 @@ bool MfVideoEncoder::TryActivateAndConfigure(bool hardware, VideoCodec codec, ID
             continue;
         }
 
-        // Tune ultra-low-latency streaming settings via ICodecAPI (retain interface for live SetBitrate & ForceKeyFrame)
+        // Ajusta as configurações de streaming de latência ultrabaixa via ICodecAPI (mantém a interface para SetBitrate e ForceKeyFrame ao vivo)
         ICodecAPI* capi = nullptr;
         if (SUCCEEDED(cand_mft->QueryInterface(IID_ICodecAPI, reinterpret_cast<void**>(&capi))) && capi) {
             SetCodecApiBool(capi, kGuidAvLowLatencyMode, true);
             SetCodecApiU32(capi, kGuidAvEncRateControlMode, eAVEncCommonRateControlMode_CBR);
             SetCodecApiU32(capi, kGuidAvEncMeanBitRate, bitrate_kbps_ * 1000);
-            SetCodecApiU32(capi, kGuidAvEncGopSize, fps_ * 2); // Keyframe every 2 seconds
-            SetCodecApiU32(capi, kGuidAvEncDefaultBPics, 0);   // Zero B-frames = zero reorder delay
-            SetCodecApiU32(capi, kGuidAvEncQualityVsSpeed, 33); // Fast low-latency preset
+            SetCodecApiU32(capi, kGuidAvEncGopSize, fps_ * 2); // Keyframe a cada 2 segundos
+            SetCodecApiU32(capi, kGuidAvEncDefaultBPics, 0);   // Zero B-frames = zero atraso de reordenação
+            SetCodecApiU32(capi, kGuidAvEncQualityVsSpeed, 33); // Preset rápido de baixa latência
         }
 
         MFT_OUTPUT_STREAM_INFO osi{};
@@ -440,7 +440,7 @@ bool MfVideoEncoder::SubmitSample(IMFSample* sample, bool force_keyframe,
     if (is_async_) {
         PumpAsyncEvents(50, true, out_frames);
         if (pending_need_input_ <= 0) {
-            // Encoder still busy with previous frame; return false so caller preserves force_keyframe
+            // O encoder ainda está ocupado com o quadro anterior; retorna false para quem chamou preservar o force_keyframe
             return false;
         }
         apply_force_kf();
@@ -452,7 +452,7 @@ bool MfVideoEncoder::SubmitSample(IMFSample* sample, bool force_keyframe,
             last_error_ = errb;
             return false;
         }
-        // Pump immediate output (low-latency NVENC usually finishes in 1-4ms)
+        // Puxa a saída imediata (NVENC em baixa latência normalmente termina em 1-4ms)
         PumpAsyncEvents(2, false, out_frames);
         return true;
     } else {
@@ -521,7 +521,7 @@ bool MfVideoEncoder::DrainAvailableOutputs(std::vector<EncodedVideoFrame>& out_f
             odb.pSample->Release();
         }
         if (is_async_) {
-            // In Async MFT, each METransformHaveOutput corresponds to exactly one ProcessOutput call!
+            // No MFT assíncrono, cada METransformHaveOutput corresponde a exatamente uma chamada de ProcessOutput!
             break;
         }
     }
@@ -551,7 +551,7 @@ void MfVideoEncoder::ProcessEncodedSample(IMFSample* sample, std::vector<Encoded
 }
 
 void MfVideoEncoder::InspectAndFixBitstream(EncodedVideoFrame& frame) {
-    // Single-pass zero-allocation Annex-B NALU scanner (eliminates per-frame vector allocations)
+    // Scanner de NALU Annex-B de passada única e sem alocação (elimina as alocações de vector por quadro)
     const uint8_t* data = frame.data.data();
     const size_t len = frame.data.size();
     bool has_param_set = false;
@@ -589,7 +589,7 @@ void MfVideoEncoder::InspectAndFixBitstream(EncodedVideoFrame& frame) {
                     ? static_cast<uint8_t>(data[cur_nh] & 0x1Fu)
                     : static_cast<uint8_t>((data[cur_nh] >> 1) & 0x3Fu);
                 if (codec_ == VideoCodec::H264) {
-                    if (nal_type == 7 || nal_type == 8) { // SPS or PPS
+                    if (nal_type == 7 || nal_type == 8) { // SPS ou PPS
                         has_param_set = true;
                         extracted_params.insert(extracted_params.end(), data + cur_sc, data + end_pos);
                     } else if (nal_type == 5) { // IDR
@@ -616,7 +616,7 @@ void MfVideoEncoder::InspectAndFixBitstream(EncodedVideoFrame& frame) {
     if (has_idr) {
         frame.keyframe = true;
     }
-    // Guarantee every keyframe begins with VPS/SPS/PPS so new viewers decode instantly
+    // Garante que todo keyframe comece com VPS/SPS/PPS para novos espectadores decodificarem na hora
     if (frame.keyframe && !has_param_set && !cached_param_sets_.empty()) {
         std::vector<uint8_t> combined;
         combined.reserve(cached_param_sets_.size() + frame.data.size());

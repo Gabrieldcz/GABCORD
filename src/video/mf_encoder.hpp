@@ -16,7 +16,7 @@ struct ICodecAPI;
 namespace velox {
 
 struct EncodedVideoFrame {
-    std::vector<uint8_t> data; // Annex-B bitstream (with VPS/SPS/PPS guaranteed on keyframes)
+    std::vector<uint8_t> data; // Bitstream Annex-B (com VPS/SPS/PPS garantidos nos keyframes)
     bool keyframe = false;
     uint64_t pts_100ns = 0;
 };
@@ -31,21 +31,21 @@ public:
 
     static bool IsHardwareEncoderAvailable(VideoCodec codec);
 
-    // d3d_device is optional (enables zero-copy GPU NV12 input when supported by the HW MFT)
+    // d3d_device é opcional (ativa a entrada NV12 na GPU sem cópia quando o MFT de hardware suporta)
     bool Init(VideoCodec codec, uint32_t width, uint32_t height, uint32_t fps,
               uint32_t bitrate_kbps, ID3D11Device* d3d_device);
     void Shutdown();
 
-    // Encodes an NV12 GPU texture (zero-copy if encoder accepts D3D11 surfaces).
-    // Returns true if call succeeded (out_frames may receive 0, 1, or more frames).
+    // Codifica uma textura NV12 da GPU (sem cópia se o encoder aceita superfícies D3D11).
+    // Retorna true se a chamada deu certo (out_frames pode receber 0, 1 ou mais quadros).
     bool EncodeD3D11Texture(ID3D11Texture2D* nv12_tex, uint64_t pts_100ns, uint64_t duration_100ns,
                             bool force_keyframe, std::vector<EncodedVideoFrame>& out_frames);
 
-    // Fallback CPU NV12 buffer input (used when encoder doesn't accept D3D11 surfaces)
+    // Alternativa de entrada por buffer NV12 na CPU (usada quando o encoder não aceita superfícies D3D11)
     bool EncodeCpuNv12(const uint8_t* nv12_data, uint32_t stride, uint64_t pts_100ns, uint64_t duration_100ns,
                        bool force_keyframe, std::vector<EncodedVideoFrame>& out_frames);
 
-    // Live zero-restart bitrate update via ICodecAPI (for adaptive congestion & Relay TLS 443 control)
+    // Atualização de bitrate ao vivo sem reiniciar via ICodecAPI (para o controle adaptativo de congestionamento e do Relay TLS 443)
     bool SetBitrate(uint32_t bitrate_kbps);
     uint32_t BitrateKbps() const { return bitrate_kbps_; }
 
@@ -82,7 +82,7 @@ private:
     UINT dxgi_reset_token_ = 0;
     int pending_need_input_ = 0;
 
-    std::vector<uint8_t> cached_param_sets_; // SPS+PPS (H.264) or VPS+SPS+PPS (HEVC)
+    std::vector<uint8_t> cached_param_sets_; // SPS+PPS (H.264) ou VPS+SPS+PPS (HEVC)
     std::string encoder_name_;
     std::string last_error_;
 };

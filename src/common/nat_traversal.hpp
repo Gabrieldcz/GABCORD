@@ -26,34 +26,34 @@ struct NatDiscoveryResult {
 
 struct InviteLinkData {
     std::string server_name;
-    std::string invite_code; // e.g. "GAB-7K29PQ"
+    std::string invite_code; // ex.: "GAB-7K29PQ"
     uint16_t port = 0;
     std::string public_ipv4;
     std::string public_ipv6;
     std::string lan_ipv4;
-    std::string custom_host; // optional domain/relay host
+    std::string custom_host; // host de domínio/relay opcional
 
     std::vector<std::pair<std::string, uint16_t>> BuildCandidates() const;
 };
 
-// RFC 5389 STUN Binding discovery against public STUN servers (Google / Cloudflare)
+// Descoberta STUN Binding da RFC 5389 contra servidores STUN públicos (Google / Cloudflare)
 bool DiscoverPublicIPv4ViaStun(std::string& out_ip, uint16_t* out_mapped_port = nullptr, int timeout_ms = 1400);
 
-// Raw STUN helpers for live UDP sockets (keeps exact host/client NAT mapping port alive!)
+// Helpers de STUN bruto para sockets UDP ativos (mantém viva a porta exata do mapeamento NAT de host/cliente!)
 void BuildStunBindingRequest(uint8_t out_pkt[20], uint8_t out_tx_id[12] = nullptr);
 bool IsStunBindingResponse(const uint8_t* data, size_t len);
 bool ParseStunBindingResponse(const uint8_t* data, size_t len, std::string& out_ip, uint16_t& out_port);
 bool IsPrivateOrCgnatIPv4Addr(const std::string& ip);
 
-// Full zero-config host readiness: detects LAN IPv4, Global IPv6, STUN IPv4, and maps TCP+UDP via UPnP IGD
+// Prontidão completa do host sem configuração: detecta IPv4 da LAN, IPv6 global, IPv4 do STUN e mapeia TCP+UDP via UPnP IGD
 NatDiscoveryResult SetupHostConnectivity(uint16_t tcp_port, uint16_t udp_port);
 void TeardownUpnpMappings(const NatDiscoveryResult& info, uint16_t tcp_port, uint16_t udp_port);
 
-// gabcord://join/<base64url> link encoder & flexible parser (also parses IP:port, [IPv6]:port, or raw invite code)
+// Codificador de link gabcord://join/<base64url> e parser flexível (também entende IP:porta, [IPv6]:porta ou código de convite puro)
 std::string EncodeInviteLink(const InviteLinkData& data);
 bool DecodeInviteLink(const std::string& input, InviteLinkData& out);
 
-// Registers gabcord:// protocol handler under HKCU\Software\Classes\gabcord (zero admin elevation required)
+// Registra o handler do protocolo gabcord:// em HKCU\Software\Classes\gabcord (não exige elevação de admin)
 bool RegisterGabcordUrlProtocol();
 
 } // namespace velox

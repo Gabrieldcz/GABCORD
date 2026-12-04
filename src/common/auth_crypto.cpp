@@ -161,7 +161,7 @@ HttpResponse WinHttpRequestHttps(const std::wstring& host, const std::wstring& p
     return res;
 }
 
-// --- Native Windows SChannel TLS Client Socket for Real SMTP (STARTTLS port 587 / SMTPS port 465) ---
+// --- Socket cliente TLS nativo do Windows via SChannel para SMTP de verdade (STARTTLS na porta 587 / SMTPS na porta 465) ---
 class SchannelTlsSocket {
 public:
     SchannelTlsSocket() = default;
@@ -625,7 +625,7 @@ bool AuthServerConfig::IsAppOwnerEmail(const std::string& email) const {
     if (norm.empty()) return false;
     std::string compiled = NormalizeEmail(kCompiledAppOwnerEmail);
     if (!compiled.empty() && norm == compiled) return true;
-    // Only allow runtime owner_email override when no compiled owner email is locked in (e.g., tests)
+    // Só permite substituir owner_email em tempo de execução quando não há email de dono compilado travado (ex.: testes)
     if (compiled.empty()) {
         std::string cfg_owner = NormalizeEmail(owner_email);
         if (!cfg_owner.empty() && norm == cfg_owner) return true;
@@ -663,7 +663,7 @@ bool AuthServerConfig::HasGoogleOAuth() const {
     return !google_client_id.empty();
 }
 
-// ---------- CNG Cryptography ----------
+// ---------- Criptografia CNG ----------
 
 bool CryptoRandomBytes(uint8_t* dst, size_t len) {
     if (!dst || len == 0) return false;
@@ -708,7 +708,7 @@ std::string GenerateRandomHexToken(size_t num_bytes) {
 
 std::string GenerateSixDigitCode() {
     uint32_t v = 0;
-    // Rejection sampling for unbiased [0, 999999]
+    // Amostragem por rejeição para [0, 999999] sem viés
     const uint32_t limit = (UINT32_MAX / 1000000u) * 1000000u;
     do {
         if (!CryptoRandomBytes(reinterpret_cast<uint8_t*>(&v), sizeof(v))) {
@@ -878,7 +878,7 @@ bool HashPasswordPbkdf2(const std::string& password, std::string& out_stored_has
 }
 
 bool VerifyPasswordPbkdf2(const std::string& password, const std::string& stored_hash) {
-    // Parse "pbkdf2_sha256$<iters>$<salt_hex>$<dk_hex>"
+    // Interpreta "pbkdf2_sha256$<iters>$<salt_hex>$<dk_hex>"
     size_t p1 = stored_hash.find('$');
     if (p1 == std::string::npos) return false;
     size_t p2 = stored_hash.find('$', p1 + 1);
@@ -915,7 +915,7 @@ bool VerifyPasswordPbkdf2(const std::string& password, const std::string& stored
     return ConstantTimeEquals(actual_dk, expected_dk.data(), 32);
 }
 
-// ---------- Normalization ----------
+// ---------- Normalização ----------
 
 std::string NormalizeEmail(const std::string& raw) {
     std::string out;
@@ -963,7 +963,7 @@ bool IsValidHandleFormat(const std::string& h) {
     return true;
 }
 
-// ---------- Real Email Delivery ----------
+// ---------- Envio de email de verdade ----------
 
 EmailSendResult SendVerificationEmail(const AuthServerConfig& cfg,
                                       const std::string& to_email,
@@ -995,7 +995,7 @@ EmailSendResult SendVerificationEmail(const AuthServerConfig& cfg,
     return {false, "Provedor de e-mail não configurado (configure SMTP Gmail ou API Resend em Configurar E-mail/Google)."};
 }
 
-// ---------- Google OAuth 2.0 PKCE & Server Token Verification ----------
+// ---------- Google OAuth 2.0 PKCE e verificação do token no servidor ----------
 
 GoogleOAuthResult VerifyGoogleAccessToken(const std::string& access_token) {
     GoogleOAuthResult res{};
@@ -1039,7 +1039,7 @@ GoogleOAuthResult RunGoogleOAuthDesktopFlow(const AuthServerConfig& cfg,
         return res;
     }
 
-    // 1. Bind ephemeral loopback HTTP listener on 127.0.0.1
+    // 1. Abre um listener HTTP efêmero de loopback em 127.0.0.1
     SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (listener == INVALID_SOCKET) {
         res.error = "Falha ao abrir porta local para retorno do Google.";
@@ -1059,7 +1059,7 @@ GoogleOAuthResult RunGoogleOAuthDesktopFlow(const AuthServerConfig& cfg,
     getsockname(listener, reinterpret_cast<sockaddr*>(&sin), &slen);
     uint16_t port = ntohs(sin.sin_port);
 
-    // 2. Generate PKCE verifier/challenge + anti-CSRF state
+    // 2. Gera o verifier/challenge PKCE + state anti-CSRF
     uint8_t vraw[32]{};
     if (!CryptoRandomBytes(vraw, sizeof(vraw))) {
         closesocket(listener);
@@ -1084,11 +1084,11 @@ GoogleOAuthResult RunGoogleOAuthDesktopFlow(const AuthServerConfig& cfg,
         "&code_challenge_method=S256"
         "&prompt=select_account";
 
-    // 3. Launch user's real default web browser
+    // 3. Abre o navegador padrão de verdade do usuário
     std::wstring wurl = Utf8ToWideLocal(auth_url);
     ShellExecuteW(nullptr, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 
-    // 4. Wait for OAuth redirect (cancellable)
+    // 4. Espera o redirect do OAuth (cancelável)
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::max(15, timeout_seconds));
     std::string auth_code;
     std::string cb_error;
@@ -1097,7 +1097,7 @@ GoogleOAuthResult RunGoogleOAuthDesktopFlow(const AuthServerConfig& cfg,
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(listener, &rfds);
-        timeval tv{0, 200000}; // 200ms poll
+        timeval tv{0, 200000}; // consulta a cada 200ms
         int r = select(0, &rfds, nullptr, nullptr, &tv);
         if (r <= 0) continue;
 
@@ -1112,7 +1112,7 @@ GoogleOAuthResult RunGoogleOAuthDesktopFlow(const AuthServerConfig& cfg,
             std::string req_s(req, static_cast<size_t>(n));
             auto line_end = req_s.find("\r\n");
             std::string first = (line_end != std::string::npos) ? req_s.substr(0, line_end) : req_s;
-            // Parse "GET /oauth/callback?code=...&state=... HTTP/1.1"
+            // Interpreta "GET /oauth/callback?code=...&state=... HTTP/1.1"
             auto qpos = first.find('?');
             auto sp2 = first.rfind(' ');
             std::string rx_state;
@@ -1174,7 +1174,7 @@ GoogleOAuthResult RunGoogleOAuthDesktopFlow(const AuthServerConfig& cfg,
         return res;
     }
 
-    // 5. Exchange authorization code + PKCE verifier for access token via WinHTTP
+    // 5. Troca o código de autorização + verifier PKCE por um access token via WinHTTP
     std::string form =
         "client_id=" + UrlEncode(cfg.google_client_id) +
         "&code=" + UrlEncode(auth_code) +

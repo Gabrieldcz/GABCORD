@@ -62,7 +62,7 @@ bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t ini
     coded_w_ = display_w_ = (initial_width >= 16) ? initial_width : 1920;
     coded_h_ = display_h_ = (initial_height >= 16) ? initial_height : 1080;
 
-    // Create dedicated D3D11 device for DXVA hardware-accelerated decoding
+    // Cria um dispositivo D3D11 dedicado para a decodificação acelerada por hardware via DXVA
     D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
     D3D_FEATURE_LEVEL chosen{};
     if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
@@ -121,7 +121,7 @@ bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t ini
             attrs->Release();
         }
 
-        // Enable zero-buffering low latency via ICodecAPI
+        // Ativa a baixa latência sem buffer via ICodecAPI
         ICodecAPI* capi = nullptr;
         if (SUCCEEDED(cand->QueryInterface(IID_ICodecAPI, reinterpret_cast<void**>(&capi))) && capi) {
             VARIANT v{};
@@ -272,7 +272,7 @@ bool MfVideoDecoder::Decode(const uint8_t* annexb_data, size_t len, uint64_t pts
 
     HRESULT hr = mft_->ProcessInput(0, sample, 0);
     if (hr == MF_E_NOTACCEPTING) {
-        // Drain first then retry
+        // Esvazia primeiro e depois tenta de novo
         std::vector<DecodedNv12Frame> dummy;
         MFT_OUTPUT_DATA_BUFFER odb{};
         DWORD status = 0;
@@ -291,7 +291,7 @@ bool MfVideoDecoder::Decode(const uint8_t* annexb_data, size_t len, uint64_t pts
         return false;
     }
 
-    // Drain all decoded frames ready now
+    // Esvazia todos os quadros decodificados já prontos
     while (true) {
         MFT_OUTPUT_DATA_BUFFER odb{};
         odb.dwStreamID = 0;
@@ -403,7 +403,7 @@ bool MfVideoDecoder::ExtractNv12Sample(IMFSample* sample, DecodedNv12Frame& out)
     IMFMediaBuffer* buf = nullptr;
     if (FAILED(sample->GetBufferByIndex(0, &buf)) || !buf) return false;
 
-    // 1. DXVA GPU texture path (fastest)
+    // 1. Caminho de textura na GPU via DXVA (o mais rápido)
     IMFDXGIBuffer* dxgi_buf = nullptr;
     if (SUCCEEDED(buf->QueryInterface(__uuidof(IMFDXGIBuffer), reinterpret_cast<void**>(&dxgi_buf))) && dxgi_buf) {
         ID3D11Texture2D* tex = nullptr;
@@ -419,7 +419,7 @@ bool MfVideoDecoder::ExtractNv12Sample(IMFSample* sample, DecodedNv12Frame& out)
         return ok;
     }
 
-    // 2. IMF2DBuffer CPU path
+    // 2. Caminho de CPU via IMF2DBuffer
     IMF2DBuffer* buf2d = nullptr;
     if (SUCCEEDED(buf->QueryInterface(__uuidof(IMF2DBuffer), reinterpret_cast<void**>(&buf2d))) && buf2d) {
         BYTE* scan0 = nullptr;
@@ -452,7 +452,7 @@ bool MfVideoDecoder::ExtractNv12Sample(IMFSample* sample, DecodedNv12Frame& out)
         buf2d->Release();
     }
 
-    // 3. Flat IMFMediaBuffer fallback
+    // 3. Alternativa com IMFMediaBuffer plano
     BYTE* ptr = nullptr;
     DWORD cur_len = 0;
     bool ok = false;

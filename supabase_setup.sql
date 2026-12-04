@@ -1,5 +1,5 @@
 -- ============================================================================
--- GABCORD Cloud Auth, Profiles & Friends Schema (Supabase PostgreSQL + RLS)
+-- Schema de autenticação na nuvem, perfis e amigos do GABCORD (Supabase PostgreSQL + RLS)
 -- Cole este arquivo inteiro no SQL Editor do seu projeto Supabase e clique RUN.
 -- ============================================================================
 
@@ -156,7 +156,7 @@ to authenticated
 using (auth.uid() = requester_id or auth.uid() = addressee_id);
 
 -- ============================================================================
--- GABCORD Cloud Server Directory, NAT Hole Punching & 24/7 Always-On Guilds
+-- Diretório de servidores na nuvem, NAT Hole Punching e guilds 24/7 sempre ligadas do GABCORD
 -- ============================================================================
 
 create table if not exists public.server_hosts (

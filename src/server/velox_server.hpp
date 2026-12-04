@@ -36,9 +36,9 @@ public:
     VeloxServer(const VeloxServer&) = delete;
     VeloxServer& operator=(const VeloxServer&) = delete;
 
-    // port == 0 binds ephemeral ports (useful for automated tests & 24/7 failover hosts)
-    // state_file == "" uses %LOCALAPPDATA%\GABCORD\server_state.json automatically
-    // start_empty == true skips creating a starter guild (used when importing a 24/7 cloud guild snapshot)
+    // port == 0 faz bind em portas efêmeras (útil para testes automatizados e hosts de failover 24/7)
+    // state_file == "" usa %LOCALAPPDATA%\GABCORD\server_state.json automaticamente
+    // start_empty == true pula a criação de uma guild inicial (usado ao importar um snapshot de guild 24/7 da nuvem)
     bool Start(uint16_t port = kDefaultPort,
                const std::string& state_file = "",
                const std::string& server_name = "GABCORD",
@@ -54,7 +54,7 @@ public:
         bool deleted = false;
     };
 
-    // 24/7 Cloud Guild Snapshot Export / Import & Incremental Dirty Queue
+    // Exportação / importação de snapshot de guild 24/7 na nuvem e fila incremental de modificações
     bool ExportGuildCloudSnapshot(const std::string& invite_code,
                                   std::string& out_state_json,
                                   std::string& out_server_name,
@@ -84,7 +84,7 @@ public:
     void SetSingleGuildMode(bool enabled) { single_guild_mode_ = enabled; }
     AuthServerConfig GetAuthConfig() const;
 
-    // Live NAT Hole Punching, Cloud Relay & Directory helpers (operates directly on live udp_socket_)
+    // Helpers de NAT Hole Punching ao vivo, Cloud Relay e diretório (operam direto no udp_socket_ ativo)
     void SendStunRefreshProbe();
     bool GetStunPublicEndpoint(std::string& out_ip, uint16_t& out_port) const;
     bool GetStunPublicIPv6(std::string& out_ip, uint16_t& out_port) const;
@@ -98,8 +98,8 @@ public:
 private:
     struct StoredAccount {
         uint64_t id = 0;
-        std::string email;          // canonical lowercase
-        std::string handle;         // canonical lowercase unique handle
+        std::string email;          // em minúsculas, canônico
+        std::string handle;         // handle único canônico em minúsculas
         std::string display_name;
         std::string password_hash;  // PBKDF2-HMAC-SHA256
         std::string google_sub;
@@ -160,7 +160,7 @@ private:
     };
 
     struct PendingFileTransfer {
-        std::string token; // 64-char hex
+        std::string token; // hex de 64 caracteres
         bool is_upload = true;
         uint32_t peer_id = 0;
         uint64_t account_id = 0;
@@ -272,7 +272,7 @@ private:
     UdpSocket udp_socket_;
     std::mutex udp_send_mtx_;
 
-    // Live STUN mapping, authorized NAT punch sessions & active RUDP remote peer bridges
+    // Mapeamento STUN ativo, sessões de punch de NAT autorizadas e pontes RUDP ativas com peers remotos
     struct PendingNatPunch {
         uint32_t session_id = 0;
         uint64_t nonce_lo = 0;
@@ -290,7 +290,7 @@ private:
     std::unordered_map<uint32_t, PendingNatPunch> pending_punches_;
     std::unordered_map<uint32_t, std::shared_ptr<RudpPeer>> rudp_peers_;
     std::unordered_map<uint32_t, std::shared_ptr<SupabaseRelaySession>> relay_sessions_;
-    std::unordered_map<uint16_t, uint32_t> bridged_loopback_ports_; // port -> registered NowSteadyMs()
+    std::unordered_map<uint16_t, uint32_t> bridged_loopback_ports_; // porta -> NowSteadyMs() em que foi registrada
 
     std::thread accept_thread_;
     std::thread udp_thread_;
@@ -305,7 +305,7 @@ private:
     uint64_t next_message_id_ = 1;
 
     std::unordered_map<uint64_t, StoredAccount> accounts_;
-    std::unordered_set<uint64_t> verified_cloud_owner_ids_; // Supabase-verified App Owner account IDs
+    std::unordered_set<uint64_t> verified_cloud_owner_ids_; // IDs de conta do dono do app verificados pelo Supabase
     std::unordered_map<uint32_t, std::shared_ptr<ClientSession>> sessions_;
     std::vector<std::shared_ptr<ClientSession>> retired_sessions_;
     std::vector<std::shared_ptr<ConnectionWorker>> conn_workers_;
@@ -313,21 +313,21 @@ private:
     std::unordered_map<uint64_t, std::deque<ChatMessage>> channel_messages_;
     std::unordered_map<std::string, StoredFileRecord> stored_files_;
     std::unordered_map<std::string, PendingFileTransfer> pending_transfers_;
-    std::unordered_map<std::string, std::string> media_blobs_; // hash -> base64 image/GIF bytes
+    std::unordered_map<std::string, std::string> media_blobs_; // hash -> bytes de imagem/GIF em base64
     std::deque<std::string> media_blob_order_;
     size_t media_blobs_bytes_ = 0;
-    static constexpr size_t kMaxMediaBlobsTotalBytes = 24u * 1024u * 1024u; // Strict 24 MiB RAM cap for 1 GB cloud VMs
+    static constexpr size_t kMaxMediaBlobsTotalBytes = 24u * 1024u * 1024u; // Teto estrito de 24 MiB de RAM para VMs na nuvem de 1 GB
 
-    // Lock-isolated flat SFU routing table so UDP voice/video forwarding NEVER blocks on state_mtx_ or disk I/O!
+    // Tabela de roteamento do SFU plana e isolada por lock, para o repasse UDP de voz/vídeo NUNCA bloquear em state_mtx_ nem em I/O de disco!
     mutable std::mutex sfu_mtx_;
     std::vector<SfuPeerRoute> sfu_routes_;
 
-    // Debounced out-of-lock state persistence
+    // Persistência do estado fora do lock, com debounce
     std::mutex disk_io_mtx_;
     bool state_dirty_ = false;
     uint32_t state_dirty_since_ms_ = 0;
 
-    // 24/7 Cloud Sync revision & incremental dirty queue (protected by state_mtx_)
+    // Revisão da sincronização 24/7 com a nuvem e fila incremental de modificações (protegida por state_mtx_)
     std::unordered_map<std::string, int64_t> guild_cloud_revs_;
     std::unordered_set<std::string> dirty_cloud_guilds_;
     std::unordered_map<std::string, DirtyCloudMessage> dirty_cloud_messages_;

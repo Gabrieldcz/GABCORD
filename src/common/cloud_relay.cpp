@@ -95,7 +95,7 @@ bool RelayTxQueue::Push(const uint8_t* data, size_t len) {
     const auto ptype = static_cast<UdpPacketType>(data[0]);
     if (ptype == UdpPacketType::VideoFragment) {
         if (low_.size() >= kMaxLow) {
-            low_.pop_front(); // Drop oldest video fragment so latest frames win and never stall voice
+            low_.pop_front(); // Descarta o fragmento de vídeo mais antigo para os quadros mais novos vencerem e nunca travarem a voz
         }
         low_.emplace_back(data, data + len);
         return true;
@@ -107,9 +107,9 @@ bool RelayTxQueue::Push(const uint8_t* data, size_t len) {
         med_.emplace_back(data, data + len);
         return true;
     }
-    // High priority: VoiceAudio, RudpPacket, Ping/Pong/Hello/VideoPli, NatPunch
+    // Alta prioridade: VoiceAudio, RudpPacket, Ping/Pong/Hello/VideoPli, NatPunch
     if (high_.size() >= kMaxHigh) {
-        // Under extreme outage, drop oldest non-RUDP high packet first to protect reliable control
+        // Em queda extrema, descarta primeiro o pacote de alta prioridade não-RUDP mais antigo, para proteger o controle confiável
         bool dropped = false;
         for (auto it = high_.begin(); it != high_.end(); ++it) {
             if (!it->empty() && static_cast<UdpPacketType>((*it)[0]) != UdpPacketType::RudpPacket) {
@@ -159,14 +159,14 @@ bool ExtractRelayBroadcastB64(const std::string& msg, std::string_view& out_b64)
     const size_t val_start = d_pos + 5;
     const size_t val_end = msg.find('"', val_start);
     if (val_end == std::string::npos || val_end <= val_start) return false;
-    // Reject escaped strings (valid base64 never contains backslash)
+    // Rejeita strings com escape (base64 válido nunca tem barra invertida)
     if (msg.find('\\', val_start) < val_end) return false;
     out_b64 = std::string_view(msg.data() + val_start, val_end - val_start);
     return true;
 }
 
-// Asynchronous full-duplex WinHTTP WebSocket context.
-// Kept alive via shared_ptr until WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING fires on hWs.
+// Contexto assíncrono full-duplex de WebSocket do WinHTTP.
+// Mantido vivo via shared_ptr até WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING disparar em hWs.
 struct SupabaseRelaySession::AsyncWsCtx {
     HANDLE ev_req = nullptr;
     HANDLE ev_rx = nullptr;
@@ -462,7 +462,7 @@ bool SupabaseRelaySession::OpenAndJoinWebSocket(int connect_timeout_ms) {
                              WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
                              0);
 
-    // Disable short receive timeout on upgraded WebSocket so idle sessions stay open 24h+
+    // Desativa o timeout curto de recebimento no WebSocket já promovido, para sessões ociosas ficarem abertas por 24h+
     DWORD inf_to = 0;
     WinHttpSetOption(hWs, WINHTTP_OPTION_RECEIVE_TIMEOUT, &inf_to, sizeof(inf_to));
 
@@ -477,7 +477,7 @@ bool SupabaseRelaySession::OpenAndJoinWebSocket(int connect_timeout_ms) {
         }
     }
 
-    // Send Phoenix phx_join and synchronously await phx_reply ("ok") before publishing joined_ = true
+    // Envia o phx_join do Phoenix e espera de forma síncrona o phx_reply ("ok") antes de publicar joined_ = true
     nlohmann::json join_payload{
         {"config", {
             {"broadcast", {
@@ -486,7 +486,7 @@ bool SupabaseRelaySession::OpenAndJoinWebSocket(int connect_timeout_ms) {
             }}
         }}
     };
-    // Broadcast channels work with publishable apikey even across 24h+ JWT rotations without auth expiration!
+    // Canais de broadcast funcionam com a apikey publishable mesmo através de rotações de JWT de 24h+, sem expirar a autenticação!
     nlohmann::json join_msg{
         {"topic", topic_},
         {"event", "phx_join"},
@@ -498,7 +498,7 @@ bool SupabaseRelaySession::OpenAndJoinWebSocket(int connect_timeout_ms) {
         return false;
     }
 
-    // Read until phx_reply ref="1" arrives (bounded by connect_timeout_ms)
+    // Lê até chegar o phx_reply ref="1" (limitado por connect_timeout_ms)
     const uint32_t deadline = NowSteadyMs() + static_cast<uint32_t>(std::max(1500, connect_timeout_ms));
     std::string msg;
     msg.reserve(2048);
@@ -653,7 +653,7 @@ void SupabaseRelaySession::RxLoop() {
                 ctx->rx_got.store(0);
                 ResetEvent(ctx->ev_rx);
 
-                // In WINHTTP_FLAG_ASYNC mode, pdwBytesRead and peBufferType MUST be nullptr!
+                // No modo WINHTTP_FLAG_ASYNC, pdwBytesRead e peBufferType PRECISAM ser nullptr!
                 DWORD err = WinHttpWebSocketReceive(
                     ws, ctx->rx_buf.data(), static_cast<DWORD>(ctx->rx_buf.size()),
                     nullptr, nullptr);
@@ -718,7 +718,7 @@ void SupabaseRelaySession::RxLoop() {
                     }
                 };
 
-                // Fast-path zero-DOM broadcast decode (avoids building nlohmann::json tree 30-40x/sec!)
+                // Decodificação rápida de broadcast sem DOM (evita montar a árvore nlohmann::json 30-40x por segundo!)
                 std::string_view fast_b64;
                 if (ExtractRelayBroadcastB64(msg, fast_b64)) {
                     dispatch_b64(fast_b64);
@@ -746,7 +746,7 @@ void SupabaseRelaySession::RxLoop() {
 
         if (!running_.load()) break;
 
-        // Transparent in-place WebSocket auto-reconnect on the exact same room (keeps RudpPeer + voice call alive!)
+        // Reconexão automática transparente e in-place do WebSocket na mesma sala (mantém o RudpPeer + a call de voz vivos!)
         if (need_reconnect) {
             joined_.store(false);
             ctx.reset();
@@ -792,9 +792,9 @@ void SupabaseRelaySession::TxLoop() {
     std::string frame;
     frame.reserve(36000);
 
-    // Adaptive coalescing window:
-    // - 26ms when voice/RUDP only (~38 msg/s max per active speaker, -20ms RTT vs 36ms!)
-    // - 36ms when video is actively streaming (~27.7 msg/s, maximizing bytes/frame under Supabase's 100 msg/s cap)
+    // Janela adaptativa de agrupamento:
+    // - 26ms quando é só voz/RUDP (~38 msg/s no máximo por pessoa falando, -20ms de RTT em relação a 36ms!)
+    // - 36ms quando há vídeo transmitindo (~27.7 msg/s, aproveitando ao máximo os bytes/quadro dentro do teto de 100 msg/s do Supabase)
     constexpr uint32_t kRelayVoiceWindowMs = 26u;
     constexpr uint32_t kRelayVideoWindowMs = 36u;
 
@@ -851,7 +851,7 @@ void SupabaseRelaySession::TxLoop() {
 
             if (!SendWsText(frame)) {
                 if (running_.load()) {
-                    // Request seamless reconnect on RxLoop instead of killing the entire call!
+                    // Pede uma reconexão sem emendas no RxLoop em vez de derrubar a call inteira!
                     reconnect_requested_.store(true);
                     joined_.store(false);
                     AbortCurrentWebSocket();

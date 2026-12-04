@@ -57,7 +57,7 @@ std::wstring ResolveLocalAppDataWide() {
         return std::wstring(env_buf, n);
     }
 
-    // Last-resort fallback: Windows temp directory (NEVER write to Desktop/CWD!)
+    // Último recurso: diretório temporário do Windows (NUNCA grava na Área de Trabalho/diretório atual!)
     n = GetTempPathW(static_cast<DWORD>(sizeof(env_buf) / sizeof(wchar_t)), env_buf);
     if (n > 0) return std::wstring(env_buf, n);
     return L"C:\\ProgramData";
@@ -204,7 +204,7 @@ void AppendAppLog(const std::string& line) {
         std::error_code ec;
         auto sz = std::filesystem::file_size(p, ec);
         if (!ec && sz > 256u * 1024u) {
-            // Rotate once to keep bounded disk usage
+            // Rotaciona uma vez para manter o uso de disco limitado
             std::filesystem::path old_p = p;
             old_p += ".prev";
             std::filesystem::remove(old_p, ec);

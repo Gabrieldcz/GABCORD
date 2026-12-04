@@ -32,7 +32,7 @@ std::string SanitizeName(const std::string& s, size_t max_len, const std::string
             if (out.size() >= max_len) break;
         }
     }
-    // Trim leading/trailing spaces
+    // Remove espaços no começo/fim
     while (!out.empty() && out.front() == ' ') out.erase(out.begin());
     while (!out.empty() && out.back() == ' ') out.pop_back();
     return out.empty() ? fallback : out;
@@ -79,7 +79,7 @@ void VeloxServer::SetAuthConfig(const AuthServerConfig& cfg) {
     std::lock_guard<std::mutex> lk(state_mtx_);
     auth_config_ = cfg;
     auth_config_explicit_ = true;
-    // Re-evaluate App Owner status for all connected authenticated sessions immediately
+    // Reavalia na hora o status de dono do app para todas as sessões autenticadas conectadas
     for (auto& [pid, s] : sessions_) {
         if (!s->alive.load() || !s->authenticated || s->account_id == 0) continue;
         bool is_owner = IsAccountAppOwnerLocked(s->account_id);
@@ -368,7 +368,7 @@ void VeloxServer::CompleteAuthenticatedLoginLocked(const std::shared_ptr<ClientS
     session->info.banner_hash = media_blobs_.count(acc.banner_hash) ? acc.banner_hash : std::string{};
     session->info.online = true;
 
-    // Server-side authoritative App Owner derivation (NEVER trusted from client!)
+    // Definição oficial, no servidor, de quem é o dono do app (NUNCA confia no cliente!)
     const bool is_owner = auth_config_.IsAppOwnerEmail(acc.email);
     session->info.is_app_owner = is_owner;
     if (is_owner) {
@@ -377,7 +377,7 @@ void VeloxServer::CompleteAuthenticatedLoginLocked(const std::shared_ptr<ClientS
         SyncSfuRoutesLocked();
     }
 
-    // Enroll into non-banned guilds (App Owner has access to every guild)
+    // Inscreve nas guilds em que não está banido (o dono do app tem acesso a todas as guilds)
     session->member_guilds.clear();
     bool members_changed = false;
     for (auto& [gid, sg] : guilds_) {
@@ -536,7 +536,7 @@ void VeloxServer::LoadState() {
                     next_channel_id_ = std::max(next_channel_id_, ch.id + 1);
                 }
                 EnsureDefaultRolesLocked(sg.info);
-                // Backfill known_members on migration from older server_state.json
+                // Preenche known_members ao migrar de um server_state.json mais antigo
                 if (sg.info.members.empty() && !accounts_.empty()) {
                     auto add_acc_member = [&](const StoredAccount& a) {
                         if (a.id == 0 || !a.email_verified) return;
@@ -673,7 +673,7 @@ std::string VeloxServer::BuildStateJsonStringLocked() const {
         root["guild_cloud_revs"] = std::move(revs);
     }
 
-    // Compact JSON cuts state file size & serialization CPU by ~40% vs dump(2)
+    // JSON compacto corta ~40% do tamanho do arquivo de estado e da CPU de serialização em relação a dump(2)
     return root.dump();
 }
 
@@ -713,7 +713,7 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
             return;
         }
     }
-    // Perform atomic disk write completely OUTSIDE state_mtx_ so chat & control never stall!
+    // Faz a gravação atômica em disco totalmente FORA de state_mtx_ para chat e controle nunca travarem!
     if (!target_file.empty() && !payload.empty()) {
         std::lock_guard<std::mutex> dlk(disk_io_mtx_);
         WriteFileAtomicUtf8(target_file, payload);
@@ -732,7 +732,7 @@ void VeloxServer::StoreMediaBlobLocked(const std::string& hash, std::string data
         media_blob_order_.push_back(hash);
         media_blobs_[hash] = std::move(data_b64);
     }
-    // Enforce BOTH strict 24 MiB RAM budget AND 128-entry ceiling (protects 1 GB RAM cloud VMs from OOM!)
+    // Impõe TANTO o orçamento estrito de 24 MiB de RAM QUANTO o teto de 128 entradas (protege VMs na nuvem de 1 GB de RAM contra OOM!)
     while ((media_blobs_bytes_ > kMaxMediaBlobsTotalBytes || media_blob_order_.size() > 128u) &&
            media_blob_order_.size() > 1u) {
         std::string old_h = std::move(media_blob_order_.front());
@@ -765,7 +765,7 @@ void VeloxServer::SyncSfuRoutesLocked() {
         r.streaming = s->info.streaming;
         r.server_muted = s->info.server_muted;
         r.deafened = (s->info.deafened || s->info.server_deafened);
-        // Preserve already-learned live UDP endpoint from the current routing table
+        // Preserva o endpoint UDP ativo já aprendido da tabela de roteamento atual
         for (const auto& prev : sfu_routes_) {
             if (prev.peer_id == r.peer_id) {
                 r.udp_ep = prev.udp_ep;
@@ -884,7 +884,7 @@ bool VeloxServer::ImportGuildCloudSnapshot(const std::string& invite_code,
     for (const auto& ch : incoming.info.channels) next_channel_id_ = std::max(next_channel_id_, ch.id + 1);
     for (const auto& rl : incoming.info.roles)    next_role_id_    = std::max(next_role_id_, rl.id + 1);
 
-    // Find existing guild by invite_code (if owner returning online) or insert fresh (failover host)
+    // Acha a guild existente pelo invite_code (se o dono está voltando a ficar online) ou insere uma nova (host de failover)
     StoredGuild* target = nullptr;
     for (auto& [gid, sg] : guilds_) {
         if (sg.info.invite_code == invite_code) { target = &sg; break; }
@@ -916,7 +916,7 @@ bool VeloxServer::ImportGuildCloudSnapshot(const std::string& invite_code,
             for (const auto& u : incoming.allowed_usernames) target->allowed_usernames.insert(u);
             for (uint64_t a : incoming.allowed_accounts) target->allowed_accounts.insert(a);
 
-            // Replace channels/roles/member_roles/bans with newer cloud state while keeping guild_id intact
+            // Substitui canais/cargos/member_roles/bans pelo estado mais novo da nuvem, mantendo o guild_id intacto
             if (!incoming.info.channels.empty()) {
                 target->info.channels = incoming.info.channels;
                 for (auto& ch : target->info.channels) ch.guild_id = keep_gid;
@@ -930,7 +930,7 @@ bool VeloxServer::ImportGuildCloudSnapshot(const std::string& invite_code,
             guild_cloud_revs_[invite_code] = std::max<int64_t>(1, cloud_rev);
         } else {
             out_local_was_newer = true;
-            // Still adopt any channels created remotely on another failover host
+            // Ainda adota qualquer canal criado remotamente em outro host de failover
             for (const auto& rch : incoming.info.channels) {
                 bool exists = false;
                 for (const auto& lch : target->info.channels) {
@@ -944,7 +944,7 @@ bool VeloxServer::ImportGuildCloudSnapshot(const std::string& invite_code,
             }
         }
 
-        // Union member rosters cleanly (keep newest last_seen_ms & richest profile info)
+        // Une as listas de membros de forma limpa (fica com o last_seen_ms mais novo e as informações de perfil mais completas)
         for (const auto& rm : incoming.info.members) {
             auto mit = std::find_if(target->info.members.begin(), target->info.members.end(),
                                     [&](const GuildMemberRecord& lm) {
@@ -968,7 +968,7 @@ bool VeloxServer::ImportGuildCloudSnapshot(const std::string& invite_code,
         }
     }
 
-    // Merge ALL cloud messages into channel_messages_ by (channel_id, message_id)
+    // Mescla TODAS as mensagens da nuvem em channel_messages_ por (channel_id, message_id)
     std::unordered_map<uint64_t, std::unordered_set<uint64_t>> cloud_ids_by_ch;
     for (const auto& [cm, is_del] : cloud_messages) {
         if (cm.channel_id == 0 || cm.id == 0) continue;
@@ -984,7 +984,7 @@ bool VeloxServer::ImportGuildCloudSnapshot(const std::string& invite_code,
         }
     }
 
-    // Sort merged messages per channel & detect any local-only messages not yet pushed to cloud
+    // Ordena as mensagens mescladas por canal e detecta mensagens que só existem localmente e ainda não foram enviadas para a nuvem
     for (const auto& ch : target->info.channels) {
         if (ch.type != ChannelType::Text) continue;
         auto cit = channel_messages_.find(ch.id);
@@ -1004,7 +1004,7 @@ bool VeloxServer::ImportGuildCloudSnapshot(const std::string& invite_code,
 
     SaveStateLocked();
     if (!sessions_.empty()) {
-        // Ensure connected loopback / active sessions can see imported guild immediately
+        // Garante que as sessões de loopback conectadas / ativas vejam a guild importada na hora
         for (auto& [pid, s] : sessions_) {
             if (s->info.is_app_owner || target->open_to_all ||
                 (s->account_id != 0 && target->allowed_accounts.count(s->account_id) > 0)) {
@@ -1205,7 +1205,7 @@ void VeloxServer::SendUdpFanout(const uint8_t* data, size_t len, const Endpoint*
         return;
     }
 
-    // Fast path for dedicated / direct UDP squad: zero Relay endpoints -> single sendmmsg() batch + single lock!
+    // Caminho rápido para squad dedicado / UDP direto: nenhum endpoint de Relay -> um único lote sendmmsg() + um único lock!
     bool any_relay = false;
     uint32_t rsid_tmp = 0;
     for (size_t i = 0; i < count; ++i) {
@@ -1220,7 +1220,7 @@ void VeloxServer::SendUdpFanout(const uint8_t* data, size_t len, const Endpoint*
         return;
     }
 
-    // Mixed path (Direct UDP + Cloud Relay peers): batch all direct peers in one sendmmsg() and route relays individually
+    // Caminho misto (peers de UDP direto + Cloud Relay): junta todos os peers diretos num sendmmsg() e roteia os relays um a um
     constexpr size_t kStackDirect = 64;
     Endpoint direct_stack[kStackDirect];
     size_t direct_n = 0;
@@ -1292,7 +1292,7 @@ bool VeloxServer::StartCloudRelayHostSession(const AuthServerConfig& cfg,
         return false;
     }
 
-    // Publish into maps ONLY after relay->Start() succeeded (joined_ == true) so UdpLoop maintenance never reaps it mid-handshake!
+    // Publica nos mapas SÓ depois que relay->Start() deu certo (joined_ == true), para a manutenção do UdpLoop nunca recolher a sessão no meio do handshake!
     {
         std::lock_guard<std::mutex> nlk(nat_mtx_);
         rudp_peers_[sid] = bridge;
@@ -1334,7 +1334,7 @@ void VeloxServer::InitiateNatPunch(const std::string& session_nonce_hex,
 
     for (const auto& [ip, port] : peer_endpoints) {
         add_ep(ip, port);
-        // For public IPv4 targets, also spray a tiny symmetric-NAT port fan around mapped port
+        // Para alvos IPv4 públicos, também espalha um pequeno leque simétrico de portas de NAT em volta da porta mapeada
         if (ip.find(':') == std::string::npos && !IsPrivateOrCgnatIPv4Addr(ip) && port > 4 && port < 65525) {
             for (int delta : {-2, -1, 1, 2, 3, 4, 5, 6}) {
                 add_ep(ip, static_cast<uint16_t>(static_cast<int>(port) + delta));
@@ -1359,7 +1359,7 @@ void VeloxServer::InitiateNatPunch(const std::string& session_nonce_hex,
 
     UdpNatPunchPacket pkt{};
     pkt.type = UdpPacketType::NatPunch;
-    pkt.role = 2; // host -> client
+    pkt.role = 2; // host -> cliente
     pkt.session_id = sid;
     pkt.nonce_lo = lo;
     pkt.nonce_hi = hi;
@@ -1376,7 +1376,7 @@ void VeloxServer::InitiateNatPunch(const std::string& session_nonce_hex,
 void VeloxServer::Stop() {
     if (!running_.exchange(false)) return;
 
-    // Stop all Cloud Relay sessions & RUDP bridges first so callbacks and loopback sockets close cleanly
+    // Para primeiro todas as sessões do Cloud Relay e pontes RUDP, para os callbacks e os sockets de loopback fecharem de forma limpa
     std::vector<std::shared_ptr<SupabaseRelaySession>> relays;
     std::vector<std::shared_ptr<RudpPeer>> bridges;
     {
@@ -1692,7 +1692,7 @@ void VeloxServer::AcceptLoop() {
             auto bit = bridged_loopback_ports_.find(ep.Port());
             if (bit != bridged_loopback_ports_.end()) {
                 bridged_loopback_ports_.erase(bit);
-                raw_loopback = false; // Bridged remote peer over RUDP must NEVER claim local host ownership!
+                raw_loopback = false; // Peer remoto em ponte via RUDP NUNCA pode reivindicar ser o dono do host local!
             }
         }
         cw->is_loopback = raw_loopback;
@@ -1731,7 +1731,7 @@ void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
         return;
     }
 
-    // Standard 'VLX1' control channel session
+    // Sessão padrão do canal de controle 'VLX1'
     auto session = std::make_shared<ClientSession>();
     session->tcp = std::move(cw->tcp);
     session->is_loopback = cw->is_loopback;
@@ -1781,7 +1781,7 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
     std::vector<uint8_t> buf(kFileStreamChunkBytes);
 
     if (dir == 1) {
-        // Streaming Upload: client -> server disk (O(1) RAM, 64-bit unlimited file size)
+        // Upload por streaming: cliente -> disco do servidor (RAM O(1), tamanho de arquivo ilimitado de 64 bits)
         std::filesystem::path dir_p = PathFromUtf8(GetServerFilesDirUtf8());
         std::filesystem::path part_p = dir_p / (PathFromUtf8(xfer.file_id + ".part"));
         std::filesystem::path final_p = dir_p / (PathFromUtf8(xfer.file_id + ".bin"));
@@ -1956,7 +1956,7 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
     }
 
     if (dir == 2) {
-        // Streaming Download: server disk -> client (O(1) RAM, 64-bit unlimited file size)
+        // Download por streaming: disco do servidor -> cliente (RAM O(1), tamanho de arquivo ilimitado de 64 bits)
         std::string disk_path;
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
@@ -2072,7 +2072,7 @@ void VeloxServer::HandleDisconnect(const std::shared_ptr<ClientSession>& session
         retired_sessions_.push_back(it->second);
         sessions_.erase(it);
     }
-    // Clear watchers watching this peer and stamp last_seen_ms for offline roster
+    // Limpa quem está assistindo este peer e marca last_seen_ms para a lista de offline
     if (aid != 0) {
         const int64_t now_ms = NowEpochMs();
         for (uint64_t gid : session->member_guilds) {
@@ -2155,7 +2155,7 @@ void VeloxServer::HandleAuthRegister(const std::shared_ptr<ClientSession>& sessi
         }
     }
 
-    // Send real verification email OUTSIDE state_mtx_ so voice/chat never stall
+    // Envia o email de verificação de verdade FORA de state_mtx_ para voz/chat nunca travarem
     EmailSendResult es = SendVerificationEmail(cfg_copy, email, display_name, six_code);
     if (!es.ok) {
         fail("Não foi possível enviar o código para o e-mail: " + es.error);
@@ -2277,7 +2277,7 @@ void VeloxServer::HandleAuthGoogle(const std::shared_ptr<ClientSession>& session
         });
     };
 
-    // Server independently verifies Google OAuth access_token with Google's HTTPS userinfo endpoint!
+    // O servidor verifica por conta própria o access_token do Google OAuth no endpoint HTTPS userinfo do Google!
     GoogleOAuthResult g = VerifyGoogleAccessToken(access_token);
     if (!g.ok || !g.email_verified || g.email.empty()) {
         fail(g.error.empty() ? "Falha ao verificar conta Google." : g.error);
@@ -2317,7 +2317,7 @@ void VeloxServer::HandleAuthGoogle(const std::shared_ptr<ClientSession>& session
 }
 
 void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
-    // If client presents a Supabase Cloud JWT, verify it cryptographically against Supabase HTTPS OUTSIDE state_mtx_!
+    // Se o cliente apresenta um JWT da nuvem do Supabase, verifica criptograficamente contra o HTTPS do Supabase FORA de state_mtx_!
     const std::string sb_token = msg.value("supabase_access_token", std::string{});
     SupabaseAuthResult sb_ver{};
     if (!sb_token.empty()) {
@@ -2336,7 +2336,7 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
 
     std::lock_guard<std::mutex> lk(state_mtx_);
 
-    // Optional local session_token upgrade if client already holds a valid local server session
+    // Upgrade opcional do session_token local se o cliente já tem uma sessão válida no servidor local
     std::string raw_tok = msg.value("session_token", std::string{});
     if (!raw_tok.empty() && !sb_ver.ok) {
         std::string tok_hash = Sha256Hex(raw_tok);
@@ -2366,7 +2366,7 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
             session->info.server_deafened = false;
             SyncSfuRoutesLocked();
         }
-        // Evict any stale older session for the exact same account_id so reconnecting peers never appear duplicated
+        // Expulsa qualquer sessão antiga desatualizada do mesmo account_id, para peers que reconectam nunca aparecerem duplicados
         if (aid != 0) {
             bool evicted = false;
             for (auto& [pid, existing] : sessions_) {
@@ -2378,8 +2378,8 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
             }
             if (evicted) SyncSfuRoutesLocked();
         }
-        // Local host owner automatically claims ownership of any unowned local guilds
-        // created on this machine (skipped in 24/7 failover host mode so friends never steal ownership!)
+        // O dono do host local reivindica automaticamente a posse de qualquer guild local sem dono
+        // criada nesta máquina (pulado no modo de host de failover 24/7, para amigos nunca roubarem a posse!)
         if (session->is_loopback && !is_failover_host_ && aid != 0) {
             bool claimed_any = false;
             for (auto& [gid, sg] : guilds_) {
@@ -2392,7 +2392,7 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
             if (claimed_any) SaveStateLocked();
         }
     } else {
-        // Unverified P2P join: NEVER grants is_app_owner!
+        // Entrada P2P não verificada: NUNCA concede is_app_owner!
         session->info.is_app_owner = false;
         session->info.handle = NormalizeHandle(msg.value("handle", std::string{}));
     }
@@ -2409,8 +2409,8 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
     session->info.online = true;
     session->info.presence = static_cast<PresenceStatus>(std::clamp(msg.value("presence", 0), 0, 3));
 
-    // Auto-enroll in non-banned open guilds (App Owner has access to every guild;
-    // in single_guild_mode_ EVERY non-banned user is mandatorily enrolled in the single official guild!)
+    // Inscreve sozinho nas guilds abertas em que não está banido (o dono do app tem acesso a todas as guilds;
+    // no single_guild_mode_ TODO usuário não banido é obrigatoriamente inscrito na única guild oficial!)
     session->member_guilds.clear();
     bool roster_changed = false;
     for (auto& [gid, sg] : guilds_) {
@@ -2451,13 +2451,13 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
 void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
     const std::string type = msg.value("type", std::string{});
 
-    // Lock-free lightweight TCP application heartbeat (prevents NAT/router idle TCP drops during long calls)
+    // Heartbeat leve de aplicação via TCP, sem lock (evita quedas de TCP ocioso por NAT/roteador durante calls longas)
     if (type == "keepalive") {
         SendToClient(session, nlohmann::json{{"type", "keepalive_ack"}});
         return;
     }
 
-    // Outgoing network I/O auth handlers run without holding state_mtx_
+    // Handlers de autenticação com I/O de rede de saída rodam sem segurar state_mtx_
     if (type == "hello") { HandleHello(session, msg); return; }
     if (type == "auth_register") { HandleAuthRegister(session, msg); return; }
     if (type == "auth_resend_code") { HandleAuthResendCode(session, msg); return; }
@@ -2695,7 +2695,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         }
 
         if (self.incoming_requests.count(target->id) > 0) {
-            // Mutual request -> auto-accept!
+            // Pedido mútuo -> aceita sozinho!
             self.incoming_requests.erase(target->id);
             target->outgoing_requests.erase(self.id);
             self.friends.insert(target->id);
@@ -3125,7 +3125,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
 
         bool target_is_owner = (target_sess && target_sess->info.is_app_owner) || IsAccountAppOwnerLocked(target_aid);
 
-        // ABSOLUTE IMMUNITY: Nobody can EVER mute, deafen, disconnect, kick, or ban the App Owner!
+        // IMUNIDADE ABSOLUTA: ninguém pode JAMAIS mutar, ensurdecer, desconectar, expulsar ou banir o dono do app!
         if (target_is_owner && !session->info.is_app_owner) {
             SendToClient(session, {{"type", "error"},
                 {"message", "Ação negada: o Dono do GABCORD é imune a mute, desconexão, expulsão e banimento."}});
@@ -3316,7 +3316,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             return;
         }
 
-        // Verify disk free space safely (no arbitrary size cap — limited only by host disk space!)
+        // Verifica o espaço livre em disco com segurança (sem teto arbitrário de tamanho — limitado só pelo espaço em disco do host!)
         std::filesystem::path fdir = PathFromUtf8(GetServerFilesDirUtf8());
         std::error_code sp_ec;
         auto si = std::filesystem::space(fdir, sp_ec);
@@ -3328,22 +3328,22 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             }
         }
 
-        // Cache optional inline image/GIF thumbnail (<= 3 MiB base64) in bounded 24 MiB media_blobs_
+        // Guarda em cache a miniatura opcional de imagem/GIF inline (<= 3 MiB em base64) no media_blobs_ limitado a 24 MiB
         if (!thumb_hash.empty() && !thumb_b64.empty() && thumb_b64.size() <= 3u * 1024u * 1024u) {
             StoreMediaBlobLocked(thumb_hash, std::move(thumb_b64));
         } else {
             thumb_hash.clear();
         }
 
-        // Prune expired pending transfer tokens
+        // Remove os tokens de transferência pendentes expirados
         const int64_t now_ms = NowEpochMs();
         for (auto it = pending_transfers_.begin(); it != pending_transfers_.end(); ) {
             if (now_ms > it->second.expires_ms) it = pending_transfers_.erase(it);
             else ++it;
         }
 
-        std::string token = GenerateRandomHexToken(32); // 64 hex chars
-        std::string file_id = GenerateRandomHexToken(16); // 32 hex chars
+        std::string token = GenerateRandomHexToken(32); // 64 caracteres hex
+        std::string file_id = GenerateRandomHexToken(16); // 32 caracteres hex
         if (token.size() != 64 || file_id.empty()) {
             fail("Falha ao gerar token seguro de transferência.");
             return;
@@ -3364,7 +3364,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         pt.is_image = is_image;
         pt.is_gif = is_gif;
         pt.thumb_hash = thumb_hash;
-        pt.expires_ms = now_ms + 300000; // 5 minutes to start streaming
+        pt.expires_ms = now_ms + 300000; // 5 minutos para começar o streaming
         pending_transfers_[token] = std::move(pt);
 
         SendToClient(session, nlohmann::json{
@@ -3653,8 +3653,8 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         const size_t start = (!fetch_all && dq.size() > req_limit) ? (dq.size() - req_limit) : 0u;
         const size_t total = dq.size() - start;
 
-        // Stream full history in bounded 250-message frames so even 10,000+ historical messages
-        // arrive reliably from day 1 without ever approaching kMaxTcpFrameBytes (6 MiB).
+        // Transmite o histórico completo em quadros limitados de 250 mensagens, para que até 10.000+ mensagens históricas
+        // cheguem de forma confiável desde o primeiro dia sem nunca chegar perto de kMaxTcpFrameBytes (6 MiB).
         size_t chunk_idx = 0;
         for (size_t off = start; off < dq.size(); off += kHistoryChunkSize, ++chunk_idx) {
             const size_t end = std::min(dq.size(), off + kHistoryChunkSize);
@@ -3818,7 +3818,7 @@ void VeloxServer::NotifyStreamerViewerCountLocked(uint32_t streamer_id) {
 void VeloxServer::HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoint& from) {
     if (!buf || n == 0) return;
 
-    // 0. Intercept RFC 5389 STUN Binding Response (IPv4 & IPv6) to keep exact live mapped IP:port!
+    // 0. Intercepta a STUN Binding Response da RFC 5389 (IPv4 e IPv6) para manter o IP:porta mapeado ativo exato!
     if (IsStunBindingResponse(buf, n)) {
         std::string sip;
         uint16_t sport = 0;
@@ -3837,7 +3837,7 @@ void VeloxServer::HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoi
 
     const auto ptype = static_cast<UdpPacketType>(buf[0]);
 
-    // 1. NAT Hole Punching handshake + host RUDP bridge creation
+    // 1. Handshake de NAT Hole Punching + criação da ponte RUDP do host
     if (ptype == UdpPacketType::NatPunch || ptype == UdpPacketType::NatPunchAck) {
         UdpNatPunchPacket punch{};
         if (!DeserializeUdpNatPunch(buf, n, punch)) return;
@@ -3893,7 +3893,7 @@ void VeloxServer::HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoi
         return;
     }
 
-    // 2. Reliable Ordered Multi-Stream RUDP tunnel packet
+    // 2. Pacote do túnel RUDP confiável, ordenado e com vários streams
     if (ptype == UdpPacketType::RudpPacket) {
         RudpHeader rhdr{};
         if (!DeserializeRudpHeader(buf, n, rhdr)) return;
@@ -3909,7 +3909,7 @@ void VeloxServer::HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoi
         return;
     }
 
-    // 3. Real-time SFU Control / Voice / StreamAudio / Video — locks ONLY sfu_mtx_ (NEVER state_mtx_ or disk I/O!)
+    // 3. Controle do SFU em tempo real / Voice / StreamAudio / Video — trava SÓ sfu_mtx_ (NUNCA state_mtx_ nem I/O de disco!)
     if (ptype == UdpPacketType::Hello || ptype == UdpPacketType::Ping || ptype == UdpPacketType::VideoPli) {
         UdpControlPacket ctrl;
         if (!DeserializeUdpControl(buf, n, ctrl)) return;
@@ -3959,7 +3959,7 @@ void VeloxServer::HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoi
         UdpAudioPacketHeader hdr;
         if (!DeserializeUdpAudioHeader(buf, n, hdr)) return;
 
-        // Zero-allocation stack fan-out array for up to 64 simultaneous call listeners
+        // Array de distribuição na pilha, sem alocação, para até 64 ouvintes simultâneos na call
         constexpr size_t kStackCap = 64;
         Endpoint stack_targets[kStackCap];
         size_t stack_count = 0;
@@ -3991,7 +3991,7 @@ void VeloxServer::HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoi
 
         const size_t total_targets = stack_count + overflow_targets.size();
         if (total_targets > 0) {
-            // Strip sender's private UDP token before forwarding
+            // Remove o token UDP privado do remetente antes de repassar
             std::memset(buf + 8, 0, 4);
             if (stack_count > 0) {
                 SendUdpFanout(buf, n, stack_targets, stack_count);
@@ -4034,7 +4034,7 @@ void VeloxServer::HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoi
 
         const size_t total_targets = stack_count + overflow_targets.size();
         if (total_targets > 0) {
-            // Strip sender's private UDP token before forwarding
+            // Remove o token UDP privado do remetente antes de repassar
             std::memset(buf + 8, 0, 4);
             if (stack_count > 0) {
                 SendUdpFanout(buf, n, stack_targets, stack_count);
@@ -4053,7 +4053,7 @@ void VeloxServer::UdpLoop() {
 #ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
-    // Single flat slab for 32 batched recvmmsg() slots (zero per-packet heap allocation!)
+    // Um único bloco contínuo para 32 slots de recvmmsg() em lote (zero alocação no heap por pacote!)
     constexpr int kBatch = 32;
     constexpr size_t kSlotCap = kMaxUdpDatagramBytes + 64;
     std::vector<uint8_t> slab(static_cast<size_t>(kBatch) * kSlotCap);

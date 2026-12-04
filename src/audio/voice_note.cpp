@@ -155,7 +155,7 @@ bool DecodeVoiceNoteWav(const uint8_t* wav_bytes, size_t len, DecodedVoiceNote& 
     const size_t src_frames = data_size / frame_bytes;
     if (src_frames == 0) return false;
 
-    // Limit decoded length to 10 minutes max to avoid excessive memory on arbitrary WAV files
+    // Limita a duração decodificada a 10 minutos para não gastar memória demais com arquivos WAV quaisquer
     const size_t max_src_frames = static_cast<size_t>(sample_rate) * 600u;
     const size_t used_frames = std::min(src_frames, max_src_frames);
 
@@ -184,7 +184,7 @@ bool DecodeVoiceNoteWav(const uint8_t* wav_bytes, size_t len, DecodedVoiceNote& 
         src_mono[i] = acc / static_cast<float>(channels);
     }
 
-    // Resample mono to kAudioSampleRate (48 kHz) via smooth linear interpolation
+    // Reamostra o mono para kAudioSampleRate (48 kHz) com interpolação linear suave
     const size_t out_frames = std::max<size_t>(
         1u, static_cast<size_t>((static_cast<uint64_t>(used_frames) * kAudioSampleRate) / sample_rate));
     out.pcm_48k_mono.resize(out_frames);
@@ -206,7 +206,7 @@ bool DecodeVoiceNoteWav(const uint8_t* wav_bytes, size_t len, DecodedVoiceNote& 
     out.duration_ms = std::max<uint32_t>(
         100u, static_cast<uint32_t>((static_cast<uint64_t>(out.pcm_48k_mono.size()) * 1000ULL) / kAudioSampleRate));
 
-    // Compute 32 normalized RMS waveform bars for sleek Discord-style visualization
+    // Calcula 32 barras de forma de onda RMS normalizadas para a visualização caprichada estilo Discord
     float max_rms = 0.02f;
     std::array<float, kVoiceNoteWaveformBars> raw_bars{};
     const size_t total = out.pcm_48k_mono.size();
@@ -224,7 +224,7 @@ bool DecodeVoiceNoteWav(const uint8_t* wav_bytes, size_t len, DecodedVoiceNote& 
         if (rms > max_rms) max_rms = rms;
     }
     for (size_t b = 0; b < kVoiceNoteWaveformBars; ++b) {
-        // Perceptual curve (sqrt) makes quiet syllables readable alongside loud peaks
+        // A curva perceptual (sqrt) deixa as sílabas baixas legíveis ao lado dos picos altos
         const float norm = std::clamp(raw_bars[b] / max_rms, 0.0f, 1.0f);
         out.waveform_bars[b] = std::clamp(0.12f + 0.88f * std::sqrt(norm), 0.12f, 1.0f);
     }

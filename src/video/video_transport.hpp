@@ -31,9 +31,9 @@ public:
     void Reset();
     void SetNetworkProfile(bool relay_mode, uint32_t rtt_ms);
 
-    // Feed a raw UDP video fragment packet.
-    // Returns true when a complete frame is assembled into out_frame.
-    // Sets out_request_pli = true when frame loss is detected and decoder needs a fresh IDR keyframe.
+    // Recebe um pacote bruto de fragmento de vídeo UDP.
+    // Retorna true quando um quadro completo foi montado em out_frame.
+    // Define out_request_pli = true quando é detectada perda de quadro e o decoder precisa de um keyframe IDR novo.
     bool PushFragment(const UdpVideoFragmentHeader& hdr, const uint8_t* payload, size_t payload_len,
                       uint32_t now_ms, AssembledVideoFrame& out_frame, bool& out_request_pli);
 
@@ -51,8 +51,8 @@ private:
         uint16_t frag_count = 0;
         uint16_t received_count = 0;
         uint16_t last_frag_size = 0;
-        std::vector<uint8_t> flat_buf; // Single contiguous allocation per frame (zero per-fragment heap allocs)
-        std::vector<uint8_t> received; // 0 = missing, 1 = received
+        std::vector<uint8_t> flat_buf; // Uma única alocação contígua por quadro (zero alocação no heap por fragmento)
+        std::vector<uint8_t> received; // 0 = faltando, 1 = recebido
     };
 
     std::map<uint32_t, PendingFrame> pending_;

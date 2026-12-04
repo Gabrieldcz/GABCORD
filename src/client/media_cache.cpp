@@ -113,8 +113,8 @@ bool ReadMetadataUInt(IWICMetadataQueryReader* reader, const wchar_t* query, uin
     return ok;
 }
 
-// High-quality crop + resize from normalized [u0..u1] x [v0..v1] onto dst_w x dst_h.
-// Uses supersampled box filtering when heavily downscaling so 4K photos stay razor-sharp.
+// Recorte + redimensionamento de alta qualidade de [u0..u1] x [v0..v1] normalizados para dst_w x dst_h.
+// Usa filtro box com supersampling ao reduzir muito, para fotos 4K continuarem bem nítidas.
 void CropResizeRgba(const uint8_t* src, uint32_t src_w, uint32_t src_h,
                     double u0, double v0, double u1, double v1,
                     uint32_t dst_w, uint32_t dst_h, std::vector<uint8_t>& dst) {
@@ -184,7 +184,7 @@ void CropResizeRgba(const uint8_t* src, uint32_t src_w, uint32_t src_h,
     }
 }
 
-// High-quality bilinear cover-crop + resize (maps centered aspect crop of src onto dst_w x dst_h)
+// Recorte de cobertura bilinear de alta qualidade + redimensionamento (mapeia o recorte central com proporção de src em dst_w x dst_h)
 void CoverCropResizeRgba(const uint8_t* src, uint32_t src_w, uint32_t src_h,
                          uint32_t dst_w, uint32_t dst_h, std::vector<uint8_t>& dst) {
     if (!src || src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0) {
@@ -234,7 +234,7 @@ bool EncodeRgbaToPngBytes(IWICImagingFactory* factory, const uint8_t* rgba, uint
                           std::vector<uint8_t>& out_png) {
     if (!factory || !rgba || w == 0 || h == 0) return false;
 
-    // Convert RGBA -> BGRA for WIC PNG encoder
+    // Converte RGBA -> BGRA para o encoder PNG do WIC
     std::vector<uint8_t> bgra(static_cast<size_t>(w) * h * 4);
     for (size_t i = 0; i < bgra.size(); i += 4) {
         bgra[i + 0] = rgba[i + 2];
@@ -288,7 +288,7 @@ bool EncodeFramesToGifBytes(IWICImagingFactory* factory, const std::vector<Decod
     if (FAILED(factory->CreateEncoder(GUID_ContainerFormatGif, nullptr, encoder.Put())) || !encoder) return false;
     if (FAILED(encoder->Initialize(mem_stream.p, WICBitmapEncoderNoCache))) return false;
 
-    // Write NETSCAPE2.0 infinite loop application extension
+    // Grava a extensão de aplicação NETSCAPE2.0 de loop infinito
     {
         ComPtr<IWICMetadataQueryWriter> emeta;
         if (SUCCEEDED(encoder->GetMetadataQueryWriter(emeta.Put())) && emeta) {
@@ -300,7 +300,7 @@ bool EncodeFramesToGifBytes(IWICImagingFactory* factory, const std::vector<Decod
             pv_app.caub.pElems = app_bytes;
             emeta->SetMetadataByName(L"/appext/application", &pv_app);
 
-            BYTE data_bytes[4] = { 3, 1, 0, 0 }; // loop count = 0 (infinite)
+            BYTE data_bytes[4] = { 3, 1, 0, 0 }; // contagem de loops = 0 (infinito)
             PROPVARIANT pv_data;
             PropVariantInit(&pv_data);
             pv_data.vt = VT_UI1 | VT_VECTOR;
@@ -353,7 +353,7 @@ bool EncodeFramesToGifBytes(IWICImagingFactory* factory, const std::vector<Decod
                 PROPVARIANT pv_disp;
                 PropVariantInit(&pv_disp);
                 pv_disp.vt = VT_UI1;
-                pv_disp.bVal = 2; // Restore background
+                pv_disp.bVal = 2; // Restaura o fundo
                 fmeta->SetMetadataByName(L"/grctlext/Disposal", &pv_disp);
             }
         }
@@ -532,7 +532,7 @@ bool ExtractClipboardAttachments(HWND owner, std::vector<std::string>& out_utf8_
     out_utf8_paths.clear();
     if (!OpenClipboard(owner)) return false;
 
-    // 1. Check copied files (CF_HDROP)
+    // 1. Verifica arquivos copiados (CF_HDROP)
     if (HANDLE hdrop = GetClipboardData(CF_HDROP)) {
         HDROP drop = static_cast<HDROP>(hdrop);
         UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
@@ -551,7 +551,7 @@ bool ExtractClipboardAttachments(HWND owner, std::vector<std::string>& out_utf8_
         return !out_utf8_paths.empty();
     }
 
-    // 2. Check copied screenshot / bitmap (CF_DIB)
+    // 2. Verifica print / bitmap copiado (CF_DIB)
     if (HANDLE hdib = GetClipboardData(CF_DIB)) {
         const auto* hdr = static_cast<const BITMAPINFOHEADER*>(GlobalLock(hdib));
         SIZE_T dib_sz = GlobalSize(hdib);
@@ -628,7 +628,7 @@ bool PrepareChatPreviewForUpload(const std::string& utf8_path, std::vector<uint8
             out_bytes = std::move(raw);
             return true;
         }
-        // Oversized GIF: fall through to static frame-0 preview thumbnail so chat still displays a preview
+        // GIF grande demais: cai para a miniatura estática do quadro 0, para o chat ainda mostrar uma prévia
     }
 
     ComPtr<IWICImagingFactory> factory;
@@ -695,7 +695,7 @@ bool PrepareProfileMediaForUpload(const std::string& utf8_path, bool is_banner,
             out_error = "GIF muito grande (máximo 2,5 MB).";
             return false;
         }
-        // Verify WIC can decode this GIF cleanly before accepting
+        // Confere se o WIC consegue decodificar este GIF direitinho antes de aceitar
         DecodedMedia test_dec;
         if (!DecodeMediaBytes(raw.data(), raw.size(), is_banner, test_dec) || test_dec.frames.empty()) {
             out_error = "Não foi possível decodificar este GIF.";
@@ -705,7 +705,7 @@ bool PrepareProfileMediaForUpload(const std::string& utf8_path, bool is_banner,
         return true;
     }
 
-    // Static image: decode frame 0 via WIC, cover-crop + resize to crisp Discord dimensions, encode compact PNG
+    // Imagem estática: decodifica o quadro 0 via WIC, recorte de cobertura + redimensionamento nas dimensões nítidas do Discord, codifica num PNG compacto
     ComPtr<IWICImagingFactory> factory;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(factory.Put()))) || !factory) {
@@ -1008,7 +1008,7 @@ bool PrepareProfileMediaForUploadCropped(const std::string& utf8_path, bool is_b
             if (out_bytes.size() <= kMaxProfileGifBytes) {
                 return true;
             }
-            // If cropped GIF exceeded 2.5 MiB, drop every other frame (doubling delay) to stay crisp & lightweight
+            // Se o GIF recortado passou de 2.5 MiB, descarta um quadro sim, um não (dobrando o atraso) para continuar nítido e leve
             std::vector<DecodedMediaFrame> thinned;
             for (size_t i = 0; i < cropped_frames.size(); i += 2) {
                 DecodedMediaFrame f = std::move(cropped_frames[i]);
@@ -1026,7 +1026,7 @@ bool PrepareProfileMediaForUploadCropped(const std::string& utf8_path, bool is_b
         return false;
     }
 
-    // Static image: exact normalized crop -> ultra-crisp HiDPI PNG (256x256 avatar, 560x196 banner)
+    // Imagem estática: recorte normalizado exato -> PNG HiDPI bem nítido (avatar 256x256, banner 560x196)
     ComPtr<IWICBitmapFrameDecode> frame;
     if (FAILED(decoder->GetFrame(0, frame.Put())) || !frame) {
         out_error = "Imagem corrompida.";
@@ -1094,7 +1094,7 @@ bool DecodeMediaBytes(const uint8_t* bytes, size_t len, bool is_banner, DecodedM
     const uint32_t max_frames = is_gif ? std::min<uint32_t>(frame_count, kMaxGifAnimationFrames) : 1u;
     const bool multi_frame = (is_gif && max_frames > 1);
 
-    // Compact GPU texture resolution: crisp on HiDPI while keeping animated GIF VRAM ultra-light!
+    // Resolução compacta de textura na GPU: nítida em HiDPI mantendo a VRAM dos GIFs animados bem leve!
     const uint32_t out_w = is_banner ? (multi_frame ? 384u : 560u) : (multi_frame ? 128u : 256u);
     const uint32_t out_h = is_banner ? (multi_frame ? 134u : 196u) : (multi_frame ? 128u : 256u);
 
@@ -1131,7 +1131,7 @@ bool DecodeMediaBytes(const uint8_t* bytes, size_t len, bool is_banner, DecodedM
         return true;
     }
 
-    // Animated GIF full-canvas compositor (handles sub-rect frames, transparency, and disposal modes 0/1/2/3)
+    // Compositor de canvas completo para GIF animado (trata quadros em sub-retângulo, transparência e modos de descarte 0/1/2/3)
     uint32_t canvas_w = 0, canvas_h = 0;
     {
         ComPtr<IWICMetadataQueryReader> meta;
@@ -1178,7 +1178,7 @@ bool DecodeMediaBytes(const uint8_t* bytes, size_t len, bool is_banner, DecodedM
                 ReadMetadataUInt(fmeta.p, L"/grctlext/Disposal", disposal);
             }
         }
-        // Standard browser/Discord GIF delay clamp: 0 or 10ms delays default to 100ms
+        // Limite padrão de atraso de GIF dos navegadores/Discord: atrasos de 0 ou 10ms viram 100ms
         uint32_t delay_ms = (delay_cs < 2u) ? 100u : (delay_cs * 10u);
         delay_ms = std::clamp(delay_ms, 20u, 5000u);
 
@@ -1198,7 +1198,7 @@ bool DecodeMediaBytes(const uint8_t* bytes, size_t len, bool is_banner, DecodedM
             continue;
         }
 
-        // Composite frame over canvas at (left, top)
+        // Compõe o quadro sobre o canvas em (left, top)
         for (uint32_t y = 0; y < fh; ++y) {
             uint32_t cy = top + y;
             if (cy >= canvas_h) break;
@@ -1232,7 +1232,7 @@ bool DecodeMediaBytes(const uint8_t* bytes, size_t len, bool is_banner, DecodedM
         }
         out.frames.push_back(std::move(df));
 
-        // Post-frame GIF disposal
+        // Descarte do GIF depois do quadro
         if (disposal == 2u) {
             for (uint32_t y = 0; y < fh; ++y) {
                 uint32_t cy = top + y;

@@ -108,7 +108,7 @@ bool ScreenCapture::Init(int monitor_index) {
     hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
                            levels, 2, D3D11_SDK_VERSION, &device_, &chosen, &context_);
     if (FAILED(hr)) {
-        // Fallback without VIDEO_SUPPORT if adapter driver rejects it
+        // Alternativa sem VIDEO_SUPPORT se o driver do adaptador recusar
         hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                levels, 2, D3D11_SDK_VERSION, &device_, &chosen, &context_);
     }
@@ -183,7 +183,7 @@ bool ScreenCapture::InitDuplicationOnly() {
         height_ = ddesc.ModeDesc.Height;
     }
 
-    // Create persistent cached GPU texture matching monitor size
+    // Cria uma textura persistente em cache na GPU com o tamanho do monitor
     if (cached_tex_) {
         cached_tex_->Release();
         cached_tex_ = nullptr;
@@ -255,7 +255,7 @@ bool ScreenCapture::AcquireFrame(ID3D11Texture2D** out_tex, uint32_t timeout_ms,
     }
 
     if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
-        // Fullscreen mode switch, resolution change, or UAC secure desktop
+        // Troca de modo de tela cheia, mudança de resolução ou área de trabalho segura do UAC
         InitDuplicationOnly();
         if (has_cached_frame_ && cached_tex_) {
             *out_tex = cached_tex_;

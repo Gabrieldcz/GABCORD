@@ -15,8 +15,8 @@
 namespace velox {
 
 constexpr size_t kRudpHeaderSize = 24;
-constexpr size_t kRudpMaxPayload = 1180; // Fits safely inside 1220-byte IPv6/PPPoE MTU
-constexpr size_t kRudpMaxWindow  = 256;  // ~300 KiB in-flight per stream (~10 MB/s at 30ms RTT, O(1) RAM)
+constexpr size_t kRudpMaxPayload = 1180; // Cabe com folga dentro do MTU de 1220 bytes de IPv6/PPPoE
+constexpr size_t kRudpMaxWindow  = 256;  // ~300 KiB em trânsito por stream (~10 MB/s a 30ms de RTT, RAM O(1))
 
 constexpr uint8_t kRudpFlagSyn  = 0x01;
 constexpr uint8_t kRudpFlagAck  = 0x02;
@@ -42,9 +42,9 @@ size_t SerializeRudpPacketInto(const RudpHeader& hdr, const uint8_t* payload, si
                                uint8_t* out, size_t out_cap);
 bool DeserializeRudpHeader(const uint8_t* data, size_t len, RudpHeader& out);
 
-// Reliable ordered multi-stream UDP <-> Localhost TCP bridge.
-// Multiplexes arbitrary TCP connections ('VLX1' control + concurrent 'VLF1' unlimited file streams)
-// over an already-punched UDP pinhole while keeping real-time Voice/4K120 Video on raw UDP.
+// Ponte confiável e ordenada de vários streams UDP <-> TCP em localhost.
+// Multiplexa conexões TCP quaisquer (controle 'VLX1' + streams de arquivo 'VLF1' simultâneos e sem limite)
+// sobre um furo UDP já aberto por punch, enquanto mantém voz/vídeo 4K120 em tempo real no UDP bruto.
 class RudpPeer {
 public:
     using SendUdpFn = std::function<void(const uint8_t* data, size_t len, const Endpoint& dst)>;
@@ -56,13 +56,13 @@ public:
     RudpPeer(const RudpPeer&) = delete;
     RudpPeer& operator=(const RudpPeer&) = delete;
 
-    // Client mode: listens on 127.0.0.1:<out_local_tcp_port> and forwards each accepted local TCP
-    // connection over reliable UDP to remote_ep.
+    // Modo cliente: escuta em 127.0.0.1:<out_local_tcp_port> e repassa cada conexão TCP local aceita
+    // por UDP confiável para remote_ep.
     bool StartClientBridge(uint32_t session_id, const Endpoint& remote_ep,
                            SendUdpFn send_udp, uint16_t& out_local_tcp_port);
 
-    // Host mode: when remote opens a stream (SYN), connects a local loopback TCP socket to
-    // 127.0.0.1:<target_local_tcp_port> (registering its source port first via on_local_opened).
+    // Modo host: quando o remoto abre um stream (SYN), conecta um socket TCP local de loopback em
+    // 127.0.0.1:<target_local_tcp_port> (registrando antes a porta de origem via on_local_opened).
     bool StartHostBridge(uint32_t session_id, const Endpoint& remote_ep,
                          uint16_t target_local_tcp_port, SendUdpFn send_udp,
                          OnLocalTcpOpenedFn on_local_opened = nullptr,
@@ -70,8 +70,8 @@ public:
 
     void Stop();
 
-    // Feed incoming UdpPacketType::RudpPacket datagrams from the shared UdpSocket receive loop.
-    // Non-blocking: queues packet for the dedicated RudpPeer pump thread.
+    // Recebe os datagramas UdpPacketType::RudpPacket vindos do loop de recebimento do UdpSocket compartilhado.
+    // Não bloqueante: enfileira o pacote para a thread de bombeamento dedicada do RudpPeer.
     void OnUdpPacket(const uint8_t* data, size_t len, const Endpoint& from);
 
     bool IsRunning() const { return running_.load(); }

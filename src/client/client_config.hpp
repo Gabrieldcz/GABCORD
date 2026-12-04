@@ -18,7 +18,7 @@ struct SavedServerBookmark {
     bool pinned = false;
 };
 
-// Returns true if %LOCALAPPDATA%\GABCORD\server_state.json exists and contains >= 1 saved guild.
+// Retorna true se %LOCALAPPDATA%\GABCORD\server_state.json existe e tem pelo menos 1 guild salva.
 bool HasSavedLocalServerFile(const std::string& state_path = "");
 
 struct ClientConfig {
@@ -30,7 +30,7 @@ struct ClientConfig {
     std::string saved_email;
     std::string session_token;
     std::string supabase_refresh_token;
-    // Cached authenticated account identity for instant 0ms startup into main app
+    // Identidade da conta autenticada em cache, para abrir direto no app principal em 0ms
     uint64_t cached_account_id = 0;
     std::string cached_cloud_uuid;
     std::string cached_handle;
@@ -39,32 +39,32 @@ struct ClientConfig {
     uint16_t last_port = kDefaultPort;
     uint16_t host_port = kDefaultPort;
     std::string host_server_name = "GABCORD Squad";
-    std::string custom_public_host; // Optional domain/relay host override
+    std::string custom_public_host; // Substituição opcional do host de domínio/relay
 
-    // Seamless Discord-like auto-open & auto-reconnect persistence
+    // Persistência de abertura e reconexão automáticas sem emendas, como no Discord
     bool auto_host_local = false;
-    std::string active_server_mode; // "", "local", or "remote"
-    std::string last_invite_link;   // Full gabcord://join/... link of last joined remote server
+    std::string active_server_mode; // "", "local" ou "remote"
+    std::string last_invite_link;   // Link gabcord://join/... completo do último servidor remoto em que entrou
     uint64_t last_selected_guild_id = 0;
 
-    // Performance, tray, presence & appearance preferences (v2.0 / v2.4)
+    // Preferências de desempenho, bandeja, presença e aparência (v2.0 / v2.4)
     int config_version = 24;
     bool low_power_mode = false;
     bool minimize_to_tray = true;
     PresenceStatus presence_status = PresenceStatus::Online;
     int ui_theme = 0;                    // 0=Obsidian, 1=Midnight AMOLED, 2=Nordic Slate, 3=Crimson Dark
-    float ui_scale = 1.0f;               // 0.90f .. 1.20f user UI zoom multiplier
-    bool chat_sounds_enabled = true;     // Independent notification sound for incoming chat messages
-    bool sync_server_theme_colors = true; // Sync un-pictured server icons & fades with active theme accent
+    float ui_scale = 1.0f;               // 0.90f .. 1.20f multiplicador de zoom da interface escolhido pelo usuário
+    bool chat_sounds_enabled = true;     // Som de notificação próprio para mensagens de chat recebidas
+    bool sync_server_theme_colors = true; // Sincroniza os ícones de servidor sem foto e os fades com a cor de destaque do tema ativo
 
     AudioEngineSettings audio{};
     StreamSettings stream{};
 
     int hotkey_mute_vk = 0x78;       // F9
     int hotkey_deafen_vk = 0x79;     // F10
-    int hotkey_leave_call_vk = 0;    // Unbound by default
+    int hotkey_leave_call_vk = 0;    // Sem tecla definida por padrão
 
-    // Persistent per-account audio preferences (account_id -> volume [0..2] / local mute)
+    // Preferências de áudio persistentes por conta (account_id -> volume [0..2] / mute local)
     std::unordered_map<uint64_t, float> peer_volumes;
     std::unordered_map<uint64_t, bool> peer_mutes;
 

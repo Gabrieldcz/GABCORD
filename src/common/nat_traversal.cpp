@@ -52,7 +52,7 @@ bool QueryStunServer(const std::string& host, uint16_t port, std::string& out_ip
     if (!sock.BindIPv4(0, "0.0.0.0", 64 * 1024)) return false;
 
     uint8_t req[20]{};
-    // Message Type: 0x0001 (Binding Request), Length: 0x0000
+    // Tipo de mensagem: 0x0001 (Binding Request), tamanho: 0x0000
     req[0] = 0x00;
     req[1] = 0x01;
     req[2] = 0x00;
@@ -70,7 +70,7 @@ bool QueryStunServer(const std::string& host, uint16_t port, std::string& out_ip
     int n = sock.RecvFrom(resp, sizeof(resp), from, timeout_ms);
     if (n < 20) return false;
 
-    // Verify Binding Success Response (0x0101), magic cookie, and transaction ID
+    // Valida a Binding Success Response (0x0101), o magic cookie e o ID da transação
     if (resp[0] != 0x01 || resp[1] != 0x01) return false;
     if (std::memcmp(resp + 4, req + 4, 16) != 0) return false;
 
@@ -110,7 +110,7 @@ bool QueryStunServer(const std::string& host, uint16_t port, std::string& out_ip
             }
         }
 
-        pos += (attr_len + 3u) & ~3u; // 4-byte padding
+        pos += (attr_len + 3u) & ~3u; // padding de 4 bytes
     }
     return false;
 }
@@ -204,7 +204,7 @@ bool DiscoverUpnpIgd(std::string& out_control_url, std::string& out_service_type
         buf[n] = '\0';
         std::string resp(buf, static_cast<size_t>(n));
 
-        // Case-insensitive search for "LOCATION:"
+        // Busca sem diferenciar maiúsculas por "LOCATION:"
         std::string lower = resp;
         for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         size_t pos = lower.find("location:");
@@ -278,7 +278,7 @@ bool UpnpSoapAction(const std::string& control_url, const std::string& service_t
     return out_resp.find("200 OK") != std::string::npos;
 }
 
-// URL-safe Base64 (RFC 4648 section 5, no padding)
+// Base64 seguro para URL (RFC 4648 seção 5, sem padding)
 std::string Base64UrlEncode(const std::string& in) {
     static const char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     std::string out;
@@ -446,7 +446,7 @@ NatDiscoveryResult SetupHostConnectivity(uint16_t tcp_port, uint16_t udp_port) {
 
     DiscoverPublicIPv4ViaStun(res.stun_public_ipv4, nullptr, 1200);
 
-    // Attempt automatic UPnP IGD port mapping on router (zero manual configuration!)
+    // Tenta o mapeamento automático de porta UPnP IGD no roteador (zero configuração manual!)
     if (!res.lan_ipv4.empty() && DiscoverUpnpIgd(res.upnp_control_url, res.upnp_service_type)) {
         res.upnp_found = true;
 
@@ -473,7 +473,7 @@ NatDiscoveryResult SetupHostConnectivity(uint16_t tcp_port, uint16_t udp_port) {
         res.upnp_udp_mapped = add_map(udp_port, "UDP");
     }
 
-    // CGNAT heuristic: router WAN IP is in 100.64.0.0/10 OR private RFC1918 OR differs from STUN public IP
+    // Heurística de CGNAT: o IP WAN do roteador está em 100.64.0.0/10 OU é privado RFC1918 OU difere do IP público do STUN
     if (res.upnp_found && !res.upnp_external_ipv4.empty()) {
         if (IsCgnatRange(res.upnp_external_ipv4) || IsPrivateOrCgnatIPv4(res.upnp_external_ipv4)) {
             res.cgnat_detected = true;
@@ -527,7 +527,7 @@ std::vector<std::pair<std::string, uint16_t>> InviteLinkData::BuildCandidates() 
         }
         list.push_back({h, port});
     };
-    // Race fastest/most direct paths simultaneously via Happy Eyeballs
+    // Disputa ao mesmo tempo os caminhos mais rápidos/diretos via Happy Eyeballs
     add_unique(custom_host);
     add_unique(lan_ipv4);
     add_unique(public_ipv6);
@@ -554,7 +554,7 @@ bool DecodeInviteLink(const std::string& input, InviteLinkData& out) {
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
     if (s.empty()) return false;
 
-    // Strip surrounding quotes if passed via Windows shell protocol launch
+    // Remove as aspas em volta se veio pelo disparo de protocolo do shell do Windows
     if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
         s = s.substr(1, s.size() - 2);
     }
@@ -587,7 +587,7 @@ bool DecodeInviteLink(const std::string& input, InviteLinkData& out) {
         }
     }
 
-    // Fallback: direct "[IPv6]:port" or "host:port" or bare IP/hostname
+    // Alternativa: "[IPv6]:porta" ou "host:porta" direto, ou IP/hostname puro
     if (s.front() == '[') {
         size_t rb = s.find(']');
         if (rb == std::string::npos) return false;
@@ -599,7 +599,7 @@ bool DecodeInviteLink(const std::string& input, InviteLinkData& out) {
         return true;
     }
 
-    // Check if it looks like a guild invite code only (GAB-XXXXXX or VLX-XXXXXX)
+    // Verifica se parece ser só um código de convite de guild (GAB-XXXXXX ou VLX-XXXXXX)
     if (s.rfind("GAB-", 0) == 0 || s.rfind("VLX-", 0) == 0) {
         out.invite_code = s;
         return true;

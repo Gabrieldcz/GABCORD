@@ -20,8 +20,8 @@
 namespace velox {
 
 struct AudioDeviceInfo {
-    std::string id;   // UTF-8 Windows endpoint ID ("" = system default)
-    std::string name; // UTF-8 friendly name
+    std::string id;   // ID do endpoint do Windows em UTF-8 ("" = padrão do sistema)
+    std::string name; // Nome amigável em UTF-8
     bool is_default = false;
 };
 
@@ -34,7 +34,7 @@ struct AudioEngineSettings {
     float stream_output_volume = 0.85f; // 0.0 .. 1.5
     bool call_sounds_enabled = true;
     float call_sounds_volume = 0.85f; // 0.0 .. 1.5
-    int ptt_virtual_key = 0x56; // 'V' key
+    int ptt_virtual_key = 0x56; // tecla 'V'
 };
 
 class AudioEngine {
@@ -67,13 +67,13 @@ public:
     bool IsCaptureStandby() const { return capture_standby_.load(std::memory_order_acquire); }
     bool IsRenderStandby() const { return render_standby_.load(std::memory_order_acquire); }
 
-    // System/game loopback capture (for screen sharing; excludes GABCORD's own call voices on Win10 2004+/Win11!)
+    // Captura de loopback do sistema/jogo (para o compartilhamento de tela; exclui as vozes da própria call do GABCORD no Win10 2004+/Win11!)
     bool StartLoopbackCapture(PacketCallback on_stream_audio_packet);
     void StopLoopbackCapture();
     bool IsLoopbackRunning() const { return loopback_running_.load(); }
     bool IsLoopbackProcessExcluded() const { return loopback_process_excluded_.load(std::memory_order_acquire); }
 
-    // Chat voice message recording & inline playback (uses existing WASAPI standby threads — 0% idle CPU!)
+    // Gravação e reprodução inline de mensagens de voz do chat (usa as threads de standby do WASAPI que já existem — 0% de CPU ocioso!)
     struct VoiceNotePlaybackState {
         std::string active_id;
         bool playing = false;
@@ -95,24 +95,24 @@ public:
     void StopVoiceNote();
     VoiceNotePlaybackState GetVoiceNotePlaybackState() const;
 
-    // Feed incoming remote audio packets
+    // Recebe os pacotes de áudio remoto que chegam
     void PushRemoteVoicePacket(uint32_t peer_id, uint32_t seq, const uint8_t* opus_data, size_t len);
     void PushRemoteStreamAudioPacket(uint32_t seq, const uint8_t* opus_data, size_t len);
     void ClearRemoteStreamAudio();
 
-    // Live network condition hint (tunes Opus In-Band FEC & adaptive voice/stream jitter buffer)
+    // Dica da condição de rede ao vivo (ajusta o FEC in-band do Opus e o jitter buffer adaptativo de voz/stream)
     void SetNetworkHint(uint32_t jitter_ms, uint8_t loss_pct, bool relay_mode);
 
-    // Real-time stereo synthesized call/UI cues (Join, Leave, PeerJoin, PeerLeave, Mute, Deafen, StreamStart)
+    // Sons de call/interface sintetizados em estéreo em tempo real (Join, Leave, PeerJoin, PeerLeave, Mute, Deafen, StreamStart)
     void PlaySoundCue(SoundCue cue, float gain = 1.0f);
 
-    // Per-user playback mixing controls
+    // Controles de mixagem de reprodução por usuário
     void SetPeerVolume(uint32_t peer_id, float volume); // 0.0 .. 2.0
     float GetPeerVolume(uint32_t peer_id) const;
     void SetPeerLocalMute(uint32_t peer_id, bool muted);
     bool GetPeerLocalMute(uint32_t peer_id) const;
 
-    // Live UI telemetry
+    // Telemetria ao vivo para a interface
     float GetLocalMicLevelDb() const { return local_mic_db_.load(); }
     float GetLocalNeuralVadProb() const { return local_neural_vad_.load(); }
     float GetEffectiveVadDb() const { return local_effective_vad_db_.load(); }
@@ -121,7 +121,7 @@ public:
     uint32_t DeviceTopologyVersion() const { return device_topology_version_.load(); }
     bool IsPeerSpeaking(uint32_t peer_id) const;
 
-    // Hot-plug callback hooks invoked by COM IMMNotificationClient
+    // Hooks de callback de hot-plug chamados pelo IMMNotificationClient COM
     void NotifyDefaultDeviceChanged(bool is_capture);
     void NotifyDeviceStateChanged(const std::string& device_id);
     void NotifyDeviceListChanged();
@@ -178,7 +178,7 @@ private:
     std::thread capture_thread_;
     std::thread render_thread_;
 
-    // Loopback capture
+    // Captura de loopback
     std::atomic<bool> loopback_running_{false};
     std::atomic<bool> restart_loopback_{false};
     std::atomic<bool> loopback_process_excluded_{false};
@@ -186,7 +186,7 @@ private:
     PacketCallback loopback_cb_;
     std::thread loopback_thread_;
 
-    // Chat voice message recording & playback
+    // Gravação e reprodução de mensagens de voz do chat
     std::atomic<bool> voice_note_recording_{false};
     mutable std::mutex voice_rec_mtx_;
     std::vector<float> voice_rec_pcm_;
@@ -200,7 +200,7 @@ private:
     size_t voice_play_pos_ = 0;
     uint32_t voice_play_duration_ms_ = 0;
 
-    // Remote voice & stream audio playback state
+    // Estado da reprodução de voz e áudio de stream remotos
     mutable std::mutex playback_mtx_;
     std::unordered_map<uint32_t, std::unique_ptr<PeerPlaybackState>> peer_streams_;
     std::unique_ptr<PeerPlaybackState> remote_stream_audio_;

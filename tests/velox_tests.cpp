@@ -54,7 +54,7 @@ int g_failures = 0;
 void TestProtocolAndTransport() {
     std::printf("\n=== 1. Protocol & UDP Video Transport ===\n");
 
-    // Large synthetic 4K IDR keyframe (250 KB -> >200 MTU fragments)
+    // Keyframe IDR 4K sintético grande (250 KB -> >200 fragmentos de MTU)
     std::vector<uint8_t> big_frame(250000);
     for (size_t i = 0; i < big_frame.size(); ++i) {
         big_frame[i] = static_cast<uint8_t>((i * 131 + 17) & 0xFF);
@@ -65,7 +65,7 @@ void TestProtocolAndTransport() {
                                          3840, 2160, 12345, big_frame.data(), big_frame.size(), pkts);
     CHECK(ok && pkts.size() == 209, "Packetize 250KB 4K keyframe into 209 MTU-safe UDP fragments");
 
-    // Shuffle fragments out-of-order and verify exact reassembly
+    // Embaralha os fragmentos fora de ordem e verifica a remontagem exata
     std::mt19937 rng(1337);
     std::shuffle(pkts.begin(), pkts.end(), rng);
 
@@ -87,7 +87,7 @@ void TestProtocolAndTransport() {
     CHECK(completed && out.bitstream == big_frame && out.keyframe && out.width == 3840 && out.height == 2160,
           "Out-of-order 4K keyframe reassembled byte-for-byte");
 
-    // Simulate frame skip (frame_id 102 without 101) -> must trigger PLI
+    // Simula pulo de quadro (frame_id 102 sem o 101) -> tem que disparar PLI
     std::vector<uint8_t> pframe(5000, 0x5A);
     VideoPacketizer::Packetize(42, 1, 102, VideoCodec::HEVC, false, 3840, 2160, 12360,
                                pframe.data(), pframe.size(), pkts);
@@ -105,7 +105,7 @@ void TestProtocolAndTransport() {
     }
     CHECK(!emitted_gap && pli_triggered, "Gap detection drops incomplete P-frame and triggers PLI keyframe request");
 
-    // 4K120 @ 75 Mbps large IDR keyframe (~2.5 MB -> ~2185 MTU fragments > old 1024 cap)
+    // Keyframe IDR grande de 4K120 @ 75 Mbps (~2.5 MB -> ~2185 fragmentos de MTU, acima do antigo teto de 1024)
     std::vector<uint8_t> huge_kf(2621440);
     for (size_t i = 0; i < huge_kf.size(); ++i) {
         huge_kf[i] = static_cast<uint8_t>((i * 59 + 11) & 0xFF);
@@ -115,7 +115,7 @@ void TestProtocolAndTransport() {
     CHECK(ok_huge && pkts.size() > 2000 && pkts.size() <= kMaxFragmentsPerFrame,
           "Packetize 2.5MB 4K120 keyframe above legacy 1024-fragment cap");
 
-    // Re-watching same streamer resets reassembler cleanly and accepts frame_id = 1 immediately
+    // Voltar a assistir o mesmo streamer reseta o remontador de forma limpa e aceita frame_id = 1 na hora
     reasm.Reset();
     bool huge_done = false;
     for (const auto& p : pkts) {
@@ -147,7 +147,7 @@ void TestAudioDspAndOpus() {
     float db = -90.0f;
     bool active = false;
 
-    // 1. Feed 20 quiet noise frames -> RNNoise suppresses noise and VAD stays closed
+    // 1. Alimenta 20 quadros de ruído baixo -> o RNNoise suprime o ruído e o VAD continua fechado
     std::mt19937 rng(42);
     std::uniform_real_distribution<float> nd(-0.002f, 0.002f);
     for (int f = 0; f < 20; ++f) {
@@ -156,7 +156,7 @@ void TestAudioDspAndOpus() {
     }
     CHECK(!active && db < -38.0f, "VAD remains closed on low background noise");
 
-    // 1b. Feed realistic PC fan / AC room noise (pink/brown spectrum + 120Hz motor hum @ ~-26 dBFS)
+    // 1b. Alimenta ruído realista de ventoinha de PC / ar-condicionado (espectro rosa/marrom + zumbido de motor de 120Hz @ ~-26 dBFS)
     VoiceDsp fan_dsp;
     std::uniform_real_distribution<float> fan_nd(-0.12f, 0.12f);
     float lp_state = 0.0f;
@@ -165,7 +165,7 @@ void TestAudioDspAndOpus() {
         for (int i = 0; i < kAudioFrameSamples; ++i) {
             float t = static_cast<float>(f * kAudioFrameSamples + i) / static_cast<float>(kAudioSampleRate);
             float w = fan_nd(rng);
-            lp_state = 0.88f * lp_state + 0.12f * w; // pink/brown PC fan aerodynamic rolloff
+            lp_state = 0.88f * lp_state + 0.12f * w; // queda aerodinâmica rosa/marrom de ventoinha de PC
             frame[i] = lp_state * 1.4f + 0.015f * std::sin(2.0f * 3.14159265f * 120.0f * t);
         }
         if (f >= 20) {
@@ -182,11 +182,11 @@ void TestAudioDspAndOpus() {
     std::printf("  Measured RNNoise PC fan + 120Hz hum attenuation: %.1f dB\n", atten_db);
     CHECK(atten_db >= 12.0, "RNNoise neural suppressor attenuates PC fan & hum noise by >= 12 dB");
 
-    // 2. Feed 440 Hz vocal tone + shout peak -> VAD opens, limiter caps peak <= 0.98 with zero NaN/Inf
+    // 2. Alimenta tom vocal de 440 Hz + pico de grito -> o VAD abre, o limitador segura o pico <= 0.98 sem nenhum NaN/Inf
     bool all_finite = true;
     float max_abs = 0.0f;
     for (int f = 0; f < 10; ++f) {
-        float amp = (f == 8) ? 1.8f : 0.25f; // simulate sudden CS2 clutch shout on frame 8
+        float amp = (f == 8) ? 1.8f : 0.25f; // simula um grito repentino de clutch no CS2 no quadro 8
         for (int i = 0; i < kAudioFrameSamples; ++i) {
             float t = static_cast<float>(f * kAudioFrameSamples + i) / static_cast<float>(kAudioSampleRate);
             frame[i] = amp * std::sin(2.0f * 3.14159265f * 440.0f * t) + nd(rng);
@@ -200,7 +200,7 @@ void TestAudioDspAndOpus() {
     CHECK(active && all_finite && db > -25.0f && max_abs <= 0.985f,
           "VAD opens on speech signal with finite DSP output & peak limiter protection");
 
-    // 2b. Verify all 10 synthesized stereo 48kHz Call/UI sound cues
+    // 2b. Verifica os 10 sons sintetizados de call/interface em estéreo 48kHz
     SoundEffectsMixer sfx;
     bool all_cues_ok = true;
     for (uint8_t c = 0; c < static_cast<uint8_t>(SoundCue::Count); ++c) {
@@ -224,7 +224,7 @@ void TestAudioDspAndOpus() {
     }
     CHECK(all_cues_ok, "All 10 synthesized 48kHz stereo call/UI sound cues render cleanly without clipping");
 
-    // 3. Opus mono VOIP encode/decode + PLC check
+    // 3. Verificação de encode/decode Opus mono VOIP + PLC
     OpusCodec enc, dec;
     CHECK(enc.InitEncoder(1, 96000, false) && dec.InitDecoder(1), "Opus 48kHz mono VOIP encoder/decoder init");
     uint8_t opus_buf[512]{};
@@ -235,7 +235,7 @@ void TestAudioDspAndOpus() {
     CHECK(bytes > 0 && samples == kAudioFrameSamples && plc_samples == kAudioFrameSamples,
           "Opus encode, decode, and PLC concealment all return exact 960-sample frames");
 
-    // 4. Opus stereo stream audio encode/decode check
+    // 4. Verificação de encode/decode Opus estéreo do áudio do stream
     OpusCodec senc, sdec;
     CHECK(senc.InitEncoder(2, 160000, true) && sdec.InitDecoder(2), "Opus 48kHz stereo stream audio init");
     std::vector<float> stereo_in(kAudioFrameSamples * 2, 0.1f);
@@ -292,31 +292,31 @@ void TestServerLoopback() {
         if (ch.type == ChannelType::Voice && voice_cid == 0) voice_cid = ch.id;
     }
 
-    // TCP application-level keepalive heartbeat (prevents router idle TCP timeout during long CS2 calls)
+    // Heartbeat de keepalive TCP no nível da aplicação (evita timeout de TCP ocioso no roteador durante calls longas de CS2)
     c1.SendJsonFrame({{"type", "keepalive"}});
     nlohmann::json ka_ack;
     CHECK(wait_type(c1, "keepalive_ack", ka_ack), "VeloxServer replies to TCP keepalive heartbeat");
 
-    // Chat message delivery check
+    // Verificação de entrega de mensagem do chat
     c1.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", text_cid}, {"content", "Fala bro!"}});
     nlohmann::json rx_chat;
     CHECK(wait_type(c2, "chat_message", rx_chat) && rx_chat["message"]["content"] == "Fala bro!",
           "Chat message broadcast delivered from Alpha to Beta");
 
-    // Profile metadata & animated GIF media upload + on-demand fetch check
-    // Build a minimal valid 2-frame 2x2 animated GIF89a in memory (Frame 0 = Red, Frame 1 = Green)
+    // Verificação de metadados do perfil e upload de mídia GIF animada + busca sob demanda
+    // Monta na memória um GIF89a animado 2x2 de 2 quadros, mínimo e válido (quadro 0 = vermelho, quadro 1 = verde)
     const std::vector<uint8_t> gif2 = {
         'G','I','F','8','9','a',
         0x02,0x00, 0x02,0x00, 0x91, 0x00, 0x00,
-        // Global color table (4 entries: Red, Green, Blue, Black)
+        // Tabela global de cores (4 entradas: vermelho, verde, azul, preto)
         0xFF,0x00,0x00,  0x00,0xFF,0x00,  0x00,0x00,0xFF,  0x00,0x00,0x00,
-        // Netscape 2.0 loop extension
+        // Extensão de loop Netscape 2.0
         0x21,0xFF,0x0B,'N','E','T','S','C','A','P','E','2','.','0',0x03,0x01,0x00,0x00,0x00,
-        // Frame 0: GCE (delay 8 -> 80ms) + Image Descriptor + LZW data (all index 0 = Red)
+        // Quadro 0: GCE (atraso 8 -> 80ms) + Image Descriptor + dados LZW (tudo índice 0 = vermelho)
         0x21,0xF9,0x04,0x04,0x08,0x00,0x00,0x00,
         0x2C,0x00,0x00,0x00,0x00,0x02,0x00,0x02,0x00,0x00,
         0x02,0x02,0x84,0x51,0x00,
-        // Frame 1: GCE (delay 12 -> 120ms) + Image Descriptor + LZW data (all index 1 = Green)
+        // Quadro 1: GCE (atraso 12 -> 120ms) + Image Descriptor + dados LZW (tudo índice 1 = verde)
         0x21,0xF9,0x04,0x04,0x0C,0x00,0x00,0x00,
         0x2C,0x00,0x00,0x00,0x00,0x02,0x00,0x02,0x00,0x00,
         0x02,0x02,0x8C,0x53,0x00,
@@ -364,7 +364,7 @@ void TestServerLoopback() {
                     fetched_bytes == gif2;
     CHECK(media_ok, "On-demand get_peer_media transfers exact animated GIF bytes to peer");
 
-    // Join voice channel + UDP bind + SFU audio & video relay check
+    // Verificação de entrada no canal de voz + bind UDP + relay de áudio e vídeo pelo SFU
     c1.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", voice_cid}});
     c2.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", voice_cid}});
     c1.SendJsonFrame({{"type", "start_stream"}, {"stream_info", StreamSettings{}}});
@@ -389,7 +389,7 @@ void TestServerLoopback() {
     };
     CHECK(send_hello(u1, id1, tok1) && send_hello(u2, id2, tok2), "Both clients complete UDP Hello bind");
 
-    // Send voice packet from Alpha -> Beta receives with token stripped
+    // Envia pacote de voz de Alpha -> Beta recebe com o token removido
     uint8_t fake_opus[32];
     std::memset(fake_opus, 0xAB, sizeof(fake_opus));
     UdpAudioPacketHeader ah{UdpPacketType::VoiceAudio, 1, 32, id1, tok1, 7, 100};
@@ -405,7 +405,7 @@ void TestServerLoopback() {
                     rxh.sender_id == id1 && rxh.udp_token == 0 && rxh.payload_len == 32;
     CHECK(audio_ok, "SFU relays UDP VoiceAudio to voice channel peer and strips private udp_token");
 
-    // Send video fragment from Alpha -> subscribed Beta receives it
+    // Envia fragmento de vídeo de Alpha -> Beta, inscrito, recebe
     uint8_t fake_vid[200];
     std::memset(fake_vid, 0xCD, sizeof(fake_vid));
     UdpVideoFragmentHeader vh{UdpPacketType::VideoFragment, VideoCodec::HEVC, kVideoFlagKeyframe | kVideoFlagEndOfFrame,
@@ -423,7 +423,7 @@ void TestServerLoopback() {
     c1.Close();
     c2.Close();
 
-    // Dual-Stack IPv6 + Happy Eyeballs check (connect via ::1 alongside unreachable decoy IP!)
+    // Verificação de dual-stack IPv6 + Happy Eyeballs (conecta via ::1 junto com um IP isca inacessível!)
     TcpSocket happy;
     std::string winner;
     std::vector<std::pair<std::string, uint16_t>> cands = {
@@ -462,7 +462,7 @@ void TestInviteLinksAndNatDiscovery() {
     auto cands = dec.BuildCandidates();
     CHECK(cands.size() == 3, "Invite link yields 3 deduplicated connection candidates (LAN, IPv6, IPv4)");
 
-    // Live STUN + Global IPv6 + UPnP IGD check on this real PC (non-destructive probe on ephemeral port)
+    // Verificação ao vivo de STUN + IPv6 global + UPnP IGD neste PC de verdade (sondagem não destrutiva em porta efêmera)
     std::string stun_ip;
     bool stun_ok = DiscoverPublicIPv4ViaStun(stun_ip, nullptr, 1500);
     auto v6s = GetGlobalIPv6Addresses();
@@ -477,7 +477,7 @@ void TestInviteLinksAndNatDiscovery() {
 
 void TestWicAnimatedGifAndCircularMask() {
     std::printf("\n=== 5. WIC Animated GIF Decoder & Circular Avatar Mask ===\n");
-    // Valid 2-frame 2x2 GIF89a: Frame 0 = solid Red (delay 80ms), Frame 1 = solid Green (delay 120ms)
+    // GIF89a 2x2 válido de 2 quadros: quadro 0 = vermelho sólido (atraso 80ms), quadro 1 = verde sólido (atraso 120ms)
     const std::vector<uint8_t> gif2 = {
         'G','I','F','8','9','a',
         0x02,0x00, 0x02,0x00, 0x91, 0x00, 0x00,
@@ -501,7 +501,7 @@ void TestWicAnimatedGifAndCircularMask() {
         const auto& f1 = avatar_dec.frames[1];
         CHECK(f0.delay_ms == 80 && f1.delay_ms == 120,
               "WIC preserves per-frame GIF animation delays (80ms, 120ms)");
-        // Corner pixel (0,0) must have alpha == 0 due to circular mask; center pixel must be opaque red / green
+        // O pixel do canto (0,0) tem que ter alpha == 0 por causa da máscara circular; o pixel central tem que ser vermelho / verde opaco
         size_t center_idx = (static_cast<size_t>(f0.height / 2) * f0.width + (f0.width / 2)) * 4;
         bool f0_red = (f0.rgba[3] == 0) && (f0.rgba[center_idx + 0] > 240) &&
                       (f0.rgba[center_idx + 1] < 15) && (f0.rgba[center_idx + 3] == 255);
@@ -517,10 +517,10 @@ void TestWicAnimatedGifAndCircularMask() {
           banner_dec.width == 384 && banner_dec.height == 134,
           "WIC decodes animated GIF banner to exact 384x134 cover aspect");
 
-    // Static BMP upload preparation -> WIC decode + resize + PNG re-encode check
+    // Verificação do preparo de upload de BMP estático -> decode WIC + redimensionamento + nova codificação em PNG
     const std::string tmp_bmp = "gabcord_test_static.bmp";
     {
-        // Minimal 2x2 24-bit BGR BMP (solid Blue: B=255, G=0, R=0)
+        // BMP BGR 24-bit 2x2 mínimo (azul sólido: B=255, G=0, R=0)
         const uint8_t bmp[70] = {
             'B','M', 70,0,0,0, 0,0,0,0, 54,0,0,0,
             40,0,0,0, 2,0,0,0, 2,0,0,0, 1,0, 24,0, 0,0,0,0, 16,0,0,0,
@@ -547,7 +547,7 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
     std::printf("\n=== 6. Accounts, 6-Digit Email Verification, Friends, Roles & App Owner Immunity ===\n");
     WinsockGuard wsa;
 
-    // 1. AppData storage location check + CNG PBKDF2-HMAC-SHA256 & 6-digit CSPRNG check
+    // 1. Verificação do local de armazenamento no AppData + PBKDF2-HMAC-SHA256 via CNG e CSPRNG de 6 dígitos
     std::string app_dir = GetAppDataDirUtf8();
     CHECK(!app_dir.empty() && app_dir.find("GABCORD") != std::string::npos &&
           GetClientConfigPath().rfind(app_dir, 0) == 0 &&
@@ -581,7 +581,7 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
           "Supabase URL parser and deterministic UUID->account_id mapping valid");
 
     AuthServerConfig acfg{};
-    // Attempt to spoof owner_email in config MUST NOT override compiled App Owner email!
+    // Tentar falsificar owner_email na config NÃO PODE substituir o email compilado do dono do app!
     acfg.owner_email = "hacker@evil.test";
     acfg.dev_local_outbox_path = outbox_file;
     CHECK(acfg.IsAppOwnerEmail("dono@exemplo.com") &&
@@ -634,7 +634,7 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
         nlohmann::json r1;
         if (!wait_type(s, "auth_result", r1) || !r1.value("ok", false) || !r1.value("needs_verification", false)) return false;
 
-        // Verify login is blocked BEFORE confirming 6-digit code
+        // Verifica que o login fica bloqueado ANTES de confirmar o código de 6 dígitos
         s.SendJsonFrame({{"type", "auth_login"}, {"email", email}, {"password", pw}});
         nlohmann::json r_unver;
         if (!wait_type(s, "auth_result", r_unver) || r_unver.value("ok", true) || !r_unver.value("needs_verification", false)) return false;
@@ -642,13 +642,13 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
         std::string real_code = read_outbox_code();
         if (real_code.size() != 6) return false;
 
-        // Wrong code must fail
+        // Código errado tem que falhar
         std::string bad_code = (real_code == "000000") ? "111111" : "000000";
         s.SendJsonFrame({{"type", "auth_verify_code"}, {"email", email}, {"code", bad_code}});
         nlohmann::json r_bad;
         if (!wait_type(s, "auth_result", r_bad) || r_bad.value("ok", true)) return false;
 
-        // Real 6-digit code succeeds
+        // Código de 6 dígitos verdadeiro funciona
         s.SendJsonFrame({{"type", "auth_verify_code"}, {"email", email}, {"code", real_code}});
         nlohmann::json r_ok, w_ok;
         if (!wait_type(s, "auth_result", r_ok) || !r_ok.value("ok", false)) return false;
@@ -679,7 +679,7 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
     CHECK(owner_flag && !admin_flag && !member_flag,
           "ONLY the configured App Owner account receives is_app_owner=true server-side");
 
-    // 2. Friends System check
+    // 2. Verificação do sistema de amigos
     s_owner.SendJsonFrame({{"type", "friend_request"}, {"target", "@amigo_admin"}});
     nlohmann::json fs_in;
     bool got_req = false;
@@ -705,7 +705,7 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
     }
     CHECK(now_friends, "Accepting friend request syncs mutual online friendship live");
 
-    // 3. Guild created by AmigoAdmin (NOT the App Owner!) -> Roles & App Owner Immunity!
+    // 3. Guild criada pelo AmigoAdmin (NÃO pelo dono do app!) -> cargos e imunidade do dono do app!
     s_admin.SendJsonFrame({{"type", "create_guild"}, {"name", "Guilda do Amigo"}, {"accent_color", 0x0EA5E9}, {"open_to_all", true}});
     nlohmann::json st_msg;
     GuildInfo amigo_guild{};
@@ -725,17 +725,17 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
         if (ch.type == ChannelType::Voice) { voice_cid = ch.id; break; }
     }
 
-    // Regular member without ManageChannels must be denied creating a channel
+    // Membro comum sem ManageChannels tem que ser impedido de criar canal
     s_member.SendJsonFrame({{"type", "create_channel"}, {"guild_id", amigo_guild.id}, {"name", "ilegal"}, {"channel_type", 0}});
     nlohmann::json err_perm;
     CHECK(wait_type(s_member, "error", err_perm, 20), "Regular member without ManageChannels is denied creating channel");
 
-    // Both Owner and Guild Owner join voice channel
+    // O dono e o dono da guild entram no canal de voz
     s_owner.SendJsonFrame({{"type", "join_voice"}, {"guild_id", amigo_guild.id}, {"channel_id", voice_cid}});
     s_admin.SendJsonFrame({{"type", "join_voice"}, {"guild_id", amigo_guild.id}, {"channel_id", voice_cid}});
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
 
-    // Guild Owner (AmigoAdmin) attempts to server_mute, kick_voice, and ban the App Owner -> ALL MUST BE DENIED!
+    // O dono da guild (AmigoAdmin) tenta server_mute, kick_voice e banir o dono do app -> TUDO TEM QUE SER NEGADO!
     s_admin.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", amigo_guild.id},
                            {"target_peer_id", owner_pid}, {"target_account_id", owner_aid}, {"action", "server_mute"}});
     nlohmann::json deny1;
@@ -752,7 +752,7 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
     bool d3 = wait_type(s_admin, "error", deny3, 20);
     CHECK(d1 && d2 && d3, "Guild Owner is HARD-DENIED from muting, kicking from call, or banning the App Owner");
 
-    // App Owner server-mutes the Guild Owner -> enforced live in UDP SFU!
+    // O dono do app muta no servidor o dono da guild -> aplicado ao vivo no SFU UDP!
     s_owner.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", amigo_guild.id},
                            {"target_peer_id", admin_pid}, {"target_account_id", admin_aid}, {"action", "server_mute"}});
     nlohmann::json mute_upd;
@@ -767,7 +767,7 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
     }
     CHECK(admin_server_muted, "App Owner successfully server-mutes Guild Owner on another user's guild");
 
-    // Verify UDP SFU drops VoiceAudio from server-muted AmigoAdmin!
+    // Verifica que o SFU UDP descarta o VoiceAudio do AmigoAdmin mutado no servidor!
     UdpSocket u_owner, u_admin;
     u_owner.Bind(0);
     u_admin.Bind(0);
@@ -795,7 +795,7 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
     int dropped_check = u_owner.RecvFrom(rxbuf, sizeof(rxbuf), from, 150);
     CHECK(dropped_check <= 0, "UDP SFU drops VoiceAudio packets from server-muted peer");
 
-    // App Owner kicks Guild Owner from voice call AND bans regular member!
+    // O dono do app expulsa o dono da guild da call de voz E bane o membro comum!
     s_owner.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", amigo_guild.id},
                            {"target_peer_id", admin_pid}, {"target_account_id", admin_aid}, {"action", "kick_voice"}});
     nlohmann::json fdc;
@@ -821,7 +821,7 @@ void TestUnlimitedStreamingFileTransfer() {
     std::printf("\n=== 7. Unlimited-Size Streaming File Transfer (>6 MiB, SHA-256, Concurrent Chat) ===\n");
     WinsockGuard wsa;
 
-    // 1. Filename sanitization & human-readable size formatting
+    // 1. Sanitização de nome de arquivo e formatação legível de tamanho
     CHECK(SanitizeAttachmentFilename("../../evil\\path/my:file*.zip") == "my_file_.zip" &&
           !SanitizeAttachmentFilename("   ").empty(),
           "SanitizeAttachmentFilename strips path traversal and illegal Windows filename chars");
@@ -830,7 +830,7 @@ void TestUnlimitedStreamingFileTransfer() {
           FormatHumanBytes(3ULL * 1024ULL * 1024ULL * 1024ULL) == "3.00 GB",
           "FormatHumanBytes formats B / MB / GB accurately across 64-bit sizes");
 
-    // 2. Build a deterministic 10 MiB payload (strictly > 6 MiB kMaxTcpFrameBytes!)
+    // 2. Monta um payload determinístico de 10 MiB (estritamente > 6 MiB de kMaxTcpFrameBytes!)
     const uint64_t kPayloadBytes = 10ULL * 1024ULL * 1024ULL;
     const std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
     const std::filesystem::path src_path = temp_dir / "gabcord_test_10mb_upload.bin";
@@ -893,7 +893,7 @@ void TestUnlimitedStreamingFileTransfer() {
         if (ch.type == ChannelType::Text) { text_cid = ch.id; break; }
     }
 
-    // 3. Initiate 10 MiB file upload over control socket
+    // 3. Inicia o upload de arquivo de 10 MiB pelo socket de controle
     c1.SendJsonFrame({
         {"type", "file_upload_init"},
         {"client_req_id", "req_10mb"},
@@ -914,7 +914,7 @@ void TestUnlimitedStreamingFileTransfer() {
     const std::string file_id = up_ready.value("file_id", std::string{});
     CHECK(up_token.size() == 64 && !file_id.empty(), "Upload transfer token (64 hex) and file_id returned");
 
-    // 4. Stream 10 MiB on separate 'VLF1' TCP connection while concurrently sending chat!
+    // 4. Transmite 10 MiB numa conexão TCP 'VLF1' separada enquanto manda chat ao mesmo tempo!
     TcpSocket data_up;
     CHECK(data_up.Connect("127.0.0.1", tcp_port, 2000), "Separate 'VLF1' upload data socket connects to same TCP port");
     uint8_t up_hdr[72]{};
@@ -940,7 +940,7 @@ void TestUnlimitedStreamingFileTransfer() {
             }
             sent += static_cast<uint64_t>(got);
 
-            // Halfway through the 10 MiB upload, send a live chat message and verify c2 receives it unblocked!
+            // Na metade do upload de 10 MiB, manda uma mensagem de chat ao vivo e verifica que o c2 recebe sem bloqueio!
             if (!sent_mid_chat && sent >= kPayloadBytes / 2) {
                 sent_mid_chat = true;
                 c1.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", text_cid}, {"content", "Chat fluido durante upload!"}});
@@ -960,7 +960,7 @@ void TestUnlimitedStreamingFileTransfer() {
     CHECK(chat_during_upload_ok, "Control chat delivers live messages concurrently without blocking during 10 MiB upload");
     CHECK(ack_ok && server_sha == expected_sha, "Server receives full 10 MiB stream and confirms exact SHA-256");
 
-    // 5. Verify c2 receives broadcasted attachment message
+    // 5. Verifica que o c2 recebe a mensagem de anexo transmitida
     nlohmann::json att_msg;
     bool got_att_msg = false;
     uint64_t att_msg_id = 0;
@@ -977,7 +977,7 @@ void TestUnlimitedStreamingFileTransfer() {
     }
     CHECK(got_att_msg, "Peer receives broadcasted ChatMessage with 10 MiB ChatAttachment metadata & SHA-256");
 
-    // 6. Initiate streaming download from c2 and verify byte-for-byte SHA-256
+    // 6. Inicia o download por streaming a partir do c2 e verifica o SHA-256 byte a byte
     c2.SendJsonFrame({
         {"type", "file_download_init"},
         {"client_req_id", "dl_10mb"},
@@ -1020,7 +1020,7 @@ void TestUnlimitedStreamingFileTransfer() {
     CHECK(dl_ok && dl_recvd == kPayloadBytes && dl_hasher.FinalHex(dl_sha) && dl_sha == expected_sha,
           "Peer downloads full 10 MiB stream with exact byte-for-byte SHA-256 match");
 
-    // 7. Delete message and verify server cleans up stored .bin file from disk
+    // 7. Apaga a mensagem e verifica que o servidor remove do disco o arquivo .bin armazenado
     const std::filesystem::path stored_bin = PathFromUtf8(GetServerFilesDirUtf8() + "\\" + file_id + ".bin");
     CHECK(std::filesystem::exists(stored_bin), "Server persisted uploaded 10 MiB file inside %LOCALAPPDATA%\\GABCORD\\server_files");
     c1.SendJsonFrame({{"type", "delete_message"}, {"guild_id", gid}, {"channel_id", text_cid}, {"message_id", att_msg_id}});
@@ -1048,7 +1048,7 @@ void TestAutoResumeAndSavedServers() {
 
     CHECK(!HasSavedLocalServerFile(st_path), "Fresh install has no saved local server file");
 
-    // 1. Host creates a server, closes it, and reopens with ensure_named_guild=false -> zero duplicates!
+    // 1. O host cria um servidor, fecha e reabre com ensure_named_guild=false -> nenhuma duplicata!
     {
         VeloxServer s1;
         CHECK(s1.Start(0, st_path, "Squad do Amigo", 0x0EA5E9, true), "First local server creation succeeds");
@@ -1080,7 +1080,7 @@ void TestAutoResumeAndSavedServers() {
         s2.Stop();
     }
 
-    // 2. Friend bookmark & auto-reconnect config persistence + invite_code deduplication
+    // 2. Persistência do favorito de amigo e da config de reconexão automática + remoção de duplicatas de invite_code
     InviteLinkData d1{};
     d1.server_name = "Gabriel Server";
     d1.invite_code = "GAB-KL6GCJ";
@@ -1089,7 +1089,7 @@ void TestAutoResumeAndSavedServers() {
     std::string link1 = EncodeInviteLink(d1);
 
     InviteLinkData d2 = d1;
-    d2.public_ipv4 = "177.10.20.99"; // Host dynamic IP changed!
+    d2.public_ipv4 = "177.10.20.99"; // O IP dinâmico do host mudou!
     std::string link2 = EncodeInviteLink(d2);
 
     ClientConfig cfg;
@@ -1131,7 +1131,7 @@ void TestNatHolePunchingAndRudpTunnel() {
     CHECK(server.Start(0, st_path, "NatPunchHub"), "VeloxServer starts for NAT punch + RUDP tunnel test");
     const uint16_t udp_port = server.UdpPort();
 
-    // 1. Verify live STUN Binding Response intercepted directly on VeloxServer's live UDP socket!
+    // 1. Verifica a STUN Binding Response ao vivo interceptada direto no socket UDP ativo do VeloxServer!
     std::string live_stun_ip;
     uint16_t live_stun_port = 0;
     for (int i = 0; i < 20; ++i) {
@@ -1143,21 +1143,21 @@ void TestNatHolePunchingAndRudpTunnel() {
     CHECK(!live_stun_ip.empty() && live_stun_port != 0 && !IsPrivateOrCgnatIPv4Addr(live_stun_ip),
           "VeloxServer live UDP socket resolves public STUN IPv4:port without closing socket");
 
-    // 2. Simulate full NAT Hole Punching handshake between client UdpSocket and VeloxServer
+    // 2. Simula o handshake completo de NAT Hole Punching entre o UdpSocket do cliente e o VeloxServer
     UdpSocket cli_udp;
     CHECK(cli_udp.Bind(0, "", 4 * 1024 * 1024), "Client dual-stack UDP socket binds for punch");
     const uint16_t cli_udp_port = cli_udp.BoundPort();
 
-    const std::string nonce_hex = GenerateRandomHexToken(16); // 32 hex chars (128-bit)
+    const std::string nonce_hex = GenerateRandomHexToken(16); // 32 caracteres hex (128 bits)
     uint64_t nonce_lo = 0, nonce_hi = 0;
     uint32_t session_id = 0;
     CHECK(ParseHexNonce128(nonce_hex, nonce_lo, nonce_hi, session_id) && session_id != 0,
           "128-bit cryptographic session nonce parses cleanly");
 
-    // Host receives client's endpoint via signaling and initiates NAT punch
+    // O host recebe o endpoint do cliente pela sinalização e inicia o punch de NAT
     server.InitiateNatPunch(nonce_hex, {{"127.0.0.1", cli_udp_port}});
 
-    // Client fires NatPunch toward host and awaits NatPunchAck
+    // O cliente dispara NatPunch para o host e espera o NatPunchAck
     Endpoint host_ep;
     ResolveIPv4("127.0.0.1", udp_port, host_ep);
     UdpNatPunchPacket cp{};
@@ -1187,7 +1187,7 @@ void TestNatHolePunchingAndRudpTunnel() {
     }
     CHECK(punch_acked, "Bidirectional 128-bit NAT Hole Punch completes and opens host RUDP bridge");
 
-    // 3. Start Client RudpPeer bridge with deterministic 5% outbound packet drop to prove SACK + retransmit!
+    // 3. Inicia a ponte RudpPeer do cliente com descarte determinístico de 5% dos pacotes de saída, para provar o SACK + a retransmissão!
     std::mutex udp_mtx;
     std::atomic<uint32_t> tx_counter{0};
     auto cli_bridge = std::make_shared<RudpPeer>();
@@ -1196,7 +1196,7 @@ void TestNatHolePunchingAndRudpTunnel() {
         session_id, host_ep,
         [&](const uint8_t* data, size_t len, const Endpoint& dst) {
             uint32_t c = tx_counter.fetch_add(1);
-            // Intentionally drop 1 in every 20 data packets (5% loss!) to stress-test SACK recovery
+            // Descarta de propósito 1 a cada 20 pacotes de dados (5% de perda!) para estressar a recuperação por SACK
             if ((c % 20u) == 7u && len > kRudpHeaderSize) return;
             std::lock_guard<std::mutex> lk(udp_mtx);
             cli_udp.SendTo(data, len, dst);
@@ -1216,7 +1216,7 @@ void TestNatHolePunchingAndRudpTunnel() {
         }
     });
 
-    // 4. Connect 'VLX1' control channel THROUGH the lossy RUDP tunnel -> hello -> welcome -> chat!
+    // 4. Conecta o canal de controle 'VLX1' ATRAVÉS do túnel RUDP com perda -> hello -> welcome -> chat!
     TcpSocket tun_ctrl;
     CHECK(tun_ctrl.Connect("127.0.0.1", bridge_port, 3000), "Control TCP connects through RUDP bridge");
     tun_ctrl.SendJsonFrame({{"type", "hello"}, {"username", "RemoteAmigo"}, {"accent_color", 0x23A55A}});
@@ -1238,7 +1238,7 @@ void TestNatHolePunchingAndRudpTunnel() {
     uint64_t tcid = 0;
     for (const auto& ch : guilds[0].channels) if (ch.type == ChannelType::Text) { tcid = ch.id; break; }
 
-    // 5. Stream a 4 MiB file upload ('VLF1') on a SECOND multiplexed RUDP stream under 5% packet loss (256-pkt window)!
+    // 5. Transmite um upload de arquivo de 4 MiB ('VLF1') num SEGUNDO stream RUDP multiplexado com 5% de perda de pacotes (janela de 256 pacotes)!
     const uint64_t kFileSz = 4ULL * 1024ULL * 1024ULL;
     std::vector<uint8_t> payload(static_cast<size_t>(kFileSz));
     for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 73 + 19) & 0xFFu);
@@ -1248,7 +1248,7 @@ void TestNatHolePunchingAndRudpTunnel() {
     std::string want_sha;
     sh.FinalHex(want_sha);
 
-    // Create a dedicated text channel so we can ALSO verify orphan disk file cleanup on delete_channel!
+    // Cria um canal de texto dedicado para TAMBÉM verificar a limpeza de arquivos órfãos no disco no delete_channel!
     tun_ctrl.SendJsonFrame({{"type", "create_channel"}, {"guild_id", gid}, {"channel_type", 0}, {"name", "temp-files"}});
     uint64_t temp_cid = 0;
     for (int attempt = 0; attempt < 10 && temp_cid == 0; ++attempt) {
@@ -1295,7 +1295,7 @@ void TestNatHolePunchingAndRudpTunnel() {
     CHECK(uack_ok && got_sha == want_sha,
           "4 MiB 'VLF1' streaming upload completes byte-for-byte over 5%-loss RUDP (256-pkt window) with exact SHA-256");
 
-    // Verify stored file exists on disk and is auto-deleted when its channel is deleted (zero orphan disk leak!)
+    // Verifica que o arquivo armazenado existe no disco e é apagado sozinho quando o canal dele é apagado (nenhum vazamento de órfão no disco!)
     const std::filesystem::path stored_bin = PathFromUtf8(GetServerFilesDirUtf8() + "\\" + file_id + ".bin");
     CHECK(!file_id.empty() && std::filesystem::exists(stored_bin),
           "Uploaded 4 MiB file persisted on server disk");
@@ -1349,7 +1349,7 @@ void RunHardwarePipelineBench(VideoCodec codec, uint32_t width, uint32_t height,
         mt->Release();
     }
 
-    // Synthetic BGRA test frame (1920x1080 source scaled to target resolution on GPU)
+    // Quadro BGRA sintético de teste (origem 1920x1080 escalada na GPU para a resolução de destino)
     const uint32_t src_w = 1920, src_h = 1080;
     std::vector<uint32_t> pixels(static_cast<size_t>(src_w) * src_h);
     for (uint32_t y = 0; y < src_h; ++y) {
@@ -1409,7 +1409,7 @@ void RunHardwarePipelineBench(VideoCodec codec, uint32_t width, uint32_t height,
         std::vector<DecodedNv12Frame> dframes;
         std::vector<uint8_t> cpu_nv12;
 
-        // Stage A: Pure GPU scale + NVENC Encode throughput (sender side)
+        // Etapa A: vazão pura de escala na GPU + encode NVENC (lado de quem envia)
         auto enc_t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < kFrames; ++i) {
             ID3D11Texture2D* nv12 = vproc.ProcessBgraToNv12(src_bgra);
@@ -1436,8 +1436,8 @@ void RunHardwarePipelineBench(VideoCodec codec, uint32_t width, uint32_t height,
         double enc_s = std::chrono::duration<double>(enc_t1 - enc_t0).count();
         double enc_fps = (enc_s > 0.0) ? (static_cast<double>(total_encoded) / enc_s) : 0.0;
 
-        // Stage B: Pure DXVA Decode + HLSL NV12->BGRA GPU render throughput (receiver side)
-        // Intentionally mimic ImGui's leftover ScissorEnable=TRUE + 1x1 scissor rect on the shared D3D11 context!
+        // Etapa B: vazão pura de decode DXVA + renderização NV12->BGRA em HLSL na GPU (lado de quem recebe)
+        // Imita de propósito o ScissorEnable=TRUE que o ImGui deixa para trás + retângulo de scissor 1x1 no contexto D3D11 compartilhado!
         ID3D11RasterizerState* imgui_like_rs = nullptr;
         D3D11_RASTERIZER_DESC ird{};
         ird.FillMode = D3D11_FILL_SOLID;
@@ -1466,7 +1466,7 @@ void RunHardwarePipelineBench(VideoCodec codec, uint32_t width, uint32_t height,
         auto dec_t1 = std::chrono::steady_clock::now();
         if (imgui_like_rs) { ctx->RSSetState(nullptr); imgui_like_rs->Release(); }
 
-        // Read back bottom-right corner pixel from BgraSrv() to PROVE the ImGui 1x1 scissor did NOT clip the video!
+        // Lê de volta o pixel do canto inferior direito de BgraSrv() para PROVAR que o scissor 1x1 do ImGui NÃO cortou o vídeo!
         bool pixels_non_black = false;
         if (rendered_ok && renderer.BgraSrv()) {
             ID3D11Resource* bgra_res = nullptr;
@@ -1490,7 +1490,7 @@ void RunHardwarePipelineBench(VideoCodec codec, uint32_t width, uint32_t height,
                         const uint32_t sample_x = width * 3 / 4;
                         const uint32_t sample_y = height * 3 / 4;
                         const uint8_t* px = base + static_cast<size_t>(sample_y) * mp.RowPitch + sample_x * 4;
-                        // Gradient source has high R & G at bottom-right (3/4, 3/4) -> B~=128, G~=191, R~=191
+                        // A origem em gradiente tem R e G altos no canto inferior direito (3/4, 3/4) -> B~=128, G~=191, R~=191
                         pixels_non_black = (px[0] > 60 && px[1] > 120 && px[2] > 120 && px[3] == 255);
                         ctx->Unmap(stg, 0);
                     }
@@ -1580,7 +1580,7 @@ void TestEndToEndScreenShareBetweenPeers() {
     send_udp_hello(u_a, pid_a, tok_a);
     send_udp_hello(u_b, pid_b, tok_b);
 
-    // Both join voice, A starts streaming, B watches A -> A receives keyframe_requested
+    // Os dois entram na voz, A começa a transmitir, B assiste A -> A recebe keyframe_requested
     t_streamer.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
     t_viewer.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
     StreamSettings ss{};
@@ -1593,7 +1593,7 @@ void TestEndToEndScreenShareBetweenPeers() {
     ss.local_preview = true;
     t_streamer.SendJsonFrame({{"type", "start_stream"}, {"stream_info", ss}});
 
-    // Viewer confirms peer_update shows StreamerA streaming=true, then sends watch_stream
+    // O espectador confirma que o peer_update mostra StreamerA com streaming=true e então envia watch_stream
     bool viewer_saw_live = false;
     for (int i = 0; i < 30; ++i) {
         nlohmann::json m;
@@ -1610,7 +1610,7 @@ void TestEndToEndScreenShareBetweenPeers() {
     CHECK(wait_type(t_streamer, "keyframe_requested", kf_req, 30),
           "StreamerA receives keyframe_requested when ViewerB watches stream");
 
-    // Encode real 1280x720 H.264 frames on GPU -> packetize -> UDP -> VeloxServer SFU -> ViewerB decode & pixel check!
+    // Codifica quadros H.264 reais de 1280x720 na GPU -> empacota -> UDP -> SFU do VeloxServer -> decode no ViewerB e checagem de pixels!
     ID3D11Device* dev = nullptr;
     ID3D11DeviceContext* ctx = nullptr;
     D3D_FEATURE_LEVEL fl{};
@@ -1626,7 +1626,7 @@ void TestEndToEndScreenShareBetweenPeers() {
             mt->Release();
         }
         const uint32_t W = 1280, H = 720;
-        std::vector<uint32_t> px(static_cast<size_t>(W) * H, 0xFF22CC44u); // Vivid green-teal BGRA (B=0x44, G=0xCC, R=0x22)
+        std::vector<uint32_t> px(static_cast<size_t>(W) * H, 0xFF22CC44u); // BGRA verde-azulado vivo (B=0x44, G=0xCC, R=0x22)
         D3D11_TEXTURE2D_DESC td{};
         td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
         td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
@@ -1674,7 +1674,7 @@ void TestEndToEndScreenShareBetweenPeers() {
                         for (const auto& pkt : pkts) u_a.SendTo(pkt.data(), pkt.size(), srv_ep);
                     }
                 }
-                // Drain relayed UDP fragments at ViewerB
+                // Esvazia os fragmentos UDP repassados no ViewerB
                 for (int r = 0; r < 64; ++r) {
                     Endpoint from;
                     int n = u_b.RecvFrom(rxbuf, sizeof(rxbuf), from, 10);
@@ -1709,7 +1709,7 @@ void TestEndToEndScreenShareBetweenPeers() {
                                             if (SUCCEEDED(ctx->Map(stg, 0, D3D11_MAP_READ, 0, &mp)) && mp.pData) {
                                                 const uint8_t* p = static_cast<const uint8_t*>(mp.pData) +
                                                                    static_cast<size_t>(H / 2) * mp.RowPitch + (W / 2) * 4;
-                                                // Expect vivid green dominant over red & blue (source was R=0x22, G=0xCC, B=0x44)
+                                                // Espera verde vivo dominando sobre vermelho e azul (a origem era R=0x22, G=0xCC, B=0x44)
                                                 if (p[1] > 150 && p[1] > p[2] + 60 && p[3] == 255) {
                                                     viewer_pixels_green = true;
                                                 }
@@ -1751,7 +1751,7 @@ void TestLiveCloudRelayEndToEnd() {
     std::printf("\n=== 11. Outbound IPv6, IPv6 STUN & Live Cloud Relay (TLS 443) End-to-End ===\n");
     WinsockGuard wsa;
 
-    // 1. Outbound IPv6 selection & virtual relay endpoint round-trip
+    // 1. Seleção do IPv6 de saída e ida e volta do endpoint virtual de relay
     const std::string out_v6 = GetPreferredOutboundIPv6();
     const auto all_v6 = GetGlobalIPv6Addresses();
     if (!out_v6.empty()) {
@@ -1767,20 +1767,20 @@ void TestLiveCloudRelayEndToEnd() {
     CHECK(rep.valid && IsRelayEndpoint(rep, decoded_sid) && decoded_sid == 0x12345678u,
           "Virtual Cloud Relay endpoint encodes/decodes session_id cleanly");
 
-    // 2. Deterministic IPv6 STUN XOR-MAPPED-ADDRESS (family=0x02) parser check
+    // 2. Verificação determinística do parser de XOR-MAPPED-ADDRESS STUN IPv6 (family=0x02)
     {
-        // RFC 5389 Binding Success Response with XOR-MAPPED-ADDRESS for [2001:db8::1]:47890
+        // Binding Success Response da RFC 5389 com XOR-MAPPED-ADDRESS para [2001:db8::1]:47890
         uint8_t pkt[20 + 24]{};
         pkt[0] = 0x01; pkt[1] = 0x01; // Binding Success
-        pkt[2] = 0x00; pkt[3] = 24;   // Message length
+        pkt[2] = 0x00; pkt[3] = 24;   // Tamanho da mensagem
         // Magic cookie 0x2112A442
         pkt[4] = 0x21; pkt[5] = 0x12; pkt[6] = 0xA4; pkt[7] = 0x42;
-        // 12-byte TxID = 0x01..0x0C
+        // TxID de 12 bytes = 0x01..0x0C
         for (int i = 0; i < 12; ++i) pkt[8 + i] = static_cast<uint8_t>(i + 1);
-        // Attr: XOR-MAPPED-ADDRESS (0x0020), len = 20
+        // Atributo: XOR-MAPPED-ADDRESS (0x0020), len = 20
         pkt[20] = 0x00; pkt[21] = 0x20;
         pkt[22] = 0x00; pkt[23] = 20;
-        pkt[24] = 0x00; pkt[25] = 0x02; // IPv6 family
+        pkt[24] = 0x00; pkt[25] = 0x02; // Família IPv6
         const uint16_t xport = 47890u ^ 0x2112u;
         pkt[26] = static_cast<uint8_t>((xport >> 8) & 0xFFu);
         pkt[27] = static_cast<uint8_t>(xport & 0xFFu);
@@ -1796,7 +1796,7 @@ void TestLiveCloudRelayEndToEnd() {
               "ParseStunBindingResponse decodes RFC 5389 IPv6 XOR-MAPPED-ADDRESS");
     }
 
-    // 3. Start VeloxServer and verify live IPv6 STUN (if IPv6 available) + LIVE Supabase Realtime Cloud Relay (TLS 443)
+    // 3. Inicia o VeloxServer e verifica o STUN IPv6 ao vivo (se houver IPv6) + o Cloud Relay do Supabase Realtime AO VIVO (TLS 443)
     const std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
     const std::string st_path = (temp_dir / "gabcord_test_relay_state.json").string();
     std::remove(st_path.c_str());
@@ -1817,7 +1817,7 @@ void TestLiveCloudRelayEndToEnd() {
               "VeloxServer live IPv6 STUN matches Windows actual outbound IPv6");
     }
 
-    AuthServerConfig auth_cfg; // Built-in GABCORD Supabase URL + publishable key (no user login token needed!)
+    AuthServerConfig auth_cfg; // URL do Supabase + chave publishable embutidas no GABCORD (não precisa de token de login do usuário!)
     const std::string nonce_hex = GenerateRandomHexToken(16);
     uint64_t nlo = 0, nhi = 0;
     uint32_t sid = 0;
@@ -1827,7 +1827,7 @@ void TestLiveCloudRelayEndToEnd() {
     CHECK(server.StartCloudRelayHostSession(auth_cfg, "", nonce_hex),
           "VeloxServer joins live Supabase Realtime Cloud Relay room (TLS 443)");
 
-    // Client-side SupabaseRelaySession + RudpPeer bridge over live TLS 443
+    // SupabaseRelaySession do lado do cliente + ponte RudpPeer sobre TLS 443 ao vivo
     auto cli_bridge = std::make_shared<RudpPeer>();
     auto cli_relay = std::make_shared<SupabaseRelaySession>();
 
@@ -1898,7 +1898,7 @@ void TestLiveCloudRelayEndToEnd() {
         }
     }
 
-    // 4. Live UDP Hello + Ping/Pong RTT over Supabase Realtime TLS 443!
+    // 4. Hello UDP ao vivo + RTT de Ping/Pong pelo Supabase Realtime TLS 443!
     if (rel_pid != 0 && rel_tok != 0) {
         UdpControlPacket p{};
         p.type = UdpPacketType::Ping;
@@ -1915,7 +1915,7 @@ void TestLiveCloudRelayEndToEnd() {
     std::printf("  Measured live Cloud Relay (sa-east-1 TLS 443) Ping/Pong RTT: %u ms\n", relay_rtt_ms.load());
     CHECK(got_pong.load(), "Live UDP Ping/Pong succeeds over Supabase Realtime TLS 443 Cloud Relay");
 
-    // 5. Live Voice SFU audio forwarding from Cloud Relay peer -> local direct peer!
+    // 5. Repasse de áudio ao vivo pelo SFU de voz, do peer no Cloud Relay -> peer direto local!
     TcpSocket local_ctrl;
     UdpSocket local_udp;
     bool got_voice = false;
@@ -1973,7 +1973,7 @@ void TestLiveCloudRelayEndToEnd() {
     local_udp.Close();
     local_ctrl.Close();
 
-    // 6. Live 512 KiB 'VLF1' file upload over Cloud Relay TLS 443 with exact SHA-256 + disk cleanup!
+    // 6. Upload de arquivo 'VLF1' de 512 KiB ao vivo pelo Cloud Relay TLS 443 com SHA-256 exato + limpeza do disco!
     const uint64_t kRelayFileSz = 512ULL * 1024ULL;
     std::vector<uint8_t> payload(static_cast<size_t>(kRelayFileSz));
     for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 41 + 7) & 0xFFu);
@@ -2015,7 +2015,7 @@ void TestLiveCloudRelayEndToEnd() {
     CHECK(uack_ok && got_sha == want_sha,
           "512 KiB 'VLF1' file upload completes byte-for-byte over live TLS 443 Cloud Relay with exact SHA-256");
 
-    // Clean up test message & stored disk file
+    // Limpa a mensagem de teste e o arquivo armazenado no disco
     nlohmann::json cm_evt;
     if (wait_msg(rel_ctrl, "chat_message", cm_evt, 60) && cm_evt.contains("message")) {
         uint64_t mid = cm_evt["message"].value("id", uint64_t{0});
@@ -2051,7 +2051,7 @@ void TestV2OptimizationsRosterAndChatFeatures() {
     std::remove(outbox_file.c_str());
     std::remove(cfg_file.c_str());
 
-    // 1. ClientConfig v2.0 persistence (transport cache, pinned servers, low power, tray, presence, peer volumes, RNNoise mode)
+    // 1. Persistência do ClientConfig v2.0 (cache de transporte, servidores fixados, modo econômico, bandeja, presença, volumes dos peers, modo do RNNoise)
     {
         ClientConfig c1;
         c1.low_power_mode = true;
@@ -2100,7 +2100,7 @@ void TestV2OptimizationsRosterAndChatFeatures() {
               "ClientConfig v2.2 round-trips theme, UI scale, chat sounds, pinned order, transport cache, presence, peer audio & RNNoise mode");
     }
 
-    // 2. ClientCore::GetSnapshotPtr() zero-copy versioned snapshot cache (no disk/network init needed)
+    // 2. Cache de snapshot versionado sem cópia de ClientCore::GetSnapshotPtr() (não precisa iniciar disco/rede)
     {
         ClientCore core;
         auto s1 = core.GetSnapshotPtr();
@@ -2114,12 +2114,12 @@ void TestV2OptimizationsRosterAndChatFeatures() {
               "ClientCore::GetSnapshotPtr() rebuilds snapshot only after state version bumps");
     }
 
-    // 3. VoiceDsp RNNoise Strong mode (mode=2) + Auto-VAD sensitivity
+    // 3. Modo Forte do RNNoise no VoiceDsp (mode=2) + sensibilidade do VAD automático
     {
         VoiceDsp dsp;
         VoiceDspConfig dcfg{};
         dcfg.noise_suppression_enabled = true;
-        dcfg.noise_suppression_mode = 2; // Strong (mechanical keyboard + fan)
+        dcfg.noise_suppression_mode = 2; // Forte (teclado mecânico + ventoinha)
         dcfg.auto_vad_sensitivity = true;
         dcfg.agc_enabled = true;
         dcfg.voice_clarity_eq_enabled = true;
@@ -2135,7 +2135,7 @@ void TestV2OptimizationsRosterAndChatFeatures() {
             for (int i = 0; i < kAudioFrameSamples; ++i) {
                 float t = static_cast<float>(f * kAudioFrameSamples + i) / static_cast<float>(kAudioSampleRate);
                 lp = 0.88f * lp + 0.12f * dist(rng);
-                // Steady PC fan aerodynamic noise + 120Hz hum + short mechanical key-click impulse every 10 frames
+                // Ruído aerodinâmico constante de ventoinha de PC + zumbido de 120Hz + impulso curto de clique de tecla mecânica a cada 10 quadros
                 float click = ((f % 10 == 3) && i < 96) ? (0.14f * std::exp(-static_cast<float>(i) / 18.0f)) : 0.0f;
                 frame[i] = lp * 1.2f + 0.012f * std::sin(2.0f * 3.14159265f * 120.0f * t) + click;
             }
@@ -2148,7 +2148,7 @@ void TestV2OptimizationsRosterAndChatFeatures() {
         CHECK(all_finite && !active && eff_vad >= -48.0f && eff_vad <= -24.0f,
               "VoiceDsp RNNoise Strong + Auto-VAD suppresses fan & key clicks with finite output and calibrated threshold");
 
-        // Now speak into it (harmonic vocal chord signal) -> gate MUST open cleanly
+        // Agora fala por cima (sinal de acorde vocal harmônico) -> o gate TEM que abrir limpo
         bool speech_opened = false;
         for (int f = 0; f < 12; ++f) {
             for (int i = 0; i < kAudioFrameSamples; ++i) {
@@ -2163,7 +2163,7 @@ void TestV2OptimizationsRosterAndChatFeatures() {
         CHECK(speech_opened, "VoiceDsp RNNoise Strong + Auto-VAD opens cleanly on voiced speech");
     }
 
-    // 4. MediaTextureCache LRU eviction & Low-Power GIF freeze (real D3D11 device)
+    // 4. Remoção LRU do MediaTextureCache e congelamento de GIF no modo econômico (dispositivo D3D11 real)
     {
         ID3D11Device* dev = nullptr;
         ID3D11DeviceContext* ctx = nullptr;
@@ -2197,7 +2197,7 @@ void TestV2OptimizationsRosterAndChatFeatures() {
                   cache.UploadFromBytes("h3", false, gif2) &&
                   cache.UploadFromBytes("h4", false, gif2),
                   "MediaTextureCache uploads 4 animated entries");
-            // Touch h1 so h2 becomes least-recently-used
+            // Usa h1 para o h2 virar o menos usado recentemente
             ID3D11ShaderResourceView* s_f0 = cache.GetSrv("h1", false, 0);
             ID3D11ShaderResourceView* s_f1 = cache.GetSrv("h1", false, 100);
             CHECK(s_f0 != nullptr && s_f1 != nullptr && s_f0 != s_f1 && cache.HasActiveAnimatedEntries(),
@@ -2207,7 +2207,7 @@ void TestV2OptimizationsRosterAndChatFeatures() {
             CHECK(s_frz == s_f0 && !cache.HasActiveAnimatedEntries(),
                   "SetFreezeAnimations(true) pins animated GIF to frame 0 and reports no active animations");
             cache.SetFreezeAnimations(false);
-            // Upload h5 -> must evict h2 (LRU), keeping h1 (recently touched), h3, h4, h5
+            // Envia h5 -> tem que remover h2 (LRU), mantendo h1 (usado recentemente), h3, h4 e h5
             CHECK(cache.UploadFromBytes("h5", false, gif2) &&
                   cache.EntryCount() == 4 &&
                   cache.HasEntry("h1", false) && !cache.HasEntry("h2", false) &&
@@ -2219,7 +2219,7 @@ void TestV2OptimizationsRosterAndChatFeatures() {
         }
     }
 
-    // 5. VeloxServer persistent Online + Offline roster, Chat v2 (reply, edit, pin, typing) & presence roundtrip
+    // 5. Lista persistente de online + offline do VeloxServer, chat v2 (resposta, edição, fixar, digitando) e ida e volta da presença
     {
         AuthServerConfig acfg;
         acfg.dev_local_outbox_path = outbox_file;
@@ -2280,7 +2280,7 @@ void TestV2OptimizationsRosterAndChatFeatures() {
             if (ch.type == ChannelType::Text) { tcid = ch.id; break; }
         }
 
-        // Send message -> Reply -> Edit (owner succeeds, friend rejected) -> Pin -> Typing -> Presence
+        // Envia mensagem -> responde -> edita (o dono consegue, o amigo é recusado) -> fixa -> digitando -> presença
         c_owner.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "Primeira mensagem v2"}});
         nlohmann::json cm1;
         CHECK(wait_type(c_owner, "chat_message", cm1), "Initial chat message delivered");
@@ -2295,13 +2295,13 @@ void TestV2OptimizationsRosterAndChatFeatures() {
                         !cm2["message"].value("reply_preview", std::string{}).empty();
         CHECK(reply_ok, "Reply message resolves reply_to_id, reply_author and reply_preview on server");
 
-        // Friend tries to edit Owner's message -> must receive error
+        // O amigo tenta editar a mensagem do dono -> tem que receber erro
         c_friend.SendJsonFrame({{"type", "edit_message"}, {"guild_id", gid}, {"channel_id", tcid},
                                 {"message_id", m1_id}, {"content", "Hackeado"}});
         nlohmann::json err_edit;
         CHECK(wait_type(c_friend, "error", err_edit), "Non-author edit_message is rejected by server");
 
-        // Owner edits own message -> message_updated with edited=true
+        // O dono edita a própria mensagem -> message_updated com edited=true
         c_owner.SendJsonFrame({{"type", "edit_message"}, {"guild_id", gid}, {"channel_id", tcid},
                                {"message_id", m1_id}, {"content", "Mensagem editada v2"}});
         nlohmann::json upd_edit;
@@ -2310,15 +2310,15 @@ void TestV2OptimizationsRosterAndChatFeatures() {
               upd_edit["message"].value("content", std::string{}) == "Mensagem editada v2",
               "Author edit_message updates message and broadcasts edited=true");
 
-        // Owner pins message -> message_updated with pinned=true
+        // O dono fixa a mensagem -> message_updated com pinned=true
         c_owner.SendJsonFrame({{"type", "pin_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"message_id", m1_id}});
         nlohmann::json upd_pin;
         CHECK(wait_type(c_friend, "message_updated", upd_pin) &&
               upd_pin["message"].value("pinned", false),
               "pin_message toggles pinned=true and broadcasts message_updated");
 
-        // Message Reactions (v2.2): Owner & Friend react "fire" -> count 2 -> Owner removes "fire" -> count 1 -> Owner adds "gg"
-        // Read all broadcasts sequentially on c_friend so FIFO ordering matches every server message_updated cleanly.
+        // Reações em mensagens (v2.2): dono e amigo reagem "fire" -> contagem 2 -> dono remove "fire" -> contagem 1 -> dono adiciona "gg"
+        // Lê todos os broadcasts em sequência no c_friend para a ordem FIFO bater certinho com cada message_updated do servidor.
         c_owner.SendJsonFrame({{"type", "toggle_reaction"}, {"guild_id", gid}, {"channel_id", tcid}, {"message_id", m1_id}, {"emoji", "fire"}});
         nlohmann::json r_ev1;
         CHECK(wait_type(c_friend, "message_updated", r_ev1), "toggle_reaction broadcasts first reaction");
@@ -2345,7 +2345,7 @@ void TestV2OptimizationsRosterAndChatFeatures() {
         nlohmann::json r_ev4;
         CHECK(wait_type(c_friend, "message_updated", r_ev4), "Second distinct reaction 'gg' broadcasts message_updated");
 
-        // Edit Channel (v2.2): Friend without Perm_ManageChannels rejected; Owner updates name + topic
+        // Editar canal (v2.2): amigo sem Perm_ManageChannels é recusado; o dono atualiza nome + tópico
         c_friend.SendJsonFrame({{"type", "update_channel"}, {"guild_id", gid}, {"channel_id", tcid},
                                 {"name", "hacked-ch"}, {"topic", "nope"}});
         nlohmann::json err_ch;
@@ -2366,14 +2366,14 @@ void TestV2OptimizationsRosterAndChatFeatures() {
         }
         CHECK(ch_upd_ok, "Owner update_channel updates channel name and topic and broadcasts state_sync");
 
-        // Typing indicator from Friend reaches Owner
+        // O indicador de digitação do amigo chega ao dono
         c_friend.SendJsonFrame({{"type", "typing_start"}, {"guild_id", gid}, {"channel_id", tcid}});
         nlohmann::json typ_evt;
         CHECK(wait_type(c_owner, "typing_indicator", typ_evt) &&
               typ_evt.value("username", std::string{}) == "AmigoV2",
               "typing_start broadcasts typing_indicator to guild peers");
 
-        // Presence change from Friend reaches Owner
+        // A mudança de presença do amigo chega ao dono
         c_friend.SendJsonFrame({{"type", "set_presence"}, {"presence", static_cast<int>(PresenceStatus::Dnd)}});
         nlohmann::json pr_evt;
         CHECK(wait_type(c_owner, "peer_update", pr_evt) &&
@@ -2381,7 +2381,7 @@ void TestV2OptimizationsRosterAndChatFeatures() {
               pr_evt["peer"].value("presence", 0) == static_cast<int>(PresenceStatus::Dnd),
               "set_presence broadcasts updated PresenceStatus to peers");
 
-        // Disconnect Friend -> stop & restart server -> Owner reconnects -> Friend MUST remain in persistent offline roster!
+        // Desconecta o amigo -> para e reinicia o servidor -> o dono reconecta -> o amigo TEM que continuar na lista persistente de offline!
         c_friend.Close();
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         c_owner.Close();
@@ -2452,7 +2452,7 @@ void TestV23FullHistoryInstantLoginAndThemeIcons() {
     std::remove(cfg_file.c_str());
     std::remove(ico_file.c_str());
 
-    // 1. ClientConfig v2.3 instant-login cache + sync_server_theme_colors persistence
+    // 1. Cache de login instantâneo do ClientConfig v2.3 + persistência de sync_server_theme_colors
     {
         ClientConfig def_cfg;
         CHECK(def_cfg.sync_server_theme_colors == true,
@@ -2478,7 +2478,7 @@ void TestV23FullHistoryInstantLoginAndThemeIcons() {
               "ClientConfig v2.3 cached identity & sync_server_theme_colors round-trip cleanly");
     }
 
-    // 2. Full message history since server creation (>300 messages, chunked 250-msg delivery, persisted across restart)
+    // 2. Histórico completo de mensagens desde a criação do servidor (>300 mensagens, entrega em blocos de 250, persistido entre reinícios)
     {
         constexpr int kTotalMsgs = 320;
         uint64_t gid = 0, tcid = 0;
@@ -2509,7 +2509,7 @@ void TestV23FullHistoryInstantLoginAndThemeIcons() {
                 if (ch.type == ChannelType::Text) { tcid = ch.id; break; }
             }
 
-            // Send 320 sequential messages and drain broadcasts so server commits every message cleanly
+            // Envia 320 mensagens em sequência e esvazia os broadcasts para o servidor gravar cada mensagem direitinho
             int received_echo = 0;
             for (int i = 1; i <= kTotalMsgs; ++i) {
                 char txt[64];
@@ -2523,7 +2523,7 @@ void TestV23FullHistoryInstantLoginAndThemeIcons() {
             srv1.Stop();
         }
 
-        // Restart server and join as a brand-new user requesting full history ("all": true, "limit": 0)
+        // Reinicia o servidor e entra como um usuário novinho pedindo o histórico completo ("all": true, "limit": 0)
         {
             VeloxServer srv2;
             CHECK(srv2.Start(0, st_file, "HistV23Hub", 0x5865F2, false),
@@ -2581,7 +2581,7 @@ void TestV23FullHistoryInstantLoginAndThemeIcons() {
         }
     }
 
-    // 3. Theme-recolored 128x128 RGBA logo, Win32 HICON & multi-res .ico export for all 4 themes
+    // 3. Logo RGBA 128x128 recolorido pelo tema, HICON Win32 e exportação de .ico com várias resoluções para os 4 temas
     {
         double avg_r[4]{}, avg_g[4]{}, avg_b[4]{};
         int white_kept[4]{};
@@ -2638,7 +2638,7 @@ void TestV23FullHistoryInstantLoginAndThemeIcons() {
               "Pure white emblem glyph pixels remain untouched across all 4 themes");
         CHECK(hicons_ok, "CreateThemedHiconFromRgba128 creates valid 48px and 16px Win32 HICONs for all 4 themes");
 
-        // Verify valid Windows multi-res ICO header (00 00 01 00 04 00) and size
+        // Verifica o cabeçalho ICO válido do Windows com várias resoluções (00 00 01 00 04 00) e o tamanho
         std::ifstream f(ico_file, std::ios::binary | std::ios::ate);
         size_t ico_sz = f.is_open() ? static_cast<size_t>(f.tellg()) : 0;
         uint8_t hdr[6]{};
@@ -2670,7 +2670,7 @@ void TestV24AlwaysOnCloudFailoverAndTrayMigration() {
     std::remove(owner_st.c_str());
     std::remove(fail_st.c_str());
 
-    // 1. Discord-style Close-to-Tray default + automatic migration of pre-v2.4 configs
+    // 1. Padrão de fechar para a bandeja estilo Discord + migração automática das configs anteriores à v2.4
     {
         ClientConfig fresh;
         CHECK(fresh.minimize_to_tray == true && fresh.config_version == 24,
@@ -2691,9 +2691,9 @@ void TestV24AlwaysOnCloudFailoverAndTrayMigration() {
               "Explicit v2.4 minimize_to_tray=false preference is preserved on reload");
     }
 
-    // 2. End-to-End 24/7 Failover Simulation:
-    //    Owner PC creates guild + 5 msgs -> Owner PC powers OFF -> Friend A boots failover host from cloud snapshot ->
-    //    Friend B chats overnight (new msgs, edit, reaction, delete, new channel) -> Owner PC boots back up & merges ALL changes!
+    // 2. Simulação de ponta a ponta do failover 24/7:
+    //    PC do dono cria a guild + 5 msgs -> PC do dono DESLIGA -> Amigo A sobe o host de failover a partir do snapshot da nuvem ->
+    //    Amigo B conversa durante a noite (msgs novas, edição, reação, exclusão, canal novo) -> PC do dono liga de novo e mescla TODAS as mudanças!
     {
         auto wait_type = [](TcpSocket& s, const std::string& want, nlohmann::json& out, int tries = 80) -> bool {
             for (int i = 0; i < tries; ++i) {
@@ -2713,7 +2713,7 @@ void TestV24AlwaysOnCloudFailoverAndTrayMigration() {
         uint64_t gid = 0, tcid = 0;
         uint64_t m1_id = 0, m2_id = 0, m3_id = 0;
 
-        // Phase A: Owner PC creates guild & 5 initial messages, exports 24/7 cloud snapshot, then shuts down
+        // Fase A: o PC do dono cria a guild e 5 mensagens iniciais, exporta o snapshot 24/7 para a nuvem e desliga
         {
             VeloxServer owner_srv;
             CHECK(owner_srv.Start(0, owner_st, "AlwaysOnSquad", 0x3898EC, true, false),
@@ -2749,10 +2749,10 @@ void TestV24AlwaysOnCloudFailoverAndTrayMigration() {
                   snap1_msgs.size() == 5 && snap1_name == "AlwaysOnSquad",
                   "ExportGuildCloudSnapshot exports full guild state and all 5 messages");
             c.Close();
-            owner_srv.Stop(); // Owner PC is now completely OFF!
+            owner_srv.Stop(); // O PC do dono agora está totalmente DESLIGADO!
         }
 
-        // Phase B: Friend A wakes 24/7 Failover Host (start_empty=true) while Owner PC is OFF
+        // Fase B: o Amigo A acorda o host de failover 24/7 (start_empty=true) enquanto o PC do dono está DESLIGADO
         std::string snap2_json, snap2_name;
         uint32_t snap2_color = 0;
         int64_t snap2_rev = 0;
@@ -2778,7 +2778,7 @@ void TestV24AlwaysOnCloudFailoverAndTrayMigration() {
             CHECK(fgs.size() == 1 && fgs[0].name == "AlwaysOnSquad" && fgs[0].invite_code == invite_code,
                   "Failover host serves exact guild identity and invite code");
 
-            // Friend chats overnight while Owner PC is OFF: 3 new msgs + reaction + edit + delete + new channel
+            // O amigo conversa durante a noite com o PC do dono DESLIGADO: 3 msgs novas + reação + edição + exclusão + canal novo
             for (int i = 1; i <= 3; ++i) {
                 cf.SendJsonFrame({{"type", "send_message"}, {"guild_id", fgs[0].id}, {"channel_id", tcid},
                                   {"content", "overnight_" + std::to_string(i)}});
@@ -2790,12 +2790,12 @@ void TestV24AlwaysOnCloudFailoverAndTrayMigration() {
             nlohmann::json rev_ev;
             wait_type(cf, "message_updated", rev_ev, 40);
 
-            // Create new channel overnight (unauthenticated/open test peer allowed)
+            // Cria um canal novo durante a noite (permitido para peer de teste não autenticado/aberto)
             cf.SendJsonFrame({{"type", "create_channel"}, {"guild_id", fgs[0].id}, {"channel_type", 0}, {"name", "madrugada"}});
             nlohmann::json cs_ev;
             wait_type(cf, "state_sync", cs_ev, 40);
 
-            // Delete message #3 (allowed for unauthenticated test peer or manage perms; verify dirty tombstone!)
+            // Apaga a mensagem nº 3 (permitido para peer de teste não autenticado ou com permissão de gerenciar; verifica a marca de exclusão modificada!)
             cf.SendJsonFrame({{"type", "delete_message"}, {"guild_id", fgs[0].id}, {"channel_id", tcid}, {"message_id", m3_id}});
             nlohmann::json del_ev;
             bool del_ok = wait_type(cf, "message_deleted", del_ev, 40);
@@ -2805,7 +2805,7 @@ void TestV24AlwaysOnCloudFailoverAndTrayMigration() {
             CHECK(fail_srv.PopDirtyCloudWork(dg2, dm2) && !dg2.empty() && dm2.size() >= 4,
                   "Failover host captures overnight guild & message mutations in dirty cloud queue");
 
-            // Apply dirty message deltas onto our simulated cloud_messages table
+            // Aplica os deltas de mensagens modificadas na nossa tabela cloud_messages simulada
             for (const auto& d : dm2) {
                 bool updated = false;
                 for (auto& entry : cloud_log) {
@@ -2828,7 +2828,7 @@ void TestV24AlwaysOnCloudFailoverAndTrayMigration() {
             fail_srv.Stop();
         }
 
-        // Phase C: Next morning Owner PC boots back up from its stale local file and merges overnight cloud state!
+        // Fase C: na manhã seguinte o PC do dono liga de novo a partir do arquivo local desatualizado e mescla o estado da nuvem da noite!
         {
             VeloxServer owner_re;
             CHECK(owner_re.Start(0, owner_st, "AlwaysOnSquad", 0x3898EC, false, false),
@@ -2883,7 +2883,7 @@ void TestV24AlwaysOnCloudFailoverAndTrayMigration() {
 void TestV25NetworkQoSZeroAllocAndLightScreenShare() {
     std::printf("\n=== 15. v2.5 Network QoS (3-Tier Relay), Zero-Alloc Framing, Flat VideoReassembler, Live Bitrate & Zero-Viewer Gating ===\n");
 
-    // 1. RelayTxQueue strict 3-tier QoS isolation under heavy video flood
+    // 1. Isolamento de QoS estrito em 3 níveis da RelayTxQueue sob uma enxurrada pesada de vídeo
     {
         RelayTxQueue q;
         std::vector<uint8_t> vid(1200, 0xAB);
@@ -2895,7 +2895,7 @@ void TestV25NetworkQoSZeroAllocAndLightScreenShare() {
         CHECK(q.LowCount() == RelayTxQueue::kMaxLow, "Video queue caps at kMaxLow dropping oldest fragments");
         CHECK(q.HighCount() == 0 && q.MedCount() == 0, "Video flood does not pollute High or Med tiers");
 
-        // Now enqueue VoiceAudio, RudpPacket, and StreamAudio AFTER the 150 video fragments!
+        // Agora enfileira VoiceAudio, RudpPacket e StreamAudio DEPOIS dos 150 fragmentos de vídeo!
         uint8_t voice_pkt[64]{};
         voice_pkt[0] = static_cast<uint8_t>(UdpPacketType::VoiceAudio);
         uint8_t rudp_pkt[80]{};
@@ -2913,7 +2913,7 @@ void TestV25NetworkQoSZeroAllocAndLightScreenShare() {
         q.PopBatch(batch, 24576u, &got_video);
         CHECK(!batch.empty() && got_video, "PopBatch packs multi-tier batch including video remainder");
 
-        // Parse batch and verify strict priority ordering: all 6 High -> all 3 Med -> Video
+        // Interpreta o lote e verifica a ordem estrita de prioridade: todos os 6 de alta -> todos os 3 de média -> vídeo
         std::vector<UdpPacketType> order;
         size_t pos = 0;
         while (pos + 2 <= batch.size()) {
@@ -2933,7 +2933,7 @@ void TestV25NetworkQoSZeroAllocAndLightScreenShare() {
         CHECK(strict_qos_ok, "Relay 3-tier QoS drains Voice + RUDP FIRST, then StreamAudio, then VideoFragment");
     }
 
-    // 2. Zero-DOM fast-path broadcast extractor
+    // 2. Extrator rápido de broadcast sem DOM
     {
         std::string bcast = R"({"topic":"realtime:gab_r_test","event":"broadcast","payload":{"type":"broadcast","event":"b","payload":{"d":"AQIDBA=="}},"ref":null})";
         std::string_view out_b64;
@@ -2944,7 +2944,7 @@ void TestV25NetworkQoSZeroAllocAndLightScreenShare() {
               "ExtractRelayBroadcastB64 declines non-broadcast control events for JSON fallback");
     }
 
-    // 3. Zero-alloc stack serialization for UDP Audio & RUDP
+    // 3. Serialização na pilha sem alocação para áudio UDP e RUDP
     {
         uint8_t opus_stub[40];
         for (size_t i = 0; i < sizeof(opus_stub); ++i) opus_stub[i] = static_cast<uint8_t>(i ^ 0x5A);
@@ -2981,7 +2981,7 @@ void TestV25NetworkQoSZeroAllocAndLightScreenShare() {
               "SerializeRudpPacketInto zero-alloc stack framing round-trips identically");
     }
 
-    // 4. Flat-buffer VideoReassembler + Relay-mode 380ms keyframe survival + packet buffer reuse
+    // 4. VideoReassembler com buffer plano + sobrevivência de keyframe de 380ms no modo Relay + reaproveitamento do buffer de pacotes
     {
         std::vector<uint8_t> big_kf(240 * 1024 + 333);
         for (size_t i = 0; i < big_kf.size(); ++i) big_kf[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
@@ -2997,12 +2997,12 @@ void TestV25NetworkQoSZeroAllocAndLightScreenShare() {
         CHECK(pkts[0].data() == first_buf_ptr, "VideoPacketizer reuses existing inner buffer capacity (zero steady-state alloc)");
 
         VideoReassembler reasm;
-        reasm.SetNetworkProfile(true, 120); // Cloud Relay profile -> 550ms keyframe window!
+        reasm.SetNetworkProfile(true, 120); // Perfil do Cloud Relay -> janela de keyframe de 550ms!
         AssembledVideoFrame out{};
         bool pli = false;
         bool completed = false;
         const size_t half = pkts.size() / 2;
-        // Deliver out-of-order: second half first at t=1000ms, then first half at t=1380ms (+380ms slow Relay arrival!)
+        // Entrega fora de ordem: segunda metade primeiro em t=1000ms, depois a primeira metade em t=1380ms (+380ms de chegada lenta pelo Relay!)
         for (size_t i = half; i < pkts.size(); ++i) {
             UdpVideoFragmentHeader vh{};
             DeserializeUdpVideoFragmentHeader(pkts[i].data(), pkts[i].size(), vh);
@@ -3023,7 +3023,7 @@ void TestV25NetworkQoSZeroAllocAndLightScreenShare() {
               "Flat-buffer VideoReassembler assembles out-of-order 240 KiB Relay keyframe over 380ms with 0 drops");
     }
 
-    // 5. Dynamic OpusCodec::SetExpectedPacketLoss
+    // 5. OpusCodec::SetExpectedPacketLoss dinâmico
     {
         OpusCodec enc, dec;
         CHECK(enc.InitEncoder(1, 96000, false) && dec.InitDecoder(1), "OpusCodec voice init for dynamic FEC test");
@@ -3040,7 +3040,7 @@ void TestV25NetworkQoSZeroAllocAndLightScreenShare() {
         CHECK(enc.ExpectedPacketLoss() == 3, "OpusCodec scales expected packet loss back down to 3%");
     }
 
-    // 6. Live Zero-Restart MfVideoEncoder::SetBitrate on real D3D11 GPU
+    // 6. MfVideoEncoder::SetBitrate ao vivo sem reiniciar numa GPU D3D11 real
     {
         ID3D11Device* dev = nullptr;
         ID3D11DeviceContext* ctx = nullptr;
@@ -3098,7 +3098,7 @@ void TestV25NetworkQoSZeroAllocAndLightScreenShare() {
         }
     }
 
-    // 7. VeloxServer stream_viewers notification lifecycle (0 -> 1 -> 0 on watch_stream & disconnect)
+    // 7. Ciclo de vida da notificação stream_viewers do VeloxServer (0 -> 1 -> 0 no watch_stream e na desconexão)
     {
         const std::string st_path = (std::filesystem::temp_directory_path() / "gabcord_test_v25_viewers.json").string();
         std::remove(st_path.c_str());
@@ -3159,7 +3159,7 @@ void TestV25NetworkQoSZeroAllocAndLightScreenShare() {
 void TestV27RamCpuStandbyAndSfuOptimization() {
     std::printf("\n=== 16. v2.7 RAM/CPU Standby, Batch UDP, Lock-Isolated SFU & 24 MiB Media Cap ===\n");
 
-    // 1. AudioEngine on-demand standby -> wakeup -> standby -> fast Stop
+    // 1. AudioEngine em standby sob demanda -> desperta -> standby -> Stop rápido
     {
         AudioEngine eng;
         AudioEngineSettings cfg{};
@@ -3215,7 +3215,7 @@ void TestV27RamCpuStandbyAndSfuOptimization() {
               "rx3 receives exact SendToMany payload via RecvBatch");
     }
 
-    // 3. Lock-isolated SFU routing (voice + deafen sync), 24 MiB media_blobs_ cap, & deferred compact state flush
+    // 3. Roteamento do SFU isolado por lock (voz + sincronia do deafen), teto de 24 MiB em media_blobs_ e flush adiado do estado compacto
     {
         const std::string st_path = (std::filesystem::temp_directory_path() / "gabcord_test_v27_sfu.json").string();
         std::remove(st_path.c_str());
@@ -3279,7 +3279,7 @@ void TestV27RamCpuStandbyAndSfuOptimization() {
         tc.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
 
-        // Send 1 voice packet from A -> both B and C must receive it (with token stripped to 0!)
+        // Envia 1 pacote de voz de A -> B e C têm que receber (com o token zerado!)
         UdpAudioPacketHeader ah{};
         ah.type = UdpPacketType::VoiceAudio;
         ah.flags = 1;
@@ -3302,7 +3302,7 @@ void TestV27RamCpuStandbyAndSfuOptimization() {
         CHECK(nc == static_cast<int>(vlen) && DeserializeUdpAudioHeader(rc, static_cast<size_t>(nc), h_c) && h_c.udp_token == 0,
               "Lock-isolated SFU forwards VoiceAudio to Charlie with stripped token");
 
-        // Bravo deafens -> SFU route table syncs and skips Bravo while still delivering to Charlie!
+        // Bravo se ensurdece -> a tabela de rotas do SFU sincroniza e pula o Bravo, mas continua entregando para o Charlie!
         tb.SendJsonFrame({{"type", "voice_state"}, {"muted", false}, {"deafened", true}, {"speaking", false}});
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
         ah.seq = 2;
@@ -3311,14 +3311,14 @@ void TestV27RamCpuStandbyAndSfuOptimization() {
         CHECK(ub.RecvFrom(rb, sizeof(rb), fb, 100) == 0, "Deafened Bravo receives 0 VoiceAudio packets after SFU sync");
         CHECK(uc.RecvFrom(rc, sizeof(rc), fc, 200) == static_cast<int>(vlen), "Charlie still receives VoiceAudio while Bravo is deafened");
 
-        // Enforce strict 24 MiB RAM budget on media_blobs_ (push 12 x 2.5 MiB = 30 MiB)
+        // Impõe o orçamento estrito de 24 MiB de RAM em media_blobs_ (empurra 12 x 2.5 MiB = 30 MiB)
         std::string big_b64(2560u * 1024u, 'A');
         for (int i = 0; i < 12; ++i) {
             char hbuf[24];
             std::snprintf(hbuf, sizeof(hbuf), "deadbeef%08x", static_cast<unsigned>(i));
             ta.SendJsonFrame({{"type", "set_profile_media"}, {"kind", "avatar"}, {"hash", hbuf}, {"data_b64", big_b64}});
         }
-        // Deferred chat persistence -> flushed cleanly & compactly on Stop()
+        // Persistência adiada do chat -> descarregada de forma limpa e compacta no Stop()
         ta.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "PersistCompactV27"}});
         nlohmann::json cm_ack;
         CHECK(wait_msg(tb, "chat_message", cm_ack, 60), "Chat message broadcast received by peer");
@@ -3350,7 +3350,7 @@ void TestV28ChatActionsZeroCopyAndWakeup() {
     std::filesystem::remove(st_path, ec);
     std::filesystem::remove(st_path + ".accounts.json", ec);
 
-    // Record user's client.json before test to assert uninitialized ClientCore NEVER overwrites it
+    // Registra o client.json do usuário antes do teste para garantir que um ClientCore não inicializado NUNCA o sobrescreva
     const auto cfg_disk_path = PathFromUtf8(GetClientConfigPath());
     std::string cfg_before;
     bool had_cfg_before = false;
@@ -3365,7 +3365,7 @@ void TestV28ChatActionsZeroCopyAndWakeup() {
     VeloxServer srv;
     CHECK(srv.Start(0, st_path, "V28 Chat Squad", 0x5865F2, true), "Start isolated VeloxServer for v2.8 chat action tests");
 
-    // Create a hidden Win32 message-only window to verify WM_STATE_WAKE delivery from ClientCore!
+    // Cria uma janela Win32 oculta só de mensagens para verificar a entrega do WM_STATE_WAKE pelo ClientCore!
     HWND wake_hwnd = CreateWindowExW(0, L"STATIC", L"GabcordWakeTest", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
     constexpr UINT kTestWakeMsg = WM_APP + 102;
 
@@ -3395,7 +3395,7 @@ void TestV28ChatActionsZeroCopyAndWakeup() {
     CHECK(connected, "ClientCore connected to VeloxServer and discovered text channel");
 
     if (connected) {
-        // Verify WM_STATE_WAKE posted on state transition
+        // Verifica que o WM_STATE_WAKE foi postado na transição de estado
         if (wake_hwnd) {
             MSG wmsg{};
             bool got_wake = PeekMessageW(&wmsg, wake_hwnd, kTestWakeMsg, kTestWakeMsg, PM_REMOVE) != FALSE;
@@ -3403,19 +3403,19 @@ void TestV28ChatActionsZeroCopyAndWakeup() {
             cli.ClearUiWakePending();
         }
 
-        // Verify shareable invite link works cleanly
+        // Verifica que o link de convite compartilhável funciona direitinho
         std::string inv = cli.BuildShareableInviteLink(gid);
         InviteLinkData inv_dec{};
         CHECK(!inv.empty() && DecodeInviteLink(inv, inv_dec) && !inv_dec.invite_code.empty(),
               "BuildShareableInviteLink produces valid decodable gabcord://join/... invite");
 
-        // Verify empty-channel zero-copy snapshot
+        // Verifica o snapshot sem cópia de canal vazio
         auto empty_p1 = cli.GetChannelMessagesPtr(tcid);
         auto empty_p2 = cli.GetChannelMessagesPtr(tcid);
         CHECK(empty_p1 && empty_p1->messages.empty() && empty_p1.get() == empty_p2.get(),
               "Empty channel returns shared static ChannelMessageSnapshot with zero allocations");
 
-        // 1. Send message #1
+        // 1. Envia a mensagem nº 1
         cli.SendChatMessage(gid, tcid, "Mensagem original de teste");
         bool got_m1 = wait_until([&]() { return cli.GetChannelMessagesPtr(tcid)->messages.size() == 1; }, 2000);
         CHECK(got_m1, "SendChatMessage delivers message #1");
@@ -3425,7 +3425,7 @@ void TestV28ChatActionsZeroCopyAndWakeup() {
         CHECK(snap1.get() == snap1_again.get(), "GetChannelMessagesPtr returns identical cached shared_ptr (zero-copy) between frames");
         uint64_t mid1 = got_m1 ? snap1->messages[0].id : 0;
 
-        // 2. Reply to message #1
+        // 2. Responde à mensagem nº 1
         cli.SendChatMessage(gid, tcid, "Resposta direta aqui", mid1);
         bool got_m2 = wait_until([&]() { return cli.GetChannelMessagesPtr(tcid)->messages.size() == 2; }, 2000);
         auto snap2 = cli.GetChannelMessagesPtr(tcid);
@@ -3435,7 +3435,7 @@ void TestV28ChatActionsZeroCopyAndWakeup() {
         CHECK(snap2.get() != snap1.get(), "Channel message cache invalidates cleanly when new message arrives");
         uint64_t mid2 = got_m2 ? snap2->messages[1].id : 0;
 
-        // 3. Edit message #1
+        // 3. Edita a mensagem nº 1
         cli.EditChatMessage(gid, tcid, mid1, "Mensagem editada com sucesso");
         bool edited_ok = wait_until([&]() {
             auto sp = cli.GetChannelMessagesPtr(tcid);
@@ -3444,7 +3444,7 @@ void TestV28ChatActionsZeroCopyAndWakeup() {
         }, 2000);
         CHECK(edited_ok, "EditChatMessage updates message content and sets edited=true");
 
-        // 4. Toggle Reaction (add + remove)
+        // 4. Alterna reação (adiciona + remove)
         cli.ToggleMessageReaction(gid, tcid, mid1, "fire");
         bool react_added = wait_until([&]() {
             auto sp = cli.GetChannelMessagesPtr(tcid);
@@ -3461,7 +3461,7 @@ void TestV28ChatActionsZeroCopyAndWakeup() {
         }, 2000);
         CHECK(react_removed, "ToggleMessageReaction removes reaction pill cleanly on second toggle");
 
-        // 5. Pin & Unpin message #1 (and verify precomputed pinned_count!)
+        // 5. Fixa e desafixa a mensagem nº 1 (e verifica o pinned_count pré-calculado!)
         cli.PinChatMessage(gid, tcid, mid1);
         bool pinned_ok = wait_until([&]() {
             auto sp = cli.GetChannelMessagesPtr(tcid);
@@ -3476,7 +3476,7 @@ void TestV28ChatActionsZeroCopyAndWakeup() {
         }, 2000);
         CHECK(unpinned_ok, "PinChatMessage unpins message and updates cached pinned_count=0");
 
-        // 6. Delete message #1 and #2 -> channel returns to empty (welcome banner state!)
+        // 6. Apaga as mensagens nº 1 e nº 2 -> o canal volta a ficar vazio (estado do banner de boas-vindas!)
         cli.DeleteChatMessage(gid, tcid, mid1);
         bool del1_ok = wait_until([&]() { return cli.GetChannelMessagesPtr(tcid)->messages.size() == 1; }, 2000);
         CHECK(del1_ok, "DeleteChatMessage removes message #1 end-to-end");
@@ -3485,7 +3485,7 @@ void TestV28ChatActionsZeroCopyAndWakeup() {
         bool del2_ok = wait_until([&]() { return cli.GetChannelMessagesPtr(tcid)->messages.empty(); }, 2000);
         CHECK(del2_ok, "Deleting all messages returns channel to empty state cleanly");
 
-        // 7. Fast-path idle transfer/download queries
+        // 7. Consultas rápidas de transferência/download ociosos
         CHECK(cli.GetFileTransfers().empty() && cli.GetDownloadedFilePath("missing_file_id").empty(),
               "Fast-path GetFileTransfers and GetDownloadedFilePath return empty with zero locks");
     }
@@ -3565,13 +3565,13 @@ void TestV29SingleOfficialServerAndMutualVisibility() {
     CHECK(both_see_each_other,
           "Alice and Bob are both mandatorily enrolled in the single guild and mutually see each other online");
 
-    // Verify server rejects creating a 2nd guild in single_guild_mode_
+    // Verifica que o servidor recusa criar uma 2ª guild no single_guild_mode_
     alice.CreateGuild("Servidor Invasor", 0xFF0000, true);
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
     CHECK(alice.GetSnapshotPtr()->guilds.size() == 1 && bob.GetSnapshotPtr()->guilds.size() == 1,
           "SingleGuildMode strictly rejects creating any second server");
 
-    // Verify Alice and Bob exchange live chat messages in #geral
+    // Verifica que Alice e Bob trocam mensagens de chat ao vivo em #geral
     if (both_see_each_other) {
         alice.SendChatMessage(gid, tcid, "Oi Bob, te vendo aqui no GABCORD Squad!");
         bool bob_got = wait_until([&]() {
@@ -3600,7 +3600,7 @@ void TestV30CropVoiceNoteProcessLoopbackAndMultiViewer() {
     WinsockGuard wsa;
     std::error_code ec;
 
-    // 1. Exact Avatar & Banner Normalized Crop Accuracy (4-quadrant BMP -> bottom-right pure yellow crop!)
+    // 1. Precisão exata do recorte normalizado de avatar e banner (BMP de 4 quadrantes -> recorte do canto inferior direito amarelo puro!)
     const std::string bmp_path = (std::filesystem::temp_directory_path() / "gabcord_v30_quad.bmp").string();
     {
         const uint32_t W = 400, H = 400;
@@ -3614,7 +3614,7 @@ void TestV30CropVoiceNoteProcessLoopbackAndMultiViewer() {
         std::memcpy(bmp.data() + 10, &off, 4);
         uint32_t dib = 40;
         std::memcpy(bmp.data() + 14, &dib, 4);
-        int32_t bw = static_cast<int32_t>(W), bh = -static_cast<int32_t>(H); // top-down
+        int32_t bw = static_cast<int32_t>(W), bh = -static_cast<int32_t>(H); // de cima para baixo
         std::memcpy(bmp.data() + 18, &bw, 4);
         std::memcpy(bmp.data() + 22, &bh, 4);
         uint16_t planes = 1, bpp = 24;
@@ -3623,10 +3623,10 @@ void TestV30CropVoiceNoteProcessLoopbackAndMultiViewer() {
         for (uint32_t y = 0; y < H; ++y) {
             for (uint32_t x = 0; x < W; ++x) {
                 uint8_t r = 0, g = 0, b = 0;
-                if (y < H / 2 && x < W / 2) { r = 240; g = 20; b = 20; }       // TL Red
-                else if (y < H / 2 && x >= W / 2) { r = 20; g = 230; b = 30; } // TR Green
-                else if (y >= H / 2 && x < W / 2) { r = 20; g = 40; b = 245; } // BL Blue
-                else { r = 250; g = 235; b = 20; }                              // BR Yellow
+                if (y < H / 2 && x < W / 2) { r = 240; g = 20; b = 20; }       // Superior esquerdo vermelho
+                else if (y < H / 2 && x >= W / 2) { r = 20; g = 230; b = 30; } // Superior direito verde
+                else if (y >= H / 2 && x < W / 2) { r = 20; g = 40; b = 245; } // Inferior esquerdo azul
+                else { r = 250; g = 235; b = 20; }                              // Inferior direito amarelo
                 uint8_t* p = bmp.data() + 54 + (static_cast<size_t>(y) * W + x) * 3;
                 p[0] = b; p[1] = g; p[2] = r;
             }
@@ -3662,8 +3662,8 @@ void TestV30CropVoiceNoteProcessLoopbackAndMultiViewer() {
           "Cropped banner decodes to exact 560x196 aspect");
     std::filesystem::remove(bmp_path, ec);
 
-    // 2. Chat Voice Note 24 kHz WAV Encode / Decode + 32-Bar Waveform Peaks
-    std::vector<float> synth_voice(48000 * 2, 0.0f); // 2.0 seconds @ 48 kHz
+    // 2. Encode / decode de WAV 24 kHz de mensagem de voz do chat + picos da forma de onda de 32 barras
+    std::vector<float> synth_voice(48000 * 2, 0.0f); // 2.0 segundos @ 48 kHz
     for (size_t i = 0; i < synth_voice.size(); ++i) {
         float t = static_cast<float>(i) / 48000.0f;
         float env = (t > 0.2f && t < 1.8f) ? (0.3f + 0.6f * std::fabs(std::sin(t * 6.0f))) : 0.02f;
@@ -3684,7 +3684,7 @@ void TestV30CropVoiceNoteProcessLoopbackAndMultiViewer() {
     CHECK(IsVoiceAudioFilename("audio_20261203.wav") && !IsVoiceAudioFilename("foto.png"),
           "IsVoiceAudioFilename accurately identifies .wav voice notes");
 
-    // 3. Echo-Free Windows Process Loopback Verification (excludes GABCORD's own WASAPI audio!)
+    // 3. Verificação do Process Loopback do Windows sem eco (exclui o próprio áudio WASAPI do GABCORD!)
     {
         AudioEngine eng;
         AudioEngineSettings aset{};
@@ -3697,7 +3697,7 @@ void TestV30CropVoiceNoteProcessLoopbackAndMultiViewer() {
             lb_pkts.fetch_add(1, std::memory_order_relaxed);
         }), "StartLoopbackCapture initialized cleanly");
 
-        // Wait up to 800ms for Process Loopback activation on Windows 10 2004+ / Windows 11
+        // Espera até 800ms pela ativação do Process Loopback no Windows 10 2004+ / Windows 11
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
         while (!eng.IsLoopbackProcessExcluded() && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -3705,7 +3705,7 @@ void TestV30CropVoiceNoteProcessLoopbackAndMultiViewer() {
         CHECK(eng.IsLoopbackProcessExcluded(),
               "WASAPI Process Loopback active (PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE excludes own PID)");
 
-        // Play our voice note through GABCORD's own WASAPI RenderLoop and verify playback state + seek + zero self-echo!
+        // Toca a nossa mensagem de voz pelo RenderLoop WASAPI do próprio GABCORD e verifica o estado de reprodução + seek + zero eco de si mesmo!
         lb_pkts.store(0, std::memory_order_relaxed);
         CHECK(eng.PlayVoiceNote("vn_test_1", vn.pcm_48k_mono, vn.duration_ms, 0.0f),
               "AudioEngine::PlayVoiceNote wakes RenderLoop and begins playback");
@@ -3724,7 +3724,7 @@ void TestV30CropVoiceNoteProcessLoopbackAndMultiViewer() {
         std::printf("  [INFO] Loopback packets captured while own AudioEngine rendered 440Hz voice note: %u\n", lb_pkts.load());
     }
 
-    // 4. Multi-Viewer SFU Screen Share Fanout (Streamer + Viewer1 + Viewer2) + stream_codec_fallback Relay
+    // 4. Distribuição de compartilhamento de tela pelo SFU para vários espectadores (Streamer + Viewer1 + Viewer2) + relay de stream_codec_fallback
     const std::string st_path = (std::filesystem::temp_directory_path() / "gabcord_v30_multiview.json").string();
     std::filesystem::remove(st_path, ec);
     std::filesystem::remove(st_path + ".accounts.json", ec);
@@ -3794,7 +3794,7 @@ void TestV30CropVoiceNoteProcessLoopbackAndMultiViewer() {
         send_hello(u_v2, p_v2, tok_v2);
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-        // Streamer sends a synthetic 5-KB H.264 keyframe burst -> BOTH Viewer1 AND Viewer2 must receive ALL fragments!
+        // O streamer manda uma rajada sintética de keyframe H.264 de 5 KB -> TANTO o Viewer1 QUANTO o Viewer2 têm que receber TODOS os fragmentos!
         std::vector<uint8_t> fake_idr(5200, 0x65);
         std::vector<std::vector<uint8_t>> pkts;
         CHECK(VideoPacketizer::Packetize(p_str, tok_str, 1, VideoCodec::H264, true, 1280, 720,
@@ -3828,7 +3828,7 @@ void TestV30CropVoiceNoteProcessLoopbackAndMultiViewer() {
         const bool v2_got = recv_assembled(u_v2);
         CHECK(v1_got && v2_got, "BOTH Viewer1 (Gabriel) AND Viewer2 (Joan) simultaneously reassemble Streamer's video frame via SFU");
 
-        // Test automatic HEVC -> H.264 codec fallback control relay from Viewer2 to Streamer
+        // Testa o relay do controle de fallback automático de codec HEVC -> H.264 do Viewer2 para o streamer
         t_v2.SendJsonFrame({{"type", "stream_codec_fallback"}, {"streamer_id", p_str}, {"codec", static_cast<int>(VideoCodec::H264)}});
         bool streamer_got_fb = false;
         auto fb_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(1200);
@@ -3899,7 +3899,7 @@ int main(int argc, char** argv) {
     TestV29SingleOfficialServerAndMutualVisibility();
     TestV30CropVoiceNoteProcessLoopbackAndMultiViewer();
 
-    // Real GPU hardware encode + decode + render benchmarks!
+    // Benchmarks reais de encode + decode + renderização em hardware na GPU!
     RunHardwarePipelineBench(VideoCodec::H264, 1920, 1080, 60, 9000);
     RunHardwarePipelineBench(VideoCodec::HEVC, 3840, 2160, 120, 42000);
 

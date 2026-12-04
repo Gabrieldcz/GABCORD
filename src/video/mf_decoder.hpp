@@ -35,7 +35,7 @@ public:
     bool Init(VideoCodec codec, uint32_t initial_width, uint32_t initial_height);
     void Shutdown();
 
-    // Feed one Annex-B access unit; returns decoded NV12 frame(s) if ready.
+    // Recebe uma access unit Annex-B; retorna o(s) quadro(s) NV12 decodificado(s) se estiverem prontos.
     bool Decode(const uint8_t* annexb_data, size_t len, uint64_t pts_100ns,
                 std::vector<DecodedNv12Frame>& out_frames);
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# GABCORD Dedicated 24/7 Linux Server Installer (Oracle Cloud Ubuntu ARM64 / x86_64)
+# Instalador do servidor Linux dedicado 24/7 do GABCORD (Oracle Cloud Ubuntu ARM64 / x86_64)
 PORT="${GABCORD_PORT:-47890}"
 SERVER_NAME="${GABCORD_NAME:-GABCORD Squad}"
 DATA_DIR="${GABCORD_DATA_DIR:-/var/lib/gabcord}"

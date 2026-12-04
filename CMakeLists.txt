@@ -19,7 +19,7 @@ endif()
 
 include(FetchContent)
 
-# nlohmann/json (shared by both Windows Desktop and Linux Dedicated Server)
+# nlohmann/json (compartilhado entre o desktop Windows e o servidor dedicado Linux)
 find_package(nlohmann_json 3.11 QUIET)
 if(NOT nlohmann_json_FOUND)
     set(JSON_BuildTests OFF CACHE INTERNAL "")
@@ -34,7 +34,7 @@ if(NOT nlohmann_json_FOUND)
 endif()
 
 if(WIN32)
-    # 1. Dear ImGui v1.91.9 (GPU-accelerated immediate-mode UI, zero Electron/Chromium bloat)
+    # 1. Dear ImGui v1.91.9 (interface immediate-mode acelerada por GPU, sem o peso de Electron/Chromium)
     FetchContent_Declare(
         imgui
         GIT_REPOSITORY https://github.com/ocornut/imgui.git
@@ -57,7 +57,7 @@ if(WIN32)
     )
     target_link_libraries(velox_imgui PUBLIC d3d11 dxgi dwmapi)
 
-    # 2. Xiph libopus v1.5.2 (Ultra-low-latency VOIP & stereo stream audio codec)
+    # 2. Xiph libopus v1.5.2 (codec de latência ultrabaixa para VOIP e áudio estéreo de stream)
     set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
     set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
     set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
@@ -71,7 +71,7 @@ if(WIN32)
     )
     FetchContent_MakeAvailable(opus)
 
-    # 3. Xiph/Mozilla RNNoise v0.1.1 (Embedded GRU neural network noise suppression & neural VAD)
+    # 3. Xiph/Mozilla RNNoise v0.1.1 (supressão de ruído por rede neural GRU embutida e VAD neural)
     FetchContent_Declare(
         rnnoise
         GIT_REPOSITORY https://github.com/xiph/rnnoise.git
@@ -111,7 +111,7 @@ function(gabcord_apply_warnings target_name)
     endif()
 endfunction()
 
-# Shared protocol, dual-stack networking, auth & NAT traversal
+# Protocolo compartilhado, rede dual-stack, autenticação e travessia de NAT
 if(WIN32)
     add_library(velox_common STATIC
         src/common/app_paths.cpp
@@ -144,7 +144,7 @@ else()
 endif()
 gabcord_apply_warnings(velox_common)
 
-# Reusable server core (linked by both gabcord_server AND Windows GABCORD.exe)
+# Núcleo de servidor reutilizável (linkado tanto pelo gabcord_server QUANTO pelo GABCORD.exe do Windows)
 add_library(velox_server_core STATIC
     src/server/velox_server.cpp
 )
@@ -152,7 +152,7 @@ target_include_directories(velox_server_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(velox_server_core PUBLIC velox_common)
 gabcord_apply_warnings(velox_server_core)
 
-# Standalone headless server executable (Windows + Linux ARM64/x86_64)
+# Executável de servidor headless independente (Windows + Linux ARM64/x86_64)
 add_executable(gabcord_server
     src/server/server_main.cpp
 )
@@ -163,7 +163,7 @@ endif()
 gabcord_apply_warnings(gabcord_server)
 
 if(WIN32)
-# Audio engine (WASAPI Capture/Loopback/Render + RNNoise Neural Denoiser/VAD/EQ/AGC + Call Sounds + Voice Notes + Opus)
+# Motor de áudio (captura/loopback/renderização WASAPI + denoiser neural/VAD/EQ/AGC do RNNoise + sons de call + mensagens de voz + Opus)
 add_library(velox_audio STATIC
     src/audio/audio_dsp.cpp
     src/audio/sound_effects.cpp
@@ -174,7 +174,7 @@ target_include_directories(velox_audio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(velox_audio PUBLIC velox_common opus velox_rnnoise ole32 avrt mmdevapi winmm ksuser)
 gabcord_apply_warnings(velox_audio)
 
-# Video engine (DXGI Desktop Duplication + D3D11 VideoProcessor + MF HW H.264/HEVC + UDP Video Transport)
+# Motor de vídeo (DXGI Desktop Duplication + D3D11 VideoProcessor + H.264/HEVC por hardware via MF + transporte de vídeo UDP)
 add_library(velox_video STATIC
     src/video/screen_capture.cpp
     src/video/video_processor.cpp
@@ -197,7 +197,7 @@ target_link_libraries(velox_video PUBLIC
 )
 gabcord_apply_warnings(velox_video)
 
-# Desktop Client executable: GABCORD.exe (with embedded multi-res app icon & version metadata)
+# Executável do cliente desktop: GABCORD.exe (com ícone do app em várias resoluções e metadados de versão embutidos)
 add_executable(GABCORD WIN32
     src/client/client_config.cpp
     src/client/media_cache.cpp
@@ -230,7 +230,7 @@ if(MINGW)
 endif()
 gabcord_apply_warnings(GABCORD)
 
-# Verification test runner
+# Executor dos testes de verificação
 add_executable(gabcord_tests
     tests/velox_tests.cpp
     src/client/client_config.cpp

@@ -25,7 +25,7 @@ inline ImU32& HoverBorderCol() {
 }
 
 inline void DrawSlashCutout(ImDrawList* dl, ImVec2 a, ImVec2 b, float t, ImU32 slash_col) {
-    // Theme-aware dark cutout directly behind the slash so muted/deafened icons read crisply on any surface
+    // Recorte escuro que segue o tema logo atrás da barra, para os ícones de mutado/ensurdecido aparecerem nítidos em qualquer superfície
     dl->AddLine(a, b, SlashCutoutBg(), t * 2.15f);
     dl->AddLine(a, b, slash_col, t * 1.18f);
 }
@@ -44,7 +44,7 @@ inline void DrawHash(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
 
 inline void DrawSpeaker(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
     float r = s * 0.45f;
-    // Rounded rear body + clean acoustic cone
+    // Corpo traseiro arredondado + cone acústico limpo
     dl->AddRectFilled(ImVec2(c.x - r * 0.92f, c.y - r * 0.34f),
                       ImVec2(c.x - r * 0.36f, c.y + r * 0.34f), col, std::max(1.5f, r * 0.18f));
     ImVec2 cone[4] = {
@@ -64,16 +64,16 @@ inline void DrawSpeaker(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
 }
 
 inline void DrawMic(ImDrawList* dl, ImVec2 c, float s, ImU32 col, bool muted) {
-    // Precision Discord/Lucide studio condenser microphone
+    // Microfone condensador de estúdio preciso estilo Discord/Lucide
     float r = s * 0.47f;
     float t = std::max(1.75f, s * 0.118f);
 
-    // 1. Balanced full pill capsule
+    // 1. Cápsula em pílula completa e equilibrada
     float cap_w = r * 0.35f;
     dl->AddRectFilled(ImVec2(c.x - cap_w, c.y - r * 0.90f),
                       ImVec2(c.x + cap_w, c.y + r * 0.14f), col, cap_w);
 
-    // 2. Smooth U-shaped cradle with vertical side arms merging seamlessly into semicircle
+    // 2. Suporte suave em U com braços laterais verticais emendando sem costura no semicírculo
     float cr = r * 0.61f;
     float arc_cy = c.y + r * 0.02f;
     dl->PathClear();
@@ -82,7 +82,7 @@ inline void DrawMic(ImDrawList* dl, ImVec2 c, float s, ImU32 col, bool muted) {
     dl->PathLineTo(ImVec2(c.x - cr, c.y - r * 0.16f));
     dl->PathStroke(col, 0, t);
 
-    // 3. Sturdy stand stem + smoothly rounded base pill
+    // 3. Haste firme do pedestal + base em pílula bem arredondada
     dl->AddLine(ImVec2(c.x, arc_cy + cr - t * 0.25f), ImVec2(c.x, c.y + r * 0.90f), col, t);
     float base_half_h = t * 0.50f;
     dl->AddRectFilled(ImVec2(c.x - r * 0.42f, c.y + r * 0.90f - base_half_h),
@@ -97,20 +97,20 @@ inline void DrawMic(ImDrawList* dl, ImVec2 c, float s, ImU32 col, bool muted) {
 }
 
 inline void DrawHeadphones(ImDrawList* dl, ImVec2 c, float s, ImU32 col, bool deafened) {
-    // Sleek studio over-ear headset with seamless headband-to-earcup join
+    // Headset de estúdio over-ear elegante com junção sem emenda entre o arco e as conchas
     float r = s * 0.47f;
     float t = std::max(1.85f, s * 0.125f);
     float band_r = r * 0.78f;
     float band_cy = c.y + r * 0.08f;
 
-    // 1. Continuous headband arch descending into outer earcup yokes
+    // 1. Arco contínuo descendo até os suportes externos das conchas
     dl->PathClear();
     dl->PathLineTo(ImVec2(c.x - band_r, c.y + r * 0.42f));
     dl->PathArcTo(ImVec2(c.x, band_cy), band_r, detail::kPi, detail::kPi * 2.0f, 26);
     dl->PathLineTo(ImVec2(c.x + band_r, c.y + r * 0.42f));
     dl->PathStroke(col, 0, t);
 
-    // 2. Contoured over-ear cushions (flush with headband outer rail, plush rounded inner pad)
+    // 2. Almofadas over-ear contornadas (alinhadas com o trilho externo do arco, com espuma interna arredondada e macia)
     float cup_top = c.y + r * 0.08f;
     float cup_bot = c.y + r * 0.84f;
     float cup_round = std::max(2.6f, r * 0.24f);
@@ -128,10 +128,10 @@ inline void DrawHeadphones(ImDrawList* dl, ImVec2 c, float s, ImU32 col, bool de
 }
 
 inline void DrawGear(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
-    // Authentic solid 8-tooth precision cogwheel with transparent center bore
+    // Engrenagem sólida de precisão autêntica de 8 dentes com furo central transparente
     float r = s * 0.47f;
     float mid_r = r * 0.54f;
-    float ring_thick = r * 0.34f; // outer = 0.71r, inner hole = 0.37r
+    float ring_thick = r * 0.34f; // externo = 0.71r, furo interno = 0.37r
     dl->AddCircle(c, mid_r, col, 32, ring_thick);
 
     const float r_in = r * 0.62f;
@@ -153,15 +153,15 @@ inline void DrawGear(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
 inline void DrawScreenShare(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
     float r = s * 0.47f;
     float t = std::max(1.7f, s * 0.115f);
-    // Sleek widescreen display bezel
+    // Moldura de tela widescreen elegante
     dl->AddRect(ImVec2(c.x - r * 0.92f, c.y - r * 0.74f),
                 ImVec2(c.x + r * 0.92f, c.y + r * 0.42f), col, std::max(2.8f, r * 0.22f), 0, t);
-    // Sturdy neck + rounded stand foot
+    // Pescoço firme + pé de base arredondado
     dl->AddLine(ImVec2(c.x, c.y + r * 0.42f), ImVec2(c.x, c.y + r * 0.80f), col, t * 1.1f);
     float foot_hh = t * 0.52f;
     dl->AddRectFilled(ImVec2(c.x - r * 0.48f, c.y + r * 0.80f - foot_hh),
                       ImVec2(c.x + r * 0.48f, c.y + r * 0.80f + foot_hh), col, foot_hh);
-    // Bold centered broadcast arrow inside monitor
+    // Seta de transmissão em negrito centralizada dentro do monitor
     dl->AddLine(ImVec2(c.x, c.y + r * 0.18f), ImVec2(c.x, c.y - r * 0.40f), col, t * 1.05f);
     ImVec2 chev[3] = {
         {c.x - r * 0.30f, c.y - r * 0.14f},
@@ -172,13 +172,13 @@ inline void DrawScreenShare(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
 }
 
 inline void DrawHangup(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
-    // Classic curved downward phone receiver with rounded ear/mouth caps
+    // Fone de telefone clássico curvado para baixo com pontas arredondadas de ouvido/boca
     float r = s * 0.48f;
     float t = std::max(2.6f, s * 0.185f);
     dl->PathClear();
     dl->PathArcTo(ImVec2(c.x, c.y + r * 0.78f), r * 1.06f, 3.82f, 5.60f, 22);
     dl->PathStroke(col, 0, t);
-    // Angled rounded earpieces at both ends of handset
+    // Pontas inclinadas e arredondadas nas duas extremidades do fone
     dl->AddRectFilled(ImVec2(c.x - r * 0.94f, c.y - r * 0.04f),
                       ImVec2(c.x - r * 0.46f, c.y + r * 0.36f), col, r * 0.18f);
     dl->AddRectFilled(ImVec2(c.x + r * 0.46f, c.y - r * 0.04f),
@@ -187,12 +187,12 @@ inline void DrawHangup(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
 
 inline void DrawUsers(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
     float r = s * 0.46f;
-    // Primary silhouette (crisp head + broad rounded shoulders)
+    // Silhueta principal (cabeça nítida + ombros largos arredondados)
     dl->AddCircleFilled(ImVec2(c.x - r * 0.24f, c.y - r * 0.38f), r * 0.33f, col, 22);
     dl->AddRectFilled(ImVec2(c.x - r * 0.88f, c.y + r * 0.10f),
                       ImVec2(c.x + r * 0.40f, c.y + r * 0.80f),
                       col, r * 0.38f, ImDrawFlags_RoundCornersTop);
-    // Secondary silhouette offset right
+    // Silhueta secundária deslocada para a direita
     dl->AddCircleFilled(ImVec2(c.x + r * 0.50f, c.y - r * 0.28f), r * 0.25f, col, 18);
     dl->AddRectFilled(ImVec2(c.x + r * 0.36f, c.y + r * 0.16f),
                       ImVec2(c.x + r * 0.95f, c.y + r * 0.76f),
@@ -200,7 +200,7 @@ inline void DrawUsers(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
 }
 
 inline void DrawLink(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
-    // Crisp 45-degree diagonal interlocking chain link
+    // Elo de corrente entrelaçado nítido na diagonal de 45 graus
     float r = s * 0.45f;
     float t = std::max(1.7f, s * 0.128f);
     const float kCos = 0.70710678f;
@@ -238,14 +238,14 @@ inline void DrawSearch(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
 }
 
 inline void DrawPin(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
-    // Sleek 45-degree Discord-style thumbtack pin
+    // Alfinete de tachinha elegante a 45 graus estilo Discord
     float r = s * 0.46f;
     float t = std::max(1.6f, s * 0.12f);
     const float kCos = 0.70710678f;
     auto rot = [&](float x, float y) -> ImVec2 {
         return ImVec2(c.x + (x - y) * kCos, c.y + (x + y) * kCos);
     };
-    // Pin head + body + wide collar
+    // Cabeça do alfinete + corpo + colar largo
     ImVec2 body[4] = {
         rot(-r * 0.34f, -r * 0.82f),
         rot(+r * 0.34f, -r * 0.82f),
@@ -267,7 +267,7 @@ inline void DrawPin(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
         rot(-r * 0.56f, +r * 0.14f)
     };
     dl->AddConvexPolyFilled(collar, 4, col);
-    // Needle tip
+    // Ponta da agulha
     dl->AddLine(rot(0.0f, +r * 0.12f), rot(0.0f, +r * 0.90f), col, t);
 }
 
@@ -292,17 +292,17 @@ inline void DrawChevron(ImDrawList* dl, ImVec2 c, float s, ImU32 col, bool expan
 }
 
 inline void DrawReply(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
-    // Crisp curved back-reply arrow
+    // Seta de resposta curvada para trás, nítida
     float r = s * 0.45f;
     float t = std::max(1.6f, s * 0.125f);
-    // Arrowhead pointing left
+    // Ponta da seta apontando para a esquerda
     ImVec2 head[3] = {
         {c.x - r * 0.18f, c.y - r * 0.68f},
         {c.x - r * 0.78f, c.y - r * 0.16f},
         {c.x - r * 0.18f, c.y + r * 0.36f}
     };
     dl->AddPolyline(head, 3, col, 0, t);
-    // Stem curving smoothly downward-right
+    // Haste curvando suavemente para baixo e para a direita
     dl->PathClear();
     dl->PathLineTo(ImVec2(c.x - r * 0.70f, c.y - r * 0.16f));
     dl->PathLineTo(ImVec2(c.x + r * 0.14f, c.y - r * 0.16f));
@@ -311,7 +311,7 @@ inline void DrawReply(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
 }
 
 inline void DrawEdit(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
-    // Crisp 45-degree pencil icon
+    // Ícone de lápis nítido a 45 graus
     float r = s * 0.45f;
     const float kCos = 0.70710678f;
     auto rot = [&](float x, float y) -> ImVec2 {
@@ -330,7 +330,7 @@ inline void DrawEdit(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
 }
 
 inline void DrawVoiceWave(ImDrawList* dl, ImVec2 c, float s, ImU32 col, uint32_t now_ms, uint32_t seed = 0) {
-    // Smooth 3-bar live voice equalizer (only animated while speaking!)
+    // Equalizador de voz ao vivo suave de 3 barras (só anima enquanto fala!)
     const float bw = std::max(2.0f, s * 0.20f);
     const float gap = std::max(1.5f, s * 0.14f);
     const float total_w = bw * 3.0f + gap * 2.0f;
@@ -566,19 +566,19 @@ inline void DrawCrown(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
 inline void DrawSmilePlus(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
     float r = s * 0.42f;
     float t = std::max(1.6f, s * 0.115f);
-    // Face circle (leave clean gap on top-right for the '+')
+    // Círculo do rosto (deixa um espaço limpo no canto superior direito para o '+')
     dl->PathClear();
     dl->PathArcTo(c, r, 0.05f, 4.65f, 20);
     dl->PathStroke(col, 0, t);
-    // Eyes
+    // Olhos
     float er = std::max(1.25f, r * 0.15f);
     dl->AddCircleFilled(ImVec2(c.x - r * 0.34f, c.y - r * 0.14f), er, col, 10);
     dl->AddCircleFilled(ImVec2(c.x + r * 0.34f, c.y - r * 0.14f), er, col, 10);
-    // Smile arc
+    // Arco do sorriso
     dl->PathClear();
     dl->PathArcTo(ImVec2(c.x, c.y + r * 0.04f), r * 0.48f, 0.35f, detail::kPi - 0.35f, 12);
     dl->PathStroke(col, 0, t * 0.92f);
-    // Plus badge at top-right
+    // Selo de mais no canto superior direito
     ImVec2 pc(c.x + r * 0.72f, c.y - r * 0.72f);
     float pr = r * 0.36f;
     dl->AddLine(ImVec2(pc.x - pr, pc.y), ImVec2(pc.x + pr, pc.y), col, t);
@@ -649,7 +649,7 @@ inline void DrawReactionIcon(ImDrawList* dl, ImVec2 c, float s, const char* id) 
     if (!id) return;
     float r = s * 0.46f;
     if (std::strcmp(id, "like") == 0) {
-        // Crisp sky-blue thumbs-up silhouette
+        // Silhueta de joinha nítida em azul-céu
         const ImU32 cuff = IM_COL32(62, 130, 232, 255);
         const ImU32 hand = IM_COL32(96, 174, 255, 255);
         dl->AddRectFilled(ImVec2(c.x - r * 0.88f, c.y - r * 0.14f),
@@ -664,7 +664,7 @@ inline void DrawReactionIcon(ImDrawList* dl, ImVec2 c, float s, const char* id) 
         };
         dl->AddConvexPolyFilled(thumb, 4, hand);
     } else if (std::strcmp(id, "fire") == 0) {
-        // Layered orange + warm gold flame
+        // Chama em camadas laranja + dourado quente
         const ImU32 outer = IM_COL32(255, 114, 42, 255);
         const ImU32 inner = IM_COL32(255, 212, 82, 255);
         dl->AddCircleFilled(ImVec2(c.x, c.y + r * 0.24f), r * 0.64f, outer, 18);
@@ -700,7 +700,7 @@ inline void DrawReactionIcon(ImDrawList* dl, ImVec2 c, float s, const char* id) 
             float rad = (i % 2 == 0) ? r * 0.96f : r * 0.42f;
             pts[i] = ImVec2(c.x + std::cos(ang) * rad, c.y + std::sin(ang) * rad);
         }
-        // Star as 5 triangles from center (always convex)
+        // Estrela como 5 triângulos a partir do centro (sempre convexa)
         for (int i = 0; i < 10; ++i) {
             dl->AddTriangleFilled(c, pts[i], pts[(i + 1) % 10], gold);
         }
@@ -729,12 +729,12 @@ inline void DrawReactionIcon(ImDrawList* dl, ImVec2 c, float s, const char* id) 
 }
 
 // ============================================================================
-// Zero-Clipping Global Tooltip Engine (v2.2)
-// Deferred to end-of-frame on GetForegroundDrawList() so tooltips:
-// - NEVER clip at any viewport/window/rail edge (4-edge clamping + smart flip)
-// - NEVER suffer 1-frame ImGui layout pop-in or inherit oversized WindowPadding
-// - NEVER stack two overlapping tooltips when nested items are hovered
-// - Support crisp title + wrapped subtitle + optional status dot + shortcut keycap
+// Motor global de tooltips sem cortes (v2.2)
+// Adiado para o fim do quadro na GetForegroundDrawList() para que os tooltips:
+// - NUNCA sejam cortados em nenhuma borda de viewport/janela/barra (limite nas 4 bordas + inversão inteligente)
+// - NUNCA sofram o "pulo" de 1 quadro do layout do ImGui nem herdem um WindowPadding grande demais
+// - NUNCA empilhem dois tooltips sobrepostos quando itens aninhados estão em hover
+// - Suportem título nítido + subtítulo com quebra + bolinha de status opcional + tecla de atalho
 // ============================================================================
 struct TooltipState {
     bool active = false;
@@ -903,24 +903,24 @@ inline void RenderPendingTooltip() {
     const ImVec2 p1(x + box_w, y + box_h);
     const float rnd = std::round(8.0f * s);
 
-    // Soft elevated shadow
+    // Sombra elevada suave
     dl->AddRectFilled(ImVec2(p0.x - 1.0f, p0.y + std::round(4.0f * s)),
                       ImVec2(p1.x + 1.0f, p1.y + std::round(5.0f * s)),
                       IM_COL32(0, 0, 0, 72), rnd + 2.0f);
     dl->AddRectFilled(ImVec2(p0.x, p0.y + std::round(2.0f * s)),
                       ImVec2(p1.x, p1.y + std::round(2.0f * s)),
                       IM_COL32(0, 0, 0, 56), rnd + 1.0f);
-    // Card background + crisp border + subtle top inner gleam
+    // Fundo do card + borda nítida + brilho interno sutil no topo
     dl->AddRectFilled(p0, p1, st.bg_col, rnd);
     dl->AddRect(p0, p1, st.border_col, rnd, 0, 1.0f);
     dl->AddLine(ImVec2(p0.x + rnd, p0.y + 1.0f), ImVec2(p1.x - rnd, p0.y + 1.0f), IM_COL32(255, 255, 255, 18), 1.0f);
 
-    // Title text
+    // Texto do título
     const float title_y = std::round(p0.y + pad_y + (top_h - title_sz.y) * 0.5f);
     dl->AddText(font, title_fs, ImVec2(p0.x + pad_x, title_y), st.title_col,
                 st.title.c_str(), nullptr, title_wrap);
 
-    // Shortcut keycap pill on right of top row
+    // Pílula de tecla de atalho à direita da linha de cima
     if (has_key) {
         const float kx = std::round(p1.x - pad_x - key_w);
         const float ky = std::round(p0.y + pad_y + (top_h - key_h) * 0.5f);
@@ -933,7 +933,7 @@ inline void RenderPendingTooltip() {
                     IM_COL32(224, 230, 244, 255), st.shortcut.c_str());
     }
 
-    // Optional subtitle row + status dot
+    // Linha de subtítulo opcional + bolinha de status
     if (has_sub) {
         const float sy = std::round(p0.y + pad_y + top_h + sub_gap);
         if (has_dot) {

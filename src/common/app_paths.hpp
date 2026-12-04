@@ -5,14 +5,14 @@
 
 namespace velox {
 
-// Converts UTF-8 string to std::filesystem::path safely on Windows (handles accented user profiles).
+// Converte string UTF-8 em std::filesystem::path com segurança no Windows (lida com perfis de usuário com acento).
 std::filesystem::path PathFromUtf8(const std::string& utf8);
 
-// Returns %LOCALAPPDATA%\GABCORD (created automatically if missing), e.g.:
+// Retorna %LOCALAPPDATA%\GABCORD (criado automaticamente se não existir), ex.:
 // C:\Users\<User>\AppData\Local\GABCORD
 std::string GetAppDataDirUtf8();
 
-// Returns full UTF-8 path inside %LOCALAPPDATA%\GABCORD\ (creating subdirectories if needed)
+// Retorna o caminho UTF-8 completo dentro de %LOCALAPPDATA%\GABCORD\ (criando subdiretórios se precisar)
 std::string GetClientConfigPath();   // %LOCALAPPDATA%\GABCORD\client.json
 std::string GetAuthConfigPath();     // %LOCALAPPDATA%\GABCORD\auth_config.json
 std::string GetServerStatePath();    // %LOCALAPPDATA%\GABCORD\server_state.json
@@ -23,15 +23,15 @@ std::string GetServerFilesDirUtf8(); // %LOCALAPPDATA%\GABCORD\server_files
 std::string GetDownloadsDirUtf8();   // %LOCALAPPDATA%\GABCORD\downloads
 std::string GetAppLogPath();         // %LOCALAPPDATA%\GABCORD\gabcord.log
 
-// Thread-safe rolling diagnostic logger inside %LOCALAPPDATA%\GABCORD\gabcord.log (max ~256 KiB)
+// Logger de diagnóstico rotativo e thread-safe em %LOCALAPPDATA%\GABCORD\gabcord.log (máx. ~256 KiB)
 void AppendAppLog(const std::string& line);
 
-// Safe attachment filename sanitizer (strips traversal, path separators, control chars)
+// Sanitizador seguro de nome de arquivo de anexo (remove travessia de diretório, separadores de caminho e caracteres de controle)
 std::string SanitizeAttachmentFilename(const std::string& raw);
-// Human-readable byte formatter ("842 B", "14.2 KB", "128.4 MB", "12.40 GB")
+// Formatador de bytes legível ("842 B", "14.2 KB", "128.4 MB", "12.40 GB")
 std::string FormatHumanBytes(uint64_t bytes);
 
-// Atomic UTF-8 file write helper (MoveFileExW MOVEFILE_REPLACE_EXISTING, leaves zero .tmp files)
+// Helper de gravação atômica de arquivo UTF-8 (MoveFileExW MOVEFILE_REPLACE_EXISTING, não deixa nenhum arquivo .tmp)
 bool WriteFileAtomicUtf8(const std::string& utf8_path, const std::string& data);
 bool WriteFileAtomicUtf8(const std::string& utf8_path, const void* data, size_t len);
 bool DeleteFileUtf8(const std::string& utf8_path);

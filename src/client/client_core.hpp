@@ -92,7 +92,7 @@ struct ClientSnapshot {
     bool nat_discovering = false;
     NatDiscoveryResult nat{};
 
-    // Auth & Account state
+    // Estado de autenticação e conta
     bool authenticated = false;
     bool auth_busy = false;
     bool auth_google_waiting = false;
@@ -124,7 +124,7 @@ public:
     void Initialize();
     void Shutdown();
 
-    // Config access
+    // Acesso à configuração
     ClientConfig& Config() { return config_; }
     const ClientConfig& Config() const { return config_; }
     void ApplyAudioConfig();
@@ -133,31 +133,31 @@ public:
                        uint32_t banner_color, const std::string& custom_status,
                        const std::string& bio);
 
-    // Local profile avatar & banner (PNG/JPG/GIF bytes, persisted & synced on demand)
+    // Avatar e banner do perfil local (bytes PNG/JPG/GIF, persistidos e sincronizados sob demanda)
     bool SetLocalAvatar(const std::vector<uint8_t>& bytes);
     bool SetLocalBanner(const std::vector<uint8_t>& bytes);
     std::string GetSelfAvatarHash() const;
     std::string GetSelfBannerHash() const;
     bool TryGetMediaBytes(const std::string& hash, std::vector<uint8_t>& out_bytes);
 
-    // Zero-config 1-click server hosting (starts Dual-Stack server + auto UPnP/STUN/IPv6 + auto-connects)
+    // Hospedagem de servidor em 1 clique sem configuração (inicia servidor dual-stack + UPnP/STUN/IPv6 automáticos + conecta sozinho)
     bool StartLocalHost(uint16_t port, const std::string& server_name, uint32_t accent_color = 0x5865F2);
     bool ResumeSavedLocalHost(bool connect_client = true);
     void StopLocalHost(bool disable_auto_host = false);
     bool IsLocalHostRunning() const { return local_server_.IsRunning(); }
     ServerStats GetLocalHostStats() const { return local_server_.GetStats(); }
 
-    // One-shot UI notification queue & Windows taskbar/tray alert hook
+    // Fila de notificações de interface de disparo único e hook de alerta na barra de tarefas/bandeja do Windows
     bool PopNotification(std::string& out_msg);
     bool ConsumeFlashRequest(std::string& out_title, std::string& out_body);
     void OnSystemResume();
 
-    // Presence & persistent per-account audio mixing
+    // Presença e mixagem de áudio persistente por conta
     void SetPresenceStatus(PresenceStatus status);
     void SetPeerVolumePersistent(uint32_t peer_id, uint64_t account_id, float volume);
     void SetPeerMutePersistent(uint32_t peer_id, uint64_t account_id, bool muted);
 
-    // Connect directly OR via clickable gabcord://join/... invite link (Happy Eyeballs multi-candidate race)
+    // Conecta direto OU por link de convite clicável gabcord://join/... (corrida Happy Eyeballs com vários candidatos)
     void ConnectAsync(const std::string& host, uint16_t port, const std::string& auto_join_code = "");
     bool JoinByInviteLink(const std::string& link_or_addr, bool is_auto_reconnect = false);
     void LeaveCurrentServer();
@@ -166,10 +166,10 @@ public:
     void SetLastSelectedGuild(uint64_t guild_id);
     void Disconnect(bool preserve_voice_resume = false);
 
-    // Generate shareable gabcord://join/... link for any guild (ready to paste into WhatsApp/Steam)
+    // Gera um link gabcord://join/... compartilhável para qualquer guild (pronto para colar no WhatsApp/Steam)
     std::string BuildShareableInviteLink(uint64_t guild_id) const;
 
-    // Account authentication (email+password+6-digit code, Google OAuth PKCE, session persistence)
+    // Autenticação de conta (email+senha+código de 6 dígitos, Google OAuth PKCE, persistência da sessão)
     void EnsureAuthBackendConnected();
     void AuthRegister(const std::string& email, const std::string& handle,
                       const std::string& display_name, const std::string& password);
@@ -183,12 +183,12 @@ public:
     AuthServerConfig GetAuthConfig() const;
     void UpdateAuthConfig(const AuthServerConfig& cfg);
 
-    // Friends system
+    // Sistema de amigos
     void SendFriendRequest(const std::string& handle_or_email);
     void RespondFriendRequest(uint64_t account_id, bool accept);
     void RemoveFriend(uint64_t account_id);
 
-    // Roles & Moderation (enforced server-side; App Owner is strictly immune & omnipotent)
+    // Cargos e moderação (aplicados no servidor; o dono do app é totalmente imune e onipotente)
     void CreateRole(uint64_t guild_id, const std::string& name, uint32_t color, uint32_t permissions, bool hoist);
     void UpdateRole(uint64_t guild_id, const RoleInfo& role);
     void DeleteRole(uint64_t guild_id, uint64_t role_id);
@@ -197,7 +197,7 @@ public:
                         const std::string& action, const std::string& reason = "");
     void DeleteChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id);
 
-    // Guild / Channel / Chat actions
+    // Ações de guild / canal / chat
     void CreateGuild(const std::string& name, uint32_t accent_color, bool open_to_all);
     void JoinGuild(const std::string& invite_code);
     void DeleteGuild(uint64_t guild_id);
@@ -211,7 +211,7 @@ public:
     void SendTypingIndicator(uint64_t guild_id, uint64_t channel_id);
     void RequestHistory(uint64_t guild_id, uint64_t channel_id);
 
-    // Unlimited-size streaming chat file transfers (O(1) RAM 256 KiB binary stream over 'VLF1')
+    // Transferências de arquivo no chat por streaming, sem limite de tamanho (stream binário de 256 KiB com RAM O(1) sobre 'VLF1')
     std::string UploadChatFile(uint64_t guild_id, uint64_t channel_id, const std::string& local_path,
                                const std::string& caption = "");
     std::string DownloadChatFile(const ChatAttachment& att, const std::string& custom_dest_path = "");
@@ -220,7 +220,7 @@ public:
     std::vector<FileTransferProgress> GetFileTransfers() const;
     std::string GetDownloadedFilePath(const std::string& file_id, bool verify_on_disk = false) const;
 
-    // Voice & Stream actions
+    // Ações de voz e stream
     void JoinVoiceChannel(uint64_t guild_id, uint64_t channel_id);
     void LeaveVoiceChannel();
     void SetMuted(bool muted);
@@ -230,7 +230,7 @@ public:
 
     bool StartScreenShare(const StreamSettings& settings);
     void StopScreenShare();
-    void WatchStream(uint32_t streamer_id); // 0 = stop watching
+    void WatchStream(uint32_t streamer_id); // 0 = parar de assistir
     void SetWindowVisible(bool visible);
     uint32_t RemoteStreamViewers() const { return remote_stream_viewers_.load(std::memory_order_relaxed); }
 
@@ -239,7 +239,7 @@ public:
 
     void TickUi();
 
-    // Zero-copy versioned snapshot for 0-allocation UI frames (GetSnapshot() returns a copy for callers/tests)
+    // Snapshot versionado sem cópia para quadros de interface sem alocação (GetSnapshot() devolve uma cópia para quem chama/testes)
     std::shared_ptr<const ClientSnapshot> GetSnapshotPtr() const;
     ClientSnapshot GetSnapshot() const;
     uint64_t StateVersion() const { return state_version_.load(std::memory_order_acquire); }
@@ -376,7 +376,7 @@ private:
     std::string pending_flash_body_;
     bool has_pending_flash_ = false;
 
-    // Zero-copy versioned snapshot & per-channel chat message cache
+    // Snapshot versionado sem cópia e cache de mensagens de chat por canal
     std::atomic<uint64_t> state_version_{1};
     std::atomic<HWND> wake_hwnd_{nullptr};
     std::atomic<uint32_t> wake_msg_{0};
@@ -387,7 +387,7 @@ private:
     mutable std::unordered_map<uint64_t, std::shared_ptr<const ChannelMessageSnapshot>> cached_channel_msgs_;
     uint64_t channel_msg_ver_seq_ = 1;
 
-    // Auth & Friends client state
+    // Estado do cliente de autenticação e amigos
     AuthServerConfig auth_config_{};
     bool authenticated_ = false;
     bool auth_busy_ = false;
@@ -421,7 +421,7 @@ private:
     bool FlushDirtyCloudWorkOnce(const AuthServerConfig& cfg, const std::string& tok, const std::string& uuid);
     void StopFailoverHostIfRunning();
 
-    // Profile media cache (self & remote peers, keyed by 64-bit hex hash)
+    // Cache de mídia de perfil (próprio e peers remotos, indexado por hash hex de 64 bits)
     mutable std::mutex media_mtx_;
     std::string self_avatar_hash_;
     std::string self_banner_hash_;
@@ -430,7 +430,7 @@ private:
     std::unordered_map<std::string, std::vector<uint8_t>> media_bytes_;
     std::unordered_set<std::string> media_requested_;
 
-    // Unlimited-size streaming chat file transfers
+    // Transferências de arquivo no chat por streaming, sem limite de tamanho
     struct ActiveTransfer {
         FileTransferProgress info;
         std::string expected_sha256;
@@ -440,11 +440,11 @@ private:
     };
     mutable std::mutex transfer_mtx_;
     std::vector<std::shared_ptr<ActiveTransfer>> file_transfers_;
-    std::unordered_map<std::string, std::string> downloaded_files_; // file_id -> local path
+    std::unordered_map<std::string, std::string> downloaded_files_; // file_id -> caminho local
     std::atomic<bool> has_file_transfers_{false};
     std::atomic<bool> has_downloaded_files_{false};
 
-    // Networking
+    // Rede
     std::atomic<uint64_t> connect_gen_{0};
     std::thread connect_thread_;
     std::atomic<bool> net_running_{false};
@@ -480,7 +480,7 @@ private:
     std::atomic<float> mem_mb_{0.0f};
     std::atomic<float> cpu_pct_{0.0f};
 
-    // Outgoing screen share
+    // Compartilhamento de tela de saída
     std::atomic<bool> streaming_active_{false};
     std::atomic<bool> local_preview_enabled_{false};
     std::atomic<bool> window_visible_{true};
@@ -493,7 +493,7 @@ private:
     std::atomic<uint32_t> last_video_decoded_ms_{0};
     std::thread stream_thread_;
 
-    // Video decode pipeline
+    // Pipeline de decodificação de vídeo
     std::atomic<bool> decode_running_{false};
     std::thread decode_thread_;
     std::mutex decode_q_mtx_;

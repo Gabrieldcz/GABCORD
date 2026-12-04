@@ -89,7 +89,7 @@ WAVEFORMATEX MakePcm16Format(int sample_rate, int channels) {
     return wf;
 }
 
-// Windows 10 2004+ / Windows 11 Process Loopback Activation API (excludes GABCORD's own call voices!)
+// API de ativação de Process Loopback do Windows 10 2004+ / Windows 11 (exclui as vozes da própria call do GABCORD!)
 constexpr wchar_t kVirtualAudioDeviceProcessLoopback[] = L"VAD\\Process_Loopback";
 constexpr DWORD kActivationTypeProcessLoopback = 1;
 constexpr DWORD kProcessLoopbackModeExcludeTree = 1;
@@ -240,7 +240,7 @@ struct CaptureConvertState {
     double phase = 0.0;
     float ch0_rms = 0.01f;
     float ch1_rms = 0.01f;
-    std::vector<float> tmp; // Reused scratch buffer -> zero heap allocs per 10ms WASAPI callback!
+    std::vector<float> tmp; // Buffer de rascunho reaproveitado -> zero alocação no heap a cada callback de 10ms do WASAPI!
     void Reset() {
         phase = 0.0;
         ch0_rms = 0.01f;
@@ -248,9 +248,9 @@ struct CaptureConvertState {
     }
 };
 
-// Convert arbitrary WASAPI mix format buffer into target float samples.
-// Preserves continuous resampling phase across packets and detects single-channel USB interfaces
-// (e.g. Focusrite/Behringer reporting 2ch with silent R channel) so the mic isn't attenuated -6 dB!
+// Converte um buffer em qualquer formato de mixagem do WASAPI para as amostras float de destino.
+// Mantém a fase de reamostragem contínua entre pacotes e detecta interfaces USB de um canal só
+// (ex.: Focusrite/Behringer que anunciam 2 canais com o R mudo) para o microfone não perder -6 dB!
 void ConvertCapturedAudio(const uint8_t* src, UINT32 num_frames, const WAVEFORMATEX* fmt,
                           int target_channels, std::vector<float>& dst,
                           CaptureConvertState* state = nullptr) {
@@ -282,8 +282,8 @@ void ConvertCapturedAudio(const uint8_t* src, UINT32 num_frames, const WAVEFORMA
         return 0.0f;
     };
 
-    // Detect dead-channel stereo USB mic interfaces cleanly
-    int mono_pick = -1; // -1 = average all channels, 0 = L only, 1 = R only
+    // Detecta de forma limpa interfaces de microfone USB estéreo com um canal morto
+    int mono_pick = -1; // -1 = média de todos os canais, 0 = só L, 1 = só R
     if (target_channels == 1 && src_ch == 2 && state) {
         double s0 = 0.0, s1 = 0.0;
         for (UINT32 i = 0; i < num_frames; ++i) {
@@ -346,7 +346,7 @@ void ConvertCapturedAudio(const uint8_t* src, UINT32 num_frames, const WAVEFORMA
     }
 }
 
-// COM IMMNotificationClient for instant zero-drop USB / Bluetooth audio device hot-plugging
+// IMMNotificationClient COM para hot-plug instantâneo e sem cortes de dispositivos de áudio USB / Bluetooth
 class DeviceHotPlugClient final : public IMMNotificationClient {
 public:
     explicit DeviceHotPlugClient(AudioEngine* engine) : engine_(engine) {}
@@ -616,11 +616,11 @@ void AudioEngine::PushRemoteVoicePacket(uint32_t peer_id, uint32_t seq, const ui
             st->next_seq = seq;
             st->seq_init = true;
         } else if (static_cast<int32_t>(seq - st->next_seq) < -10) {
-            // Large backward jump (peer restarted stream)
+            // Salto grande para trás (o peer reiniciou o stream)
             st->jitter_buf.clear();
             st->next_seq = seq;
         } else if (static_cast<int32_t>(seq - st->next_seq) > 30) {
-            // Jump ahead to stay low-latency
+            // Pula para a frente para manter a latência baixa
             st->jitter_buf.clear();
             st->next_seq = seq;
         }
@@ -890,7 +890,7 @@ bool AudioEngine::IsPeerSpeaking(uint32_t peer_id) const {
 void AudioEngine::CaptureLoop() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
-    // Lazy-initialized on first voice call / mic test so idle startup allocates zero RNNoise/Opus heap!
+    // Inicializado sob demanda na primeira call de voz / teste de microfone, para que a inicialização ociosa não aloque nada de heap de RNNoise/Opus!
     std::unique_ptr<VoiceDsp> dsp;
     std::unique_ptr<OpusCodec> encoder;
     int active_bitrate_kbps = 96;
@@ -899,7 +899,7 @@ void AudioEngine::CaptureLoop() {
     std::vector<uint8_t> opus_out;
 
     while (running_.load()) {
-        // Zero-CPU Standby: when not in a voice call, not testing mic, and not recording a voice note, release WASAPI capture completely!
+        // Standby com zero CPU: fora de call de voz, sem teste de microfone e sem gravar mensagem de voz, libera a captura WASAPI por completo!
         if (!call_active_.load() && !mic_test_.load() && !voice_note_recording_.load(std::memory_order_acquire)) {
             local_speaking_.store(false);
             speaking_while_muted_.store(false);
@@ -966,7 +966,7 @@ void AudioEngine::CaptureLoop() {
                 actual_fmt = &desired.Format;
                 use_event = true;
             } else {
-                // Re-activate fresh IAudioClient cleanly before trying fallback modes
+                // Reativa um IAudioClient novo de forma limpa antes de tentar os modos alternativos
                 client.Reset();
                 if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.Addr())))) {
                     CloseHandle(cap_event);
@@ -1059,7 +1059,7 @@ void AudioEngine::CaptureLoop() {
                         active_bitrate_kbps = cfg.voice_bitrate_kbps;
                         encoder->SetBitrate(active_bitrate_kbps * 1000);
                     }
-                    // Dynamically tune Opus In-Band FEC redundancy from live network loss / Relay state
+                    // Ajusta dinamicamente a redundância do FEC in-band do Opus conforme a perda de rede ao vivo / estado do Relay
                     {
                         const int base_loss = net_relay_mode_.load(std::memory_order_relaxed) ? 8 : 3;
                         const int live_loss = static_cast<int>(net_loss_pct_.load(std::memory_order_relaxed));
@@ -1076,7 +1076,7 @@ void AudioEngine::CaptureLoop() {
                     const bool rec_voice_note = voice_note_recording_.load(std::memory_order_acquire);
                     bool is_muted = !rec_voice_note && (muted_.load() || deafened_.load());
                     if (is_muted) {
-                        // Lightweight muted-while-speaking detector (never transmits a single packet!)
+                        // Detector leve de "falando enquanto mutado" (nunca transmite nenhum pacote!)
                         if (muted_.load() && !deafened_.load()) {
                             double sq = 0.0;
                             const float gain = std::clamp(cfg.dsp.input_gain, 0.0f, 3.0f);
@@ -1092,7 +1092,7 @@ void AudioEngine::CaptureLoop() {
                             } else {
                                 muted_speech_frames = std::max(muted_speech_frames - 2, 0);
                             }
-                            speaking_while_muted_.store(muted_speech_frames >= 35); // ~700ms continuous speech
+                            speaking_while_muted_.store(muted_speech_frames >= 35); // ~700ms de fala contínua
                         } else {
                             muted_speech_frames = 0;
                             speaking_while_muted_.store(false);
@@ -1180,7 +1180,7 @@ void AudioEngine::LoopbackLoop() {
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
 
     OpusCodec encoder;
-    encoder.InitEncoder(2, 160000, true); // Crisp 160 kbps stereo game/system audio
+    encoder.InitEncoder(2, 160000, true); // Áudio de jogo/sistema estéreo nítido a 160 kbps
 
     uint32_t seq = 1;
     std::vector<float> pcm_accum;
@@ -1211,8 +1211,8 @@ void AudioEngine::LoopbackLoop() {
         bool use_event = false;
         HRESULT hr = E_FAIL;
 
-        // Primary path (Windows 10 2004+ / Windows 11): WASAPI Process Loopback excluding GABCORD.exe's own PID!
-        // Captures 100% of games, browsers and system audio while mathematically excluding call participants' voices!
+        // Caminho principal (Windows 10 2004+ / Windows 11): Process Loopback do WASAPI excluindo o PID do próprio GABCORD.exe!
+        // Captura 100% dos jogos, navegadores e áudio do sistema, excluindo com precisão as vozes dos participantes da call!
         if (ActivateProcessExcludedLoopbackClient(client.Addr())) {
             DWORD base_flags = AUDCLNT_STREAMFLAGS_LOOPBACK;
             if (loop_event) {
@@ -1247,7 +1247,7 @@ void AudioEngine::LoopbackLoop() {
             }
         }
 
-        // Legacy fallback (pre-2004 Windows): standard render endpoint loopback
+        // Alternativa legada (Windows anterior ao 2004): loopback padrão do endpoint de renderização
         if (!proc_excluded) {
             client.Reset();
             use_event = false;
@@ -1311,13 +1311,13 @@ void AudioEngine::LoopbackLoop() {
 
                 const size_t stereo_frame_floats = static_cast<size_t>(kAudioFrameSamples) * 2;
                 while (pcm_accum.size() >= stereo_frame_floats) {
-                    // Dynamically tune game audio FEC from live loss / Relay state
+                    // Ajusta dinamicamente o FEC do áudio do jogo conforme a perda ao vivo / estado do Relay
                     {
                         const int base_loss = net_relay_mode_.load(std::memory_order_relaxed) ? 8 : 3;
                         const int live_loss = static_cast<int>(net_loss_pct_.load(std::memory_order_relaxed));
                         encoder.SetExpectedPacketLoss(std::clamp(std::max(base_loss, live_loss + 4), 3, 25));
                     }
-                    // Check if non-silent so we save bandwidth when game is silent
+                    // Verifica se não está em silêncio, para economizar banda quando o jogo está quieto
                     float peak = 0.0f;
                     for (size_t i = 0; i < stereo_frame_floats; ++i) {
                         peak = std::max(peak, std::fabs(pcm_accum[i]));
@@ -1363,7 +1363,7 @@ void AudioEngine::RenderLoop() {
     std::vector<float> decode_mono(static_cast<size_t>(kAudioFrameSamples), 0.0f);
     std::vector<float> decode_stereo(static_cast<size_t>(kAudioFrameSamples) * 2, 0.0f);
 
-    // Register COM IMMNotificationClient once for live USB / Bluetooth hot-plugging across capture, render & loopback
+    // Registra uma vez o IMMNotificationClient COM para hot-plug ao vivo de USB / Bluetooth na captura, na renderização e no loopback
     ComPtr<IMMDeviceEnumerator> hotplug_enum;
     DeviceHotPlugClient* hotplug_cb = nullptr;
     if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
@@ -1392,7 +1392,7 @@ void AudioEngine::RenderLoop() {
     };
 
     while (running_.load()) {
-        // Zero-CPU Standby: when out of call and no cues/audio pending, stop WASAPI render completely!
+        // Standby com zero CPU: fora de call e sem sons/áudio pendentes, para a renderização WASAPI por completo!
         if (!needs_render()) {
             render_standby_.store(true, std::memory_order_release);
             {
@@ -1503,13 +1503,13 @@ void AudioEngine::RenderLoop() {
                 std::lock_guard<std::mutex> lk(playback_mtx_);
                 const uint32_t now_ms = frame_now_ms;
 
-                // Adaptive jitter cushion: 2 packets (40ms) on crisp Direct/P2P, 3 packets (60ms) on Relay or high-jitter Wi-Fi
+                // Colchão adaptativo de jitter: 2 pacotes (40ms) em Direct/P2P limpo, 3 pacotes (60ms) no Relay ou em Wi-Fi com muito jitter
                 const bool high_jitter = net_relay_mode_.load(std::memory_order_relaxed) ||
                                          (net_jitter_ms_.load(std::memory_order_relaxed) >= 22u);
                 const size_t target_prebuf = high_jitter ? 3u : 2u;
                 const uint32_t max_prebuf_ms = high_jitter ? 55u : 35u;
 
-                // 1. Mix all active voice peers (with adaptive talkspurt jitter cushion + Opus In-Band FEC lookahead!)
+                // 1. Mixa todos os peers de voz ativos (com colchão adaptativo de jitter por talkspurt + lookahead do FEC in-band do Opus!)
                 for (auto& [pid, st] : peer_streams_) {
                     if (!st || st->local_mute || st->volume <= 0.001f) {
                         if (st) st->jitter_buf.clear();
@@ -1538,7 +1538,7 @@ void AudioEngine::RenderLoop() {
                         st->next_seq++;
                         st->consecutive_missing = 0;
                     } else if (!st->jitter_buf.empty()) {
-                        // Lookahead FEC or PLC if next packet is missing
+                        // FEC com lookahead ou PLC se o próximo pacote estiver faltando
                         auto next_it = st->jitter_buf.find(st->next_seq + 1);
                         if (next_it != st->jitter_buf.end()) {
                             decoded = st->decoder.Decode(next_it->second.opus.data(),
@@ -1553,7 +1553,7 @@ void AudioEngine::RenderLoop() {
                             st->consecutive_missing = 0;
                         }
                     } else if (st->consecutive_missing < 2 && (now_ms - st->last_rx_ms) < 120) {
-                        // Brief PLC bridge during tiny jitter gap
+                        // Ponte curta de PLC durante uma pequena lacuna de jitter
                         decoded = st->decoder.Decode(nullptr, 0, decode_mono.data(), kAudioFrameSamples, false);
                         st->consecutive_missing++;
                     }
@@ -1569,7 +1569,7 @@ void AudioEngine::RenderLoop() {
                     }
                 }
 
-                // 2. Mix watched screen-share stereo audio (with adaptive prebuffer + Opus In-Band FEC lookahead!)
+                // 2. Mixa o áudio estéreo do compartilhamento de tela assistido (com prebuffer adaptativo + lookahead do FEC in-band do Opus!)
                 if (remote_stream_audio_ && stream_vol > 0.001f && remote_stream_audio_->seq_init) {
                     auto& st = *remote_stream_audio_;
                     bool ready = true;
@@ -1620,7 +1620,7 @@ void AudioEngine::RenderLoop() {
                     }
                 }
 
-                // 3. Mix local mic test loopback (if user enabled "Testar Microfone" in settings)
+                // 3. Mixa o retorno do teste de microfone local (se o usuário ligou "Testar Microfone" nas configurações)
                 if (!mic_test_fifo_.empty()) {
                     frame_had_audio = true;
                     const auto& frame = mic_test_fifo_.front();
@@ -1633,14 +1633,14 @@ void AudioEngine::RenderLoop() {
                 }
             }
 
-            // 4. Mix synthesized call/UI sounds (plays even when deafened so Deafen/Undeafen/Leave cues are always heard!)
+            // 4. Mixa os sons sintetizados de call/interface (tocam mesmo ensurdecido, para os avisos de Deafen/Undeafen/Leave sempre serem ouvidos!)
             const bool sfx_active = sfx_enabled && sfx_vol > 0.001f && sfx_.HasActiveVoices();
             if (sfx_active) {
                 frame_had_audio = true;
                 sfx_.MixInto(mix_stereo.data(), kAudioFrameSamples, sfx_vol);
             }
 
-            // 5. Mix active inline chat voice message playback
+            // 5. Mixa a reprodução da mensagem de voz inline ativa do chat
             if (voice_note_playing_.load(std::memory_order_acquire)) {
                 std::lock_guard<std::mutex> vlk(voice_play_mtx_);
                 if (!voice_play_pcm_.empty() && voice_play_pos_ < voice_play_pcm_.size()) {
@@ -1665,7 +1665,7 @@ void AudioEngine::RenderLoop() {
             if (call_active_.load() || mic_test_.load() || voice_note_playing_.load(std::memory_order_acquire) || frame_had_audio) {
                 last_active_audio_ms = frame_now_ms;
             } else if ((frame_now_ms - last_active_audio_ms) >= 2000u) {
-                // Out of call & quiet for 2s -> release WASAPI render client cleanly and return to 0% CPU standby!
+                // Fora de call e em silêncio por 2s -> libera o cliente de renderização WASAPI de forma limpa e volta ao standby com 0% de CPU!
                 break;
             }
 
@@ -1682,7 +1682,7 @@ void AudioEngine::RenderLoop() {
                 }
                 render_client->ReleaseBuffer(kAudioFrameSamples, 0);
             } else {
-                // Zero-CPU silent frame hint to Windows Audio Engine (skips 1920-sample float loop!)
+                // Dica de quadro silencioso com zero CPU para o Windows Audio Engine (pula o loop float de 1920 amostras!)
                 render_client->ReleaseBuffer(kAudioFrameSamples, AUDCLNT_BUFFERFLAGS_SILENT);
             }
         }
@@ -1691,7 +1691,7 @@ void AudioEngine::RenderLoop() {
         client->Stop();
         if (ren_event) CloseHandle(ren_event);
 
-        // When entering standby out of call, free stale peer Opus decoders while preserving user volume/mute prefs
+        // Ao entrar em standby fora de call, libera os decoders Opus dos peers antigos, preservando as preferências de volume/mute do usuário
         if (!call_active_.load()) {
             std::lock_guard<std::mutex> plk(playback_mtx_);
             const uint32_t now_ms = NowSteadyMs();

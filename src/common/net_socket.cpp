@@ -288,7 +288,7 @@ std::vector<std::string> GetLocalIPv4Addresses() {
 }
 
 std::string GetPreferredLanIPv4() {
-    // Use UDP route probe towards 8.8.8.8:53 (sends zero packets!) to find primary active NIC IPv4
+    // Usa uma sondagem de rota UDP para 8.8.8.8:53 (não envia nenhum pacote!) para achar o IPv4 da placa de rede ativa principal
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s != INVALID_SOCKET) {
         sockaddr_in dst{};
@@ -313,8 +313,8 @@ std::string GetPreferredLanIPv4() {
 }
 
 std::string GetPreferredOutboundIPv6() {
-    // Zero-packet UDP route probe towards Cloudflare IPv6 (2606:4700:4700::1111:53) to get the EXACT
-    // RFC 4941 temporary/preferred Global IPv6 address the OS actually stamps on outgoing UDP packets!
+    // Sondagem de rota UDP sem pacotes para o IPv6 da Cloudflare (2606:4700:4700::1111:53) para obter o endereço
+    // IPv6 global temporário/preferido EXATO da RFC 4941 que o sistema de fato coloca nos pacotes UDP de saída!
     SOCKET s = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
     if (s != INVALID_SOCKET) {
         sockaddr_in6 dst{};
@@ -471,19 +471,19 @@ void TcpSocket::ConfigureSocket() {
     setsockopt(sock_, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
     int keepalive = 1;
     setsockopt(sock_, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
-    // Generous non-bloated TCP buffers so control frames & file chunks never stall on default 64 KiB windows
+    // Buffers TCP generosos, sem exagero, para quadros de controle e pedaços de arquivo nunca travarem nas janelas padrão de 64 KiB
     int buf_sz = 256 * 1024;
     setsockopt(sock_, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buf_sz), sizeof(buf_sz));
     setsockopt(sock_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&buf_sz), sizeof(buf_sz));
 #ifdef _WIN32
-    // Cap blocking send() to 3s so a stalled/dropped client never blocks broadcast threads!
+    // Limita o send() bloqueante a 3s para um cliente travado/caído nunca bloquear as threads de broadcast!
     DWORD send_timeout_ms = 3000;
     setsockopt(sock_, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&send_timeout_ms), sizeof(send_timeout_ms));
-    // Override Windows' default 2-hour TCP keepalive so idle routers/CGNAT never drop live call control sockets!
+    // Substitui o keepalive TCP padrão de 2 horas do Windows para roteadores/CGNAT ociosos nunca derrubarem os sockets de controle da call!
     tcp_keepalive ka{};
     ka.onoff = 1;
-    ka.keepalivetime = 15000;     // 15s idle before first probe
-    ka.keepaliveinterval = 3000;  // 3s between probes
+    ka.keepalivetime = 15000;     // 15s ocioso antes da primeira sondagem
+    ka.keepaliveinterval = 3000;  // 3s entre sondagens
     DWORD bytes_ret = 0;
     WSAIoctl(sock_, SIO_KEEPALIVE_VALS, &ka, sizeof(ka), nullptr, 0, &bytes_ret, nullptr, nullptr);
 #else
@@ -658,7 +658,7 @@ bool TcpSocket::Listen(uint16_t port, const std::string& bind_ip) {
     Close();
     dual_stack_ = false;
 
-    // Prefer Dual-Stack IPv6+IPv4 when no specific IPv4 bind address is requested
+    // Prefere dual-stack IPv6+IPv4 quando não foi pedido um endereço IPv4 específico para o bind
     if (bind_ip.empty() || bind_ip == "::" || bind_ip == "0.0.0.0") {
         SOCKET s6 = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
         if (s6 != INVALID_SOCKET) {
@@ -680,7 +680,7 @@ bool TcpSocket::Listen(uint16_t port, const std::string& bind_ip) {
         }
     }
 
-    // Fallback to IPv4 listener
+    // Alternativa: listener IPv4
     SOCKET s4 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s4 == INVALID_SOCKET) return false;
     int reuse = 1;
@@ -784,7 +784,7 @@ int TcpSocket::PeekMagic(uint32_t& out_magic, int timeout_ms) {
             out_magic = m;
             return 1;
         }
-        // Fewer than 4 bytes buffered so far; yield briefly for remaining header bytes
+        // Menos de 4 bytes no buffer até agora; cede um pouco para chegar o resto do cabeçalho
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 }
@@ -829,7 +829,7 @@ void TcpSocket::Close() {
 }
 
 // ============================================================================
-// UdpSocket (Dual-Stack IPv6+IPv4 with automatic IPv4-mapped SendTo)
+// UdpSocket (dual-stack IPv6+IPv4 com SendTo automático para IPv4 mapeado)
 // ============================================================================
 
 UdpSocket::~UdpSocket() {
@@ -868,7 +868,7 @@ bool UdpSocket::Bind(uint16_t port, const std::string& bind_ip, int buf_bytes) {
             setsockopt(s6, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
             setsockopt(s6, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buf_bytes), sizeof(buf_bytes));
             setsockopt(s6, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&buf_bytes), sizeof(buf_bytes));
-            // Best-effort DSCP EF (Expedited Forwarding) QoS hint for low-latency voice/video routers
+            // Dica de QoS DSCP EF (Expedited Forwarding) em melhor esforço, para roteadores de voz/vídeo de baixa latência
             int dscp_ef = 0xB8;
 #ifdef IPV6_TCLASS
             setsockopt(s6, IPPROTO_IPV6, IPV6_TCLASS, reinterpret_cast<const char*>(&dscp_ef), sizeof(dscp_ef));

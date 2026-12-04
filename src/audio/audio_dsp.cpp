@@ -64,11 +64,11 @@ VoiceDsp::Biquad VoiceDsp::MakeHighShelf(double fc_hz, double slope, double gain
 }
 
 VoiceDsp::VoiceDsp() {
-    // Broadcast vocal filter bank @ 48 kHz:
-    // - 85 Hz 2nd-order Butterworth HPF (kills AC hum, desk bumps, breath rumble)
-    // - 260 Hz -1.8 dB gentle mud cut (clears boxy gaming headset mics)
-    // - 3.2 kHz +2.0 dB presence boost (cuts cleanly through CS2 gunfire/explosions)
-    // - 7.5 kHz -1.2 dB soft high-shelf (tames piercing condenser sibilance)
+    // Banco de filtros de voz estilo broadcast @ 48 kHz:
+    // - HPF Butterworth de 2ª ordem em 85 Hz (elimina zumbido da rede, batidas na mesa, ronco da respiração)
+    // - corte suave de -1.8 dB em 260 Hz contra o "embolado" (limpa microfones de headset gamer que soam abafados)
+    // - reforço de presença de +2.0 dB em 3.2 kHz (a voz atravessa limpa os tiros/explosões do CS2)
+    // - high-shelf suave de -1.2 dB em 7.5 kHz (doma a sibilância estridente de microfones condensadores)
     hpf_ = MakeHighPass(85.0, 0.70710678);
     eq_mud_ = MakePeakingEq(260.0, 0.9, -1.8);
     eq_presence_ = MakePeakingEq(3200.0, 0.85, 2.0);
@@ -114,7 +114,7 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
         return;
     }
 
-    // 1. Sanitize + Input Gain + 85 Hz Butterworth High-Pass Filter
+    // 1. Sanitização + ganho de entrada + filtro passa-altas Butterworth de 85 Hz
     const float gain = std::clamp(cfg.input_gain, 0.0f, 3.0f);
     for (size_t i = 0; i < count; ++i) {
         float x = std::isfinite(samples[i]) ? samples[i] : 0.0f;
@@ -125,7 +125,7 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
         samples[i] = x;
     }
 
-    // 2. Real Xiph/Mozilla RNNoise GRU Neural Network Denoiser (480-sample 10ms frames @ 16-bit scale)
+    // 2. Denoiser de rede neural GRU RNNoise de verdade (Xiph/Mozilla), quadros de 480 amostras / 10ms em escala 16-bit
     const int ns_mode = (!cfg.noise_suppression_enabled || cfg.noise_suppression_mode <= 0)
                             ? 0
                             : std::clamp(cfg.noise_suppression_mode, 1, 2);
@@ -142,8 +142,8 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
             if (!std::isfinite(vprob)) vprob = 0.0f;
             neural_vad = std::max(neural_vad, std::clamp(vprob, 0.0f, 1.0f));
 
-            // Compute clean output RMS so 4% high-air blend ONLY engages on actual loud speech in Standard mode
-            // (Strong mode keeps 100% pure RNNoise output to crush mechanical keyboards & loud fans!)
+            // Calcula o RMS da saída limpa para que a mistura de 4% de "ar" nos agudos SÓ entre em fala alta de verdade no modo Padrão
+            // (o modo Forte mantém 100% da saída pura do RNNoise para esmagar teclado mecânico e ventoinha barulhenta!)
             float dry_air = 0.0f;
             if (ns_mode == 1 && vprob > 0.85f) {
                 double clean_sq = 0.0;
@@ -164,7 +164,7 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
     }
     last_neural_vad_ = neural_vad;
 
-    // 3. Studio Voice Clarity EQ (cleans muddiness, boosts callout intelligibility, tames harshness)
+    // 3. EQ de clareza de voz de estúdio (tira o embolado, reforça a inteligibilidade das calls, doma a aspereza)
     if (cfg.voice_clarity_eq_enabled) {
         for (size_t i = 0; i < count; ++i) {
             float y = eq_mud_.Process(samples[i]);
@@ -174,7 +174,7 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
         }
     }
 
-    // 4. Measure clean post-denoise RMS level on the CURRENT (10ms lookahead) frame
+    // 4. Mede o nível RMS limpo pós-denoise no quadro ATUAL (lookahead de 10ms)
     double sum_sq = 0.0;
     for (size_t i = 0; i < count; ++i) {
         double v = static_cast<double>(samples[i]);
@@ -183,14 +183,14 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
     const float rms = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(count) + 1e-12));
     out_level_db = std::clamp(20.0f * std::log10(rms + 1e-9f), -90.0f, 0.0f);
 
-    // Track ambient residual floor smoothly during non-speech frames for Auto VAD sensitivity
+    // Acompanha suavemente o piso de ruído residual do ambiente nos quadros sem fala, para a sensibilidade do VAD automático
     if (!gate_open_ || (ns_mode > 0 && neural_vad < 0.25f)) {
         float clamped_sample = std::clamp(out_level_db, -64.0f, -34.0f);
         float alpha = (clamped_sample < noise_floor_db_) ? 0.06f : 0.012f;
         noise_floor_db_ += alpha * (clamped_sample - noise_floor_db_);
     }
 
-    // 5. Hybrid Neural + Energy Voice Activity Detector with 4.5 dB Hysteresis
+    // 5. Detector de atividade de voz híbrido (neural + energia) com histerese de 4.5 dB
     const float frame_ms = 1000.0f * static_cast<float>(count) / static_cast<float>(kAudioSampleRate);
     const float auto_min_db = (ns_mode >= 2) ? -38.0f : -42.0f;
     float open_db = cfg.auto_vad_sensitivity
@@ -211,10 +211,10 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
             const float loud_override_db = (ns_mode >= 2) ? std::max(-26.0f, open_db + 18.0f)
                                                           : std::max(-28.0f, open_db + 14.0f);
             if (!gate_open_) {
-                // Reject mechanical keyboard/mouse clicks (low neural speech prob) while keeping loud/harmonic override
+                // Rejeita cliques de teclado mecânico/mouse (baixa probabilidade de fala na rede neural), mas mantém a exceção para som alto/harmônico
                 trigger = energy_ok && (neural_vad >= open_vad_prob || out_level_db >= loud_override_db);
             } else {
-                // Stay smoothly open through quiet trailing consonants & breaths without locking open on low hum
+                // Continua aberto suavemente nas consoantes finais baixas e nas respirações, sem travar aberto com zumbido grave
                 if (ns_mode >= 2) {
                     trigger = (energy_ok && neural_vad >= keep_vad_prob) ||
                               (out_level_db >= std::max(-26.0f, open_db + 10.0f));
@@ -244,7 +244,7 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
         gate_open_ = false;
     }
 
-    // 6. Apply 10ms Pre-Roll Lookahead Delay so gate opens BEFORE the first syllable arrives!
+    // 6. Aplica o atraso de pre-roll de 10ms (lookahead) para o gate abrir ANTES de a primeira sílaba chegar!
     if (count >= kPreRollSamples) {
         work_buf_.resize(count);
         std::memcpy(work_buf_.data(), preroll_.data(), kPreRollSamples * sizeof(float));
@@ -253,13 +253,13 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
         std::memcpy(samples, work_buf_.data(), count * sizeof(float));
     }
 
-    // 7. Speech-Locked Smart AGC (never boosts background noise between words!)
+    // 7. AGC inteligente travado na fala (nunca aumenta o ruído de fundo entre as palavras!)
     if (cfg.agc_enabled) {
         const bool confirmed_speech = gate_open_ &&
                                       (ns_mode == 0 || neural_vad >= 0.48f || out_level_db >= -24.0f) &&
                                       (rms > 0.004f);
         if (confirmed_speech) {
-            constexpr float kTargetRms = 0.126f; // -18 dBFS warm broadcast loudness
+            constexpr float kTargetRms = 0.126f; // loudness de broadcast encorpado em -18 dBFS
             float desired = std::clamp(kTargetRms / rms, 0.40f, 2.80f);
             float coeff = (desired < agc_gain_) ? 0.16f : 0.025f;
             agc_gain_ += coeff * (desired - agc_gain_);
@@ -268,16 +268,16 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
         agc_gain_ = 1.0f;
     }
 
-    // 8. Smooth Gate Envelope + Soft-Knee 3:1 Vocal Compressor + Transparent Envelope Peak Limiter
+    // 8. Envelope suave do gate + compressor vocal 3:1 com soft-knee + limitador de pico transparente por envelope
     const float target_gate = gate_open_ ? 1.0f : 0.0f;
-    // 4ms fast click-free attack (192 samples), 55ms smooth natural release (2640 samples)
+    // ataque rápido de 4ms sem clique (192 amostras), release suave e natural de 55ms (2640 amostras)
     const float gate_step = (target_gate > gate_gain_) ? (1.0f / 192.0f) : (1.0f / 2640.0f);
 
-    // Compressor & limiter per-sample smoothing constants @ 48 kHz
+    // Constantes de suavização por amostra do compressor e do limitador @ 48 kHz
     constexpr float kCompAttack = 1.0f - 0.9958f;   // ~5ms
     constexpr float kCompRelease = 1.0f - 0.99977f; // ~90ms
     constexpr float kCompThresh = 0.20f;            // -14 dBFS
-    constexpr float kLimCeiling = 0.891f;           // -1.0 dBFS true peak ceiling
+    constexpr float kLimCeiling = 0.891f;           // teto de pico real em -1.0 dBFS
     constexpr float kLimRelease = 1.0f - 0.99968f;  // ~65ms
 
     for (size_t i = 0; i < count; ++i) {
@@ -289,23 +289,23 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
 
         float v = samples[i] * agc_gain_;
 
-        // Soft-knee 3:1 vocal compressor (tames sudden CS2 clutch shouts without fuzz)
+        // Compressor vocal 3:1 com soft-knee (segura os gritos repentinos de clutch no CS2 sem chiado)
         float av = std::fabs(v);
         float c_coeff = (av > comp_env_) ? kCompAttack : kCompRelease;
         comp_env_ += c_coeff * (av - comp_env_);
         if (comp_env_ > kCompThresh) {
-            // 3:1 compression above threshold
+            // compressão 3:1 acima do limiar
             float ratio_gain = std::pow(kCompThresh / comp_env_, 2.0f / 3.0f);
             v *= ratio_gain;
         }
 
         v *= gate_gain_;
 
-        // Transparent gain-reduction peak limiter (zero harsh tanh harmonic distortion!)
+        // Limitador de pico transparente por redução de ganho (sem a distorção harmônica áspera do tanh!)
         float pv = std::fabs(v);
         float desired_lim = (pv > kLimCeiling) ? (kLimCeiling / pv) : 1.0f;
         if (desired_lim < limiter_gain_) {
-            limiter_gain_ = desired_lim; // instant peak catch
+            limiter_gain_ = desired_lim; // captura instantânea do pico
         } else {
             limiter_gain_ += kLimRelease * (desired_lim - limiter_gain_);
         }
@@ -333,7 +333,7 @@ bool OpusCodec::InitEncoder(int channels, int bitrate_bps, bool music_mode) {
     }
     opus_encoder_ctl(enc_, OPUS_SET_BITRATE(std::clamp(bitrate_bps, 24000, 256000)));
     opus_encoder_ctl(enc_, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_FULLBAND));
-    // Complexity 5 (voice) / 6 (music) cuts Opus encode CPU ~35-40% while keeping crisp 48kHz fullband fidelity
+    // Complexidade 5 (voz) / 6 (música) reduz ~35-40% da CPU do encode Opus mantendo a fidelidade fullband nítida de 48kHz
     opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(music_mode ? 6 : 5));
     opus_encoder_ctl(enc_, OPUS_SET_INBAND_FEC(1));
     expected_loss_pct_ = music_mode ? 5 : 6;

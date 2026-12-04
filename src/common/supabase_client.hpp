@@ -42,14 +42,14 @@ struct SupabaseFriendsResult {
     std::vector<FriendRequestEntry> requests;
 };
 
-// Deterministic 64-bit non-zero numeric ID derived from a Supabase UUID string
+// ID numérico de 64 bits, determinístico e diferente de zero, derivado de uma string UUID do Supabase
 uint64_t UuidToAccountId(const std::string& uuid);
 
-// Pure URL parser helper (testable without network)
+// Helper puro de parse de URL (testável sem rede)
 bool ParseHttpsHostAndBasePath(const std::string& url, std::string& out_host,
                                uint16_t& out_port, std::string& out_base_path);
 
-// Auth operations against Supabase GoTrue v2 over native Windows WinHTTP HTTPS
+// Operações de autenticação no Supabase GoTrue v2 via HTTPS nativo do WinHTTP do Windows
 SupabaseAuthResult SupabaseSignUp(const AuthServerConfig& cfg,
                                   const std::string& email,
                                   const std::string& handle,
@@ -70,25 +70,25 @@ SupabaseAuthResult SupabaseSignInPassword(const AuthServerConfig& cfg,
 SupabaseAuthResult SupabaseRefreshSession(const AuthServerConfig& cfg,
                                           const std::string& refresh_token);
 
-// 1-click Google Sign-In via Supabase OAuth (opens user's default browser to Google account chooser)
+// Login com Google em 1 clique via OAuth do Supabase (abre o navegador padrão do usuário no seletor de contas do Google)
 SupabaseAuthResult SupabaseSignInWithGoogle(const AuthServerConfig& cfg,
                                             std::atomic<bool>& cancel_flag,
                                             int timeout_seconds = 180);
 
-// Checks /auth/v1/settings to confirm whether Google OAuth is enabled on the Supabase project
+// Consulta /auth/v1/settings para confirmar se o Google OAuth está ativado no projeto do Supabase
 bool SupabaseCheckGoogleProviderEnabled(const AuthServerConfig& cfg, bool& out_enabled);
 
-// Background loopback listener on 127.0.0.1:47891/callback to auto-complete signup when user clicks
-// Supabase's default confirmation email link on this machine (cancellable at any time)
+// Listener de loopback em segundo plano em 127.0.0.1:47891/callback para completar o cadastro sozinho quando o usuário clica
+// no link padrão do email de confirmação do Supabase nesta máquina (cancelável a qualquer momento)
 SupabaseAuthResult SupabaseWaitEmailConfirmCallback(const AuthServerConfig& cfg,
                                                     std::atomic<bool>& cancel_flag,
                                                     int timeout_seconds = 600);
 
-// Independent server-side / client-side verification of a Supabase JWT access token (GET /auth/v1/user)
+// Verificação independente, no servidor / no cliente, de um access token JWT do Supabase (GET /auth/v1/user)
 SupabaseAuthResult SupabaseVerifyAccessToken(const AuthServerConfig& cfg,
                                              const std::string& access_token);
 
-// Cloud profile & presence sync (public.profiles)
+// Sincronização de perfil e presença na nuvem (public.profiles)
 bool SupabaseFetchOwnProfile(const AuthServerConfig& cfg,
                              const std::string& access_token,
                              SupabaseAuthResult& inout_auth);
@@ -106,7 +106,7 @@ bool SupabaseSendPresenceHeartbeat(const AuthServerConfig& cfg,
                                    const std::string& access_token,
                                    const std::string& user_uuid);
 
-// Cloud friends operations (public.friendships + public.profiles)
+// Operações de amigos na nuvem (public.friendships + public.profiles)
 SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
                                            const std::string& access_token,
                                            const std::string& self_uuid);
@@ -131,8 +131,8 @@ bool SupabaseRemoveFriend(const AuthServerConfig& cfg,
                           std::string& out_error);
 
 // ============================================================================
-// Cloud Server Directory & NAT UDP Hole Punching Rendezvous (server_hosts + nat_signals)
-// Enables friends behind CGNAT / IPv6 SPI firewalls / rotating ISPs to connect from anywhere!
+// Diretório de servidores na nuvem e ponto de encontro para NAT UDP Hole Punching (server_hosts + nat_signals)
+// Permite que amigos atrás de CGNAT / firewalls SPI de IPv6 / provedores que trocam de IP se conectem de qualquer lugar!
 // ============================================================================
 struct CloudServerHostRecord {
     std::string invite_code;
@@ -145,14 +145,14 @@ struct CloudServerHostRecord {
     std::string stun_ipv4;
     uint16_t stun_port = 0;
     bool upnp_ready = false;
-    bool online = false; // true iff updated_at is within the last 75 seconds
+    bool online = false; // true se e somente se updated_at está dentro dos últimos 75 segundos
 };
 
 struct CloudNatSignalRecord {
     int64_t id = 0;
     std::string invite_code;
     std::string from_user_id;
-    std::string session_nonce; // 32 hex chars (128-bit)
+    std::string session_nonce; // 32 caracteres hex (128 bits)
     std::string client_lan_ipv4;
     std::string client_ipv6;
     uint16_t client_ipv6_port = 0;
@@ -165,47 +165,47 @@ struct CloudNatSignalRecord {
     bool host_acked = false;
 };
 
-// Host: publish/refresh live STUN + IPv6 + LAN endpoints for its hosted invite codes
+// Host: publica/atualiza os endpoints ativos de STUN + IPv6 + LAN para os seus códigos de convite hospedados
 bool SupabaseUpsertServerHosts(const AuthServerConfig& cfg,
                                const std::string& access_token,
                                const std::vector<CloudServerHostRecord>& hosts);
 
-// Host: delete its server_hosts rows cleanly on shutdown
+// Host: apaga de forma limpa as suas linhas em server_hosts ao desligar
 bool SupabaseDeleteServerHosts(const AuthServerConfig& cfg,
                                const std::string& access_token,
                                const std::vector<std::string>& invite_codes);
 
-// Client: lookup the host's latest live endpoints by invite_code (survives ISP IP rotation!)
+// Cliente: busca os endpoints ativos mais recentes do host pelo invite_code (sobrevive à troca de IP pelo provedor!)
 bool SupabaseLookupServerHost(const AuthServerConfig& cfg,
                               const std::string& access_token,
                               const std::string& invite_code,
                               CloudServerHostRecord& out_host);
 
-// Client: lightweight batch check of which saved invite_codes currently have an online host
+// Cliente: verificação leve em lote de quais invite_codes salvos têm um host online agora
 bool SupabaseCheckServersOnline(const AuthServerConfig& cfg,
                                 const std::string& access_token,
                                 const std::vector<std::string>& invite_codes,
                                 std::unordered_set<std::string>& out_online_codes);
 
-// Client: publish a NAT punch signal containing client's STUN IPv4:port + IPv6:port + LAN
+// Cliente: publica um sinal de punch de NAT com o IPv4:porta STUN + IPv6:porta + LAN do cliente
 bool SupabasePostNatSignal(const AuthServerConfig& cfg,
                            const std::string& access_token,
                            const CloudNatSignalRecord& sig,
                            int64_t& out_signal_id);
 
-// Client: check if host acked the punch signal (and read host's freshest STUN IP:port!)
+// Cliente: verifica se o host confirmou o sinal de punch (e lê o IP:porta STUN mais recente do host!)
 bool SupabaseGetNatSignal(const AuthServerConfig& cfg,
                           const std::string& access_token,
                           int64_t signal_id,
                           CloudNatSignalRecord& out_sig);
 
-// Host: fetch pending unacked NAT punch requests for its invite codes
+// Host: busca os pedidos de punch de NAT pendentes e não confirmados para os seus códigos de convite
 bool SupabasePollNatSignalsForHost(const AuthServerConfig& cfg,
                                    const std::string& access_token,
                                    const std::vector<std::string>& invite_codes,
                                    std::vector<CloudNatSignalRecord>& out_signals);
 
-// Host: acknowledge a punch signal with host's freshest STUN IPv4:port + IPv6:port
+// Host: confirma um sinal de punch com o IPv4:porta STUN + IPv6:porta mais recentes do host
 bool SupabaseAckNatSignal(const AuthServerConfig& cfg,
                           const std::string& access_token,
                           int64_t signal_id,
@@ -214,22 +214,22 @@ bool SupabaseAckNatSignal(const AuthServerConfig& cfg,
                           const std::string& host_ipv6,
                           uint16_t host_port);
 
-// Cleanup signal row after punch finishes or times out
+// Limpa a linha do sinal depois que o punch termina ou estoura o tempo
 bool SupabaseDeleteNatSignal(const AuthServerConfig& cfg,
                              const std::string& access_token,
                              int64_t signal_id);
 
 // ============================================================================
-// 24/7 Always-On Cloud Guilds, Full Message History & Atomic Host Lease Failover
-// Keeps every server and its entire message history alive 24/7 even when the
-// original creator's PC is completely turned off!
+// Guilds na nuvem 24/7 sempre ligadas, histórico completo de mensagens e failover atômico da concessão de host
+// Mantém todo servidor e todo o seu histórico de mensagens vivos 24/7 mesmo quando o
+// PC de quem criou está completamente desligado!
 // ============================================================================
 struct CloudGuildRecord {
     std::string invite_code;
     std::string owner_user_id;
     std::string server_name;
     uint32_t accent_color = 0x5865F2;
-    std::string state_json; // Serialized JSON object (GuildInfo + counters + ACLs)
+    std::string state_json; // Objeto JSON serializado (GuildInfo + contadores + ACLs)
     int64_t state_rev = 1;
 };
 
@@ -247,37 +247,37 @@ struct CloudHostLeaseResult {
     CloudServerHostRecord host{};
 };
 
-// Atomically claim or renew hosting for invite_code (PostgreSQL RPC claim_server_host_lease).
-// Succeeds with claimed=true if no host exists, caller already owns the lease, or previous host
-// went stale (>= stale_seconds). Otherwise returns claimed=false + the live winning host endpoints.
+// Reivindica ou renova de forma atômica a hospedagem de invite_code (RPC do PostgreSQL claim_server_host_lease).
+// Dá certo com claimed=true se não existe host, se quem chama já tem a concessão ou se o host anterior
+// ficou desatualizado (>= stale_seconds). Senão, retorna claimed=false + os endpoints ativos do host vencedor.
 CloudHostLeaseResult SupabaseClaimServerHostLease(const AuthServerConfig& cfg,
                                                   const std::string& access_token,
                                                   const CloudServerHostRecord& desired_host,
                                                   int stale_seconds = 35);
 
-// Persist/update 24/7 guild state in public.cloud_guilds (works for both Owner and active Failover Host).
+// Persiste/atualiza o estado 24/7 da guild em public.cloud_guilds (funciona tanto para o dono quanto para o host de failover ativo).
 bool SupabaseUpsertCloudGuild(const AuthServerConfig& cfg,
                               const std::string& access_token,
                               const CloudGuildRecord& guild);
 
-// Fetch 24/7 guild state snapshot by invite_code.
+// Busca o snapshot do estado 24/7 da guild pelo invite_code.
 bool SupabaseFetchCloudGuild(const AuthServerConfig& cfg,
                              const std::string& access_token,
                              const std::string& invite_code,
                              CloudGuildRecord& out_guild);
 
-// Lightweight batch check of which saved invite_codes have 24/7 cloud guild snapshots ready to wake.
+// Verificação leve em lote de quais invite_codes salvos têm snapshots de guild 24/7 na nuvem prontos para acordar.
 bool SupabaseCheckCloudGuildsExist(const AuthServerConfig& cfg,
                                    const std::string& access_token,
                                    const std::vector<std::string>& invite_codes,
                                    std::unordered_set<std::string>& out_cloud_codes);
 
-// Batched upsert of chat messages (new, edited, pinned, reacted, or soft-deleted) to public.cloud_messages.
+// Upsert em lote das mensagens de chat (novas, editadas, fixadas, com reação ou com exclusão lógica) em public.cloud_messages.
 bool SupabaseUpsertCloudMessages(const AuthServerConfig& cfg,
                                  const std::string& access_token,
                                  const std::vector<CloudMessageRow>& rows);
 
-// Fetch ALL messages for invite_code since server creation (auto-paginates 1000 rows/page).
+// Busca TODAS as mensagens de invite_code desde a criação do servidor (pagina sozinho, 1000 linhas por página).
 bool SupabaseFetchCloudMessages(const AuthServerConfig& cfg,
                                 const std::string& access_token,
                                 const std::string& invite_code,

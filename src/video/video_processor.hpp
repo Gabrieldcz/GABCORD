@@ -7,7 +7,7 @@
 
 namespace velox {
 
-// Sender-side GPU Video Processor: scales BGRA desktop texture -> NV12 target resolution in 1 GPU pass
+// Processador de vídeo na GPU do lado de quem envia: escala a textura BGRA do desktop -> resolução de destino NV12 numa passada só na GPU
 class GpuVideoProcessor {
 public:
     GpuVideoProcessor() = default;
@@ -20,10 +20,10 @@ public:
               uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h);
     void Shutdown();
 
-    // Converts & scales src_bgra into an internal NV12 GPU texture from a small ring buffer.
+    // Converte e escala src_bgra numa textura NV12 interna da GPU, tirada de um pequeno ring buffer.
     ID3D11Texture2D* ProcessBgraToNv12(ID3D11Texture2D* src_bgra);
 
-    // Optional CPU readback helper (used only when falling back to software encoder)
+    // Helper opcional de leitura de volta para a CPU (usado só ao cair para o encoder de software)
     bool ReadbackNv12ToCpu(ID3D11Texture2D* nv12_tex, std::vector<uint8_t>& out_nv12, uint32_t& out_stride);
 
     uint32_t DstWidth() const { return dst_w_; }
@@ -33,8 +33,8 @@ public:
 private:
     static constexpr size_t kRingSize = 4;
 
-    ID3D11Device* device_ = nullptr;       // non-owning
-    ID3D11DeviceContext* ctx_ = nullptr;   // non-owning
+    ID3D11Device* device_ = nullptr;       // não é dono
+    ID3D11DeviceContext* ctx_ = nullptr;   // não é dono
     ID3D11VideoDevice* video_dev_ = nullptr;
     ID3D11VideoContext* video_ctx_ = nullptr;
     ID3D11VideoProcessorEnumerator* vp_enum_ = nullptr;
@@ -42,7 +42,7 @@ private:
 
     ID3D11Texture2D* nv12_ring_[kRingSize]{};
     ID3D11VideoProcessorOutputView* out_views_[kRingSize]{};
-    ID3D11Texture2D* cached_in_src_ = nullptr; // AddRef'd while cached_in_view_ is live
+    ID3D11Texture2D* cached_in_src_ = nullptr; // Com AddRef enquanto cached_in_view_ está ativo
     ID3D11VideoProcessorInputView* cached_in_view_ = nullptr;
     ID3D11Texture2D* staging_nv12_ = nullptr;
     size_t ring_idx_ = 0;
@@ -52,7 +52,7 @@ private:
     std::string last_error_;
 };
 
-// Receiver-side GPU NV12 -> BGRA renderer via HLSL shader (renders directly to ImGui SRV on UI D3D11 device)
+// Renderizador NV12 -> BGRA na GPU do lado de quem recebe via shader HLSL (renderiza direto no SRV do ImGui, no dispositivo D3D11 da interface)
 class GpuNv12Renderer {
 public:
     GpuNv12Renderer() = default;
@@ -65,7 +65,7 @@ public:
     void Shutdown();
     void Clear() { ReleaseTextures(); }
 
-    // Uploads decoded NV12 planes and executes GPU BT.709 conversion into BgraSrv()
+    // Envia os planos NV12 decodificados e executa a conversão BT.709 na GPU para dentro de BgraSrv()
     bool UploadAndConvert(const uint8_t* y_data, uint32_t y_stride,
                           const uint8_t* uv_data, uint32_t uv_stride,
                           uint32_t width, uint32_t height);

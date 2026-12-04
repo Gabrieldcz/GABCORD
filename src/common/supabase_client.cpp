@@ -233,7 +233,7 @@ std::string ExtractSupabaseError(const std::string& body, DWORD status) {
         if (msg.empty()) msg = j.value("message", std::string{});
         if (msg.empty()) msg = j.value("error", std::string{});
         if (!msg.empty()) {
-            // Translate most common GoTrue messages to clear Portuguese
+            // Traduz as mensagens mais comuns do GoTrue para um português claro
             if (msg.find("Invalid login credentials") != std::string::npos) return "E-mail ou senha incorretos.";
             if (msg.find("Email not confirmed") != std::string::npos) return "Confirme o código enviado para o seu e-mail.";
             if (msg.find("User already registered") != std::string::npos) return "Já existe uma conta cadastrada com este e-mail.";
@@ -358,7 +358,7 @@ bool SupabaseFetchOwnProfile(const AuthServerConfig& cfg,
         inout_auth.banner_color = p.value("banner_color", inout_auth.banner_color) & 0xFFFFFFu;
         inout_auth.custom_status = p.value("custom_status", inout_auth.custom_status);
         inout_auth.bio = p.value("bio", inout_auth.bio);
-        // Authoritative owner check: requires verified email matching locked owner email
+        // Verificação oficial do dono: exige email verificado igual ao email de dono travado
         inout_auth.is_app_owner = inout_auth.email_verified && cfg.IsAppOwnerEmail(inout_auth.email);
         return true;
     } catch (...) {
@@ -412,7 +412,7 @@ SupabaseAuthResult SupabaseSignUp(const AuthServerConfig& cfg,
             out.message = "Conta criada com sucesso!";
             return out;
         }
-        // Standard Supabase email confirmation flow (supports both OTP code and direct link click)
+        // Fluxo padrão de confirmação de email do Supabase (aceita tanto o código OTP quanto o clique direto no link)
         out.ok = true;
         out.needs_verification = true;
         out.email = email;
@@ -750,7 +750,7 @@ SupabaseAuthResult SupabaseSignInWithGoogle(const AuthServerConfig& cfg,
         return out;
     }
 
-    // 1. Bind local loopback callback listener (prefers 127.0.0.1:47891, falls back to ephemeral port)
+    // 1. Abre o listener local de callback em loopback (prefere 127.0.0.1:47891, cai para uma porta efêmera)
     SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (listener == INVALID_SOCKET) {
         out.error = "Falha ao abrir porta local de retorno OAuth.";
@@ -780,7 +780,7 @@ SupabaseAuthResult SupabaseSignInWithGoogle(const AuthServerConfig& cfg,
     getsockname(listener, reinterpret_cast<sockaddr*>(&sin), &slen);
     uint16_t port = ntohs(sin.sin_port);
 
-    // 2. PKCE verifier + S256 challenge
+    // 2. Verifier PKCE + challenge S256
     uint8_t vraw[32]{};
     if (!CryptoRandomBytes(vraw, sizeof(vraw))) {
         closesocket(listener);
@@ -800,11 +800,11 @@ SupabaseAuthResult SupabaseSignInWithGoogle(const AuthServerConfig& cfg,
         "&code_challenge_method=s256"
         "&prompt=select_account";
 
-    // 3. Open user's default browser directly to Google account selector!
+    // 3. Abre o navegador padrão do usuário direto no seletor de contas do Google!
     std::wstring wurl = ToWide(auth_url);
     ShellExecuteW(nullptr, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 
-    // 4. Wait for callback (handles BOTH PKCE ?code=... AND implicit #access_token=... seamlessly!)
+    // 4. Espera o callback (trata sem emendas TANTO o ?code=... do PKCE QUANTO o #access_token=... implícito!)
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::max(20, timeout_seconds));
     std::string pkce_code;
     std::string imp_access_token;
@@ -884,7 +884,7 @@ SupabaseAuthResult SupabaseSignInWithGoogle(const AuthServerConfig& cfg,
                 closesocket(cli);
                 break;
             }
-            // No query code -> implicit hash fragment (#access_token=...) bridge
+            // Sem code na query -> ponte para o fragmento de hash implícito (#access_token=...)
             send_http(hash_bridge_html);
             closesocket(cli);
             continue;
@@ -1125,7 +1125,7 @@ bool SupabaseSendFriendRequest(const AuthServerConfig& cfg,
         return false;
     }
 
-    // Check if they already sent us a pending request -> auto-accept!
+    // Verifica se a pessoa já nos mandou um pedido pendente -> aceita sozinho!
     SbHttpResp rev = SupabaseHttp(cfg, "GET",
                                   "/rest/v1/friendships?requester_id=eq." + UrlEnc(target_uuid) +
                                   "&addressee_id=eq." + UrlEnc(self_uuid) + "&select=status",
@@ -1518,8 +1518,8 @@ bool SupabaseUpsertCloudGuild(const AuthServerConfig& cfg,
 
     const std::string now_iso = NowIso8601Utc();
 
-    // 1. Try PATCH first so both the original Owner AND an elected Failover Host update cleanly
-    //    without altering owner_user_id or tripping the INSERT-only owner RLS check.
+    // 1. Tenta PATCH primeiro, para tanto o dono original QUANTO um host de failover eleito atualizarem de forma limpa
+    //    sem mexer em owner_user_id nem esbarrar na checagem RLS de dono, que só vale para INSERT.
     nlohmann::json patch_body{
         {"server_name", guild.server_name.empty() ? "GABCORD" : guild.server_name},
         {"accent_color", static_cast<int>(guild.accent_color & 0xFFFFFFu)},
@@ -1537,7 +1537,7 @@ bool SupabaseUpsertCloudGuild(const AuthServerConfig& cfg,
         } catch (...) {}
     }
 
-    // 2. Row does not exist yet -> INSERT with caller as owner_user_id
+    // 2. A linha ainda não existe -> INSERT com quem chamou como owner_user_id
     if (guild.owner_user_id.empty()) return false;
     nlohmann::json ins_body{
         {"invite_code", guild.invite_code},

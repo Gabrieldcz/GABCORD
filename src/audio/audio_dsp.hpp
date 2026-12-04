@@ -12,19 +12,19 @@ struct DenoiseState;
 namespace velox {
 
 constexpr int kAudioSampleRate = 48000;
-constexpr int kAudioFrameSamples = 960; // 20 ms at 48 kHz (= 2 x 480-sample RNNoise frames)
+constexpr int kAudioFrameSamples = 960; // 20 ms a 48 kHz (= 2 quadros RNNoise de 480 amostras)
 
 struct VoiceDspConfig {
     float input_gain = 1.0f;                 // 0.0 .. 3.0
-    bool high_pass_enabled = true;           // 85 Hz 2nd-order Butterworth HPF
-    bool noise_suppression_enabled = true;   // RNNoise GRU Neural Network Noise Suppression + Neural VAD
+    bool high_pass_enabled = true;           // HPF Butterworth de 2ª ordem em 85 Hz
+    bool noise_suppression_enabled = true;   // Supressão de ruído por rede neural GRU (RNNoise) + VAD neural
     int noise_suppression_mode = 1;          // 0=Desligado, 1=Padrão (RNNoise), 2=Forte (Teclado Mecânico)
-    bool voice_clarity_eq_enabled = true;    // Studio de-mud (260Hz), vocal presence (+2dB @ 3.2kHz), de-ess (7.5kHz)
-    bool agc_enabled = true;                 // Speech-locked smart AGC + 3:1 soft-knee vocal compressor + peak limiter
+    bool voice_clarity_eq_enabled = true;    // Tira o embolado estilo estúdio (260Hz), presença vocal (+2dB @ 3.2kHz), de-esser (7.5kHz)
+    bool agc_enabled = true;                 // AGC inteligente travado na fala + compressor vocal 3:1 soft-knee + limitador de pico
     bool use_push_to_talk = false;
-    bool auto_vad_sensitivity = false;       // Automatic noise-floor tracking VAD threshold
+    bool auto_vad_sensitivity = false;       // Limiar do VAD com acompanhamento automático do piso de ruído
     float vad_threshold_db = -42.0f;         // -70 .. -10 dBFS
-    float vad_hold_ms = 340.0f;              // Smooth release hold tail
+    float vad_hold_ms = 340.0f;              // Cauda suave de hold no release
 };
 
 class VoiceDsp {
@@ -37,8 +37,8 @@ public:
 
     void Reset();
 
-    // Processes one mono 48kHz frame (960 samples = 20ms) in-place.
-    // Outputs post-denoise RMS level in dBFS and whether voice gate is open.
+    // Processa in-place um quadro mono de 48kHz (960 amostras = 20ms).
+    // Devolve o nível RMS pós-denoise em dBFS e se o gate de voz está aberto.
     void ProcessFrame(float* samples, size_t count, const VoiceDspConfig& cfg,
                       bool ptt_pressed, float& out_level_db, bool& out_voice_active);
 
@@ -47,7 +47,7 @@ public:
 
 private:
     static constexpr size_t kRnnoiseFrameSize = 480; // 10ms @ 48 kHz
-    static constexpr size_t kPreRollSamples = 480;   // 10ms lookahead so initial syllables are never chopped
+    static constexpr size_t kPreRollSamples = 480;   // lookahead de 10ms para nunca cortar as sílabas iniciais
 
     struct Biquad {
         float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f;
@@ -74,11 +74,11 @@ private:
     Biquad eq_presence_{};
     Biquad eq_deess_{};
 
-    // 10ms pre-roll delay line (lookahead voice gate)
+    // linha de atraso de pre-roll de 10ms (gate de voz com lookahead)
     std::array<float, kPreRollSamples> preroll_{};
     std::vector<float> work_buf_;
 
-    // Hybrid Neural + Energy VAD & Smooth Gate state
+    // Estado do VAD híbrido (neural + energia) e do gate suave
     float gate_gain_ = 0.0f;
     float hold_remaining_ms_ = 0.0f;
     bool gate_open_ = false;
@@ -86,7 +86,7 @@ private:
     float noise_floor_db_ = -62.0f;
     float effective_vad_db_ = -42.0f;
 
-    // Speech-locked AGC + Soft-knee Vocal Compressor + Envelope Limiter state
+    // Estado do AGC travado na fala + compressor vocal soft-knee + limitador por envelope
     float agc_gain_ = 1.0f;
     float comp_env_ = 0.0f;
     float limiter_gain_ = 1.0f;
@@ -107,7 +107,7 @@ public:
     int ExpectedPacketLoss() const { return expected_loss_pct_; }
 
     int Encode(const float* pcm, int frame_samples, uint8_t* out_data, int max_out_bytes);
-    // Pass data==nullptr or len==0 for Opus Packet Loss Concealment (PLC)
+    // Passe data==nullptr ou len==0 para a ocultação de perda de pacotes do Opus (PLC)
     int Decode(const uint8_t* data, int len, float* out_pcm, int frame_samples, bool decode_fec = false);
 
     void Destroy();

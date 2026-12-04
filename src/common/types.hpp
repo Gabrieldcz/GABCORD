@@ -35,7 +35,7 @@ enum class PresenceStatus : uint8_t {
     Invisible = 3
 };
 
-// Discord-style per-server role permission bitmask
+// Máscara de bits de permissões de cargo por servidor, estilo Discord
 enum RolePerm : uint32_t {
     Perm_None           = 0u,
     Perm_Administrator  = 1u << 0,
@@ -64,10 +64,10 @@ struct RoleInfo {
     uint64_t id = 0;
     std::string name;
     uint32_t color = 0x99AAB5; // 0xRRGGBB
-    int32_t position = 0;      // Higher position outranks lower position
+    int32_t position = 0;      // Posição maior tem precedência sobre posição menor
     uint32_t permissions = 0;
-    bool hoist = false;        // Display separately in member list
-    bool is_default = false;   // @everyone role (cannot be deleted)
+    bool hoist = false;        // Mostra separado na lista de membros
+    bool is_default = false;   // cargo @everyone (não pode ser apagado)
 };
 
 struct MemberRoleEntry {
@@ -115,7 +115,7 @@ struct FriendRequestEntry {
     std::string display_name;
     uint32_t accent_color = 0x5865F2;
     std::string avatar_hash;
-    bool incoming = true; // true = received by self, false = sent by self
+    bool incoming = true; // true = recebido pelo próprio usuário, false = enviado pelo próprio usuário
 };
 
 struct StreamSettings {
@@ -138,7 +138,7 @@ struct ChatAttachment {
     std::string sha256;
     bool is_image = false;
     bool is_gif = false;
-    std::string thumb_hash; // optional media_blobs hash for instant inline preview
+    std::string thumb_hash; // hash opcional de media_blobs para prévia inline instantânea
 };
 
 struct FileTransferProgress {
@@ -216,7 +216,7 @@ struct GuildInfo {
     std::vector<RoleInfo> roles;
     std::vector<MemberRoleEntry> member_roles;
     std::vector<BannedMemberInfo> bans;
-    std::vector<GuildMemberRecord> members; // Persistent roster of all known members (online + offline)
+    std::vector<GuildMemberRecord> members; // Lista persistente de todos os membros conhecidos (online + offline)
 };
 
 struct PeerInfo {
@@ -251,7 +251,7 @@ const char* ResolutionPresetLabel(ResolutionPreset preset);
 const char* VideoCodecLabel(VideoCodec codec);
 std::string FormatStreamBadge(const StreamSettings& s);
 
-// Role & permission helpers (shared by server enforcement & client UI)
+// Helpers de cargos e permissões (compartilhados entre a aplicação no servidor e a interface do cliente)
 uint32_t ComputeGuildPermissions(const GuildInfo& guild, uint64_t account_id, bool is_app_owner);
 bool GuildMemberHasPermission(const GuildInfo& guild, uint64_t account_id, bool is_app_owner, uint32_t perm);
 int32_t GetHighestRolePosition(const GuildInfo& guild, uint64_t account_id, bool is_app_owner);
@@ -261,7 +261,7 @@ uint32_t ResolveMemberDisplayColor(const GuildInfo& guild, const PeerInfo& peer)
 uint32_t ResolveMemberDisplayColor(const GuildInfo& guild, uint64_t account_id, bool is_app_owner, uint32_t accent_color);
 std::vector<const RoleInfo*> GetMemberRolesSorted(const GuildInfo& guild, uint64_t account_id);
 
-// JSON serialization
+// Serialização JSON
 void to_json(nlohmann::json& j, const RoleInfo& r);
 void from_json(const nlohmann::json& j, RoleInfo& r);
 

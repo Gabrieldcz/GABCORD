@@ -229,7 +229,7 @@ bool CreateDeviceD3D(HWND hwnd) {
     sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     sd.BufferDesc.RefreshRate.Numerator = 0;
     sd.BufferDesc.RefreshRate.Denominator = 1;
-    // Windowed swap chain: match exact creation flags during ResizeBuffers (critical on CS2 4:3 resolution switches!)
+    // Swap chain em janela: usa exatamente as mesmas flags de criação no ResizeBuffers (essencial nas trocas para resolução 4:3 do CS2!)
     g_swapchain_flags = g_allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
     sd.Flags = g_swapchain_flags;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -271,7 +271,7 @@ void TrimDxgiDriverMemory(ID3D11Device* dev) {
 
 void TrimProcessMemoryForBackground(ID3D11Device* dev) {
     TrimDxgiDriverMemory(dev);
-    // Soft working-set trim: releases cold startup/UI pages back to Windows without starving live audio/network threads!
+    // Corte suave do working set: devolve ao Windows as páginas frias de inicialização/interface sem faltar memória para as threads de áudio/rede ao vivo!
     SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0);
 }
 
@@ -431,8 +431,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     SetUnhandledExceptionFilter(GabUnhandledExceptionFilter);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    // Single-instance behavior (just like Discord):
-    // If GABCORD is already running (even hidden in system tray!), restore it or forward gabcord:// invite link!
+    // Comportamento de instância única (igual ao Discord):
+    // Se o GABCORD já está rodando (mesmo escondido na bandeja do sistema!), restaura a janela ou repassa o link de convite gabcord://!
     std::string startup_link = ExtractInviteArgFromCmdLine();
     {
         HWND existing = FindWindowW(kGabcordWndClass, nullptr);
@@ -475,7 +475,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         return 1;
     }
 
-    // Native Windows 11 Obsidian Titlebar matching #0E1015 L0 deep rail!
+    // Barra de título Obsidian nativa do Windows 11 combinando com a faixa L0 #0E1015!
     BOOL dark_mode = TRUE;
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode, sizeof(dark_mode));
     COLORREF caption_col = RGB(14, 16, 21);
@@ -529,7 +529,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             dyn_icon_small = new_small;
         }
         if (sync_shortcuts) {
-            // Update any existing GABCORD.lnk shortcut on Desktop / Start Menu without blocking UI!
+            // Atualiza qualquer atalho GABCORD.lnk existente na Área de Trabalho / Menu Iniciar sem travar a interface!
             std::thread([theme_id]() {
                 CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
                 velox::SyncGabcordShortcutsWithThemeIcon(theme_id, false);
@@ -556,8 +556,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         ui.HandleExternalInviteLink(startup_link);
     }
 
-    // Pre-measure AutoResizeY cards (e.g. ##AuthCard) on 1 silent layout frame before the first Present(),
-    // eliminating the 1-frame empty-card flash on startup and ensuring PrintWindow/Alt-Tab always sees full UI.
+    // Pré-mede os cards AutoResizeY (ex.: ##AuthCard) num quadro de layout silencioso antes do primeiro Present(),
+    // eliminando o flash de 1 quadro com card vazio na inicialização e garantindo que PrintWindow/Alt-Tab sempre vejam a interface completa.
     if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
@@ -604,7 +604,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             }
         }
 
-        // Handle @mention / friend-request taskbar flash + native tray balloon when unfocused or minimized
+        // Trata o piscar da barra de tarefas + balão nativo da bandeja para @menção / pedido de amizade quando sem foco ou minimizado
         {
             std::string ftitle, fbody;
             if (core.ConsumeFlashRequest(ftitle, fbody)) {
@@ -623,7 +623,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             }
         }
 
-        // Keep tray hover tooltip reflecting active voice call / mute state
+        // Mantém o tooltip de hover da bandeja refletindo a call de voz ativa / estado de mute
         bool in_voice_call = false;
         {
             auto snap_tip = core.GetSnapshotPtr();
@@ -637,13 +637,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             }
         }
 
-        // One-time post-startup DXGI trim releases one-shot shader compiler scratch memory even while visible!
+        // Corte único do DXGI depois da inicialização libera a memória de rascunho do compilador de shaders mesmo com a janela visível!
         if (!did_startup_dxgi_trim && (GetTickCount() - startup_tick) >= 2200u) {
             did_startup_dxgi_trim = true;
             TrimDxgiDriverMemory(g_d3d_device);
         }
 
-        // Hidden to tray OR minimized -> zero GPU rendering, deep DXGI+working-set trim once, instant wakeup on input!
+        // Escondido na bandeja OU minimizado -> zero renderização na GPU, corte profundo de DXGI+working set uma vez, desperta na hora com entrada!
         if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
             if (!was_background) {
                 was_background = true;
@@ -656,7 +656,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             continue;
         }
 
-        // Fullscreen game (e.g. CS2 4:3 stretched) occluded our swapchain -> trim GPU scratch & keep ~0% CPU/GPU!
+        // Jogo em tela cheia (ex.: CS2 4:3 esticado) cobriu nossa swapchain -> corta o rascunho da GPU e mantém ~0% de CPU/GPU!
         if (g_swapchain_occluded) {
             if (!was_background) {
                 was_background = true;
@@ -758,10 +758,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         } else if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
             recover_d3d_device();
         } else if (!high_fps) {
-            // Event-Driven Adaptive Frame Pacing:
-            // - Always let the first 3 layout frames settle without sleeping
-            // - 0ms wakeup on any mouse/key/window event OR incoming network state update (WM_STATE_WAKE)
-            // - Deep 350-450ms sleep when completely idle (~2 FPS / 0.00% CPU / ~0% GPU!)
+            // Pacing de quadros adaptativo orientado a eventos:
+            // - Sempre deixa os 3 primeiros quadros de layout assentarem sem dormir
+            // - Desperta em 0ms com qualquer evento de mouse/teclado/janela OU atualização de estado de rede recebida (WM_STATE_WAKE)
+            // - Sono profundo de 350-450ms quando totalmente ocioso (~2 FPS / 0.00% de CPU / ~0% de GPU!)
             const DWORD since_input = GetTickCount() - g_last_input_tick;
             const bool state_changed = (cur_state_ver != last_rendered_state_ver);
             last_rendered_state_ver = cur_state_ver;

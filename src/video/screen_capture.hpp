@@ -32,9 +32,9 @@ public:
     bool Init(int monitor_index);
     void Shutdown();
 
-    // Captures latest frame into internal GPU BGRA texture.
-    // Returns true if out_tex is valid (either freshly updated or cached on timeout).
-    // out_new_frame is true if desktop actually changed since last call.
+    // Captura o quadro mais recente numa textura BGRA interna da GPU.
+    // Retorna true se out_tex é válida (seja recém-atualizada ou a do cache no timeout).
+    // out_new_frame é true se o desktop de fato mudou desde a última chamada.
     bool AcquireFrame(ID3D11Texture2D** out_tex, uint32_t timeout_ms, bool& out_new_frame);
 
     ID3D11Device* Device() const { return device_; }

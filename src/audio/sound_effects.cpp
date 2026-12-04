@@ -11,8 +11,8 @@ namespace {
 constexpr double kTwoPi = 6.28318530717958647692;
 constexpr double kPiSfx = 3.14159265358979323846;
 
-// Synthesizes a warm, glossy polyphonic note (fundamental + soft harmonic overtone + gentle stereo spread)
-// using a smooth raised-cosine attack and exponential bell decay -> crisp, pleasant, zero harsh buzz.
+// Sintetiza uma nota polifônica quente e brilhante (fundamental + harmônico suave + leve abertura estéreo)
+// usando ataque suave em cosseno elevado e decaimento exponencial de sino -> nítido, agradável, sem zumbido áspero.
 void AddTone(std::vector<float>& stereo,
              double start_sec,
              double dur_sec,
@@ -42,7 +42,7 @@ void AddTone(std::vector<float>& stereo,
     for (size_t i = 0; i < count; ++i) {
         const double t = static_cast<double>(i) / sr;
         const double u = static_cast<double>(i) / static_cast<double>(count);
-        // Smooth glide if freq_start != freq_end
+        // Glide suave se freq_start != freq_end
         const double f = freq_start_hz + (freq_end_hz - freq_start_hz) * (u * u * (3.0 - 2.0 * u));
         phase1 += kTwoPi * f / sr;
         phase2 += kTwoPi * (f * 2.0) / sr;
@@ -59,7 +59,7 @@ void AddTone(std::vector<float>& stereo,
             env *= 0.5 * (1.0 - std::cos(kPiSfx * r));
         }
 
-        // Subtle shimmer attenuation on upper harmonics over time (natural marimba/glass bell feel)
+        // Atenuação sutil do brilho nos harmônicos superiores ao longo do tempo (sensação natural de marimba/sino de vidro)
         const double h_decay = std::exp(-t / std::max(0.012, decay_tau_sec * 0.55));
         const float wave = static_cast<float>(
             std::sin(phase1) +
@@ -89,7 +89,7 @@ SoundEffectsMixer::SoundEffectsMixer() {
 }
 
 void SoundEffectsMixer::SynthesizeAllCues() {
-    // 0. CallJoin: uplifting warm two-step fifth chime (D5 -> A5 + gentle D6 shimmer)
+    // 0. CallJoin: carrilhão quente e animado em quinta, em dois passos (D5 -> A5 + leve brilho em D6)
     {
         auto& b = cues_[static_cast<size_t>(SoundCue::CallJoin)];
         AddTone(b, 0.000, 0.130, 587.33, 587.33, 0.55f, 0.005, 0.075, 0.20f, 0.04f, -0.10f);
@@ -98,7 +98,7 @@ void SoundEffectsMixer::SynthesizeAllCues() {
         NormalizeCue(b, 0.34f);
     }
 
-    // 1. CallLeave: smooth mellow descending fifth chime (A5 -> D5)
+    // 1. CallLeave: carrilhão suave e aveludado em quinta descendente (A5 -> D5)
     {
         auto& b = cues_[static_cast<size_t>(SoundCue::CallLeave)];
         AddTone(b, 0.000, 0.125, 880.00, 860.00, 0.55f, 0.005, 0.070, 0.16f, 0.03f, +0.10f);
@@ -106,7 +106,7 @@ void SoundEffectsMixer::SynthesizeAllCues() {
         NormalizeCue(b, 0.34f);
     }
 
-    // 2. PeerJoin: bright friendly glass/marimba pop (E5 -> B5)
+    // 2. PeerJoin: "pop" de vidro/marimba, brilhante e simpático (E5 -> B5)
     {
         auto& b = cues_[static_cast<size_t>(SoundCue::PeerJoin)];
         AddTone(b, 0.000, 0.095, 659.25, 659.25, 0.55f, 0.004, 0.055, 0.22f, 0.05f, -0.08f);
@@ -114,7 +114,7 @@ void SoundEffectsMixer::SynthesizeAllCues() {
         NormalizeCue(b, 0.30f);
     }
 
-    // 3. PeerLeave: gentle low-key descending two-tone (G4 -> D4)
+    // 3. PeerLeave: dois tons descendentes, suaves e discretos (G4 -> D4)
     {
         auto& b = cues_[static_cast<size_t>(SoundCue::PeerLeave)];
         AddTone(b, 0.000, 0.095, 392.00, 385.00, 0.58f, 0.004, 0.055, 0.14f, 0.02f, +0.08f);
@@ -122,7 +122,7 @@ void SoundEffectsMixer::SynthesizeAllCues() {
         NormalizeCue(b, 0.28f);
     }
 
-    // 4. Mute: quick crisp tactile downward tick (520 -> 370 Hz)
+    // 4. Mute: tique tátil curto e nítido para baixo (520 -> 370 Hz)
     {
         auto& b = cues_[static_cast<size_t>(SoundCue::Mute)];
         AddTone(b, 0.000, 0.048, 523.25, 500.00, 0.55f, 0.003, 0.030, 0.15f, 0.02f, 0.0f);
@@ -130,7 +130,7 @@ void SoundEffectsMixer::SynthesizeAllCues() {
         NormalizeCue(b, 0.26f);
     }
 
-    // 5. Unmute: quick crisp tactile upward tick (370 -> 587 Hz)
+    // 5. Unmute: tique tátil curto e nítido para cima (370 -> 587 Hz)
     {
         auto& b = cues_[static_cast<size_t>(SoundCue::Unmute)];
         AddTone(b, 0.000, 0.048, 370.00, 385.00, 0.55f, 0.003, 0.030, 0.15f, 0.02f, 0.0f);
@@ -138,7 +138,7 @@ void SoundEffectsMixer::SynthesizeAllCues() {
         NormalizeCue(b, 0.26f);
     }
 
-    // 6. Deafen: muted low descending cadence (440 -> 294 Hz)
+    // 6. Deafen: cadência grave e abafada descendente (440 -> 294 Hz)
     {
         auto& b = cues_[static_cast<size_t>(SoundCue::Deafen)];
         AddTone(b, 0.000, 0.075, 440.00, 420.00, 0.55f, 0.004, 0.045, 0.12f, 0.01f, 0.0f);
@@ -146,7 +146,7 @@ void SoundEffectsMixer::SynthesizeAllCues() {
         NormalizeCue(b, 0.28f);
     }
 
-    // 7. Undeafen: bright upward recovery cadence (311 -> 494 Hz)
+    // 7. Undeafen: cadência brilhante de retorno, para cima (311 -> 494 Hz)
     {
         auto& b = cues_[static_cast<size_t>(SoundCue::Undeafen)];
         AddTone(b, 0.000, 0.070, 311.13, 325.00, 0.55f, 0.004, 0.042, 0.15f, 0.02f, 0.0f);
@@ -154,7 +154,7 @@ void SoundEffectsMixer::SynthesizeAllCues() {
         NormalizeCue(b, 0.28f);
     }
 
-    // 8. StreamStart: airy shimmering major triad (C5 -> E5 -> G5/C6)
+    // 8. StreamStart: tríade maior aérea e cintilante (C5 -> E5 -> G5/C6)
     {
         auto& b = cues_[static_cast<size_t>(SoundCue::StreamStart)];
         AddTone(b, 0.000, 0.110, 523.25, 523.25, 0.48f, 0.004, 0.065, 0.18f, 0.04f, -0.14f);
@@ -164,7 +164,7 @@ void SoundEffectsMixer::SynthesizeAllCues() {
         NormalizeCue(b, 0.28f);
     }
 
-    // 9. MessageNotify: subtle soft glass droplet
+    // 9. MessageNotify: gota de vidro suave e discreta
     {
         auto& b = cues_[static_cast<size_t>(SoundCue::MessageNotify)];
         AddTone(b, 0.000, 0.060, 783.99, 820.00, 0.45f, 0.003, 0.035, 0.14f, 0.02f, -0.05f);

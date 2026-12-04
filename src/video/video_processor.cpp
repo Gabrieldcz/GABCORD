@@ -22,7 +22,7 @@ VSOut main(uint id : SV_VertexID) {
 }
 )";
 
-// BT.709 limited-range NV12 -> RGB conversion
+// Conversão NV12 -> RGB BT.709 em faixa limitada
 const char* kNv12PsHlsl = R"(
 Texture2D<float>  texY  : register(t0);
 Texture2D<float2> texUV : register(t1);
@@ -103,17 +103,17 @@ bool GpuVideoProcessor::Init(ID3D11Device* device, ID3D11DeviceContext* ctx,
         return false;
     }
 
-    // Configure BT.709 color spaces (Full-range RGB input -> Limited-range BT.709 NV12 output)
+    // Configura os espaços de cor BT.709 (entrada RGB em faixa completa -> saída NV12 BT.709 em faixa limitada)
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs{};
     in_cs.Usage = 0;
-    in_cs.RGB_Range = 0; // Full range RGB (0-255)
+    in_cs.RGB_Range = 0; // RGB em faixa completa (0-255)
     in_cs.YCbCr_Matrix = 1; // BT.709
     in_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
     video_ctx_->VideoProcessorSetStreamColorSpace(vp_, 0, &in_cs);
 
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs{};
     out_cs.Usage = 0;
-    out_cs.RGB_Range = 1; // Studio/limited range
+    out_cs.RGB_Range = 1; // Faixa de estúdio/limitada
     out_cs.YCbCr_Matrix = 1; // BT.709
     out_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
     video_ctx_->VideoProcessorSetOutputColorSpace(vp_, &out_cs);
@@ -137,7 +137,7 @@ bool GpuVideoProcessor::Init(ID3D11Device* device, ID3D11DeviceContext* ctx,
     for (size_t i = 0; i < kRingSize; ++i) {
         hr = device_->CreateTexture2D(&td, nullptr, &nv12_ring_[i]);
         if (FAILED(hr) || !nv12_ring_[i]) {
-            // Try without SHADER_RESOURCE if driver restricts NV12 bind flags
+            // Tenta sem SHADER_RESOURCE se o driver restringe as flags de bind do NV12
             td.BindFlags = D3D11_BIND_RENDER_TARGET;
             hr = device_->CreateTexture2D(&td, nullptr, &nv12_ring_[i]);
         }
@@ -180,7 +180,7 @@ void GpuVideoProcessor::Shutdown() {
 ID3D11Texture2D* GpuVideoProcessor::ProcessBgraToNv12(ID3D11Texture2D* src_bgra) {
     if (!vp_ || !video_dev_ || !video_ctx_ || !src_bgra) return nullptr;
 
-    // Cache the input view for the steady desktop capture texture (eliminates 60-120 COM allocations/sec!)
+    // Guarda em cache a view de entrada da textura fixa de captura do desktop (elimina 60-120 alocações COM por segundo!)
     if (src_bgra != cached_in_src_ || !cached_in_view_) {
         if (cached_in_view_) { cached_in_view_->Release(); cached_in_view_ = nullptr; }
         if (cached_in_src_) { cached_in_src_->Release(); cached_in_src_ = nullptr; }
@@ -248,7 +248,7 @@ bool GpuVideoProcessor::ReadbackNv12ToCpu(ID3D11Texture2D* nv12_tex, std::vector
 }
 
 // ============================================================================
-// GpuNv12Renderer (Receiver-side GPU NV12 -> BGRA SRV via HLSL)
+// GpuNv12Renderer (NV12 -> SRV BGRA na GPU do lado de quem recebe, via HLSL)
 // ============================================================================
 
 GpuNv12Renderer::~GpuNv12Renderer() {
@@ -260,7 +260,7 @@ bool GpuNv12Renderer::Init(ID3D11Device* ui_device, ID3D11DeviceContext* ui_ctx)
     if (!ui_device || !ui_ctx) return false;
     device_ = ui_device;
     ctx_ = ui_ctx;
-    // Defer HLSL compilation until the first video frame arrives so startup touches zero D3DCompile/NV12 shader RAM!
+    // Adia a compilação do HLSL até chegar o primeiro quadro de vídeo, para a inicialização não tocar em nada de RAM de D3DCompile/shader NV12!
     return true;
 }
 
@@ -435,10 +435,10 @@ bool GpuNv12Renderer::UploadAndConvert(const uint8_t* y_data, uint32_t y_stride,
         return false;
     }
 
-    // Save & reset full D3D11 rasterizer/blend/depth state!
-    // CRITICAL: ImGui leaves ScissorEnable=TRUE with its last draw call's clip rect on the shared D3D11 context;
-    // resetting RSSetState/OMSetBlendState/OMSetDepthStencilState prevents the NV12->BGRA fullscreen triangle
-    // from being scissor-clipped to black or a stale corner!
+    // Salva e reseta todo o estado de rasterizer/blend/depth do D3D11!
+    // ESSENCIAL: o ImGui deixa ScissorEnable=TRUE com o retângulo de recorte do seu último draw call no contexto D3D11 compartilhado;
+    // resetar RSSetState/OMSetBlendState/OMSetDepthStencilState impede que o triângulo de tela cheia NV12->BGRA
+    // seja recortado pelo scissor e fique preto ou num canto desatualizado!
     ID3D11RenderTargetView* old_rtv = nullptr;
     ID3D11DepthStencilView* old_dsv = nullptr;
     ctx_->OMGetRenderTargets(1, &old_rtv, &old_dsv);

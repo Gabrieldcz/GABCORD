@@ -20,7 +20,7 @@ bool VideoPacketizer::Packetize(uint32_t sender_id, uint32_t udp_token, uint32_t
         return false;
     }
 
-    // Reuse existing inner vector buffers to eliminate steady-state heap allocations per frame!
+    // Reaproveita os buffers de vector internos já existentes, para eliminar as alocações no heap por quadro em regime estável!
     out_packets.resize(total_frags);
     for (size_t i = 0; i < total_frags; ++i) {
         const size_t offset = i * kMaxVideoFragmentPayload;
@@ -69,17 +69,17 @@ bool VideoReassembler::PushFragment(const UdpVideoFragmentHeader& hdr, const uin
     if (hdr.frag_count == 0 || hdr.frag_count > kMaxFragmentsPerFrame || hdr.frag_index >= hdr.frag_count) {
         return false;
     }
-    // Non-final fragments from VideoPacketizer are always full kMaxVideoFragmentPayload chunks
+    // Fragmentos não finais do VideoPacketizer são sempre pedaços cheios de kMaxVideoFragmentPayload
     if (hdr.frag_count > 1 && hdr.frag_index + 1 < hdr.frag_count && payload_len != kMaxVideoFragmentPayload) {
         return false;
     }
 
-    // Ignore stale frames older than what we already displayed
+    // Ignora quadros velhos, anteriores ao que já foi exibido
     if (has_emitted_ && static_cast<int32_t>(hdr.frame_id - last_emitted_frame_id_) <= 0) {
         return false;
     }
 
-    // Adaptive expiry windows so large keyframes over Wi-Fi / 36ms-batched Cloud Relay / high-RTT WAN finish cleanly
+    // Janelas de expiração adaptativas para keyframes grandes terminarem direito pelo Wi-Fi / Cloud Relay em lotes de 36ms / WAN com RTT alto
     const uint32_t kf_max_age_ms = relay_mode_ ? 650u : std::clamp<uint32_t>(380u + rtt_ms_ * 2u, 380u, 650u);
     const uint32_t delta_max_age_ms = relay_mode_ ? 240u : std::clamp<uint32_t>(120u + rtt_ms_, 120u, 280u);
     const uint32_t pli_cooldown_ms = relay_mode_ ? 850u : std::clamp<uint32_t>(350u + rtt_ms_, 350u, 750u);
@@ -140,7 +140,7 @@ bool VideoReassembler::PushFragment(const UdpVideoFragmentHeader& hdr, const uin
         return false;
     }
 
-    // Complete frame assembled!
+    // Quadro completo montado!
     if (has_emitted_ && !pf.keyframe && hdr.frame_id != last_emitted_frame_id_ + 1) {
         dropped_frames_ += (hdr.frame_id - last_emitted_frame_id_ - 1);
         awaiting_keyframe_ = true;
@@ -168,9 +168,9 @@ bool VideoReassembler::PushFragment(const UdpVideoFragmentHeader& hdr, const uin
     out_frame.width = pf.width;
     out_frame.height = pf.height;
     out_frame.timestamp_ms = pf.timestamp_ms;
-    out_frame.bitstream = std::move(pf.flat_buf); // Zero-copy handoff to decode queue!
+    out_frame.bitstream = std::move(pf.flat_buf); // Passagem sem cópia para a fila de decodificação!
 
-    // Discard any older incomplete frames
+    // Descarta quaisquer quadros incompletos mais antigos
     for (auto it = pending_.begin(); it != pending_.end(); ) {
         if (static_cast<int32_t>(it->first - hdr.frame_id) <= 0) {
             if (it->first != hdr.frame_id) dropped_frames_++;

@@ -35,7 +35,7 @@ void ResolvePresetDimensions(ResolutionPreset preset, uint32_t native_w, uint32_
             out_h = (native_h >= 240 && native_h <= 4320) ? native_h : 1080;
             break;
     }
-    // NV12 & hardware encoders require even dimensions
+    // NV12 e os encoders de hardware exigem dimensões pares
     out_w &= ~1u;
     out_h &= ~1u;
 }
@@ -89,7 +89,7 @@ std::string FormatStreamBadge(const StreamSettings& s) {
     return res + " " + std::to_string(s.fps) + "fps";
 }
 
-// Role & permission helpers
+// Helpers de cargos e permissões
 std::vector<const RoleInfo*> GetMemberRolesSorted(const GuildInfo& guild, uint64_t account_id) {
     std::vector<const RoleInfo*> out;
     if (account_id == 0) return out;
@@ -155,9 +155,9 @@ int32_t GetHighestRolePosition(const GuildInfo& guild, uint64_t account_id, bool
 
 bool CanModerateTarget(const GuildInfo& guild, uint64_t actor_account_id, bool actor_is_owner,
                        uint64_t target_account_id, bool target_is_owner, uint32_t required_perm) {
-    // ABSOLUTE RULE: App Owner can NEVER be moderated by anyone else!
+    // REGRA ABSOLUTA: o dono do app NUNCA pode ser moderado por mais ninguém!
     if (target_is_owner && !actor_is_owner) return false;
-    // App Owner can moderate anyone unconditionally!
+    // O dono do app pode moderar qualquer um, sem condição!
     if (actor_is_owner) return true;
     if (actor_account_id == 0 || actor_account_id == target_account_id) return false;
     if (!GuildMemberHasPermission(guild, actor_account_id, false, required_perm)) return false;
@@ -168,7 +168,7 @@ bool CanModerateTarget(const GuildInfo& guild, uint64_t actor_account_id, bool a
 }
 
 uint32_t ResolveMemberDisplayColor(const GuildInfo& guild, uint64_t account_id, bool is_app_owner, uint32_t accent_color) {
-    if (is_app_owner) return 0xF5B73Bu; // Subtle signature App Owner gold
+    if (is_app_owner) return 0xF5B73Bu; // Dourado discreto de assinatura do dono do app
     for (const RoleInfo* r : GetMemberRolesSorted(guild, account_id)) {
         if (r->color != 0 && r->color != 0x99AAB5u) {
             return r->color;
@@ -181,7 +181,7 @@ uint32_t ResolveMemberDisplayColor(const GuildInfo& guild, const PeerInfo& peer)
     return ResolveMemberDisplayColor(guild, peer.account_id, peer.is_app_owner, peer.accent_color);
 }
 
-// JSON conversions
+// Conversões de JSON
 void to_json(nlohmann::json& j, const RoleInfo& r) {
     j = nlohmann::json{
         {"id", r.id},

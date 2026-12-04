@@ -61,7 +61,7 @@ void ClientConfig::RememberServer(const std::string& name, const std::string& li
     entry.last_transport = preserved_transport;
     entry.pinned = preserved_pinned;
 
-    // Insert at front of its group (pinned stay on top, unpinned right after pinned)
+    // Insere no começo do seu grupo (fixados ficam no topo, não fixados logo depois dos fixados)
     auto insert_it = recent_servers.begin();
     if (!entry.pinned) {
         while (insert_it != recent_servers.end() && insert_it->pinned) {
@@ -137,7 +137,7 @@ bool ClientConfig::Load(const std::string& path) {
     const std::string resolved = path.empty() ? GetClientConfigPath() : path;
     std::ifstream f(PathFromUtf8(resolved), std::ios::binary);
     if (!f.is_open()) {
-        // Fresh client.json, but if user already has a saved local server_state.json, enable auto-resume!
+        // client.json novo, mas se o usuário já tem um server_state.json local salvo, ativa a retomada automática!
         if (path.empty() && HasSavedLocalServerFile()) {
             auto_host_local = true;
             active_server_mode = "local";
@@ -170,7 +170,7 @@ bool ClientConfig::Load(const std::string& path) {
         int loaded_ver = j.value("config_version", 0);
         config_version = 24;
         low_power_mode = j.value("low_power_mode", false);
-        // Migrate pre-v2.4 configs cleanly so clicking X minimizes to system tray by default (Discord behavior)
+        // Migra de forma limpa as configs anteriores à v2.4 para que clicar no X minimize para a bandeja do sistema por padrão (comportamento do Discord)
         minimize_to_tray = (loaded_ver < 24) ? true : j.value("minimize_to_tray", true);
         presence_status = static_cast<PresenceStatus>(std::clamp(j.value("presence_status", 0), 0, 3));
         ui_theme = std::clamp(j.value("ui_theme", 0), 0, 3);
@@ -204,7 +204,7 @@ bool ClientConfig::Load(const std::string& path) {
         if (j.contains("auto_host_local")) {
             auto_host_local = j.value("auto_host_local", false);
         } else if (path.empty() && HasSavedLocalServerFile()) {
-            // Migrate existing users who already created a local server prior to auto-resume!
+            // Migra os usuários que já tinham criado um servidor local antes da retomada automática!
             auto_host_local = true;
         }
         active_server_mode = j.value("active_server_mode", std::string{});

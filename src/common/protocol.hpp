@@ -7,14 +7,14 @@
 
 namespace velox {
 
-constexpr uint32_t kTcpFrameMagic = 0x31584C56u; // 'VLX1' (JSON control channel)
-constexpr uint32_t kTcpFileMagic  = 0x31464C56u; // 'VLF1' (raw streaming binary file channel, unlimited size)
-constexpr uint32_t kMaxTcpFrameBytes = 6u * 1024u * 1024u; // 6 MiB safety bound for JSON control frames
-constexpr size_t   kFileStreamChunkBytes = 256u * 1024u;   // 256 KiB O(1)-RAM chunk size for file streaming
+constexpr uint32_t kTcpFrameMagic = 0x31584C56u; // 'VLX1' (canal de controle JSON)
+constexpr uint32_t kTcpFileMagic  = 0x31464C56u; // 'VLF1' (canal binário bruto de arquivos por streaming, sem limite de tamanho)
+constexpr uint32_t kMaxTcpFrameBytes = 6u * 1024u * 1024u; // Limite de segurança de 6 MiB para quadros de controle JSON
+constexpr size_t   kFileStreamChunkBytes = 256u * 1024u;   // Tamanho de pedaço de 256 KiB com RAM O(1) para o streaming de arquivos
 
 constexpr size_t kMaxUdpDatagramBytes = 1400;
-constexpr size_t kMaxVideoFragmentPayload = 1200; // Safe under Ethernet/VPN/PPPoE MTUs
-constexpr uint16_t kMaxFragmentsPerFrame = 4096;  // Supports 4K120 75Mbps IDR keyframes up to ~4.9 MB
+constexpr size_t kMaxVideoFragmentPayload = 1200; // Seguro abaixo dos MTUs de Ethernet/VPN/PPPoE
+constexpr uint16_t kMaxFragmentsPerFrame = 4096;  // Suporta keyframes IDR de 4K120 a 75Mbps de até ~4.9 MB
 
 enum class UdpPacketType : uint8_t {
     Hello         = 1,
@@ -31,7 +31,7 @@ enum class UdpPacketType : uint8_t {
 
 struct UdpNatPunchPacket {
     UdpPacketType type = UdpPacketType::NatPunch;
-    uint8_t role = 1; // 1 = client -> host, 2 = host -> client
+    uint8_t role = 1; // 1 = cliente -> host, 2 = host -> cliente
     uint32_t session_id = 0;
     uint64_t nonce_lo = 0;
     uint64_t nonce_hi = 0;
@@ -78,7 +78,7 @@ constexpr size_t kUdpControlPacketSize = 24;
 constexpr size_t kUdpAudioHeaderSize = 20;
 constexpr size_t kUdpVideoFragmentHeaderSize = 28;
 
-// Binary serialization helpers (strict bounds checking, little-endian wire layout)
+// Helpers de serialização binária (verificação estrita de limites, layout little-endian no fio)
 void SerializeUdpControl(const UdpControlPacket& pkt, uint8_t out[kUdpControlPacketSize]);
 bool DeserializeUdpControl(const uint8_t* data, size_t len, UdpControlPacket& out);
 
@@ -96,7 +96,7 @@ bool SerializeUdpVideoFragment(const UdpVideoFragmentHeader& hdr, const uint8_t*
                                std::vector<uint8_t>& out);
 bool DeserializeUdpVideoFragmentHeader(const uint8_t* data, size_t len, UdpVideoFragmentHeader& out);
 
-// Utilities
+// Utilitários
 int64_t NowEpochMs();
 uint64_t NowSteadyUs();
 uint32_t NowSteadyMs();

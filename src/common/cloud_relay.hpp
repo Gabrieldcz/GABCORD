@@ -17,10 +17,10 @@
 
 namespace velox {
 
-// 3-tier strict QoS priority queue for Cloud Relay TX:
-// - High:   VoiceAudio, RudpPacket, Ping/Pong/Hello/VideoPli, NatPunch (never starved by video bursts)
-// - Medium: StreamAudio (game/system audio)
-// - Low:    VideoFragment (oldest dropped on cap so latest frames win and voice/RUDP stay low-latency)
+// Fila de prioridade de QoS estrita em 3 níveis para o envio pelo Cloud Relay:
+// - Alta:   VoiceAudio, RudpPacket, Ping/Pong/Hello/VideoPli, NatPunch (nunca fica sem vez por causa de rajadas de vídeo)
+// - Média:  StreamAudio (áudio do jogo/sistema)
+// - Baixa:  VideoFragment (o mais antigo é descartado no limite, para os quadros mais novos vencerem e voz/RUDP manterem latência baixa)
 class RelayTxQueue {
 public:
     static constexpr size_t kMaxHigh = 256;
@@ -43,16 +43,16 @@ private:
     std::deque<std::vector<uint8_t>> low_;
 };
 
-// Zero-DOM fast-path extractor for Supabase Realtime broadcast payloads (returns false to fall back to JSON)
+// Extrator rápido sem DOM para os payloads de broadcast do Supabase Realtime (retorna false para cair no JSON)
 bool ExtractRelayBroadcastB64(const std::string& msg, std::string_view& out_b64);
 
-// Automatic Cloud Relay transport over native Windows WinHTTP Async WebSockets (TLS port 443)
-// using Supabase Realtime Broadcast channels (realtime:gab_r_<128-bit-nonce>).
-// Features:
-// - True full-duplex WINHTTP_FLAG_ASYNC Send + Receive
-// - 3-tier QoS priority scheduling (Voice/Control/RUDP > StreamAudio > Video)
-// - Adaptive 26ms (voice) / 36ms (video) batching safely below Supabase's 100 msg/s limit
-// - Transparent in-place auto-reconnect on transient WS drops without tearing down RudpPeer/call!
+// Transporte automático pelo Cloud Relay sobre WebSockets assíncronos nativos do WinHTTP do Windows (TLS na porta 443)
+// usando canais de Broadcast do Supabase Realtime (realtime:gab_r_<nonce-de-128-bits>).
+// Recursos:
+// - Send + Receive full-duplex de verdade com WINHTTP_FLAG_ASYNC
+// - Escalonamento de prioridade de QoS em 3 níveis (Voz/Controle/RUDP > StreamAudio > Vídeo)
+// - Agrupamento adaptativo de 26ms (voz) / 36ms (vídeo) com folga abaixo do limite de 100 msg/s do Supabase
+// - Reconexão automática transparente e in-place em quedas passageiras do WS, sem derrubar o RudpPeer/a call!
 class SupabaseRelaySession {
 public:
     using OnPacketFn = std::function<void(const uint8_t* data, size_t len)>;
@@ -63,8 +63,8 @@ public:
     SupabaseRelaySession(const SupabaseRelaySession&) = delete;
     SupabaseRelaySession& operator=(const SupabaseRelaySession&) = delete;
 
-    // Connects to Supabase Realtime WebSocket over TLS 443 and joins room "realtime:gab_r_<room_nonce>".
-    // Blocks up to connect_timeout_ms until the room phx_join reply ("ok") is confirmed.
+    // Conecta ao WebSocket do Supabase Realtime sobre TLS 443 e entra na sala "realtime:gab_r_<room_nonce>".
+    // Bloqueia por até connect_timeout_ms até a resposta phx_join da sala ("ok") ser confirmada.
     bool Start(const AuthServerConfig& cfg,
                const std::string& access_token,
                const std::string& room_nonce,
@@ -74,7 +74,7 @@ public:
 
     void Stop();
 
-    // Queue a datagram (RUDP frame, VoiceAudio, StreamAudio, VideoFragment, Ping/Pong, etc.) for batched WSS relay.
+    // Enfileira um datagrama (quadro RUDP, VoiceAudio, StreamAudio, VideoFragment, Ping/Pong etc.) para o relay WSS em lote.
     bool SendPacket(const uint8_t* data, size_t len);
 
     bool IsConnected() const { return running_.load() && joined_.load(); }

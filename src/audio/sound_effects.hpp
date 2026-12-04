@@ -9,21 +9,21 @@
 namespace velox {
 
 enum class SoundCue : uint8_t {
-    CallJoin      = 0, // Self joined a voice channel (uplifting warm two-tone chime)
-    CallLeave     = 1, // Self left / disconnected from voice channel (soft descending chime)
-    PeerJoin      = 2, // Another user joined your voice channel (crisp friendly upward pop)
-    PeerLeave     = 3, // Another user left your voice channel (gentle muted downward drop)
-    Mute          = 4, // Local mic muted
-    Unmute        = 5, // Local mic unmuted
-    Deafen        = 6, // Local audio deafened
-    Undeafen      = 7, // Local audio undeafened
-    StreamStart   = 8, // Someone started screen-sharing in your call
-    MessageNotify = 9, // Subtle chat notification droplet
+    CallJoin      = 0, // Você entrou num canal de voz (carrilhão quente e animado de dois tons)
+    CallLeave     = 1, // Você saiu / desconectou do canal de voz (carrilhão suave descendente)
+    PeerJoin      = 2, // Outro usuário entrou no seu canal de voz ("pop" nítido e simpático para cima)
+    PeerLeave     = 3, // Outro usuário saiu do seu canal de voz (queda suave e abafada)
+    Mute          = 4, // Microfone local mutado
+    Unmute        = 5, // Microfone local desmutado
+    Deafen        = 6, // Áudio local ensurdecido
+    Undeafen      = 7, // Áudio local desensurdecido
+    StreamStart   = 8, // Alguém começou a compartilhar a tela na sua call
+    MessageNotify = 9, // Gota discreta de notificação do chat
     Count         = 10
 };
 
-// Zero-dependency 48 kHz stereo float sound synthesizer & real-time polyphonic mixer.
-// Mixed directly inside AudioEngine::RenderLoop() with ~0ms latency and zero WAV asset files.
+// Sintetizador de som estéreo float 48 kHz sem dependências e mixer polifônico em tempo real.
+// Mixado direto dentro do AudioEngine::RenderLoop() com latência de ~0ms e nenhum arquivo WAV de asset.
 class SoundEffectsMixer {
 public:
     SoundEffectsMixer();
@@ -31,7 +31,7 @@ public:
     void Play(SoundCue cue, float gain = 1.0f);
     void Clear();
 
-    // Adds active stereo cues into interleaved stereo_out[frames * 2].
+    // Soma os sinais estéreo ativos ao stereo_out[frames * 2] intercalado.
     void MixInto(float* stereo_out, size_t frames, float master_sfx_volume);
 
     bool HasActiveVoices() const;

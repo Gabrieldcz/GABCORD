@@ -49,7 +49,7 @@ void ClientCore::Initialize() {
     config_loaded_ = true;
     protocol_registered_ = RegisterGabcordUrlProtocol();
 
-    // Load persisted local avatar & banner (PNG/JPG/GIF) from %LOCALAPPDATA%\GABCORD\media
+    // Carrega o avatar e o banner locais salvos (PNG/JPG/GIF) de %LOCALAPPDATA%\GABCORD\media
     {
         std::vector<uint8_t> av, bn;
         bool has_av = ReadBinaryFile(GetAvatarCachePath(), kMaxProfileGifBytes, av);
@@ -67,8 +67,8 @@ void ClientCore::Initialize() {
         }
     }
 
-    // Media Foundation HW codec probing is deferred lazily via EnsureVideoCodecCapsProbed()
-    // so startup never pulls in MFPlat.DLL / Windows.Media.dll / D3D10Warp.dll or MF worker threads!
+    // A sondagem dos codecs de hardware do Media Foundation fica adiada, sob demanda, via EnsureVideoCodecCapsProbed()
+    // para a inicialização nunca puxar MFPlat.DLL / Windows.Media.dll / D3D10Warp.dll nem threads de trabalho do MF!
 
     audio_.Start(config_.audio, [this](const uint8_t* opus, size_t len, uint32_t seq, bool speaking) {
         if (!net_running_.load()) return;
@@ -104,8 +104,8 @@ void ClientCore::Initialize() {
     decode_running_.store(true);
     decode_thread_ = std::thread(&ClientCore::VideoDecodeLoop, this);
 
-    // Single Official 24/7 Server Mode: migrate any legacy local-host or stale server bookmarks
-    // strictly to GABCORD Squad on Vinhedo so every user ALWAYS lands in the exact same room!
+    // Modo de servidor oficial único 24/7: migra qualquer favorito legado de host local ou de servidor desatualizado
+    // direto para o GABCORD Squad em Vinhedo, para todo usuário SEMPRE cair exatamente na mesma sala!
     if (kSingleOfficialServerMode && kCompiledDedicatedServerHost[0] != '\0') {
         std::lock_guard<std::mutex> lk(state_mtx_);
         has_saved_local_server_ = false;
@@ -126,14 +126,14 @@ void ClientCore::Initialize() {
         }
         if (migrated) SaveConfigIfLoaded();
     } else {
-        // Check whether this machine already has saved local server guilds (never starts anything until authenticated!)
+        // Verifica se esta máquina já tem guilds de servidor local salvas (nunca inicia nada antes de autenticar!)
         std::lock_guard<std::mutex> lk(state_mtx_);
         has_saved_local_server_ = HasSavedLocalServerFile();
     }
 
-    // Instant Direct Startup: if a saved Supabase refresh token exists, restore authenticated state
-    // synchronously BEFORE frame 1 so the user opens straight into the main app (zero login screen flash!),
-    // while refreshing the cloud access token silently in the background.
+    // Inicialização direta instantânea: se existe um refresh token do Supabase salvo, restaura o estado autenticado
+    // de forma síncrona ANTES do quadro 1, para o usuário abrir direto no app principal (sem piscar a tela de login!),
+    // enquanto renova o access token da nuvem em silêncio, em segundo plano.
     AuthServerConfig cfg_copy = GetAuthConfig();
     std::string saved_ref;
     {
@@ -277,8 +277,8 @@ void ClientCore::StartCloudFriendsLoop() {
             const uint32_t now_ms = NowSteadyMs();
             const int64_t now_epoch_ms = NowEpochMs();
 
-            // 0. Proactive JWT auto-refresh (~45 min / 75% of expires_in, and instant after PC sleep!)
-            //    Ensures multi-hour/multi-day hosting keeps server_hosts, nat_signals & friends alive.
+            // 0. Renovação automática proativa do JWT (~45 min / 75% de expires_in, e na hora depois que o PC acorda da suspensão!)
+            //    Garante que hospedagens de várias horas/dias mantenham vivos server_hosts, nat_signals e amigos.
             {
                 AuthServerConfig ref_cfg;
                 std::string ref_tok;
@@ -308,10 +308,10 @@ void ClientCore::StartCloudFriendsLoop() {
                             cloud_token_refresh_at_ms_ = NowEpochMs() + static_cast<int64_t>(delay_sec) * 1000LL;
                             refreshed_ok = true;
                         } else if (rr.http_status == 400 || rr.http_status == 401 || rr.http_status == 403) {
-                            // Rejected by server — back off 5 minutes without dropping any active call
+                            // Recusado pelo servidor — espera 5 minutos sem derrubar nenhuma call ativa
                             cloud_token_refresh_at_ms_ = NowEpochMs() + 300000LL;
                         } else {
-                            // Transient network outage — retry automatically in 60 seconds
+                            // Queda de rede passageira — tenta de novo sozinho em 60 segundos
                             cloud_token_refresh_at_ms_ = NowEpochMs() + 60000LL;
                         }
                     }
@@ -418,7 +418,7 @@ bool ClientCore::FlushDirtyCloudWorkOnce(const AuthServerConfig& cfg,
     std::vector<std::string> failed_guilds;
     std::vector<VeloxServer::DirtyCloudMessage> failed_msgs;
 
-    // 1. Upsert dirty guild snapshots FIRST so cloud_messages FK always exists
+    // 1. Faz upsert dos snapshots de guild modificados PRIMEIRO, para a FK de cloud_messages sempre existir
     for (const auto& code : dirty_guilds) {
         std::string st_json, sname;
         uint32_t acc = 0x5865F2;
@@ -437,7 +437,7 @@ bool ClientCore::FlushDirtyCloudWorkOnce(const AuthServerConfig& cfg,
         }
     }
 
-    // 2. Upsert dirty chat messages (new, edited, pinned, reacted, or soft-deleted)
+    // 2. Faz upsert das mensagens de chat modificadas (novas, editadas, fixadas, com reação ou com exclusão lógica)
     if (!dirty_msgs.empty()) {
         std::vector<CloudMessageRow> rows;
         rows.reserve(dirty_msgs.size());
@@ -482,7 +482,7 @@ void ClientCore::StopCloudHostRendezvousLoop() {
         uuid = self_account_.cloud_uuid;
     }
     if (cfg_copy.HasSupabaseConfigured() && !tok.empty()) {
-        // Final synchronous flush WHILE we still hold the active server_hosts lease (RLS permits writes!)
+        // Flush síncrono final ENQUANTO ainda temos a concessão ativa em server_hosts (o RLS permite as gravações!)
         if (!uuid.empty() && local_server_.IsRunning()) {
             FlushDirtyCloudWorkOnce(cfg_copy, tok, uuid);
         }
@@ -527,7 +527,7 @@ void ClientCore::StartCloudHostRendezvousLoop() {
                 continue;
             }
 
-            // 1. Periodically refresh STUN mapping on live VeloxServer UDP socket & atomically claim/renew 24/7 host lease
+            // 1. Renova periodicamente o mapeamento STUN no socket UDP ativo do VeloxServer e reivindica/renova de forma atômica a concessão de host 24/7
             const bool pub_due = cloud_host_publish_now_.exchange(false) ||
                                  last_pub_ms == 0 || (now_ms - last_pub_ms) >= 12000u;
             if (pub_due) {
@@ -580,8 +580,8 @@ void ClientCore::StartCloudHostRendezvousLoop() {
                             claimed_codes.push_back(g.invite_code);
                         } else if (lease.host.online && !lease.host.host_user_id.empty() &&
                                    lease.host.host_user_id != uuid && handoff_link.empty()) {
-                            // Another member is ALREADY actively hosting this 24/7 server right now (e.g. friends in call
-                            // while our PC was off!). Join their live session seamlessly instead of creating a split room!
+                            // Outro membro JÁ está hospedando ativamente este servidor 24/7 agora mesmo (ex.: amigos em call
+                            // enquanto nosso PC estava desligado!). Entra na sessão ativa deles sem emendas, em vez de criar uma sala dividida!
                             InviteLinkData inv{};
                             inv.server_name = lease.host.server_name.empty() ? g.name : lease.host.server_name;
                             inv.invite_code = g.invite_code;
@@ -592,7 +592,7 @@ void ClientCore::StartCloudHostRendezvousLoop() {
                             handoff_link = EncodeInviteLink(inv);
                         }
                     } else {
-                        // Fallback if RPC temporarily unreachable
+                        // Alternativa caso o RPC esteja temporariamente inacessível
                         if (SupabaseUpsertServerHosts(cfg_copy, tok, {r})) {
                             claimed_codes.push_back(g.invite_code);
                         }
@@ -615,8 +615,8 @@ void ClientCore::StartCloudHostRendezvousLoop() {
                         published_host_codes_ = claimed_codes;
                     }
 
-                    // 1b. Bootstrap 24/7 Cloud Sync once per hosted guild:
-                    //     Pull any overnight messages/edits made while our PC was off, AND upload any local-only state!
+                    // 1b. Inicializa a sincronização 24/7 com a nuvem uma vez por guild hospedada:
+                    //     Puxa as mensagens/edições feitas durante a noite enquanto nosso PC estava desligado E envia qualquer estado que só existe localmente!
                     for (const auto& code : claimed_codes) {
                         if (cloud_bootstrapped_codes.count(code) > 0) continue;
                         if (host_is_failover_.load()) {
@@ -667,7 +667,7 @@ void ClientCore::StartCloudHostRendezvousLoop() {
                                 }
                             }
                         } else {
-                            // Brand-new or pre-v2.4 local guild -> seed 24/7 cloud_guilds + all existing messages now!
+                            // Guild local nova ou anterior à v2.4 -> semeia agora cloud_guilds + todas as mensagens existentes!
                             std::string sj, sn; uint32_t ac = 0x5865F2; int64_t rv = 1;
                             std::vector<ChatMessage> all_msgs;
                             if (local_server_.ExportGuildCloudSnapshot(code, sj, sn, ac, rv, all_msgs)) {
@@ -702,7 +702,7 @@ void ClientCore::StartCloudHostRendezvousLoop() {
                 last_pub_ms = NowSteadyMs();
             }
 
-            // 1c. Incremental 24/7 Cloud Durability Flush (~250ms latency, zero impact on audio/video/UI!)
+            // 1c. Flush incremental de durabilidade 24/7 na nuvem (~250ms de latência, sem nenhum impacto em áudio/vídeo/interface!)
             if (now_ms >= dirty_backoff_until_ms && (now_ms - last_dirty_ms) >= 250u && local_server_.HasDirtyCloudWork()) {
                 if (!FlushDirtyCloudWorkOnce(cfg_copy, tok, uuid)) {
                     dirty_backoff_until_ms = NowSteadyMs() + 2000u;
@@ -710,7 +710,7 @@ void ClientCore::StartCloudHostRendezvousLoop() {
                 last_dirty_ms = NowSteadyMs();
             }
 
-            // 2. Poll incoming NAT Hole Punch requests every 600ms
+            // 2. Consulta os pedidos de NAT Hole Punch recebidos a cada 600ms
             if (last_poll_ms == 0 || (now_ms - last_poll_ms) >= 600u) {
                 std::vector<std::string> codes;
                 {
@@ -739,7 +739,7 @@ void ClientCore::StartCloudHostRendezvousLoop() {
                             handled_signals.insert(sig.id);
                             if (handled_signals.size() > 256) handled_signals.clear();
 
-                            // Stage 3 Cloud Relay handshake over TLS 443 (when direct TCP + UDP P2P are blocked)
+                            // Handshake do Cloud Relay estágio 3 sobre TLS 443 (quando TCP direto + UDP P2P estão bloqueados)
                             if (sig.client_stun_ipv4 == "RELAY") {
                                 if (local_server_.StartCloudRelayHostSession(cfg_copy, tok, sig.session_nonce)) {
                                     SupabaseAckNatSignal(cfg_copy, tok, sig.id, "RELAY_READY", 443, "", 0);
@@ -781,8 +781,8 @@ void ClientCore::ApplySupabaseAuthResult(const SupabaseAuthResult& r, bool silen
         auth_busy_ = false;
         if (!r.ok) {
             if (silent_refresh) {
-                // Only log the user out if Supabase explicitly rejected the refresh token (400/401/403).
-                // On transient Wi-Fi / DNS outages during startup, stay directly on the main app and retry!
+                // Só desloga o usuário se o Supabase recusou explicitamente o refresh token (400/401/403).
+                // Em quedas passageiras de Wi-Fi / DNS durante a inicialização, fica direto no app principal e tenta de novo!
                 if (r.http_status == 400 || r.http_status == 401 || r.http_status == 403) {
                     authenticated_ = false;
                     cloud_access_token_.clear();
@@ -798,7 +798,7 @@ void ClientCore::ApplySupabaseAuthResult(const SupabaseAuthResult& r, bool silen
                     auth_feedback_is_error_ = true;
                     BumpStateVersion();
                 } else {
-                    // Transient outage: keep user in main app, schedule background retry in 12s, and still resume local server!
+                    // Queda passageira: mantém o usuário no app principal, agenda nova tentativa em segundo plano em 12s e ainda retoma o servidor local!
                     cloud_token_refresh_at_ms_ = NowEpochMs() + 12000LL;
                     start_friends = true;
                     if (conn_state_ == ConnectionState::Disconnected) {
@@ -1082,7 +1082,7 @@ void ClientCore::OnSystemResume() {
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         if (cloud_token_refresh_at_ms_ > 0) {
-            cloud_token_refresh_at_ms_ = 1; // Force immediate token health check
+            cloud_token_refresh_at_ms_ = 1; // Força a verificação imediata da saúde do token
         }
         if (reconnect_waiting_) {
             next_reconnect_ms_ = 0;
@@ -1187,8 +1187,8 @@ bool ClientCore::StartLocalHost(uint16_t port, const std::string& server_name, u
         active_remote_link_.clear();
     }
 
-    // If our embedded hub server is already running and connected locally, create the new guild seamlessly
-    // without dropping the user's authenticated login session!
+    // Se o nosso servidor hub embutido já está rodando e conectado localmente, cria a guild nova sem emendas
+    // sem derrubar a sessão de login autenticada do usuário!
     if (local_server_.IsRunning() && net_running_.load()) {
         bool already_on_local = false;
         bool need_nat = false;
@@ -1276,7 +1276,7 @@ bool ClientCore::ResumeSavedLocalHost(bool connect_client) {
         local_server_.SetAuthConfig(auth_config_);
         uint16_t want_port = config_.host_port ? config_.host_port : kDefaultPort;
         std::string sname = config_.host_server_name.empty() ? "GABCORD" : config_.host_server_name;
-        // ensure_named_guild = false -> loads existing saved guilds WITHOUT creating duplicates!
+        // ensure_named_guild = false -> carrega as guilds salvas SEM criar duplicatas!
         if (!local_server_.Start(want_port, GetServerStatePath(), sname, config_.accent_color, false)) {
             if (!local_server_.Start(0, GetServerStatePath(), sname, config_.accent_color, false)) {
                 return false;
@@ -1448,7 +1448,7 @@ bool ClientCore::JoinByInviteLink(const std::string& link_or_addr, bool is_auto_
     }
 
     auto candidates = data.BuildCandidates();
-    // Automatically lock to the dedicated 24/7 Vinhedo server whenever joining GABCORD Squad (upgrades legacy home-IP links!)
+    // Trava automaticamente no servidor dedicado 24/7 de Vinhedo sempre que entrar no GABCORD Squad (atualiza links legados com IP de casa!)
     bool upgraded_to_dedicated = false;
     if ((data.invite_code == kCompiledDedicatedInviteCode || (kSingleOfficialServerMode && config_loaded_)) &&
         kCompiledDedicatedServerHost[0] != '\0') {
@@ -1457,8 +1457,8 @@ bool ClientCore::JoinByInviteLink(const std::string& link_or_addr, bool is_auto_
         upgraded_to_dedicated = true;
     }
     if (candidates.empty()) {
-        // Pure guild code like GAB-XXXXXX: if already connected locally/same server, join guild;
-        // otherwise if Supabase cloud auth is active, resolve host dynamically from server_hosts!
+        // Código de guild puro como GAB-XXXXXX: se já está conectado localmente/no mesmo servidor, entra na guild;
+        // senão, se o login na nuvem do Supabase está ativo, resolve o host dinamicamente a partir de server_hosts!
         if (!data.invite_code.empty()) {
             if (net_running_.load()) {
                 JoinGuild(data.invite_code);
@@ -1538,7 +1538,7 @@ bool ClientCore::TryNatPunchConnect(uint64_t gen,
     if (!u.Bind(0, "", 2 * 1024 * 1024)) return false;
     const uint16_t local_udp_port = u.BoundPort();
 
-    // 1. Discover OUR exact external STUN IPv4 + IPv6 endpoints using THIS exact UdpSocket so NAT/firewall 4-tuples match!
+    // 1. Descobre os NOSSOS endpoints externos STUN exatos IPv4 + IPv6 usando ESTE mesmo UdpSocket, para as 4-tuplas de NAT/firewall baterem!
     uint8_t stun_req[20]{};
     BuildStunBindingRequest(stun_req);
     const std::pair<const char*, uint16_t> stun_srvs[] = {
@@ -1598,8 +1598,8 @@ bool ClientCore::TryNatPunchConnect(uint64_t gen,
     }
     const uint16_t cli_v6_port = (cli_stun_v6_port != 0) ? cli_stun_v6_port : local_udp_port;
 
-    // 2. Generate 128-bit cryptographic session nonce & post nat_signals row to Supabase
-    const std::string nonce_hex = GenerateRandomHexToken(16); // 32 hex chars
+    // 2. Gera um nonce de sessão criptográfico de 128 bits e publica a linha em nat_signals no Supabase
+    const std::string nonce_hex = GenerateRandomHexToken(16); // 32 caracteres hex
     uint64_t nonce_lo = 0, nonce_hi = 0;
     uint32_t session_id = 0;
     if (!ParseHexNonce128(nonce_hex, nonce_lo, nonce_hi, session_id)) return false;
@@ -1619,7 +1619,7 @@ bool ClientCore::TryNatPunchConnect(uint64_t gen,
         return false;
     }
 
-    // 3. Build host UDP punch targets from cloud_host (and refresh when host ACKs the signal!)
+    // 3. Monta os alvos de punch UDP do host a partir de cloud_host (e atualiza quando o host confirma o sinal!)
     std::vector<Endpoint> host_targets;
     auto add_target = [&](const std::string& ip, uint16_t port) {
         if (ip.empty() || port == 0) return;
@@ -1634,7 +1634,7 @@ bool ClientCore::TryNatPunchConnect(uint64_t gen,
 
     UdpNatPunchPacket punch_pkt{};
     punch_pkt.type = UdpPacketType::NatPunch;
-    punch_pkt.role = 1; // client -> host
+    punch_pkt.role = 1; // cliente -> host
     punch_pkt.session_id = session_id;
     punch_pkt.nonce_lo = nonce_lo;
     punch_pkt.nonce_hi = nonce_hi;
@@ -1658,7 +1658,7 @@ bool ClientCore::TryNatPunchConnect(uint64_t gen,
                 host_acked = true;
                 add_target(updated.host_ipv6, updated.host_port);
                 add_target(updated.host_stun_ipv4, updated.host_stun_port);
-                last_burst_ms = 0; // Fire immediately using host's freshly ACKed endpoints!
+                last_burst_ms = 0; // Dispara na hora usando os endpoints que o host acabou de confirmar!
             }
         }
 
@@ -1688,7 +1688,7 @@ bool ClientCore::TryNatPunchConnect(uint64_t gen,
             SerializeUdpNatPunch(ack, ack_wire);
             for (int i = 0; i < 3; ++i) u.SendTo(ack_wire, sizeof(ack_wire), winner_ep);
 
-            // Host sends NatPunchAck ONLY after creating its RudpPeer host bridge for this session!
+            // O host só envia NatPunchAck DEPOIS de criar a ponte de host RudpPeer para esta sessão!
             if (rxp.type == UdpPacketType::NatPunchAck) {
                 bridge_ready = true;
                 break;
@@ -1727,7 +1727,7 @@ bool ClientCore::TryCloudRelayConnect(uint64_t gen,
         return false;
     }
 
-    const std::string nonce_hex = GenerateRandomHexToken(16); // 32 hex chars (128-bit room secret)
+    const std::string nonce_hex = GenerateRandomHexToken(16); // 32 caracteres hex (segredo da sala de 128 bits)
     uint64_t nonce_lo = 0, nonce_hi = 0;
     uint32_t session_id = 0;
     if (!ParseHexNonce128(nonce_hex, nonce_lo, nonce_hi, session_id) || session_id == 0) return false;
@@ -1738,8 +1738,8 @@ bool ClientCore::TryCloudRelayConnect(uint64_t gen,
         sb_cfg, sb_tok, nonce_hex, session_id,
         [this, virt_ep](const uint8_t* data, size_t len) {
             if (!data || len == 0 || !net_running_.load()) return;
-            // Deliver RUDP frames directly into RudpPeer for minimal TCP/chat/file latency;
-            // queue real-time Voice/Video/Pong/PLI frames to single-threaded UdpRecvLoop.
+            // Entrega os quadros RUDP direto no RudpPeer, para a latência mínima de TCP/chat/arquivos;
+            // enfileira os quadros de tempo real Voice/Video/Pong/PLI para o UdpRecvLoop de thread única.
             if (static_cast<UdpPacketType>(data[0]) == UdpPacketType::RudpPacket) {
                 std::shared_ptr<RudpPeer> bridge;
                 {
@@ -1807,9 +1807,9 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
                                          std::string raw_link,
                                          bool auth_handshake_only,
                                          bool is_auto_reconnect) {
-    // 0. Check Supabase Cloud Server Directory for fresh host endpoints (survives ISP IP rotation!)
-    // If the app opened instantaneously on a cached session while silent refresh is still finishing (~300ms),
-    // wait briefly so Cloud Directory / P2P / Relay and JWT hello have the fresh access token immediately.
+    // 0. Consulta o diretório de servidores na nuvem do Supabase atrás de endpoints de host recentes (sobrevive à troca de IP pelo provedor!)
+    // Se o app abriu instantaneamente com uma sessão em cache enquanto a renovação silenciosa ainda está terminando (~300ms),
+    // espera um pouco para que o diretório na nuvem / P2P / Relay e o hello com JWT já tenham o access token novo.
     AuthServerConfig sb_cfg;
     std::string sb_tok, self_uuid;
     for (int wait_i = 0; wait_i < 60; ++wait_i) {
@@ -1825,8 +1825,8 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
     }
 
-    // Official 24/7 dedicated Vinhedo server: connect strictly directly (NEVER let stale Supabase server_hosts
-    // P2P/Relay leases or local failover rooms split users away from 144.33.12.173:47890!).
+    // Servidor oficial dedicado 24/7 de Vinhedo: conecta estritamente direto (NUNCA deixa concessões P2P/Relay desatualizadas
+    // de server_hosts do Supabase nem salas de failover locais separarem os usuários de 144.33.12.173:47890!).
     const bool is_official_dedicated =
         (kCompiledDedicatedServerHost[0] != '\0') &&
         ((auto_join_code == kCompiledDedicatedInviteCode) ||
@@ -1849,7 +1849,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
                 for (const auto& [eh, ep] : candidates) if (eh == h && ep == p) return;
                 candidates.push_back({h, p});
             };
-            // Prepend freshest endpoints from cloud!
+            // Coloca na frente os endpoints mais recentes vindos da nuvem!
             std::vector<std::pair<std::string, uint16_t>> fresh;
             if (!cloud_host.lan_ipv4.empty() && cloud_host.tcp_port != 0) fresh.push_back({cloud_host.lan_ipv4, cloud_host.tcp_port});
             if (!cloud_host.public_ipv6.empty() && cloud_host.tcp_port != 0) fresh.push_back({cloud_host.public_ipv6, cloud_host.tcp_port});
@@ -1857,7 +1857,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
                 fresh.push_back({cloud_host.stun_ipv4, cloud_host.tcp_port});
             }
             for (const auto& c : candidates) {
-                // Skip non-routable CGNAT IPs (100.64.0.0/10) accidentally saved in older invite links
+                // Pula IPs de CGNAT não roteáveis (100.64.0.0/10) salvos por engano em links de convite antigos
                 if (c.first.rfind("100.", 0) == 0 && IsPrivateOrCgnatIPv4Addr(c.first)) continue;
                 bool dup = false;
                 for (const auto& f : fresh) if (f.first == c.first && f.second == c.second) { dup = true; break; }
@@ -1869,8 +1869,8 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
     }
     if (gen != connect_gen_.load()) return;
 
-    // 1. Sub-1.5s Parallel Happy-Eyeballs Transport Race (Direct TCP + P2P UDP Punch + TLS 443 Cloud Relay)
-    //    Caches last winning transport per invite_code so repeat joins connect almost instantly!
+    // 1. Corrida paralela de transportes Happy-Eyeballs em menos de 1.5s (TCP direto + punch UDP P2P + Cloud Relay TLS 443)
+    //    Guarda em cache o último transporte vencedor por invite_code, para as próximas entradas conectarem quase na hora!
     std::string cached_transport;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
@@ -1911,7 +1911,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
             }
         }
     } else {
-        // Ultra-fast 180ms LAN / open-port head-start before firing cloud signals (unless relay was last winner)
+        // Vantagem ultrarrápida de 180ms para LAN / porta aberta antes de disparar os sinais na nuvem (a não ser que o relay tenha vencido da última vez)
         if (cached_transport != "relay" && cached_transport != "p2p" && !candidates.empty()) {
             if (sock.ConnectBestCandidate(candidates, winner_host, 180)) {
                 ok = true;
@@ -1932,7 +1932,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
                 ok = false;
             }
         } else {
-            // Parallel race: Direct TCP + P2P NAT Punch + Cloud Relay TLS 443 (starts at t=0 if cached_transport=="relay", else t=850ms)
+            // Corrida paralela: TCP direto + punch de NAT P2P + Cloud Relay TLS 443 (começa em t=0 se cached_transport=="relay", senão em t=850ms)
             std::atomic<bool> race_won{false};
             std::mutex race_mtx;
 
@@ -2036,9 +2036,9 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
 
     if (!ok && !is_official_dedicated && !auth_handshake_only && !auto_join_code.empty() &&
         sb_cfg.HasSupabaseConfigured() && !sb_tok.empty() && !self_uuid.empty() && gen == connect_gen_.load()) {
-        // 24/7 Always-On Cloud Failover:
-        // Original host PC is offline -> wake the guild directly from Supabase Cloud (cloud_guilds + ALL cloud_messages),
-        // atomically elect this client as active host via claim_server_host_lease, and let all other friends connect seamlessly!
+        // Failover na nuvem 24/7, sempre ligado:
+        // O PC do host original está offline -> acorda a guild direto da nuvem do Supabase (cloud_guilds + TODAS as cloud_messages),
+        // elege de forma atômica este cliente como host ativo via claim_server_host_lease e deixa todos os outros amigos conectarem sem emendas!
         CloudGuildRecord cloud_guild{};
         if (SupabaseFetchCloudGuild(sb_cfg, sb_tok, auto_join_code, cloud_guild)) {
             if (!cloud_guild.server_name.empty()) display_name = cloud_guild.server_name;
@@ -2052,7 +2052,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
             SupabaseFetchCloudMessages(sb_cfg, sb_tok, auto_join_code, cloud_msgs);
 
             if (gen == connect_gen_.load()) {
-                // Sanitize invite_code for isolated failover cache path (never touches user's personal server_state.json!)
+                // Sanitiza o invite_code para o caminho de cache de failover isolado (nunca mexe no server_state.json pessoal do usuário!)
                 std::string safe_code;
                 for (char ch : auto_join_code) {
                     if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
@@ -2076,7 +2076,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
                                                            cloud_guild.state_rev, pairs,
                                                            unused_local, unused_newer);
 
-                    // Quick STUN probe (<= 350ms) so our lease advertises freshest public P2P endpoints immediately
+                    // Sondagem STUN rápida (<= 350ms) para a nossa concessão anunciar na hora os endpoints P2P públicos mais recentes
                     local_server_.SendStunRefreshProbe();
                     for (int w = 0; w < 7 && gen == connect_gen_.load(); ++w) {
                         std::string sip; uint16_t sp = 0;
@@ -2128,7 +2128,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
                             StopFailoverHostIfRunning();
                         }
                     } else {
-                        // Another friend claimed the 24/7 lease moments before us -> tear down local failover & connect to THEM!
+                        // Outro amigo reivindicou a concessão 24/7 instantes antes de nós -> desmonta o failover local e conecta NELE!
                         local_server_.Stop();
                         if (lease.ok && lease.host.online && gen == connect_gen_.load()) {
                             std::shared_ptr<SupabaseRelaySession> rel;
@@ -2184,7 +2184,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
     }
 
     if (via_rudp) {
-        // Install punched UDP socket OR Cloud Relay session, start RUDP bridge + UdpRecvLoop BEFORE local TCP connect!
+        // Instala o socket UDP com punch OU a sessão do Cloud Relay, inicia a ponte RUDP + UdpRecvLoop ANTES da conexão TCP local!
         if (via_relay) {
             {
                 std::lock_guard<std::mutex> qlk(relay_rx_mtx_);
@@ -2440,7 +2440,7 @@ std::string ClientCore::BuildShareableInviteLink(uint64_t guild_id) const {
                                (connected_host_.empty() || connected_host_ == "127.0.0.1" || connected_host_ == "::1");
     if (on_local_host) {
         data.port = local_server_.TcpPort();
-        // NEVER leak private/CGNAT router WAN IP (e.g. 100.64.0.0/10) into public_ipv4!
+        // NUNCA vaza o IP WAN privado/de CGNAT do roteador (ex.: 100.64.0.0/10) em public_ipv4!
         if (!nat_result_.upnp_external_ipv4.empty() && !IsPrivateOrCgnatIPv4Addr(nat_result_.upnp_external_ipv4)) {
             data.public_ipv4 = nat_result_.upnp_external_ipv4;
         } else if (!nat_result_.stun_public_ipv4.empty()) {
@@ -3712,7 +3712,7 @@ bool ClientCore::StartScreenShare(const StreamSettings& settings) {
         SaveConfigIfLoaded();
     }
     if (relay_mode_.load()) {
-        // Keep bitrate smoothly inside the TLS 443 Cloud Relay throughput budget without altering saved P2P/LAN preference
+        // Mantém o bitrate suavemente dentro do orçamento de vazão do Cloud Relay TLS 443 sem alterar a preferência salva de P2P/LAN
         resolved.bitrate_kbps = std::min(resolved.bitrate_kbps, 3800u);
         resolved.fps = std::min(resolved.fps, 60u);
     }
@@ -3742,7 +3742,7 @@ bool ClientCore::StartScreenShare(const StreamSettings& settings) {
     if (resolved.capture_system_audio) {
         audio_.StartLoopbackCapture([this](const uint8_t* opus, size_t len, uint32_t seq, bool) {
             if (!net_running_.load() || !streaming_active_.load()) return;
-            // Zero-viewer gating: skip game audio upload completely when nobody is watching the stream!
+            // Bloqueio com zero espectadores: pula totalmente o envio do áudio do jogo quando ninguém está assistindo o stream!
             if (remote_stream_viewers_.load(std::memory_order_relaxed) == 0) return;
             uint32_t pid = 0, tok = 0;
             Endpoint ep;
@@ -3843,7 +3843,7 @@ void ClientCore::WatchStream(uint32_t streamer_id) {
         {"streamer_id", streamer_id}
     });
     if (streamer_id != 0) {
-        // Refresh our live NAT UDP endpoint on the SFU immediately BEFORE requesting the first keyframe!
+        // Atualiza o nosso endpoint UDP de NAT ativo no SFU imediatamente ANTES de pedir o primeiro keyframe!
         uint32_t pid = 0, tok = 0;
         Endpoint ep;
         {
@@ -3928,7 +3928,7 @@ void ClientCore::TcpRecvLoop() {
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
             conn_state_ = ConnectionState::Disconnected;
-            // Remember active voice channel so auto-reconnect returns the user to the CS2 call seamlessly!
+            // Lembra o canal de voz ativo para a reconexão automática devolver o usuário à call do CS2 sem emendas!
             if (active_voice_guild_id_ != 0 && active_voice_channel_id_ != 0) {
                 dropped_from_call = true;
                 resume_voice_guild_id_ = active_voice_guild_id_;
@@ -4163,7 +4163,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
             JoinGuild(auto_code);
         }
 
-        // Upload local avatar & banner media so connected peers can fetch them on demand
+        // Envia o avatar e o banner locais para os peers conectados poderem buscá-los sob demanda
         {
             std::string av_h, bn_h;
             std::vector<uint8_t> av_b, bn_b;
@@ -4207,7 +4207,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
             RequestHistory(gid, cid);
         }
 
-        // If reconnecting after a brief drop, automatically rejoin the exact voice channel!
+        // Se está reconectando depois de uma queda curta, volta automaticamente para o mesmo canal de voz!
         uint64_t rg = 0, rc = 0;
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
@@ -4356,7 +4356,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
                 watching_streamer_id_ = 0;
                 stop_watch = true;
             }
-            // Auto-open live stream in voice call stage for all friends in the same voice channel (Discord style!)
+            // Abre sozinho o stream ao vivo no palco da call de voz para todos os amigos do mesmo canal de voz (estilo Discord!)
             if (p.streaming && !was_streaming && p.id != self_peer_id_ &&
                 active_voice_channel_id_ != 0 && p.voice_channel_id == active_voice_channel_id_ &&
                 watching_streamer_id_ == 0 && !streaming_active_.load()) {
@@ -4402,7 +4402,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
                 if (vec.size() > 100000) vec.erase(vec.begin());
                 InvalidateChannelMsgCacheLocked(cm.channel_id);
             }
-            // Clear typing indicator for this author immediately
+            // Limpa na hora o indicador de digitação deste autor
             auto tit = typing_state_.find(cm.channel_id);
             if (tit != typing_state_.end()) {
                 auto& tl = tit->second;
@@ -4414,7 +4414,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
                 unread_channels_[cm.channel_id] = true;
                 const bool dnd = (config_.presence_status == PresenceStatus::Dnd);
                 if (!cm.is_system && !dnd && config_.chat_sounds_enabled) play_msg_snd = true;
-                // Detect @mention (@handle, @username, @everyone) for Windows taskbar flash + tray notification
+                // Detecta @menção (@handle, @username, @everyone) para piscar a barra de tarefas do Windows + notificação na bandeja
                 if (!cm.is_system && !dnd && !cm.content.empty()) {
                     std::string low = cm.content;
                     for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -4592,7 +4592,7 @@ void ClientCore::UdpRecvLoop() {
     uint64_t rx_bytes_window = 0;
     uint32_t rx_window_start_ms = NowSteadyMs();
 
-    // Real jitter (EWMA) + packet loss % tracking over rolling 20-ping window
+    // Acompanhamento real de jitter (EWMA) + % de perda de pacotes numa janela móvel de 20 pings
     struct PingSlot {
         uint32_t seq = 0;
         uint32_t sent_ms = 0;
@@ -4767,8 +4767,8 @@ void ClientCore::UdpRecvLoop() {
         }
         if (!connected) return;
 
-        // Viewer multi-peer watchdog: if watching a stream and no packets or no decoded frame arrived for >1.3s,
-        // refresh NAT UDP endpoint (Hello) and request a fresh IDR keyframe so NO viewer gets stuck on a black screen!
+        // Watchdog de espectador com vários peers: se está assistindo um stream e nenhum pacote nem quadro decodificado chegou em >1.3s,
+        // renova o endpoint UDP de NAT (Hello) e pede um keyframe IDR novo, para NENHUM espectador ficar preso numa tela preta!
         if (watch_id != 0 && !local_preview_enabled_.load(std::memory_order_relaxed) &&
             (last_watch_recovery_ms == 0 || (now_ms - last_watch_recovery_ms) >= 1300u)) {
             const uint32_t start_ms = watching_started_ms_.load(std::memory_order_relaxed);
@@ -4794,8 +4794,8 @@ void ClientCore::UdpRecvLoop() {
             }
         }
 
-        // Real dead-link detection aligned with Relay's 25s in-place WebSocket auto-reconnect window:
-        // Direct/P2P = 26s, Cloud Relay TLS 443 = 36s so seamless WS recovery NEVER trips TCP teardown mid-call!
+        // Detecção real de link morto alinhada à janela de 25s de reconexão automática in-place do WebSocket do Relay:
+        // Direct/P2P = 26s, Cloud Relay TLS 443 = 36s, para a recuperação do WS sem emendas NUNCA derrubar o TCP no meio da call!
         const bool in_relay = relay_mode_.load(std::memory_order_relaxed);
         const uint32_t dead_link_ms = in_relay ? 36000u : 26000u;
         const uint32_t last_rx = last_tcp_rx_ms_.load();
@@ -4808,7 +4808,7 @@ void ClientCore::UdpRecvLoop() {
 
         if (need_udp && ep.valid) {
             last_udp_ping_ms = now_ms;
-            // Recompute rolling packet loss % from completed ping probes (older than 1.2s)
+            // Recalcula a % de perda de pacotes móvel a partir das sondagens de ping concluídas (com mais de 1.2s)
             uint32_t completed = 0, lost = 0;
             for (const auto& slot : ping_window) {
                 if (slot.acked || (now_ms - slot.sent_ms) >= 1200u) {
@@ -4873,7 +4873,7 @@ void ClientCore::UdpRecvLoop() {
 
 void ClientCore::EnqueueVideoForDecode(AssembledVideoFrame&& frame) {
     std::lock_guard<std::mutex> lk(decode_q_mtx_);
-    // Tight 3-frame ceiling keeps viewer latency minimal; fresh IDR keyframes immediately discard stale frames
+    // Teto apertado de 3 quadros mantém a latência do espectador mínima; keyframes IDR novos descartam na hora os quadros velhos
     if (frame.keyframe && decode_queue_.size() >= 2) {
         decode_queue_.clear();
     } else if (decode_queue_.size() >= 3) {
@@ -4885,11 +4885,11 @@ void ClientCore::EnqueueVideoForDecode(AssembledVideoFrame&& frame) {
 
 void ClientCore::StreamCaptureLoop(StreamSettings settings) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    // Lower priority than games (e.g. CS2) so screen sharing NEVER steals CPU frames from the active game!
+    // Prioridade menor que a dos jogos (ex.: CS2) para o compartilhamento de tela NUNCA roubar quadros de CPU do jogo ativo!
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     timeBeginPeriod(1);
 
-    // High-resolution Windows waitable timer eliminates 100% single-core spin-wait CPU burn during pacing!
+    // Timer esperável de alta resolução do Windows elimina 100% do gasto de CPU com spin-wait num núcleo durante o pacing!
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
@@ -4901,7 +4901,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
         if (us <= 0) return;
         if (pace_timer) {
             LARGE_INTEGER due{};
-            due.QuadPart = -(us * 10LL); // relative 100ns intervals
+            due.QuadPart = -(us * 10LL); // intervalos relativos de 100ns
             if (SetWaitableTimer(pace_timer, &due, 0, nullptr, nullptr, FALSE)) {
                 WaitForSingleObject(pace_timer, static_cast<DWORD>(us / 1000 + 25));
                 return;
@@ -5006,7 +5006,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
     auto next_tick = stat_t0;
 
     while (streaming_active_.load()) {
-        // Automatic live codec fallback: if ANY viewer lacks HEVC decode support, switch seamlessly to H.264!
+        // Fallback automático de codec ao vivo: se QUALQUER espectador não decodifica HEVC, troca sem emendas para H.264!
         if (fallback_h264_requested_.exchange(false, std::memory_order_acq_rel) &&
             active_codec != VideoCodec::H264) {
             const VideoCodec prev_codec = active_codec;
@@ -5031,8 +5031,8 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
         const bool want_preview = local_preview_enabled_.load(std::memory_order_relaxed) &&
                                   window_visible_.load(std::memory_order_relaxed);
 
-        // Zero-viewer + hidden/minimized/in-game idle mode:
-        // Do ZERO DXGI acquire, ZERO GPU NV12 conversion, ZERO NVENC encode, and ZERO upload!
+        // Modo ocioso com zero espectadores + janela escondida/minimizada/em jogo:
+        // ZERO acquire no DXGI, ZERO conversão NV12 na GPU, ZERO encode NVENC e ZERO upload!
         if (!has_viewers && !want_preview) {
             sleep_precise_us(35000);
             next_tick = std::chrono::steady_clock::now();
@@ -5048,7 +5048,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
             continue;
         }
 
-        // Local-preview-only mode (0 remote viewers) caps smoothly at 30 FPS to keep gaming GPU ultra-light
+        // Modo só com prévia local (0 espectadores remotos) limita suavemente a 30 FPS, para deixar a GPU de jogo bem leve
         const uint32_t active_fps = has_viewers ? cur_target_fps : std::min<uint32_t>(cur_target_fps, 30u);
         const uint64_t eff_interval_us = 1000000ULL / std::max<uint32_t>(15u, active_fps);
         const uint64_t duration_100ns = 10000000ULL / std::max<uint32_t>(15u, active_fps);
@@ -5081,9 +5081,9 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
         }
         const bool force_kf = force_keyframe_.load() || (frame_id == 1);
 
-        // Static-screen / unchanged-desktop skip:
-        // When DXGI reports no desktop damage, skip NV12 scaling, NVENC encode & network upload completely
-        // (sending only a gentle keepalive refresh every 280ms when viewers are watching)!
+        // Pula tela estática / desktop sem mudança:
+        // Quando o DXGI não informa nenhuma área alterada no desktop, pula totalmente a escala NV12, o encode NVENC e o upload pela rede
+        // (mandando só um refresh leve de keepalive a cada 280ms quando há espectadores assistindo)!
         const bool periodic_refresh = has_viewers && (last_encoded_ms == 0 || (now_ms - last_encoded_ms) >= 280u);
         if (!new_frame && !force_kf && !periodic_refresh) {
             auto stat_now = std::chrono::steady_clock::now();
@@ -5155,8 +5155,8 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
                                                static_cast<uint16_t>(out_w), static_cast<uint16_t>(out_h),
                                                ts_ms, ef.data.data(), ef.data.size(), udp_packets)) {
                     const size_t total_pkts = udp_packets.size();
-                    // Over Cloud Relay, TxLoop already handles coalesced 36ms pacing cleanly -> send straight to queue!
-                    // Over Direct/P2P UDP, gently pace keyframes (4-pkt bursts up to 12ms) so consumer Wi-Fi routers NEVER drop IDRs!
+                    // Pelo Cloud Relay, o TxLoop já cuida do pacing agrupado de 36ms -> manda direto para a fila!
+                    // Pelo UDP Direct/P2P, espaça os keyframes com calma (rajadas de 4 pacotes em até 12ms) para roteadores Wi-Fi domésticos NUNCA perderem IDRs!
                     const size_t no_pace_limit = ef.keyframe ? 8u : 12u;
                     if (in_relay || total_pkts <= no_pace_limit) {
                         for (size_t i = 0; i < total_pkts; ++i) {
@@ -5196,7 +5196,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
             frame_id++;
         }
 
-        // Every 500ms: update telemetry + run AIMD adaptive bitrate & FPS congestion control
+        // A cada 500ms: atualiza a telemetria + roda o controle de congestionamento AIMD adaptativo de bitrate e FPS
         auto stat_now = std::chrono::steady_clock::now();
         double dt_s = std::chrono::duration<double>(stat_now - stat_t0).count();
         if (dt_s >= 0.5) {
@@ -5218,8 +5218,8 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
                 const uint32_t rtt = rtt_ms_.load(std::memory_order_relaxed);
                 const uint32_t jitter = jitter_ms_.load(std::memory_order_relaxed);
 
-                // Viewer-driven PLI-storm congestion protection: if any viewer is repeatedly requesting keyframes
-                // (>=3 PLIs in 3.5s), step bitrate down smoothly so even weaker Wi-Fi viewers lock on cleanly!
+                // Proteção contra congestionamento por tempestade de PLI vinda dos espectadores: se algum espectador fica pedindo keyframes
+                // (>=3 PLIs em 3.5s), reduz o bitrate suavemente para até espectadores com Wi-Fi mais fraco engatarem limpo!
                 const uint32_t stat_now_ms = NowSteadyMs();
                 const uint32_t cur_plis = pli_rx_count_.load(std::memory_order_relaxed);
                 bool pli_storm = false;
@@ -5288,12 +5288,12 @@ void ClientCore::VideoDecodeLoop() {
         {
             std::unique_lock<std::mutex> lk(decode_q_mtx_);
             if (!dec_ready) {
-                // Zero-wakeup deep standby when no video decoder is active!
+                // Standby profundo sem nenhum despertar quando não há decoder de vídeo ativo!
                 decode_q_cv_.wait(lk, [&] {
                     return !decode_running_.load() || !decode_queue_.empty();
                 });
             } else {
-                // Auto-release DXVA D3D11 device + staging textures after 3s of no video frames (~30-60 MB freed!)
+                // Libera sozinho o dispositivo D3D11 do DXVA + as texturas de staging depois de 3s sem quadros de vídeo (~30-60 MB liberados!)
                 bool got = decode_q_cv_.wait_for(lk, std::chrono::milliseconds(3000), [&] {
                     return !decode_running_.load() || !decode_queue_.empty();
                 });
@@ -5420,7 +5420,7 @@ void ClientCore::RunAutoResumeIfNeeded() {
     }
     if (!is_auth || already_conn) return;
 
-    // Single Official 24/7 Server Mode: every authenticated user connects mandatorily to GABCORD Squad (Vinhedo)
+    // Modo de servidor oficial único 24/7: todo usuário autenticado conecta obrigatoriamente ao GABCORD Squad (Vinhedo)
     if (kSingleOfficialServerMode && config_loaded_ && kCompiledDedicatedInviteLink[0] != '\0') {
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
@@ -5437,7 +5437,7 @@ void ClientCore::RunAutoResumeIfNeeded() {
     }
 
     if (mode == "remote" && !last_link.empty()) {
-        // If this user ALSO hosts their own local server, start it quietly in background so their friends can join!
+        // Se este usuário TAMBÉM hospeda o próprio servidor local, inicia ele em silêncio em segundo plano para os amigos poderem entrar!
         if (want_auto_host && has_saved_local && !local_server_.IsRunning()) {
             ResumeSavedLocalHost(false);
         }
@@ -5460,7 +5460,7 @@ void ClientCore::RunAutoResumeIfNeeded() {
         return;
     }
 
-    // Zero-config 1-click startup: connect directly to the dedicated 24/7 Vinhedo server on first login!
+    // Inicialização em 1 clique sem configuração: conecta direto ao servidor dedicado 24/7 de Vinhedo no primeiro login!
     if (kCompiledDedicatedInviteLink[0] != '\0') {
         JoinByInviteLink(kCompiledDedicatedInviteLink, false);
     }
@@ -5469,11 +5469,11 @@ void ClientCore::RunAutoResumeIfNeeded() {
 void ClientCore::TickUi() {
     const uint32_t now_ms = NowSteadyMs();
 
-    // Auto-start saved local server and/or auto-reconnect last friend server right after authentication!
+    // Inicia sozinho o servidor local salvo e/ou reconecta ao último servidor de amigo logo depois da autenticação!
     RunAutoResumeIfNeeded();
 
-    // Seamless handoff if another member is ALREADY actively hosting our 24/7 server right now
-    // (avoids creating a split room when the original owner comes back online mid-call!)
+    // Passagem sem emendas se outro membro JÁ está hospedando ativamente o nosso servidor 24/7 agora mesmo
+    // (evita criar uma sala dividida quando o dono original volta a ficar online no meio da call!)
     {
         std::string handoff_link;
         {
@@ -5489,7 +5489,7 @@ void ClientCore::TickUi() {
         }
     }
 
-    // Lightweight background reconnect when waiting for a friend's host PC to come online
+    // Reconexão leve em segundo plano enquanto espera o PC host de um amigo ficar online
     {
         std::string retry_link;
         {
@@ -5516,7 +5516,7 @@ void ClientCore::TickUi() {
         hk_deafen = config_.hotkey_deafen_vk;
         hk_leave = config_.hotkey_leave_call_vk;
 
-        // Prune expired typing indicators cleanly
+        // Remove de forma limpa os indicadores de digitação expirados
         bool pruned_typing = false;
         for (auto it = typing_state_.begin(); it != typing_state_.end(); ) {
             auto& vec = it->second;
@@ -5553,7 +5553,7 @@ void ClientCore::TickUi() {
                 std::lock_guard<std::mutex> rlk(rudp_mtx_);
                 rel = relay_client_;
             }
-            // Only tear down TCP if relay exhausted all 25s of seamless in-place WS auto-reconnect retries!
+            // Só derruba o TCP se o relay esgotou todos os 25s de tentativas de reconexão automática in-place do WS sem emendas!
             if (rel && rel->IsPermanentlyDead()) {
                 tcp_.Close();
             }
