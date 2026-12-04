@@ -20,6 +20,7 @@ Software nativo de voz, chat por servidores e compartilhamento de tela até **4K
 - **Conexão criptografada (TLS 1.2)** entre o app e o servidor, com a chave do servidor oficial conferida pelo app (ninguém se passa pelo servidor no meio do caminho).
 - **Voz e vídeo criptografados (AES-256-GCM)** com chave própria de cada sessão e bloqueio de pacotes repetidos ou falsos.
 - **Login obrigatório**: sem conta não se vê nada; mensagens, arquivos e transmissões só para quem é membro do servidor.
+- **Atualização automática** (a partir da v1.2): quando sai versão nova, aparece "Atualizar agora"; o app baixa da release oficial do GitHub, confere o SHA-256 informado pelo servidor e reabre sozinho.
 - **Banco (Supabase) com RLS**: e-mails não ficam visíveis para outros usuários; cada um só lê os dados dos servidores de que participa.
 
 ## Compilação (Windows x64 — CMake + Ninja + MinGW-w64 ou MSVC)

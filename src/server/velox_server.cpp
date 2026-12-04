@@ -2,6 +2,7 @@
 #include "common/app_paths.hpp"
 #include "common/nat_traversal.hpp"
 #include "common/supabase_client.hpp"
+#include "common/app_version.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -421,6 +422,7 @@ void VeloxServer::CompleteAuthenticatedLoginLocked(const std::shared_ptr<ClientS
         {"guilds", VisibleGuildsForLocked(*session)},
         {"peers", SnapshotPeersLocked()}
     });
+    SendUpdateOfferLocked(session);
 
     SendFriendsSyncLocked(session);
     for (uint64_t fid : acc.friends) {
@@ -1097,6 +1099,7 @@ bool VeloxServer::Start(uint16_t port, const std::string& state_file, const std:
             const auto u8 = sp.parent_path().u8string();
             tls_dir.assign(u8.begin(), u8.end());
         }
+        update_manifest_path_ = tls_dir + "/update.json";
         tls_identity_ = LoadOrCreateTlsIdentity(tls_dir, tls_err);
         if (!tls_identity_) {
             Log("[TLS] Falha ao carregar a identidade TLS: " + tls_err);
@@ -1719,6 +1722,7 @@ void VeloxServer::AcceptLoop() {
         auto cw = std::make_shared<ConnectionWorker>();
         cw->tcp = std::move(client_sock);
         const std::string peer_ip = ep.IpString();
+        cw->peer_ip = peer_ip;
         bool raw_loopback = (peer_ip == "127.0.0.1" || peer_ip == "::1" || peer_ip == "::ffff:127.0.0.1");
         if (raw_loopback) {
             std::lock_guard<std::mutex> nlk(nat_mtx_);
@@ -1758,12 +1762,20 @@ void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
         }
         if (first != 0x16) {
             if (first == 'V') {
+                const std::string old_msg =
+                    "Seu GABCORD está desatualizado e não conecta mais. Baixe a versão nova em "
+                    "github.com/Gabrieldcz/GABCORD/releases (as próximas atualizações serão automáticas).";
                 cw->tcp.SendJsonFrame({
                     {"type", "auth_result"},
                     {"ok", false},
                     {"needs_verification", false},
-                    {"message", "Sua versão do GABCORD está desatualizada. Baixe a versão nova para conectar com segurança."}
+                    {"message", old_msg}
                 });
+                // O app antigo mostra "error" como aviso na tela; limitado para não repetir a cada reconexão
+                if (ShouldNotifyLegacyClient(cw->peer_ip)) {
+                    cw->tcp.SendJsonFrame({{"type", "error"}, {"message", old_msg}});
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
             }
             cw->tcp.Close();
             cw->done.store(true);
@@ -2393,6 +2405,48 @@ void VeloxServer::HandleAuthGoogle(const std::shared_ptr<ClientSession>& session
     CompleteAuthenticatedLoginLocked(session, *found, raw_tok);
 }
 
+bool VeloxServer::ShouldNotifyLegacyClient(const std::string& ip) {
+    std::lock_guard<std::mutex> lk(legacy_notice_mtx_);
+    const uint32_t now = NowSteadyMs();
+    if (legacy_notice_ms_.size() > 4096) legacy_notice_ms_.clear();
+    auto it = legacy_notice_ms_.find(ip);
+    if (it != legacy_notice_ms_.end() && now - it->second < 10u * 60u * 1000u) return false;
+    legacy_notice_ms_[ip] = now;
+    return true;
+}
+
+void VeloxServer::SendUpdateOfferLocked(const std::shared_ptr<ClientSession>& session) {
+    if (update_manifest_path_.empty()) return;
+    std::ifstream f(PathFromUtf8(update_manifest_path_), std::ios::binary);
+    if (!f.is_open()) return;
+    nlohmann::json m;
+    try { f >> m; } catch (...) { return; }
+    if (!m.is_object()) return;
+    const std::string ver = m.value("version", std::string{});
+    const std::string url = m.value("url", std::string{});
+    const std::string sha = m.value("sha256", std::string{});
+    if (ver.empty() || url.rfind(kOfficialUpdateUrlPrefix, 0) != 0 || !IsSha256Hex(sha)) return;
+    if (CompareVersions(session->app_version, ver) >= 0) return;
+    if (session->app_version.empty()) {
+        // v1.1 e anteriores não têm o atualizador: mostram "error" como aviso na tela (no máximo a cada 10 min)
+        if (ShouldNotifyLegacyClient("v:" + session->info.username)) {
+            SendToClient(session, nlohmann::json{
+                {"type", "error"},
+                {"message", "Saiu o GABCORD " + ver + ". Baixe em github.com/Gabrieldcz/GABCORD/releases - "
+                            "depois disso as atualizações serão automáticas."}
+            });
+        }
+        return;
+    }
+    SendToClient(session, nlohmann::json{
+        {"type", "update_available"},
+        {"version", ver},
+        {"url", url},
+        {"sha256", sha},
+        {"notes", m.value("notes", std::string{})}
+    });
+}
+
 void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
     // Se o cliente apresenta um JWT da nuvem do Supabase, verifica criptograficamente contra o HTTPS do Supabase FORA de state_mtx_!
     const std::string sb_token = msg.value("supabase_access_token", std::string{});
@@ -2530,6 +2584,7 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
         {"peers", SnapshotPeersLocked()}
     };
     SendToClient(session, welcome);
+    SendUpdateOfferLocked(session);
     BroadcastStateSyncLocked();
     Log("[Server] Conectado: " + session->info.username + " (#" + std::to_string(session->peer_id) + ")" +
         (session->info.is_app_owner ? " [DONO DO APP]" : ""));
@@ -2537,6 +2592,14 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
 
 void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
     const std::string type = msg.value("type", std::string{});
+    if (type == "hello" || type.rfind("auth_", 0) == 0) {
+        // Versão do app (para a atualização automática); vem no hello e nos pedidos de login
+        const auto vit = msg.find("app_version");
+        if (vit != msg.end() && vit->is_string()) {
+            std::lock_guard<std::mutex> vlk(state_mtx_);
+            session->app_version = vit->get<std::string>().substr(0, 24);
+        }
+    }
 
     // Heartbeat leve de aplicação via TCP, sem lock (evita quedas de TCP ocioso por NAT/roteador durante calls longas)
     if (type == "keepalive") {

@@ -90,6 +90,13 @@ struct ClientSnapshot {
     bool reconnect_waiting = false;
     std::string reconnect_target_name;
     std::string active_remote_link;
+    // Atualização automática (0 = nada, 1 = baixando, 2 = pronta para instalar, 3 = falhou)
+    bool update_available = false;
+    std::string update_version;
+    std::string update_notes;
+    int update_state = 0;
+    int update_progress = 0;
+    std::string update_error;
     bool nat_discovering = false;
     NatDiscoveryResult nat{};
 
@@ -150,6 +157,11 @@ public:
 
     // Fila de notificações de interface de disparo único e hook de alerta na barra de tarefas/bandeja do Windows
     bool PopNotification(std::string& out_msg);
+    // Atualização automática oferecida pelo servidor oficial
+    void StartAppUpdate();
+    void DismissAppUpdate();
+    bool TakeReadyUpdate(std::string& out_exe_path);
+    void ReportUpdateInstallFailure(const std::string& err);
     bool ConsumeFlashRequest(std::string& out_title, std::string& out_body);
     void OnSystemResume();
 
@@ -339,6 +351,16 @@ private:
     InviteLinkData last_joined_link_{};
     std::string active_remote_link_;
     bool reconnect_waiting_ = false;
+    std::string update_version_;
+    std::string update_url_;
+    std::string update_sha_;
+    std::string update_notes_;
+    std::string update_error_;
+    std::string update_ready_path_;
+    bool update_dismissed_ = false;
+    std::atomic<int> update_state_{0};
+    std::atomic<int> update_progress_{0};
+    std::thread update_thread_;
     std::string reconnect_target_link_;
     std::string reconnect_target_name_;
     uint32_t next_reconnect_ms_ = 0;

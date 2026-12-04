@@ -14,6 +14,7 @@
 #include "common/protocol.hpp"
 #include "common/rudp_tunnel.hpp"
 #include "common/secure_channel.hpp"
+#include "common/app_version.hpp"
 #include "common/supabase_client.hpp"
 #include "server/velox_server.hpp"
 #include "video/mf_decoder.hpp"
@@ -4128,6 +4129,44 @@ void TestV31SecurityHardening() {
         const bool spoof_blocked = ub.sock.RecvFrom(rb, sizeof(rb), f, 300) <= 0;
         CHECK(plain_ignored && sealed_ok && spoof_blocked,
               "SFU drops plaintext and spoofed UDP, answers only the session's encrypted envelope");
+    }
+
+    // 2f. Atualização automática: o servidor oferece o update.json só para quem está numa versão mais antiga
+    {
+        CHECK(CompareVersions("1.10.0", "1.9.3") > 0 && CompareVersions("", "1.0.0") < 0 &&
+              CompareVersions("1.2.0", "1.2") == 0 && CompareVersions("1.2.0", "1.2.1") < 0,
+              "Version comparison handles multi-digit parts and missing versions");
+        const std::filesystem::path upd = std::filesystem::path(st_file).parent_path() / "update.json";
+        const std::string sha(64, 'a');
+        auto write_manifest = [&](const std::string& url) {
+            std::ofstream f(upd, std::ios::binary | std::ios::trunc);
+            f << nlohmann::json{{"version", "9.9.9"}, {"url", url}, {"sha256", sha}, {"notes", "teste"}}.dump();
+        };
+        int upd_n = 0;
+        auto offer_for = [&](const std::string& ver) -> nlohmann::json {
+            TcpSocket c;
+            if (!ConnectTls(c, "127.0.0.1", port, 2000)) return nlohmann::json::object();
+            const std::string em = "upd" + std::to_string(++upd_n) + "@sec.test";
+            nlohmann::json regm{{"type", "auth_register"}, {"email", em}, {"handle", "upd_user" + std::to_string(upd_n)},
+                                {"display_name", "Atualiza"}, {"password", "SenhaBoa123!"}};
+            if (!ver.empty()) regm["app_version"] = ver;
+            c.SendJsonFrame(regm);
+            nlohmann::json r1, r2, up;
+            if (!wait_type(c, "auth_result", r1) || !r1.value("ok", false)) return nlohmann::json::object();
+            c.SendJsonFrame({{"type", "auth_verify_code"}, {"email", em}, {"code", read_code()}});
+            if (!wait_type(c, "auth_result", r2) || !r2.value("ok", false)) return nlohmann::json::object();
+            if (!wait_type(c, "update_available", up, 15)) return nlohmann::json::object();
+            return up;
+        };
+        write_manifest(std::string(kOfficialUpdateUrlPrefix) + "v9.9.9/GABCORD.exe");
+        const nlohmann::json up_old = offer_for("1.0.0");
+        const nlohmann::json up_new = offer_for("9.9.9");
+        CHECK(up_old.value("version", std::string{}) == "9.9.9" && up_old.value("sha256", std::string{}) == sha &&
+              up_new.empty(),
+              "Server offers the update only to clients on an older version");
+        write_manifest("https://site-falso.example/GABCORD.exe");
+        CHECK(offer_for("1.0.0").empty(), "Server never offers an update from a non-official URL");
+        std::filesystem::remove(upd, ec);
     }
 
     ca.Close();

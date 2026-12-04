@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(GABCORD VERSION 1.0.0 LANGUAGES C CXX)
+project(GABCORD VERSION 1.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -218,6 +218,7 @@ add_executable(GABCORD WIN32
     src/client/client_config.cpp
     src/client/media_cache.cpp
     src/client/client_core.cpp
+    src/client/app_updater.cpp
     src/client/app_ui.cpp
     src/client/client_main.cpp
     src/client/gabcord.rc
@@ -252,6 +253,7 @@ add_executable(gabcord_tests
     src/client/client_config.cpp
     src/client/media_cache.cpp
     src/client/client_core.cpp
+    src/client/app_updater.cpp
 )
 target_include_directories(gabcord_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src

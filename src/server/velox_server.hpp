@@ -131,6 +131,7 @@ private:
         uint32_t peer_id = 0;
         uint32_t udp_token = 0;
         std::string udp_key_hex;                 // chave AES-256-GCM da voz/vídeo desta sessão (vai só pelo TLS)
+        std::string app_version;                 // versão do app informada no hello (atualização automática)
         std::shared_ptr<UdpCipher> udp_cipher;
         uint64_t account_id = 0;
         bool authenticated = false;
@@ -186,6 +187,7 @@ private:
 
     struct ConnectionWorker {
         TcpSocket tcp;
+        std::string peer_ip;
         bool is_loopback = false;
         std::atomic<bool> done{false};
         std::thread worker_thread;
@@ -208,6 +210,9 @@ private:
     void UdpLoop();
     void SyncSfuRoutesLocked();
     bool CanAccessGuildLocked(const ClientSession& s, uint64_t gid);
+    // Atualização automática: oferece a versão do arquivo update.json (pasta do estado) a quem estiver atrás
+    void SendUpdateOfferLocked(const std::shared_ptr<ClientSession>& session);
+    bool ShouldNotifyLegacyClient(const std::string& ip);
     uint64_t GuildOfChannelLocked(uint64_t cid) const;
     void SendUdpRouted(const uint8_t* data, size_t len, const Endpoint& dst);
     void SendUdpFanout(const uint8_t* data, size_t len, const Endpoint* eps, size_t count);
@@ -272,6 +277,9 @@ private:
     std::shared_ptr<TlsServerIdentity> tls_identity_;
     std::string tls_pin_;
     bool allow_guests_for_testing_ = false;
+    std::string update_manifest_path_;
+    std::mutex legacy_notice_mtx_;
+    std::unordered_map<std::string, uint32_t> legacy_notice_ms_;
     std::atomic<bool> running_{false};
     bool is_failover_host_ = false;
     uint16_t tcp_port_ = 0;

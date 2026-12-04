@@ -1,6 +1,8 @@
 #include "client/client_core.hpp"
 #include "client/media_cache.hpp"
 #include "common/app_paths.hpp"
+#include "common/app_version.hpp"
+#include "client/app_updater.hpp"
 
 #include <windows.h>
 #include <mmsystem.h>
@@ -197,6 +199,7 @@ bool ClientCore::HasHevcDecoder() const {
 }
 
 void ClientCore::Shutdown() {
+    if (update_thread_.joinable()) update_thread_.join();
     AuthCancelGoogleLogin();
     StopEmailConfirmListener();
     StopAllFileTransfers();
@@ -2365,6 +2368,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
 
     SendControl({
         {"type", "hello"},
+        {"app_version", kGabcordVersion},
         {"session_token", sess_tok},
         {"supabase_access_token", sb_tok},
         {"handle", cur_handle},
@@ -4625,6 +4629,25 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         return;
     }
 
+    if (type == "update_available") {
+        const std::string ver = msg.value("version", std::string{});
+        const std::string url = msg.value("url", std::string{});
+        const std::string sha = msg.value("sha256", std::string{});
+        // Só aceita versão mais nova, da release oficial no GitHub, com SHA-256 para conferir o arquivo
+        if (CompareVersions(kGabcordVersion, ver) >= 0 || url.rfind(kOfficialUpdateUrlPrefix, 0) != 0 || !IsSha256Hex(sha)) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (update_state_.load() == 1 || update_state_.load() == 2) return;
+        if (update_version_ != ver) update_dismissed_ = false;
+        update_version_ = ver;
+        update_url_ = url;
+        update_sha_ = sha;
+        update_notes_ = msg.value("notes", std::string{}).substr(0, 300);
+        BumpStateVersion();
+        return;
+    }
+
     if (type == "error") {
         std::lock_guard<std::mutex> lk(state_mtx_);
         std::string emsg = msg.value("message", std::string{"Erro do servidor"});
@@ -5744,6 +5767,12 @@ std::shared_ptr<const ClientSnapshot> ClientCore::GetSnapshotPtr() const {
         s->has_saved_local_server = has_saved_local_server_;
         s->connected_is_local = is_local;
         s->reconnect_waiting = reconnect_waiting_;
+        s->update_available = !update_version_.empty() && !update_dismissed_;
+        s->update_version = update_version_;
+        s->update_notes = update_notes_;
+        s->update_state = update_state_.load();
+        s->update_progress = update_progress_.load();
+        s->update_error = update_error_;
         s->reconnect_target_name = reconnect_target_name_;
         s->active_remote_link = active_remote_link_;
         s->nat_discovering = nat_discovering_;
@@ -5863,6 +5892,70 @@ bool ClientCore::ConsumeLatestVideoFrame(DecodedNv12Frame& out_frame) {
 VideoTelemetry ClientCore::GetVideoTelemetry() const {
     std::lock_guard<std::mutex> lk(telem_mtx_);
     return telem_;
+}
+
+} // namespace velox
+
+namespace velox {
+
+void ClientCore::StartAppUpdate() {
+    std::string url, sha, ver;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (update_version_.empty() || update_state_.load() == 1 || update_state_.load() == 2) return;
+        url = update_url_;
+        sha = update_sha_;
+        ver = update_version_;
+        update_error_.clear();
+        update_state_.store(1);
+        update_progress_.store(0);
+        BumpStateVersion();
+    }
+    if (update_thread_.joinable()) update_thread_.join();
+    update_thread_ = std::thread([this, url, sha, ver]() {
+        std::error_code ec;
+        const std::filesystem::path dir = PathFromUtf8(GetAppDataDirUtf8()) / "update";
+        std::filesystem::create_directories(dir, ec);
+        const auto u8 = (dir / ("GABCORD-" + ver + ".exe")).u8string();
+        const std::string dest(u8.begin(), u8.end());
+        std::string err;
+        std::atomic<int>& prog = update_progress_;
+        const bool ok = DownloadVerifiedUpdate(url, sha, dest, prog, err);
+        AppendAppLog(ok ? "[Update] Versão " + ver + " baixada e conferida (SHA-256)."
+                        : "[Update] Falha ao baixar a versão " + ver + ": " + err);
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (ok) {
+            update_ready_path_ = dest;
+            update_state_.store(2);
+        } else {
+            update_error_ = err;
+            update_state_.store(3);
+        }
+        BumpStateVersion();
+    });
+}
+
+void ClientCore::DismissAppUpdate() {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    if (update_state_.load() == 1) return;
+    update_dismissed_ = true;
+    BumpStateVersion();
+}
+
+bool ClientCore::TakeReadyUpdate(std::string& out_exe_path) {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    if (update_state_.load() != 2 || update_ready_path_.empty()) return false;
+    out_exe_path = update_ready_path_;
+    update_ready_path_.clear();
+    return true;
+}
+
+void ClientCore::ReportUpdateInstallFailure(const std::string& err) {
+    AppendAppLog("[Update] Falha ao instalar: " + err);
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    update_error_ = err;
+    update_state_.store(3);
+    BumpStateVersion();
 }
 
 } // namespace velox

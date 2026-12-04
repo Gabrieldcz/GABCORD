@@ -67,6 +67,7 @@ private:
     void OpenProfilePopout(const PeerInfo& peer, bool is_self, ImVec2 anchor, bool prefer_left);
     void RenderUserProfilePopout(const ClientSnapshot& snap, const GuildInfo* active_guild);
     void RenderToast(const ImGuiViewport* vp);
+    void RenderUpdateCard(const ClientSnapshot& snap, const ImGuiViewport* vp);
     void RenderImageLightbox();
 
     // Tela de login e modal de configuração

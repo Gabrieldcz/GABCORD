@@ -1,4 +1,6 @@
 #include "client/app_ui.hpp"
+#include "client/app_updater.hpp"
+#include "common/app_version.hpp"
 #include "client/gabcord_logo_data.hpp"
 #include "client/theme_icon_gen.hpp"
 #include "client/ui_icons.hpp"
@@ -2383,6 +2385,78 @@ std::string AppUI::FormatCallDuration(uint32_t elapsed_ms) {
     return buf;
 }
 
+void AppUI::RenderUpdateCard(const ClientSnapshot& snap, const ImGuiViewport* vp) {
+    // Atualização pronta: troca o exe, abre a versão nova e fecha esta
+    std::string ready_exe;
+    if (core_->TakeReadyUpdate(ready_exe)) {
+        std::string err;
+        if (InstallUpdateAndRelaunch(ready_exe, err)) {
+            PostMessageW(hwnd_, WM_ENDSESSION, TRUE, 0);
+            return;
+        }
+        core_->ReportUpdateInstallFailure(err);
+    }
+    if (!snap.update_available) return;
+
+    const float w = S(340.0f);
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - w - S(18.0f), vp->WorkPos.y + vp->WorkSize.y - S(18.0f)),
+                            ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+    ImGui::SetNextWindowSize(ImVec2(w, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::ColorConvertU32ToFloat4(kColCardBg));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(kColBorderElev));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, S(10.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(16.0f), S(14.0f)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    const ImGuiWindowFlags fl = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing;
+    if (ImGui::Begin("##GabcordUpdateCard", nullptr, fl)) {
+        if (font_semibold_) ImGui::PushFont(font_semibold_);
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextPrimary), "Nova versão do GABCORD: %s", snap.update_version.c_str());
+        if (font_semibold_) ImGui::PopFont();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kColTextMuted));
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + w - S(32.0f));
+        if (!snap.update_notes.empty()) ImGui::TextUnformatted(snap.update_notes.c_str());
+        ImGui::Text("Você está na %s. O app se atualiza e reabre sozinho.", kGabcordVersion);
+        if (snap.update_state == 3 && !snap.update_error.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kColRed));
+            ImGui::TextUnformatted(snap.update_error.c_str());
+            ImGui::PopStyleColor();
+        }
+        ImGui::PopTextWrapPos();
+        ImGui::PopStyleColor();
+        ImGui::Dummy(ImVec2(0, S(4.0f)));
+
+        if (snap.update_state == 1 || snap.update_state == 2) {
+            char lbl[48];
+            std::snprintf(lbl, sizeof(lbl), snap.update_state == 2 ? "Instalando..." : "Baixando... %d%%", snap.update_progress);
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImGui::ColorConvertU32ToFloat4(kColBlurple));
+            ImGui::ProgressBar(static_cast<float>(snap.update_progress) / 100.0f, ImVec2(-1.0f, S(22.0f)), lbl);
+            ImGui::PopStyleColor();
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(kColBlurple));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::ColorConvertU32ToFloat4(WithAlpha(kColBlurple, 220)));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IM_COL32(255, 255, 255, 255)));
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, S(6.0f));
+            if (ImGui::Button(snap.update_state == 3 ? "Tentar de novo" : "Atualizar agora", ImVec2(S(150.0f), S(32.0f)))) {
+                core_->StartAppUpdate();
+            }
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor(3);
+            ImGui::SameLine();
+            if (snap.update_state == 3) {
+                if (ImGui::Button("Baixar pelo site", ImVec2(S(140.0f), S(32.0f)))) {
+                    OpenExternalUrl("https://github.com/Gabrieldcz/GABCORD/releases/latest");
+                }
+            } else if (ImGui::Button("Depois", ImVec2(S(90.0f), S(32.0f)))) {
+                core_->DismissAppUpdate();
+            }
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+}
+
 void AppUI::OpenExternalUrl(const std::string& url) {
     if (url.empty()) return;
     if (url.rfind("https://", 0) != 0 && url.rfind("http://", 0) != 0) return;
@@ -2600,6 +2674,7 @@ void AppUI::Render() {
     if (!snap.authenticated) {
         RenderAuthScreen(snap);
         RenderToast(vp);
+        RenderUpdateCard(snap, vp);
         RenderAuthConfigModal();
         icons::RenderPendingTooltip();
         ImGui::End();
@@ -2686,6 +2761,7 @@ void AppUI::Render() {
     }
 
     RenderToast(vp);
+    RenderUpdateCard(snap, vp);
     RenderImageLightbox();
     RenderUserProfilePopout(snap, viewing_friends_ ? nullptr : active_guild);
     RenderCreateOrJoinModal(snap);

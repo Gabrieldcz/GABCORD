@@ -1,4 +1,5 @@
 #include "client/app_ui.hpp"
+#include "client/app_updater.hpp"
 #include "client/client_core.hpp"
 #include "client/theme_icon_gen.hpp"
 #include "common/app_paths.hpp"
@@ -430,6 +431,9 @@ LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     SetUnhandledExceptionFilter(GabUnhandledExceptionFilter);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    // Se esta abertura veio da atualização automática: espera a versão antiga fechar e apaga o GABCORD.exe.old
+    velox::FinishPendingUpdateOnStartup();
 
     // Comportamento de instância única (igual ao Discord):
     // Se o GABCORD já está rodando (mesmo escondido na bandeja do sistema!), restaura a janela ou repassa o link de convite gabcord://!

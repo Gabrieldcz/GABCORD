@@ -1,0 +1,37 @@
+#pragma once
+
+// Versão do GABCORD e comparação de versões (usada pela atualização automática)
+
+#include <cstdlib>
+#include <string>
+
+namespace velox {
+
+inline constexpr const char* kGabcordVersion = "1.2.0";
+
+// Único lugar de onde o app aceita baixar atualização (release oficial no GitHub)
+inline constexpr const char* kOfficialUpdateUrlPrefix = "https://github.com/Gabrieldcz/GABCORD/releases/download/";
+
+// <0 se a<b, 0 se iguais, >0 se a>b ("1.10.0" > "1.9.3"); versão vazia conta como a mais antiga
+inline int CompareVersions(const std::string& a, const std::string& b) {
+    size_t ia = 0, ib = 0;
+    for (int part = 0; part < 4; ++part) {
+        long va = 0, vb = 0;
+        while (ia < a.size() && a[ia] >= '0' && a[ia] <= '9') va = va * 10 + (a[ia++] - '0');
+        while (ib < b.size() && b[ib] >= '0' && b[ib] <= '9') vb = vb * 10 + (b[ib++] - '0');
+        if (va != vb) return va < vb ? -1 : 1;
+        if (ia < a.size() && a[ia] == '.') ++ia;
+        if (ib < b.size() && b[ib] == '.') ++ib;
+    }
+    return 0;
+}
+
+inline bool IsSha256Hex(const std::string& s) {
+    if (s.size() != 64) return false;
+    for (char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+} // namespace velox
