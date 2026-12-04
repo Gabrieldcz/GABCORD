@@ -4194,6 +4194,36 @@ void TestV31SecurityHardening() {
         CHECK(asked && merged, "Reconnect sends avatar by hash only and fetches just the recent history window");
     }
 
+    // 2d4. Cliente travado (não lê nada) não atrasa os outros: cada sessão tem sua própria fila de envio
+    {
+        TcpSocket lazy;
+        nlohmann::json wl;
+        const bool lazy_ok = reg(lazy, "lento@sec.test", "lento_sec", wl);
+        lazy.SendJsonFrame({{"type", "join_guild"}, {"invite_code", priv.invite_code}});
+        const std::string big(1800, 'x');
+        for (int i = 0; i < 150; ++i) {
+            ca.SendJsonFrame({{"type", "send_message"}, {"guild_id", priv.id}, {"channel_id", priv_text}, {"content", big}});
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        for (int i = 0; i < 25; ++i) {
+            lazy.SendJsonFrame({{"type", "fetch_history"}, {"guild_id", priv.id}, {"channel_id", priv_text}, {"all", true}});
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        // Agora o "lento" tem megabytes parados; Bob ainda precisa ser respondido na hora
+        for (int i = 0; i < 2000; ++i) { nlohmann::json junk; if (cb.RecvJsonFrame(junk, 150) != 1) break; }
+        uint32_t worst_ms = 0;
+        for (int i = 0; i < 5; ++i) {
+            const uint32_t t0 = NowSteadyMs();
+            cb.SendJsonFrame({{"type", "keepalive"}});
+            nlohmann::json ack;
+            if (!wait_type(cb, "keepalive_ack", ack, 200)) { worst_ms = 99999; break; }
+            worst_ms = std::max(worst_ms, NowSteadyMs() - t0);
+        }
+        lazy.Close();
+        std::printf("    resposta mais lenta com cliente travado: %u ms\n", worst_ms);
+        CHECK(lazy_ok && worst_ms < 1000, "A stalled client does not slow down the others");
+    }
+
     // 2e. UDP: SFU ignora pacote em texto puro e responde só ao envelope cifrado
     {
         Endpoint srv_ep;

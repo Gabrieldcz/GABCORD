@@ -1520,8 +1520,64 @@ size_t VeloxServer::MediaBlobsBytes() const {
 
 bool VeloxServer::SendToClient(const std::shared_ptr<ClientSession>& session, const nlohmann::json& j) {
     if (!session || !session->alive.load()) return false;
-    std::lock_guard<std::mutex> lk(session->send_mtx);
-    return session->tcp.SendJsonFrame(j);
+    std::string payload = j.dump();
+    if (payload.size() > kMaxTcpFrameBytes) return false;
+    const uint32_t hdr[2] = {kTcpFrameMagic, static_cast<uint32_t>(payload.size())};
+    std::string wire(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    wire += payload;
+    {
+        std::lock_guard<std::mutex> lk(session->out_mtx);
+        if (session->out_stop) return false;
+        if (session->out_bytes + wire.size() > kMaxSessionOutBytes) {
+            // Cliente parado há muito tempo: derruba só ele (o app reconecta sozinho)
+            session->out_stop = true;
+            session->alive.store(false);
+            session->out_cv.notify_all();
+            session->tcp.Close();
+            return false;
+        }
+        session->out_bytes += wire.size();
+        session->out_q.push_back(std::move(wire));
+    }
+    session->out_cv.notify_one();
+    return true;
+}
+
+void VeloxServer::SessionWriterLoop(std::shared_ptr<ClientSession> session) {
+    for (;;) {
+        std::string frame;
+        {
+            std::unique_lock<std::mutex> lk(session->out_mtx);
+            session->out_cv.wait(lk, [&] { return session->out_stop || !session->out_q.empty(); });
+            if (session->out_q.empty()) return; // parado e sem nada pendente
+            frame = std::move(session->out_q.front());
+            session->out_q.pop_front();
+            session->out_bytes -= frame.size();
+        }
+        bool ok;
+        {
+            std::lock_guard<std::mutex> slk(session->send_mtx);
+            ok = session->tcp.SendAll(frame.data(), frame.size());
+        }
+        if (!ok) {
+            std::lock_guard<std::mutex> lk(session->out_mtx);
+            session->out_stop = true;
+            session->out_q.clear();
+            session->out_bytes = 0;
+            session->alive.store(false);
+            session->tcp.Close();
+            return;
+        }
+    }
+}
+
+void VeloxServer::StopSessionWriter(ClientSession& s) {
+    {
+        std::lock_guard<std::mutex> lk(s.out_mtx);
+        s.out_stop = true;
+    }
+    s.out_cv.notify_all();
+    if (s.writer_thread.joinable() && s.writer_thread.get_id() != std::this_thread::get_id()) s.writer_thread.join();
 }
 
 std::vector<GuildInfo> VeloxServer::VisibleGuildsForLocked(const ClientSession& session) const {
@@ -1854,7 +1910,9 @@ void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
         sessions_[session->peer_id] = session;
         SyncSfuRoutesLocked();
     }
+    session->writer_thread = std::thread(&VeloxServer::SessionWriterLoop, this, session);
     ClientLoop(session);
+    StopSessionWriter(*session); // manda o que faltou (ex.: aviso de expulsão) e encerra a thread de envio
     cw->done.store(true);
 }
 

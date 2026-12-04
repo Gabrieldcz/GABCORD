@@ -9,6 +9,7 @@
 #include "common/types.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -144,6 +145,13 @@ private:
         std::unordered_set<uint64_t> member_guilds;
         std::atomic<bool> alive{true};
         std::thread reader_thread;
+        // Fila de saída com thread própria: um cliente com internet lenta só atrasa a si mesmo, nunca os outros
+        std::mutex out_mtx;
+        std::condition_variable out_cv;
+        std::deque<std::string> out_q;
+        size_t out_bytes = 0;
+        bool out_stop = false;
+        std::thread writer_thread;
     };
 
     struct StoredGuild {
@@ -231,6 +239,9 @@ private:
     void HandleDisconnect(const std::shared_ptr<ClientSession>& session);
 
     bool SendToClient(const std::shared_ptr<ClientSession>& session, const nlohmann::json& j);
+    void SessionWriterLoop(std::shared_ptr<ClientSession> session);
+    static void StopSessionWriter(ClientSession& s);
+    static constexpr size_t kMaxSessionOutBytes = 32u * 1024u * 1024u; // acima disso o cliente está travado: desconecta
     void NotifyStreamerViewerCountLocked(uint32_t streamer_id);
     void BroadcastStateSyncLocked();
     void BroadcastPeerUpdateLocked(const PeerInfo& peer);
