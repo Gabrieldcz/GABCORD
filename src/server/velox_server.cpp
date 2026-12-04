@@ -98,6 +98,26 @@ AuthServerConfig VeloxServer::GetAuthConfig() const {
     return auth_config_;
 }
 
+// Tira atribuições de cargo de quem já não é membro e de cargos que não existem mais
+static bool PruneMemberRoles(GuildInfo& g) {
+    const size_t before_entries = g.member_roles.size();
+    size_t removed_ids = 0;
+    for (auto& mr : g.member_roles) {
+        const size_t n0 = mr.role_ids.size();
+        mr.role_ids.erase(std::remove_if(mr.role_ids.begin(), mr.role_ids.end(), [&](uint64_t rid) {
+            for (const auto& r : g.roles) if (r.id == rid && !r.is_default) return false;
+            return true;
+        }), mr.role_ids.end());
+        removed_ids += n0 - mr.role_ids.size();
+    }
+    g.member_roles.erase(std::remove_if(g.member_roles.begin(), g.member_roles.end(), [&](const MemberRoleEntry& mr) {
+        if (mr.account_id == 0 || mr.role_ids.empty()) return true;
+        for (const auto& m : g.members) if (m.account_id == mr.account_id) return false;
+        return true;
+    }), g.member_roles.end());
+    return removed_ids > 0 || g.member_roles.size() != before_entries;
+}
+
 void VeloxServer::EnsureDefaultRolesLocked(GuildInfo& g) {
     bool has_everyone = false;
     bool has_mod = false;
@@ -3422,6 +3442,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                 mems.erase(std::remove_if(mems.begin(), mems.end(),
                                           [&](const GuildMemberRecord& m) { return m.account_id == target_aid; }),
                            mems.end());
+                PruneMemberRoles(git->second.info); // quem sai não leva cargo guardado se voltar
             }
             if (target_sess) {
                 git->second.allowed_usernames.erase(target_sess->info.username);
