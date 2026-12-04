@@ -1,0 +1,65 @@
+#pragma once
+
+#include <d3d11.h>
+#include <dxgi1_2.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace velox {
+
+struct MonitorInfo {
+    int index = 0;
+    int adapter_index = 0;
+    int output_index = 0;
+    std::string name;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    int refresh_hz = 60;
+};
+
+class ScreenCapture {
+public:
+    ScreenCapture() = default;
+    ~ScreenCapture();
+
+    ScreenCapture(const ScreenCapture&) = delete;
+    ScreenCapture& operator=(const ScreenCapture&) = delete;
+
+    static std::vector<MonitorInfo> EnumerateMonitors();
+
+    bool Init(int monitor_index);
+    void Shutdown();
+
+    // Captures latest frame into internal GPU BGRA texture.
+    // Returns true if out_tex is valid (either freshly updated or cached on timeout).
+    // out_new_frame is true if desktop actually changed since last call.
+    bool AcquireFrame(ID3D11Texture2D** out_tex, uint32_t timeout_ms, bool& out_new_frame);
+
+    ID3D11Device* Device() const { return device_; }
+    ID3D11DeviceContext* Context() const { return context_; }
+    uint32_t Width() const { return width_; }
+    uint32_t Height() const { return height_; }
+    int MonitorIndex() const { return monitor_index_; }
+    const std::string& LastError() const { return last_error_; }
+
+private:
+    bool InitDuplicationOnly();
+    void ReleaseDuplication();
+
+    int monitor_index_ = 0;
+    int adapter_index_ = 0;
+    int output_index_ = 0;
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
+
+    ID3D11Device* device_ = nullptr;
+    ID3D11DeviceContext* context_ = nullptr;
+    IDXGIOutputDuplication* dupl_ = nullptr;
+    ID3D11Texture2D* cached_tex_ = nullptr;
+    bool has_cached_frame_ = false;
+    std::string last_error_;
+};
+
+} // namespace velox

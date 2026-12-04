@@ -1,0 +1,518 @@
+#pragma once
+
+#include "audio/wasapi_audio.hpp"
+#include "client/client_config.hpp"
+#include "common/auth_crypto.hpp"
+#include "common/cloud_relay.hpp"
+#include "common/nat_traversal.hpp"
+#include "common/supabase_client.hpp"
+#include "common/net_socket.hpp"
+#include "common/protocol.hpp"
+#include "common/rudp_tunnel.hpp"
+#include "common/types.hpp"
+#include "server/velox_server.hpp"
+#include "video/mf_decoder.hpp"
+#include "video/mf_encoder.hpp"
+#include "video/screen_capture.hpp"
+#include "video/video_processor.hpp"
+#include "video/video_transport.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace velox {
+
+enum class ConnectionState {
+    Disconnected = 0,
+    Connecting   = 1,
+    Connected    = 2
+};
+
+struct VideoTelemetry {
+    bool active = false;
+    bool is_local_preview = false;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    float decode_fps = 0.0f;
+    float rx_bitrate_mbps = 0.0f;
+    float decode_ms = 0.0f;
+    uint64_t dropped_frames = 0;
+    std::string codec_label;
+    std::string decoder_name;
+
+    bool streaming_out = false;
+    float encode_fps = 0.0f;
+    float tx_bitrate_mbps = 0.0f;
+    std::string encoder_name;
+    std::string stream_error;
+};
+
+struct ChannelMessageSnapshot {
+    uint64_t version = 0;
+    int pinned_count = 0;
+    int files_count = 0;
+    std::vector<ChatMessage> messages;
+};
+
+struct ClientSnapshot {
+    ConnectionState conn_state = ConnectionState::Disconnected;
+    std::string server_name;
+    std::string status_message;
+    std::string connected_endpoint;
+    std::string transport_mode; // "", "Local", "Direto", "P2P", "Relay TLS 443"
+    uint32_t self_peer_id = 0;
+    uint32_t rtt_ms = 0;
+    uint32_t jitter_ms = 0;
+    uint8_t packet_loss_pct = 0;
+    uint64_t active_voice_guild_id = 0;
+    uint64_t active_voice_channel_id = 0;
+    uint32_t voice_joined_at_ms = 0;
+    bool speaking_while_muted = false;
+    PresenceStatus presence_status = PresenceStatus::Online;
+    uint32_t watching_streamer_id = 0;
+    bool local_streaming = false;
+    bool local_preview = false;
+    bool host_running = false;
+    bool host_is_failover = false;
+    uint16_t host_port = 0;
+    bool has_saved_local_server = false;
+    bool connected_is_local = false;
+    bool reconnect_waiting = false;
+    std::string reconnect_target_name;
+    std::string active_remote_link;
+    bool nat_discovering = false;
+    NatDiscoveryResult nat{};
+
+    // Auth & Account state
+    bool authenticated = false;
+    bool auth_busy = false;
+    bool auth_google_waiting = false;
+    bool auth_needs_verification = false;
+    std::string auth_pending_email;
+    std::string auth_feedback_msg;
+    bool auth_feedback_is_error = false;
+    bool has_supabase = false;
+    bool has_email_provider = false;
+    bool has_google_oauth = false;
+    AccountProfile self_account{};
+    std::vector<FriendEntry> friends;
+    std::vector<FriendRequestEntry> friend_requests;
+    std::unordered_set<std::string> online_saved_codes;
+    std::unordered_map<uint64_t, std::vector<std::string>> typing_users;
+
+    std::vector<GuildInfo> guilds;
+    std::vector<PeerInfo> peers;
+};
+
+class ClientCore {
+public:
+    ClientCore();
+    ~ClientCore();
+
+    ClientCore(const ClientCore&) = delete;
+    ClientCore& operator=(const ClientCore&) = delete;
+
+    void Initialize();
+    void Shutdown();
+
+    // Config access
+    ClientConfig& Config() { return config_; }
+    const ClientConfig& Config() const { return config_; }
+    void ApplyAudioConfig();
+    void SaveConfig();
+    void UpdateProfile(const std::string& username, uint32_t accent_color,
+                       uint32_t banner_color, const std::string& custom_status,
+                       const std::string& bio);
+
+    // Local profile avatar & banner (PNG/JPG/GIF bytes, persisted & synced on demand)
+    bool SetLocalAvatar(const std::vector<uint8_t>& bytes);
+    bool SetLocalBanner(const std::vector<uint8_t>& bytes);
+    std::string GetSelfAvatarHash() const;
+    std::string GetSelfBannerHash() const;
+    bool TryGetMediaBytes(const std::string& hash, std::vector<uint8_t>& out_bytes);
+
+    // Zero-config 1-click server hosting (starts Dual-Stack server + auto UPnP/STUN/IPv6 + auto-connects)
+    bool StartLocalHost(uint16_t port, const std::string& server_name, uint32_t accent_color = 0x5865F2);
+    bool ResumeSavedLocalHost(bool connect_client = true);
+    void StopLocalHost(bool disable_auto_host = false);
+    bool IsLocalHostRunning() const { return local_server_.IsRunning(); }
+    ServerStats GetLocalHostStats() const { return local_server_.GetStats(); }
+
+    // One-shot UI notification queue & Windows taskbar/tray alert hook
+    bool PopNotification(std::string& out_msg);
+    bool ConsumeFlashRequest(std::string& out_title, std::string& out_body);
+    void OnSystemResume();
+
+    // Presence & persistent per-account audio mixing
+    void SetPresenceStatus(PresenceStatus status);
+    void SetPeerVolumePersistent(uint32_t peer_id, uint64_t account_id, float volume);
+    void SetPeerMutePersistent(uint32_t peer_id, uint64_t account_id, bool muted);
+
+    // Connect directly OR via clickable gabcord://join/... invite link (Happy Eyeballs multi-candidate race)
+    void ConnectAsync(const std::string& host, uint16_t port, const std::string& auto_join_code = "");
+    bool JoinByInviteLink(const std::string& link_or_addr, bool is_auto_reconnect = false);
+    void LeaveCurrentServer();
+    void CancelAutoReconnect();
+    void RetryAutoReconnectNow();
+    void SetLastSelectedGuild(uint64_t guild_id);
+    void Disconnect(bool preserve_voice_resume = false);
+
+    // Generate shareable gabcord://join/... link for any guild (ready to paste into WhatsApp/Steam)
+    std::string BuildShareableInviteLink(uint64_t guild_id) const;
+
+    // Account authentication (email+password+6-digit code, Google OAuth PKCE, session persistence)
+    void EnsureAuthBackendConnected();
+    void AuthRegister(const std::string& email, const std::string& handle,
+                      const std::string& display_name, const std::string& password);
+    void AuthVerifyCode(const std::string& email, const std::string& code);
+    void AuthResendCode(const std::string& email);
+    void AuthLogin(const std::string& email, const std::string& password);
+    void AuthStartGoogleLogin(const std::string& desired_handle = "");
+    void AuthCancelGoogleLogin();
+    void AuthLogout();
+    void ClearAuthFeedback();
+    AuthServerConfig GetAuthConfig() const;
+    void UpdateAuthConfig(const AuthServerConfig& cfg);
+
+    // Friends system
+    void SendFriendRequest(const std::string& handle_or_email);
+    void RespondFriendRequest(uint64_t account_id, bool accept);
+    void RemoveFriend(uint64_t account_id);
+
+    // Roles & Moderation (enforced server-side; App Owner is strictly immune & omnipotent)
+    void CreateRole(uint64_t guild_id, const std::string& name, uint32_t color, uint32_t permissions, bool hoist);
+    void UpdateRole(uint64_t guild_id, const RoleInfo& role);
+    void DeleteRole(uint64_t guild_id, uint64_t role_id);
+    void AssignRole(uint64_t guild_id, uint64_t target_account_id, uint64_t role_id, bool assign);
+    void ModerateMember(uint64_t guild_id, uint32_t target_peer_id, uint64_t target_account_id,
+                        const std::string& action, const std::string& reason = "");
+    void DeleteChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id);
+
+    // Guild / Channel / Chat actions
+    void CreateGuild(const std::string& name, uint32_t accent_color, bool open_to_all);
+    void JoinGuild(const std::string& invite_code);
+    void DeleteGuild(uint64_t guild_id);
+    void CreateChannel(uint64_t guild_id, const std::string& name, ChannelType type, const std::string& topic = "");
+    void UpdateChannel(uint64_t guild_id, uint64_t channel_id, const std::string& name, const std::string& topic);
+    void DeleteChannel(uint64_t guild_id, uint64_t channel_id);
+    void SendChatMessage(uint64_t guild_id, uint64_t channel_id, const std::string& content, uint64_t reply_to_id = 0);
+    void EditChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& new_content);
+    void PinChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id);
+    void ToggleMessageReaction(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& emoji);
+    void SendTypingIndicator(uint64_t guild_id, uint64_t channel_id);
+    void RequestHistory(uint64_t guild_id, uint64_t channel_id);
+
+    // Unlimited-size streaming chat file transfers (O(1) RAM 256 KiB binary stream over 'VLF1')
+    std::string UploadChatFile(uint64_t guild_id, uint64_t channel_id, const std::string& local_path,
+                               const std::string& caption = "");
+    std::string DownloadChatFile(const ChatAttachment& att, const std::string& custom_dest_path = "");
+    void CancelFileTransfer(const std::string& transfer_id);
+    void DismissFileTransfer(const std::string& transfer_id);
+    std::vector<FileTransferProgress> GetFileTransfers() const;
+    std::string GetDownloadedFilePath(const std::string& file_id, bool verify_on_disk = false) const;
+
+    // Voice & Stream actions
+    void JoinVoiceChannel(uint64_t guild_id, uint64_t channel_id);
+    void LeaveVoiceChannel();
+    void SetMuted(bool muted);
+    void SetDeafened(bool deafened);
+    bool IsMuted() const { return audio_.IsMuted(); }
+    bool IsDeafened() const { return audio_.IsDeafened(); }
+
+    bool StartScreenShare(const StreamSettings& settings);
+    void StopScreenShare();
+    void WatchStream(uint32_t streamer_id); // 0 = stop watching
+    void SetWindowVisible(bool visible);
+    uint32_t RemoteStreamViewers() const { return remote_stream_viewers_.load(std::memory_order_relaxed); }
+
+    AudioEngine& Audio() { return audio_; }
+    const AudioEngine& Audio() const { return audio_; }
+
+    void TickUi();
+
+    // Zero-copy versioned snapshot for 0-allocation UI frames (GetSnapshot() returns a copy for callers/tests)
+    std::shared_ptr<const ClientSnapshot> GetSnapshotPtr() const;
+    ClientSnapshot GetSnapshot() const;
+    uint64_t StateVersion() const { return state_version_.load(std::memory_order_acquire); }
+    std::shared_ptr<const ChannelMessageSnapshot> GetChannelMessagesPtr(uint64_t channel_id) const;
+    std::vector<ChatMessage> GetChannelMessages(uint64_t channel_id) const;
+    void SetUiWakeWindow(HWND hwnd, uint32_t wake_msg = 0);
+    void ClearUiWakePending();
+    bool ConsumeHasUnread(uint64_t channel_id);
+    bool HasUnread(uint64_t channel_id) const;
+
+    bool ConsumeLatestVideoFrame(DecodedNv12Frame& out_frame);
+    VideoTelemetry GetVideoTelemetry() const;
+    float GetProcessMemoryMb() const { return mem_mb_.load(); }
+    float GetProcessCpuPercent() const { return cpu_pct_.load(); }
+
+    bool HasHwH264Encoder() const;
+    bool HasHwHevcEncoder() const;
+    bool HasHevcDecoder() const;
+    bool ProtocolRegistered() const { return protocol_registered_; }
+
+private:
+    void ConnectCandidatesWorker(uint64_t connect_gen,
+                                 std::vector<std::pair<std::string, uint16_t>> candidates,
+                                 std::string auto_join_code,
+                                 std::string display_name,
+                                 std::string raw_link,
+                                 bool auth_handshake_only = false,
+                                 bool is_auto_reconnect = false);
+    void RunAutoResumeIfNeeded();
+    void RunNatDiscoveryWorker(uint16_t tcp_port, uint16_t udp_port);
+    void JoinConnectThread();
+    void JoinNatThread();
+    void JoinGoogleThread();
+    void JoinCloudAuthThread();
+    void StartEmailConfirmListener();
+    void StopEmailConfirmListener();
+    void StartCloudFriendsLoop();
+    void StopCloudFriendsLoop();
+    void StartCloudHostRendezvousLoop();
+    void StopCloudHostRendezvousLoop();
+    void TriggerCloudHostPublishNow();
+    bool SendUdpSafe(const void* data, size_t len, const Endpoint& ep);
+    bool TryNatPunchConnect(uint64_t connect_gen,
+                            const AuthServerConfig& sb_cfg,
+                            const std::string& sb_tok,
+                            const std::string& self_uuid,
+                            const CloudServerHostRecord& cloud_host,
+                            const std::string& invite_code,
+                            UdpSocket& out_udp,
+                            Endpoint& out_host_ep,
+                            uint32_t& out_session_id,
+                            std::atomic<bool>* cancel_early = nullptr);
+    bool TryCloudRelayConnect(uint64_t connect_gen,
+                              const AuthServerConfig& sb_cfg,
+                              const std::string& sb_tok,
+                              const std::string& self_uuid,
+                              const std::string& invite_code,
+                              std::shared_ptr<SupabaseRelaySession>& out_relay,
+                              Endpoint& out_host_ep,
+                              uint32_t& out_session_id,
+                              std::atomic<bool>* cancel_early = nullptr);
+    void ApplySavedPeerAudioPrefsLocked();
+    void SaveConfigIfLoaded() const;
+    void BumpStateVersion();
+    void InvalidateChannelMsgCacheLocked(uint64_t channel_id);
+    void StopAllFileTransfers();
+    void StartUploadStreamWorker(const std::string& req_id, const std::string& token, const std::string& file_id);
+    void StartDownloadStreamWorker(const std::string& req_id, const std::string& token,
+                                   const std::string& file_id, uint64_t expected_size, const std::string& expected_sha);
+    void ApplySupabaseAuthResult(const SupabaseAuthResult& r, bool silent_refresh = false);
+    void RefreshCloudFriendsAsync();
+
+    bool SendControl(const nlohmann::json& j);
+    void TcpRecvLoop();
+    void UdpRecvLoop();
+    void HandleControlMessage(const nlohmann::json& msg);
+
+    void StreamCaptureLoop(StreamSettings settings);
+    void VideoDecodeLoop();
+    void EnqueueVideoForDecode(AssembledVideoFrame&& frame);
+    void SendVideoPli(uint32_t streamer_id);
+
+    WinsockGuard wsa_;
+    ClientConfig config_;
+    bool config_loaded_ = false;
+    VeloxServer local_server_;
+    AudioEngine audio_;
+
+    mutable std::mutex state_mtx_;
+    ConnectionState conn_state_ = ConnectionState::Disconnected;
+    std::string server_name_;
+    std::string status_message_ = "Pronto — crie um servidor ou cole um link de convite";
+    std::string connected_host_;
+    uint16_t connected_port_ = 0;
+    std::string pending_auto_join_code_;
+    InviteLinkData last_joined_link_{};
+    std::string active_remote_link_;
+    bool reconnect_waiting_ = false;
+    std::string reconnect_target_link_;
+    std::string reconnect_target_name_;
+    uint32_t next_reconnect_ms_ = 0;
+    bool has_saved_local_server_ = false;
+    std::atomic<bool> auto_resume_pending_{false};
+    uint32_t self_peer_id_ = 0;
+    uint32_t udp_token_ = 0;
+    uint16_t server_udp_port_ = 0;
+    uint64_t active_voice_guild_id_ = 0;
+    uint64_t active_voice_channel_id_ = 0;
+    uint32_t voice_joined_at_ms_ = 0;
+    uint64_t resume_voice_guild_id_ = 0;
+    uint64_t resume_voice_channel_id_ = 0;
+    uint32_t watching_streamer_id_ = 0;
+    uint32_t dismissed_streamer_id_ = 0;
+    std::atomic<uint32_t> watch_gen_{0};
+
+    bool nat_discovering_ = false;
+    NatDiscoveryResult nat_result_{};
+    std::thread nat_thread_;
+
+    std::vector<GuildInfo> guilds_;
+    std::vector<PeerInfo> peers_;
+    std::unordered_map<uint64_t, std::vector<ChatMessage>> messages_;
+    std::unordered_map<uint64_t, bool> unread_channels_;
+    std::deque<std::string> pending_notifications_;
+    std::unordered_set<std::string> online_saved_codes_;
+    struct TypingEntry {
+        uint32_t peer_id = 0;
+        std::string username;
+        uint32_t expires_ms = 0;
+    };
+    std::unordered_map<uint64_t, std::vector<TypingEntry>> typing_state_;
+    uint32_t last_typing_sent_ms_ = 0;
+    std::string pending_flash_title_;
+    std::string pending_flash_body_;
+    bool has_pending_flash_ = false;
+
+    // Zero-copy versioned snapshot & per-channel chat message cache
+    std::atomic<uint64_t> state_version_{1};
+    std::atomic<HWND> wake_hwnd_{nullptr};
+    std::atomic<uint32_t> wake_msg_{0};
+    std::atomic<bool> wake_posted_{false};
+    mutable std::mutex snap_cache_mtx_;
+    mutable uint64_t cached_snap_ver_ = 0;
+    mutable std::shared_ptr<const ClientSnapshot> cached_snap_;
+    mutable std::unordered_map<uint64_t, std::shared_ptr<const ChannelMessageSnapshot>> cached_channel_msgs_;
+    uint64_t channel_msg_ver_seq_ = 1;
+
+    // Auth & Friends client state
+    AuthServerConfig auth_config_{};
+    bool authenticated_ = false;
+    bool auth_busy_ = false;
+    bool auth_needs_verification_ = false;
+    std::string auth_pending_email_;
+    std::string auth_feedback_msg_;
+    bool auth_feedback_is_error_ = false;
+    AccountProfile self_account_{};
+    std::string cloud_access_token_;
+    int64_t cloud_token_refresh_at_ms_ = 0;
+    std::vector<FriendEntry> friends_;
+    std::vector<FriendRequestEntry> friend_requests_;
+
+    std::atomic<bool> google_oauth_active_{false};
+    std::atomic<bool> google_oauth_cancel_{false};
+    std::thread google_oauth_thread_;
+    std::thread cloud_auth_thread_;
+    std::atomic<bool> email_confirm_cancel_{false};
+    std::thread email_confirm_thread_;
+    std::atomic<bool> cloud_friends_running_{false};
+    std::atomic<bool> cloud_friends_poll_now_{false};
+    std::thread cloud_friends_thread_;
+    std::atomic<bool> cloud_host_running_{false};
+    std::atomic<bool> cloud_host_publish_now_{false};
+    std::atomic<bool> host_is_failover_{false};
+    std::string failover_invite_code_;
+    std::string pending_handoff_link_;
+    std::thread cloud_host_thread_;
+    std::vector<std::string> published_host_codes_;
+    std::mutex published_codes_mtx_;
+    bool FlushDirtyCloudWorkOnce(const AuthServerConfig& cfg, const std::string& tok, const std::string& uuid);
+    void StopFailoverHostIfRunning();
+
+    // Profile media cache (self & remote peers, keyed by 64-bit hex hash)
+    mutable std::mutex media_mtx_;
+    std::string self_avatar_hash_;
+    std::string self_banner_hash_;
+    std::vector<uint8_t> self_avatar_bytes_;
+    std::vector<uint8_t> self_banner_bytes_;
+    std::unordered_map<std::string, std::vector<uint8_t>> media_bytes_;
+    std::unordered_set<std::string> media_requested_;
+
+    // Unlimited-size streaming chat file transfers
+    struct ActiveTransfer {
+        FileTransferProgress info;
+        std::string expected_sha256;
+        std::atomic<bool> cancel{false};
+        std::atomic<bool> done{false};
+        std::thread worker;
+    };
+    mutable std::mutex transfer_mtx_;
+    std::vector<std::shared_ptr<ActiveTransfer>> file_transfers_;
+    std::unordered_map<std::string, std::string> downloaded_files_; // file_id -> local path
+    std::atomic<bool> has_file_transfers_{false};
+    std::atomic<bool> has_downloaded_files_{false};
+
+    // Networking
+    std::atomic<uint64_t> connect_gen_{0};
+    std::thread connect_thread_;
+    std::atomic<bool> net_running_{false};
+    TcpSocket tcp_;
+    std::mutex tcp_send_mtx_;
+    UdpSocket udp_;
+    std::mutex udp_send_mtx_;
+    Endpoint server_udp_ep_{};
+    bool using_rudp_tunnel_ = false;
+    bool using_cloud_relay_ = false;
+    std::atomic<bool> relay_mode_{false};
+    std::mutex rudp_mtx_;
+    std::shared_ptr<RudpPeer> rudp_client_;
+    std::shared_ptr<SupabaseRelaySession> relay_client_;
+    std::mutex relay_rx_mtx_;
+    std::condition_variable relay_rx_cv_;
+    std::deque<std::pair<Endpoint, std::vector<uint8_t>>> relay_rx_queue_;
+    std::thread tcp_thread_;
+    std::thread udp_thread_;
+
+    std::atomic<uint32_t> rtt_ms_{0};
+    std::atomic<uint32_t> jitter_ms_{0};
+    std::atomic<uint8_t> packet_loss_pct_{0};
+    std::atomic<uint32_t> last_tcp_rx_ms_{0};
+    uint32_t last_ping_sent_ms_ = 0;
+    bool last_reported_speaking_ = false;
+    bool prev_mute_key_ = false;
+    bool prev_deafen_key_ = false;
+    bool prev_leave_key_ = false;
+    uint32_t last_mem_check_ms_ = 0;
+    uint64_t prev_proc_cpu_100ns_ = 0;
+    uint64_t prev_sys_time_100ns_ = 0;
+    std::atomic<float> mem_mb_{0.0f};
+    std::atomic<float> cpu_pct_{0.0f};
+
+    // Outgoing screen share
+    std::atomic<bool> streaming_active_{false};
+    std::atomic<bool> local_preview_enabled_{false};
+    std::atomic<bool> window_visible_{true};
+    std::atomic<uint32_t> remote_stream_viewers_{0};
+    std::atomic<bool> force_keyframe_{false};
+    std::atomic<bool> fallback_h264_requested_{false};
+    std::atomic<uint32_t> pli_rx_count_{0};
+    std::atomic<uint32_t> watching_started_ms_{0};
+    std::atomic<uint32_t> last_video_rx_ms_{0};
+    std::atomic<uint32_t> last_video_decoded_ms_{0};
+    std::thread stream_thread_;
+
+    // Video decode pipeline
+    std::atomic<bool> decode_running_{false};
+    std::thread decode_thread_;
+    std::mutex decode_q_mtx_;
+    std::condition_variable decode_q_cv_;
+    std::deque<AssembledVideoFrame> decode_queue_;
+
+    std::mutex latest_frame_mtx_;
+    DecodedNv12Frame latest_frame_;
+    bool has_new_frame_ = false;
+
+    mutable std::mutex telem_mtx_;
+    VideoTelemetry telem_{};
+
+    void EnsureVideoCodecCapsProbed() const;
+    mutable std::once_flag codec_caps_once_;
+    mutable bool has_hw_h264_enc_ = false;
+    mutable bool has_hw_hevc_enc_ = false;
+    mutable bool has_hevc_dec_ = false;
+    bool protocol_registered_ = false;
+};
+
+} // namespace velox

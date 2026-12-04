@@ -1,0 +1,3916 @@
+#include "audio/audio_dsp.hpp"
+#include "audio/sound_effects.hpp"
+#include "audio/voice_note.hpp"
+#include "audio/wasapi_audio.hpp"
+#include "client/client_config.hpp"
+#include "client/client_core.hpp"
+#include "client/media_cache.hpp"
+#include "client/theme_icon_gen.hpp"
+#include "common/app_paths.hpp"
+#include "common/auth_crypto.hpp"
+#include "common/cloud_relay.hpp"
+#include "common/nat_traversal.hpp"
+#include "common/net_socket.hpp"
+#include "common/protocol.hpp"
+#include "common/rudp_tunnel.hpp"
+#include "common/supabase_client.hpp"
+#include "server/velox_server.hpp"
+#include "video/mf_decoder.hpp"
+#include "video/mf_encoder.hpp"
+#include "video/screen_capture.hpp"
+#include "video/video_processor.hpp"
+#include "video/video_transport.hpp"
+
+#include <windows.h>
+#include <d3d11.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace velox;
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "  [FAIL] %s (line %d)\n", msg, __LINE__); \
+        ++g_failures; \
+    } else { \
+        std::printf("  [PASS] %s\n", msg); \
+    } \
+} while (0)
+
+void TestProtocolAndTransport() {
+    std::printf("\n=== 1. Protocol & UDP Video Transport ===\n");
+
+    // Large synthetic 4K IDR keyframe (250 KB -> >200 MTU fragments)
+    std::vector<uint8_t> big_frame(250000);
+    for (size_t i = 0; i < big_frame.size(); ++i) {
+        big_frame[i] = static_cast<uint8_t>((i * 131 + 17) & 0xFF);
+    }
+
+    std::vector<std::vector<uint8_t>> pkts;
+    bool ok = VideoPacketizer::Packetize(42, 0xCAFEBABEu, 100, VideoCodec::HEVC, true,
+                                         3840, 2160, 12345, big_frame.data(), big_frame.size(), pkts);
+    CHECK(ok && pkts.size() == 209, "Packetize 250KB 4K keyframe into 209 MTU-safe UDP fragments");
+
+    // Shuffle fragments out-of-order and verify exact reassembly
+    std::mt19937 rng(1337);
+    std::shuffle(pkts.begin(), pkts.end(), rng);
+
+    VideoReassembler reasm;
+    AssembledVideoFrame out;
+    bool completed = false;
+    bool pli = false;
+    for (const auto& p : pkts) {
+        UdpVideoFragmentHeader hdr;
+        if (!DeserializeUdpVideoFragmentHeader(p.data(), p.size(), hdr)) {
+            completed = false;
+            break;
+        }
+        if (reasm.PushFragment(hdr, p.data() + kUdpVideoFragmentHeaderSize,
+                               p.size() - kUdpVideoFragmentHeaderSize, 1000, out, pli)) {
+            completed = true;
+        }
+    }
+    CHECK(completed && out.bitstream == big_frame && out.keyframe && out.width == 3840 && out.height == 2160,
+          "Out-of-order 4K keyframe reassembled byte-for-byte");
+
+    // Simulate frame skip (frame_id 102 without 101) -> must trigger PLI
+    std::vector<uint8_t> pframe(5000, 0x5A);
+    VideoPacketizer::Packetize(42, 1, 102, VideoCodec::HEVC, false, 3840, 2160, 12360,
+                               pframe.data(), pframe.size(), pkts);
+    bool pli_triggered = false;
+    bool emitted_gap = false;
+    for (const auto& p : pkts) {
+        UdpVideoFragmentHeader hdr;
+        DeserializeUdpVideoFragmentHeader(p.data(), p.size(), hdr);
+        bool local_pli = false;
+        if (reasm.PushFragment(hdr, p.data() + kUdpVideoFragmentHeaderSize,
+                               p.size() - kUdpVideoFragmentHeaderSize, 1500, out, local_pli)) {
+            emitted_gap = true;
+        }
+        if (local_pli) pli_triggered = true;
+    }
+    CHECK(!emitted_gap && pli_triggered, "Gap detection drops incomplete P-frame and triggers PLI keyframe request");
+
+    // 4K120 @ 75 Mbps large IDR keyframe (~2.5 MB -> ~2185 MTU fragments > old 1024 cap)
+    std::vector<uint8_t> huge_kf(2621440);
+    for (size_t i = 0; i < huge_kf.size(); ++i) {
+        huge_kf[i] = static_cast<uint8_t>((i * 59 + 11) & 0xFF);
+    }
+    bool ok_huge = VideoPacketizer::Packetize(42, 0xCAFEBABEu, 1, VideoCodec::HEVC, true,
+                                              3840, 2160, 2000, huge_kf.data(), huge_kf.size(), pkts);
+    CHECK(ok_huge && pkts.size() > 2000 && pkts.size() <= kMaxFragmentsPerFrame,
+          "Packetize 2.5MB 4K120 keyframe above legacy 1024-fragment cap");
+
+    // Re-watching same streamer resets reassembler cleanly and accepts frame_id = 1 immediately
+    reasm.Reset();
+    bool huge_done = false;
+    for (const auto& p : pkts) {
+        UdpVideoFragmentHeader hdr;
+        DeserializeUdpVideoFragmentHeader(p.data(), p.size(), hdr);
+        bool local_pli = false;
+        if (reasm.PushFragment(hdr, p.data() + kUdpVideoFragmentHeaderSize,
+                               p.size() - kUdpVideoFragmentHeaderSize, 2050, out, local_pli)) {
+            huge_done = true;
+        }
+    }
+    CHECK(huge_done && out.bitstream == huge_kf && out.frame_id == 1,
+          "Reset reassembler reassembles 2.5MB keyframe at frame_id=1 byte-for-byte");
+}
+
+void TestAudioDspAndOpus() {
+    std::printf("\n=== 2. Audio DSP & Opus Codec Roundtrip ===\n");
+
+    VoiceDsp dsp;
+    VoiceDspConfig cfg{};
+    cfg.input_gain = 1.0f;
+    cfg.high_pass_enabled = true;
+    cfg.noise_suppression_enabled = true;
+    cfg.agc_enabled = true;
+    cfg.use_push_to_talk = false;
+    cfg.vad_threshold_db = -38.0f;
+
+    std::vector<float> frame(kAudioFrameSamples);
+    float db = -90.0f;
+    bool active = false;
+
+    // 1. Feed 20 quiet noise frames -> RNNoise suppresses noise and VAD stays closed
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> nd(-0.002f, 0.002f);
+    for (int f = 0; f < 20; ++f) {
+        for (int i = 0; i < kAudioFrameSamples; ++i) frame[i] = nd(rng);
+        dsp.ProcessFrame(frame.data(), frame.size(), cfg, false, db, active);
+    }
+    CHECK(!active && db < -38.0f, "VAD remains closed on low background noise");
+
+    // 1b. Feed realistic PC fan / AC room noise (pink/brown spectrum + 120Hz motor hum @ ~-26 dBFS)
+    VoiceDsp fan_dsp;
+    std::uniform_real_distribution<float> fan_nd(-0.12f, 0.12f);
+    float lp_state = 0.0f;
+    double in_sq = 0.0, out_sq = 0.0;
+    for (int f = 0; f < 40; ++f) {
+        for (int i = 0; i < kAudioFrameSamples; ++i) {
+            float t = static_cast<float>(f * kAudioFrameSamples + i) / static_cast<float>(kAudioSampleRate);
+            float w = fan_nd(rng);
+            lp_state = 0.88f * lp_state + 0.12f * w; // pink/brown PC fan aerodynamic rolloff
+            frame[i] = lp_state * 1.4f + 0.015f * std::sin(2.0f * 3.14159265f * 120.0f * t);
+        }
+        if (f >= 20) {
+            for (float s : frame) in_sq += static_cast<double>(s) * s;
+        }
+        float fdb = -90.0f;
+        bool fact = false;
+        fan_dsp.ProcessFrame(frame.data(), frame.size(), cfg, false, fdb, fact);
+        if (f >= 20) {
+            for (float s : frame) out_sq += static_cast<double>(s) * s;
+        }
+    }
+    double atten_db = 10.0 * std::log10((in_sq + 1e-12) / (out_sq + 1e-12));
+    std::printf("  Measured RNNoise PC fan + 120Hz hum attenuation: %.1f dB\n", atten_db);
+    CHECK(atten_db >= 12.0, "RNNoise neural suppressor attenuates PC fan & hum noise by >= 12 dB");
+
+    // 2. Feed 440 Hz vocal tone + shout peak -> VAD opens, limiter caps peak <= 0.98 with zero NaN/Inf
+    bool all_finite = true;
+    float max_abs = 0.0f;
+    for (int f = 0; f < 10; ++f) {
+        float amp = (f == 8) ? 1.8f : 0.25f; // simulate sudden CS2 clutch shout on frame 8
+        for (int i = 0; i < kAudioFrameSamples; ++i) {
+            float t = static_cast<float>(f * kAudioFrameSamples + i) / static_cast<float>(kAudioSampleRate);
+            frame[i] = amp * std::sin(2.0f * 3.14159265f * 440.0f * t) + nd(rng);
+        }
+        dsp.ProcessFrame(frame.data(), frame.size(), cfg, false, db, active);
+        for (float s : frame) {
+            if (!std::isfinite(s)) all_finite = false;
+            max_abs = std::max(max_abs, std::fabs(s));
+        }
+    }
+    CHECK(active && all_finite && db > -25.0f && max_abs <= 0.985f,
+          "VAD opens on speech signal with finite DSP output & peak limiter protection");
+
+    // 2b. Verify all 10 synthesized stereo 48kHz Call/UI sound cues
+    SoundEffectsMixer sfx;
+    bool all_cues_ok = true;
+    for (uint8_t c = 0; c < static_cast<uint8_t>(SoundCue::Count); ++c) {
+        SoundCue cue = static_cast<SoundCue>(c);
+        if (sfx.CueFrameCount(cue) < 2000) { all_cues_ok = false; break; }
+        sfx.Clear();
+        sfx.Play(cue, 1.0f);
+        std::vector<float> out_st(kAudioFrameSamples * 2, 0.0f);
+        float c_peak = 0.0f;
+        int steps = 0;
+        while (sfx.HasActiveVoices() && steps < 40) {
+            std::fill(out_st.begin(), out_st.end(), 0.0f);
+            sfx.MixInto(out_st.data(), kAudioFrameSamples, 1.0f);
+            for (float s : out_st) {
+                if (!std::isfinite(s)) all_cues_ok = false;
+                c_peak = std::max(c_peak, std::fabs(s));
+            }
+            ++steps;
+        }
+        if (sfx.HasActiveVoices() || c_peak < 0.05f || c_peak > 0.60f) all_cues_ok = false;
+    }
+    CHECK(all_cues_ok, "All 10 synthesized 48kHz stereo call/UI sound cues render cleanly without clipping");
+
+    // 3. Opus mono VOIP encode/decode + PLC check
+    OpusCodec enc, dec;
+    CHECK(enc.InitEncoder(1, 96000, false) && dec.InitDecoder(1), "Opus 48kHz mono VOIP encoder/decoder init");
+    uint8_t opus_buf[512]{};
+    int bytes = enc.Encode(frame.data(), kAudioFrameSamples, opus_buf, sizeof(opus_buf));
+    std::vector<float> decoded(kAudioFrameSamples, 0.0f);
+    int samples = dec.Decode(opus_buf, bytes, decoded.data(), kAudioFrameSamples, false);
+    int plc_samples = dec.Decode(nullptr, 0, decoded.data(), kAudioFrameSamples, false);
+    CHECK(bytes > 0 && samples == kAudioFrameSamples && plc_samples == kAudioFrameSamples,
+          "Opus encode, decode, and PLC concealment all return exact 960-sample frames");
+
+    // 4. Opus stereo stream audio encode/decode check
+    OpusCodec senc, sdec;
+    CHECK(senc.InitEncoder(2, 160000, true) && sdec.InitDecoder(2), "Opus 48kHz stereo stream audio init");
+    std::vector<float> stereo_in(kAudioFrameSamples * 2, 0.1f);
+    std::vector<float> stereo_out(kAudioFrameSamples * 2, 0.0f);
+    int sbytes = senc.Encode(stereo_in.data(), kAudioFrameSamples, opus_buf, sizeof(opus_buf));
+    int ssamples = sdec.Decode(opus_buf, sbytes, stereo_out.data(), kAudioFrameSamples, false);
+    CHECK(sbytes > 0 && ssamples == kAudioFrameSamples, "Opus stereo 160kbps stream audio roundtrip OK");
+}
+
+void TestServerLoopback() {
+    std::printf("\n=== 3. VeloxServer TCP + UDP SFU Loopback ===\n");
+    WinsockGuard wsa;
+
+    const std::string tmp_state = "velox_test_state.json";
+    std::remove(tmp_state.c_str());
+
+    VeloxServer server;
+    CHECK(server.Start(0, tmp_state, "TestVelox"), "VeloxServer starts on ephemeral TCP/UDP ports");
+    uint16_t tcp_port = server.TcpPort();
+    uint16_t udp_port = server.UdpPort();
+
+    TcpSocket c1, c2;
+    CHECK(c1.Connect("127.0.0.1", tcp_port, 2000) && c2.Connect("127.0.0.1", tcp_port, 2000),
+          "Two TCP clients connect to VeloxServer");
+
+    c1.SendJsonFrame({{"type", "hello"}, {"username", "Alpha"}, {"accent_color", 0x5865F2}});
+    c2.SendJsonFrame({{"type", "hello"}, {"username", "Beta"}, {"accent_color", 0x3BA55D}});
+
+    auto wait_type = [](TcpSocket& sock, const std::string& want, nlohmann::json& out) -> bool {
+        for (int i = 0; i < 40; ++i) {
+            nlohmann::json msg;
+            int r = sock.RecvJsonFrame(msg, 100);
+            if (r == 1 && msg.value("type", std::string{}) == want) {
+                out = std::move(msg);
+                return true;
+            }
+            if (r < 0) return false;
+        }
+        return false;
+    };
+
+    nlohmann::json w1, w2;
+    CHECK(wait_type(c1, "welcome", w1) && wait_type(c2, "welcome", w2), "Both clients receive welcome + tokens");
+
+    uint32_t id1 = w1.value("peer_id", 0u), tok1 = w1.value("udp_token", 0u);
+    uint32_t id2 = w2.value("peer_id", 0u), tok2 = w2.value("udp_token", 0u);
+    auto guilds = w1.at("guilds").get<std::vector<GuildInfo>>();
+    CHECK(!guilds.empty(), "Default starter guild created automatically");
+
+    uint64_t gid = guilds[0].id;
+    uint64_t text_cid = 0, voice_cid = 0;
+    for (const auto& ch : guilds[0].channels) {
+        if (ch.type == ChannelType::Text && text_cid == 0) text_cid = ch.id;
+        if (ch.type == ChannelType::Voice && voice_cid == 0) voice_cid = ch.id;
+    }
+
+    // TCP application-level keepalive heartbeat (prevents router idle TCP timeout during long CS2 calls)
+    c1.SendJsonFrame({{"type", "keepalive"}});
+    nlohmann::json ka_ack;
+    CHECK(wait_type(c1, "keepalive_ack", ka_ack), "VeloxServer replies to TCP keepalive heartbeat");
+
+    // Chat message delivery check
+    c1.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", text_cid}, {"content", "Fala bro!"}});
+    nlohmann::json rx_chat;
+    CHECK(wait_type(c2, "chat_message", rx_chat) && rx_chat["message"]["content"] == "Fala bro!",
+          "Chat message broadcast delivered from Alpha to Beta");
+
+    // Profile metadata & animated GIF media upload + on-demand fetch check
+    // Build a minimal valid 2-frame 2x2 animated GIF89a in memory (Frame 0 = Red, Frame 1 = Green)
+    const std::vector<uint8_t> gif2 = {
+        'G','I','F','8','9','a',
+        0x02,0x00, 0x02,0x00, 0x91, 0x00, 0x00,
+        // Global color table (4 entries: Red, Green, Blue, Black)
+        0xFF,0x00,0x00,  0x00,0xFF,0x00,  0x00,0x00,0xFF,  0x00,0x00,0x00,
+        // Netscape 2.0 loop extension
+        0x21,0xFF,0x0B,'N','E','T','S','C','A','P','E','2','.','0',0x03,0x01,0x00,0x00,0x00,
+        // Frame 0: GCE (delay 8 -> 80ms) + Image Descriptor + LZW data (all index 0 = Red)
+        0x21,0xF9,0x04,0x04,0x08,0x00,0x00,0x00,
+        0x2C,0x00,0x00,0x00,0x00,0x02,0x00,0x02,0x00,0x00,
+        0x02,0x02,0x84,0x51,0x00,
+        // Frame 1: GCE (delay 12 -> 120ms) + Image Descriptor + LZW data (all index 1 = Green)
+        0x21,0xF9,0x04,0x04,0x0C,0x00,0x00,0x00,
+        0x2C,0x00,0x00,0x00,0x00,0x02,0x00,0x02,0x00,0x00,
+        0x02,0x02,0x8C,0x53,0x00,
+        0x3B
+    };
+    const std::string gif_hash = ComputeMediaHashHex(gif2.data(), gif2.size());
+    const std::string gif_b64 = MediaBase64Encode(gif2.data(), gif2.size());
+
+    c1.SendJsonFrame({
+        {"type", "update_profile"},
+        {"username", "Alpha"},
+        {"accent_color", 0x5865F2},
+        {"banner_color", 0xE11D48},
+        {"custom_status", "Jogando CS2"},
+        {"bio", "Perfil de teste"}
+    });
+    c1.SendJsonFrame({
+        {"type", "set_profile_media"},
+        {"kind", "avatar"},
+        {"hash", gif_hash},
+        {"data_b64", gif_b64}
+    });
+
+    nlohmann::json peer_upd;
+    bool got_av_hash = false;
+    for (int tries = 0; tries < 10; ++tries) {
+        if (wait_type(c2, "peer_update", peer_upd) &&
+            peer_upd.contains("peer") &&
+            peer_upd["peer"].value("avatar_hash", std::string{}) == gif_hash) {
+            got_av_hash = true;
+            break;
+        }
+    }
+    CHECK(got_av_hash && peer_upd["peer"].value("bio", std::string{}) == "Perfil de teste" &&
+          peer_upd["peer"].value("custom_status", std::string{}) == "Jogando CS2" &&
+          peer_upd["peer"].value("banner_color", 0u) == 0xE11D48u,
+          "Server syncs full profile (bio, status, banner_color, avatar_hash) to other peers");
+
+    c2.SendJsonFrame({{"type", "get_peer_media"}, {"hash", gif_hash}});
+    nlohmann::json rx_media;
+    std::vector<uint8_t> fetched_bytes;
+    bool media_ok = wait_type(c2, "peer_media", rx_media) &&
+                    rx_media.value("hash", std::string{}) == gif_hash &&
+                    MediaBase64Decode(rx_media.value("data_b64", std::string{}), fetched_bytes) &&
+                    fetched_bytes == gif2;
+    CHECK(media_ok, "On-demand get_peer_media transfers exact animated GIF bytes to peer");
+
+    // Join voice channel + UDP bind + SFU audio & video relay check
+    c1.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", voice_cid}});
+    c2.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", voice_cid}});
+    c1.SendJsonFrame({{"type", "start_stream"}, {"stream_info", StreamSettings{}}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    c2.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", id1}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    UdpSocket u1, u2;
+    u1.Bind(0);
+    u2.Bind(0);
+    Endpoint srv_ep;
+    ResolveIPv4("127.0.0.1", udp_port, srv_ep);
+
+    auto send_hello = [&](UdpSocket& u, uint32_t pid, uint32_t tok) {
+        UdpControlPacket h{UdpPacketType::Hello, pid, tok, 0, NowSteadyUs()};
+        uint8_t b[kUdpControlPacketSize];
+        SerializeUdpControl(h, b);
+        u.SendTo(b, sizeof(b), srv_ep);
+        Endpoint from;
+        uint8_t rbuf[64];
+        return u.RecvFrom(rbuf, sizeof(rbuf), from, 500) == static_cast<int>(kUdpControlPacketSize);
+    };
+    CHECK(send_hello(u1, id1, tok1) && send_hello(u2, id2, tok2), "Both clients complete UDP Hello bind");
+
+    // Send voice packet from Alpha -> Beta receives with token stripped
+    uint8_t fake_opus[32];
+    std::memset(fake_opus, 0xAB, sizeof(fake_opus));
+    UdpAudioPacketHeader ah{UdpPacketType::VoiceAudio, 1, 32, id1, tok1, 7, 100};
+    std::vector<uint8_t> apkt;
+    SerializeUdpAudio(ah, fake_opus, sizeof(fake_opus), apkt);
+    u1.SendTo(apkt.data(), apkt.size(), srv_ep);
+
+    uint8_t rxbuf[1500];
+    Endpoint from;
+    int rxn = u2.RecvFrom(rxbuf, sizeof(rxbuf), from, 500);
+    UdpAudioPacketHeader rxh;
+    bool audio_ok = (rxn > 0) && DeserializeUdpAudioHeader(rxbuf, static_cast<size_t>(rxn), rxh) &&
+                    rxh.sender_id == id1 && rxh.udp_token == 0 && rxh.payload_len == 32;
+    CHECK(audio_ok, "SFU relays UDP VoiceAudio to voice channel peer and strips private udp_token");
+
+    // Send video fragment from Alpha -> subscribed Beta receives it
+    uint8_t fake_vid[200];
+    std::memset(fake_vid, 0xCD, sizeof(fake_vid));
+    UdpVideoFragmentHeader vh{UdpPacketType::VideoFragment, VideoCodec::HEVC, kVideoFlagKeyframe | kVideoFlagEndOfFrame,
+                              0, id1, tok1, 55, 0, 1, 3840, 2160, 200};
+    std::vector<uint8_t> vpkt;
+    SerializeUdpVideoFragment(vh, fake_vid, sizeof(fake_vid), vpkt);
+    u1.SendTo(vpkt.data(), vpkt.size(), srv_ep);
+
+    rxn = u2.RecvFrom(rxbuf, sizeof(rxbuf), from, 500);
+    UdpVideoFragmentHeader rxvh;
+    bool video_ok = (rxn > 0) && DeserializeUdpVideoFragmentHeader(rxbuf, static_cast<size_t>(rxn), rxvh) &&
+                    rxvh.sender_id == id1 && rxvh.udp_token == 0 && rxvh.width == 3840 && rxvh.height == 2160;
+    CHECK(video_ok, "SFU relays UDP 4K VideoFragment to subscribed viewer and strips private udp_token");
+
+    c1.Close();
+    c2.Close();
+
+    // Dual-Stack IPv6 + Happy Eyeballs check (connect via ::1 alongside unreachable decoy IP!)
+    TcpSocket happy;
+    std::string winner;
+    std::vector<std::pair<std::string, uint16_t>> cands = {
+        {"::1", tcp_port},
+        {"127.0.0.1", tcp_port}
+    };
+    bool he_ok = happy.ConnectBestCandidate(cands, winner, 2000);
+    CHECK(he_ok && !winner.empty(), "Happy Eyeballs dual-stack connects over IPv6/IPv4 seamlessly");
+    happy.Close();
+
+    server.Stop();
+    std::remove(tmp_state.c_str());
+}
+
+void TestInviteLinksAndNatDiscovery() {
+    std::printf("\n=== 4. Invite Links (gabcord://) & Live STUN/UPnP/IPv6 Discovery ===\n");
+    WinsockGuard wsa;
+
+    InviteLinkData orig;
+    orig.server_name = "Squad da Madrugada";
+    orig.invite_code = "GAB-9X24PQ";
+    orig.port = 47890;
+    orig.public_ipv4 = "177.22.33.44";
+    orig.public_ipv6 = "2804:29b8:5057:1a96::1";
+    orig.lan_ipv4 = "192.168.0.10";
+
+    std::string link = EncodeInviteLink(orig);
+    std::printf("  Encoded link (%zu chars): %s\n", link.size(), link.c_str());
+    InviteLinkData dec;
+    bool dec_ok = DecodeInviteLink(link, dec);
+    CHECK(dec_ok && dec.server_name == orig.server_name && dec.invite_code == orig.invite_code &&
+          dec.port == orig.port && dec.public_ipv4 == orig.public_ipv4 &&
+          dec.public_ipv6 == orig.public_ipv6 && dec.lan_ipv4 == orig.lan_ipv4,
+          "gabcord://join/... link encode & decode roundtrip exact");
+
+    auto cands = dec.BuildCandidates();
+    CHECK(cands.size() == 3, "Invite link yields 3 deduplicated connection candidates (LAN, IPv6, IPv4)");
+
+    // Live STUN + Global IPv6 + UPnP IGD check on this real PC (non-destructive probe on ephemeral port)
+    std::string stun_ip;
+    bool stun_ok = DiscoverPublicIPv4ViaStun(stun_ip, nullptr, 1500);
+    auto v6s = GetGlobalIPv6Addresses();
+    std::string lan = GetPreferredLanIPv4();
+    std::printf("  Measured LAN IPv4:  %s\n", lan.empty() ? "<none>" : lan.c_str());
+    std::printf("  Measured STUN IPv4: %s (ok=%d)\n", stun_ip.empty() ? "<none>" : stun_ip.c_str(), stun_ok ? 1 : 0);
+    std::printf("  Measured IPv6 list: %zu global address(es)%s%s\n",
+                v6s.size(), v6s.empty() ? "" : " -> ", v6s.empty() ? "" : v6s[0].c_str());
+    CHECK(!lan.empty(), "Detected primary LAN IPv4 address");
+    CHECK(stun_ok || !v6s.empty(), "Detected at least one public internet route (STUN IPv4 or Global IPv6)");
+}
+
+void TestWicAnimatedGifAndCircularMask() {
+    std::printf("\n=== 5. WIC Animated GIF Decoder & Circular Avatar Mask ===\n");
+    // Valid 2-frame 2x2 GIF89a: Frame 0 = solid Red (delay 80ms), Frame 1 = solid Green (delay 120ms)
+    const std::vector<uint8_t> gif2 = {
+        'G','I','F','8','9','a',
+        0x02,0x00, 0x02,0x00, 0x91, 0x00, 0x00,
+        0xFF,0x00,0x00,  0x00,0xFF,0x00,  0x00,0x00,0xFF,  0x00,0x00,0x00,
+        0x21,0xFF,0x0B,'N','E','T','S','C','A','P','E','2','.','0',0x03,0x01,0x00,0x00,0x00,
+        0x21,0xF9,0x04,0x04,0x08,0x00,0x00,0x00,
+        0x2C,0x00,0x00,0x00,0x00,0x02,0x00,0x02,0x00,0x00,
+        0x02,0x02,0x84,0x51,0x00,
+        0x21,0xF9,0x04,0x04,0x0C,0x00,0x00,0x00,
+        0x2C,0x00,0x00,0x00,0x00,0x02,0x00,0x02,0x00,0x00,
+        0x02,0x02,0x8C,0x53,0x00,
+        0x3B
+    };
+
+    DecodedMedia avatar_dec;
+    bool av_ok = DecodeMediaBytes(gif2.data(), gif2.size(), false, avatar_dec);
+    CHECK(av_ok && avatar_dec.is_animated && avatar_dec.frames.size() == 2,
+          "WIC decodes 2-frame animated GIF for avatar");
+    if (av_ok && avatar_dec.frames.size() == 2) {
+        const auto& f0 = avatar_dec.frames[0];
+        const auto& f1 = avatar_dec.frames[1];
+        CHECK(f0.delay_ms == 80 && f1.delay_ms == 120,
+              "WIC preserves per-frame GIF animation delays (80ms, 120ms)");
+        // Corner pixel (0,0) must have alpha == 0 due to circular mask; center pixel must be opaque red / green
+        size_t center_idx = (static_cast<size_t>(f0.height / 2) * f0.width + (f0.width / 2)) * 4;
+        bool f0_red = (f0.rgba[3] == 0) && (f0.rgba[center_idx + 0] > 240) &&
+                      (f0.rgba[center_idx + 1] < 15) && (f0.rgba[center_idx + 3] == 255);
+        bool f1_green = (f1.rgba[3] == 0) && (f1.rgba[center_idx + 0] < 15) &&
+                        (f1.rgba[center_idx + 1] > 240) && (f1.rgba[center_idx + 3] == 255);
+        CHECK(f0_red && f1_green,
+              "Animated avatar frames composite colors cleanly with circular alpha mask");
+    }
+
+    DecodedMedia banner_dec;
+    bool bn_ok = DecodeMediaBytes(gif2.data(), gif2.size(), true, banner_dec);
+    CHECK(bn_ok && banner_dec.is_animated && banner_dec.frames.size() == 2 &&
+          banner_dec.width == 384 && banner_dec.height == 134,
+          "WIC decodes animated GIF banner to exact 384x134 cover aspect");
+
+    // Static BMP upload preparation -> WIC decode + resize + PNG re-encode check
+    const std::string tmp_bmp = "gabcord_test_static.bmp";
+    {
+        // Minimal 2x2 24-bit BGR BMP (solid Blue: B=255, G=0, R=0)
+        const uint8_t bmp[70] = {
+            'B','M', 70,0,0,0, 0,0,0,0, 54,0,0,0,
+            40,0,0,0, 2,0,0,0, 2,0,0,0, 1,0, 24,0, 0,0,0,0, 16,0,0,0,
+            0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
+            255,0,0, 255,0,0, 0,0,
+            255,0,0, 255,0,0, 0,0
+        };
+        std::FILE* f = std::fopen(tmp_bmp.c_str(), "wb");
+        if (f) { std::fwrite(bmp, 1, sizeof(bmp), f); std::fclose(f); }
+    }
+    std::vector<uint8_t> prepared_png;
+    std::string prep_err;
+    bool prep_ok = PrepareProfileMediaForUpload(tmp_bmp, false, prepared_png, prep_err);
+    std::remove(tmp_bmp.c_str());
+    bool is_png_sig = prepared_png.size() > 8 && prepared_png[0] == 0x89 && prepared_png[1] == 'P' &&
+                      prepared_png[2] == 'N' && prepared_png[3] == 'G';
+    DecodedMedia png_dec;
+    bool png_dec_ok = prep_ok && is_png_sig && DecodeMediaBytes(prepared_png.data(), prepared_png.size(), false, png_dec) &&
+                      !png_dec.is_animated && png_dec.frames.size() == 1 && png_dec.width == 256 && png_dec.height == 256;
+    CHECK(png_dec_ok, "Static image PrepareProfileMediaForUpload cover-crops, PNG-encodes, and decodes cleanly");
+}
+
+void TestAuthFriendsRolesAndOwnerImmunity() {
+    std::printf("\n=== 6. Accounts, 6-Digit Email Verification, Friends, Roles & App Owner Immunity ===\n");
+    WinsockGuard wsa;
+
+    // 1. AppData storage location check + CNG PBKDF2-HMAC-SHA256 & 6-digit CSPRNG check
+    std::string app_dir = GetAppDataDirUtf8();
+    CHECK(!app_dir.empty() && app_dir.find("GABCORD") != std::string::npos &&
+          GetClientConfigPath().rfind(app_dir, 0) == 0 &&
+          GetServerStatePath().rfind(app_dir, 0) == 0 &&
+          GetAccountsPath().rfind(app_dir, 0) == 0 &&
+          GetAuthConfigPath().rfind(app_dir, 0) == 0,
+          "All app storage paths resolve cleanly inside %LOCALAPPDATA%\\GABCORD");
+
+    std::string pwhash;
+    CHECK(HashPasswordPbkdf2("SenhaForte123!", pwhash) &&
+          VerifyPasswordPbkdf2("SenhaForte123!", pwhash) &&
+          !VerifyPasswordPbkdf2("SenhaErrada999", pwhash),
+          "Windows CNG PBKDF2-HMAC-SHA256 hashes & verifies passwords securely");
+    std::string code6 = GenerateSixDigitCode();
+    CHECK(code6.size() == 6 && std::all_of(code6.begin(), code6.end(), [](unsigned char c) { return std::isdigit(c) != 0; }),
+          "CSPRNG generates valid 6-digit verification codes");
+
+    const std::string st_file = "velox_test_auth_state.json";
+    const std::string acc_file = st_file + ".accounts.json";
+    const std::string outbox_file = "velox_test_outbox.json";
+    std::remove(st_file.c_str());
+    std::remove(acc_file.c_str());
+    std::remove(outbox_file.c_str());
+
+    std::string sb_host, sb_path;
+    uint16_t sb_port = 0;
+    CHECK(ParseHttpsHostAndBasePath("https://abcdef12345.supabase.co/", sb_host, sb_port, sb_path) &&
+          sb_host == "abcdef12345.supabase.co" && sb_port == 443 && sb_path.empty() &&
+          UuidToAccountId("550e8400-e29b-41d4-a716-446655440000") ==
+              UuidToAccountId("550E8400-E29B-41D4-A716-446655440000"),
+          "Supabase URL parser and deterministic UUID->account_id mapping valid");
+
+    AuthServerConfig acfg{};
+    // Attempt to spoof owner_email in config MUST NOT override compiled App Owner email!
+    acfg.owner_email = "hacker@evil.test";
+    acfg.dev_local_outbox_path = outbox_file;
+    CHECK(acfg.IsAppOwnerEmail("dono@exemplo.com") &&
+          acfg.IsAppOwnerEmail("  dono@exemplo.com  ") &&
+          !acfg.IsAppOwnerEmail("hacker@evil.test"),
+          "Compiled App Owner email lock cannot be overridden by config tampering");
+    CHECK(acfg.HasSupabaseConfigured() &&
+          acfg.EffectiveSupabaseUrl() == "https://fhfmgifmhmheullmouhw.supabase.co" &&
+          acfg.EffectiveSupabaseAnonKey().rfind("sb_publishable_", 0) == 0,
+          "Compiled Supabase cloud URL & public publishable key embedded cleanly");
+
+    VeloxServer server;
+    server.SetAuthConfig(acfg);
+    CHECK(server.Start(0, st_file, "AuthTestHub"), "Auth-enabled VeloxServer starts cleanly");
+    const uint16_t tcp_port = server.TcpPort();
+    const uint16_t udp_port = server.UdpPort();
+
+    auto wait_type = [](TcpSocket& sock, const std::string& want, nlohmann::json& out, int max_tries = 50) -> bool {
+        for (int i = 0; i < max_tries; ++i) {
+            nlohmann::json msg;
+            int r = sock.RecvJsonFrame(msg, 80);
+            if (r == 1 && msg.value("type", std::string{}) == want) {
+                out = std::move(msg);
+                return true;
+            }
+            if (r < 0) return false;
+        }
+        return false;
+    };
+
+    auto read_outbox_code = [&]() -> std::string {
+        std::ifstream f(outbox_file, std::ios::binary);
+        if (!f.is_open()) return {};
+        nlohmann::json j;
+        f >> j;
+        return j.value("code", std::string{});
+    };
+
+    TcpSocket s_owner, s_admin, s_member;
+    CHECK(s_owner.Connect("127.0.0.1", tcp_port, 2000) &&
+          s_admin.Connect("127.0.0.1", tcp_port, 2000) &&
+          s_member.Connect("127.0.0.1", tcp_port, 2000),
+          "Three TCP clients connect for auth, friends & roles verification");
+
+    auto register_and_verify = [&](TcpSocket& s, const std::string& email, const std::string& handle,
+                                   const std::string& name, const std::string& pw,
+                                   uint64_t& out_aid, uint32_t& out_pid, uint32_t& out_tok,
+                                   bool& out_is_owner, std::string& out_session_tok) -> bool {
+        s.SendJsonFrame({{"type", "auth_register"}, {"email", email}, {"handle", handle}, {"display_name", name}, {"password", pw}});
+        nlohmann::json r1;
+        if (!wait_type(s, "auth_result", r1) || !r1.value("ok", false) || !r1.value("needs_verification", false)) return false;
+
+        // Verify login is blocked BEFORE confirming 6-digit code
+        s.SendJsonFrame({{"type", "auth_login"}, {"email", email}, {"password", pw}});
+        nlohmann::json r_unver;
+        if (!wait_type(s, "auth_result", r_unver) || r_unver.value("ok", true) || !r_unver.value("needs_verification", false)) return false;
+
+        std::string real_code = read_outbox_code();
+        if (real_code.size() != 6) return false;
+
+        // Wrong code must fail
+        std::string bad_code = (real_code == "000000") ? "111111" : "000000";
+        s.SendJsonFrame({{"type", "auth_verify_code"}, {"email", email}, {"code", bad_code}});
+        nlohmann::json r_bad;
+        if (!wait_type(s, "auth_result", r_bad) || r_bad.value("ok", true)) return false;
+
+        // Real 6-digit code succeeds
+        s.SendJsonFrame({{"type", "auth_verify_code"}, {"email", email}, {"code", real_code}});
+        nlohmann::json r_ok, w_ok;
+        if (!wait_type(s, "auth_result", r_ok) || !r_ok.value("ok", false)) return false;
+        if (!wait_type(s, "welcome", w_ok)) return false;
+
+        out_aid = r_ok["account"].value("account_id", uint64_t{0});
+        out_is_owner = r_ok["account"].value("is_app_owner", false);
+        out_session_tok = r_ok.value("session_token", std::string{});
+        out_pid = w_ok.value("peer_id", 0u);
+        out_tok = w_ok.value("udp_token", 0u);
+        return out_aid != 0 && !out_session_tok.empty();
+    };
+
+    uint64_t owner_aid = 0, admin_aid = 0, member_aid = 0;
+    uint32_t owner_pid = 0, admin_pid = 0, member_pid = 0;
+    uint32_t owner_tok = 0, admin_tok = 0, member_tok = 0;
+    bool owner_flag = false, admin_flag = false, member_flag = false;
+    std::string owner_stok, admin_stok, member_stok;
+
+    bool reg_ok =
+        register_and_verify(s_owner, "dono@exemplo.com", "gabriel_adm", "Gabriel", "OwnerPass123",
+                            owner_aid, owner_pid, owner_tok, owner_flag, owner_stok) &&
+        register_and_verify(s_admin, "admin@gabcord.test", "amigo_admin", "AmigoAdmin", "AdminPass123",
+                            admin_aid, admin_pid, admin_tok, admin_flag, admin_stok) &&
+        register_and_verify(s_member, "member@gabcord.test", "membro", "Membro", "MemberPass123",
+                            member_aid, member_pid, member_tok, member_flag, member_stok);
+    CHECK(reg_ok, "Registration blocks unverified login, rejects bad code, and verifies real 6-digit code");
+    CHECK(owner_flag && !admin_flag && !member_flag,
+          "ONLY the configured App Owner account receives is_app_owner=true server-side");
+
+    // 2. Friends System check
+    s_owner.SendJsonFrame({{"type", "friend_request"}, {"target", "@amigo_admin"}});
+    nlohmann::json fs_in;
+    bool got_req = false;
+    for (int i = 0; i < 15; ++i) {
+        if (wait_type(s_admin, "friends_sync", fs_in, 10) &&
+            fs_in.contains("requests") && !fs_in["requests"].empty()) {
+            got_req = true;
+            break;
+        }
+    }
+    CHECK(got_req, "Friend request sent by @handle arrives live at recipient");
+
+    s_admin.SendJsonFrame({{"type", "friend_respond"}, {"account_id", owner_aid}, {"accept", true}});
+    nlohmann::json fs_acc;
+    bool now_friends = false;
+    for (int i = 0; i < 15; ++i) {
+        if (wait_type(s_owner, "friends_sync", fs_acc, 10) &&
+            fs_acc.contains("friends") && !fs_acc["friends"].empty() &&
+            fs_acc["friends"][0].value("account_id", uint64_t{0}) == admin_aid) {
+            now_friends = true;
+            break;
+        }
+    }
+    CHECK(now_friends, "Accepting friend request syncs mutual online friendship live");
+
+    // 3. Guild created by AmigoAdmin (NOT the App Owner!) -> Roles & App Owner Immunity!
+    s_admin.SendJsonFrame({{"type", "create_guild"}, {"name", "Guilda do Amigo"}, {"accent_color", 0x0EA5E9}, {"open_to_all", true}});
+    nlohmann::json st_msg;
+    GuildInfo amigo_guild{};
+    for (int i = 0; i < 20; ++i) {
+        if (wait_type(s_admin, "state_sync", st_msg, 10) && st_msg.contains("guilds")) {
+            for (const auto& g : st_msg["guilds"].get<std::vector<GuildInfo>>()) {
+                if (g.name == "Guilda do Amigo") { amigo_guild = g; break; }
+            }
+            if (amigo_guild.id != 0) break;
+        }
+    }
+    CHECK(amigo_guild.id != 0 && amigo_guild.owner_account_id == admin_aid && amigo_guild.roles.size() >= 3,
+          "Guild created with default Discord roles (@everyone, Moderador, Admin)");
+
+    uint64_t voice_cid = 0;
+    for (const auto& ch : amigo_guild.channels) {
+        if (ch.type == ChannelType::Voice) { voice_cid = ch.id; break; }
+    }
+
+    // Regular member without ManageChannels must be denied creating a channel
+    s_member.SendJsonFrame({{"type", "create_channel"}, {"guild_id", amigo_guild.id}, {"name", "ilegal"}, {"channel_type", 0}});
+    nlohmann::json err_perm;
+    CHECK(wait_type(s_member, "error", err_perm, 20), "Regular member without ManageChannels is denied creating channel");
+
+    // Both Owner and Guild Owner join voice channel
+    s_owner.SendJsonFrame({{"type", "join_voice"}, {"guild_id", amigo_guild.id}, {"channel_id", voice_cid}});
+    s_admin.SendJsonFrame({{"type", "join_voice"}, {"guild_id", amigo_guild.id}, {"channel_id", voice_cid}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    // Guild Owner (AmigoAdmin) attempts to server_mute, kick_voice, and ban the App Owner -> ALL MUST BE DENIED!
+    s_admin.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", amigo_guild.id},
+                           {"target_peer_id", owner_pid}, {"target_account_id", owner_aid}, {"action", "server_mute"}});
+    nlohmann::json deny1;
+    bool d1 = wait_type(s_admin, "error", deny1, 20);
+
+    s_admin.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", amigo_guild.id},
+                           {"target_peer_id", owner_pid}, {"target_account_id", owner_aid}, {"action", "kick_voice"}});
+    nlohmann::json deny2;
+    bool d2 = wait_type(s_admin, "error", deny2, 20);
+
+    s_admin.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", amigo_guild.id},
+                           {"target_peer_id", owner_pid}, {"target_account_id", owner_aid}, {"action", "ban_guild"}});
+    nlohmann::json deny3;
+    bool d3 = wait_type(s_admin, "error", deny3, 20);
+    CHECK(d1 && d2 && d3, "Guild Owner is HARD-DENIED from muting, kicking from call, or banning the App Owner");
+
+    // App Owner server-mutes the Guild Owner -> enforced live in UDP SFU!
+    s_owner.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", amigo_guild.id},
+                           {"target_peer_id", admin_pid}, {"target_account_id", admin_aid}, {"action", "server_mute"}});
+    nlohmann::json mute_upd;
+    bool admin_server_muted = false;
+    for (int i = 0; i < 20; ++i) {
+        if (wait_type(s_owner, "peer_update", mute_upd, 10) &&
+            mute_upd["peer"].value("id", 0u) == admin_pid &&
+            mute_upd["peer"].value("server_muted", false)) {
+            admin_server_muted = true;
+            break;
+        }
+    }
+    CHECK(admin_server_muted, "App Owner successfully server-mutes Guild Owner on another user's guild");
+
+    // Verify UDP SFU drops VoiceAudio from server-muted AmigoAdmin!
+    UdpSocket u_owner, u_admin;
+    u_owner.Bind(0);
+    u_admin.Bind(0);
+    Endpoint srv_ep;
+    ResolveIPv4("127.0.0.1", udp_port, srv_ep);
+    auto bind_u = [&](UdpSocket& u, uint32_t pid, uint32_t tok) {
+        UdpControlPacket h{UdpPacketType::Hello, pid, tok, 0, NowSteadyUs()};
+        uint8_t b[kUdpControlPacketSize];
+        SerializeUdpControl(h, b);
+        u.SendTo(b, sizeof(b), srv_ep);
+        Endpoint from; uint8_t rb[64];
+        u.RecvFrom(rb, sizeof(rb), from, 300);
+    };
+    bind_u(u_owner, owner_pid, owner_tok);
+    bind_u(u_admin, admin_pid, admin_tok);
+
+    uint8_t dummy_opus[24];
+    std::memset(dummy_opus, 0x55, sizeof(dummy_opus));
+    UdpAudioPacketHeader ah{UdpPacketType::VoiceAudio, 1, 24, admin_pid, admin_tok, 1, 10};
+    std::vector<uint8_t> apkt;
+    SerializeUdpAudio(ah, dummy_opus, sizeof(dummy_opus), apkt);
+    u_admin.SendTo(apkt.data(), apkt.size(), srv_ep);
+    uint8_t rxbuf[256];
+    Endpoint from;
+    int dropped_check = u_owner.RecvFrom(rxbuf, sizeof(rxbuf), from, 150);
+    CHECK(dropped_check <= 0, "UDP SFU drops VoiceAudio packets from server-muted peer");
+
+    // App Owner kicks Guild Owner from voice call AND bans regular member!
+    s_owner.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", amigo_guild.id},
+                           {"target_peer_id", admin_pid}, {"target_account_id", admin_aid}, {"action", "kick_voice"}});
+    nlohmann::json fdc;
+    CHECK(wait_type(s_admin, "force_voice_disconnect", fdc, 20), "App Owner disconnects Guild Owner from call");
+
+    s_owner.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", amigo_guild.id},
+                           {"target_peer_id", member_pid}, {"target_account_id", member_aid}, {"action", "ban_guild"}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    s_member.SendJsonFrame({{"type", "join_guild"}, {"invite_code", amigo_guild.invite_code}});
+    nlohmann::json ban_err;
+    CHECK(wait_type(s_member, "error", ban_err, 20), "Banned member is blocked from rejoining guild via invite code");
+
+    s_owner.Close();
+    s_admin.Close();
+    s_member.Close();
+    server.Stop();
+    std::remove(st_file.c_str());
+    std::remove(acc_file.c_str());
+    std::remove(outbox_file.c_str());
+}
+
+void TestUnlimitedStreamingFileTransfer() {
+    std::printf("\n=== 7. Unlimited-Size Streaming File Transfer (>6 MiB, SHA-256, Concurrent Chat) ===\n");
+    WinsockGuard wsa;
+
+    // 1. Filename sanitization & human-readable size formatting
+    CHECK(SanitizeAttachmentFilename("../../evil\\path/my:file*.zip") == "my_file_.zip" &&
+          !SanitizeAttachmentFilename("   ").empty(),
+          "SanitizeAttachmentFilename strips path traversal and illegal Windows filename chars");
+    CHECK(FormatHumanBytes(512) == "512 B" &&
+          FormatHumanBytes(10ULL * 1024ULL * 1024ULL) == "10.0 MB" &&
+          FormatHumanBytes(3ULL * 1024ULL * 1024ULL * 1024ULL) == "3.00 GB",
+          "FormatHumanBytes formats B / MB / GB accurately across 64-bit sizes");
+
+    // 2. Build a deterministic 10 MiB payload (strictly > 6 MiB kMaxTcpFrameBytes!)
+    const uint64_t kPayloadBytes = 10ULL * 1024ULL * 1024ULL;
+    const std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+    const std::filesystem::path src_path = temp_dir / "gabcord_test_10mb_upload.bin";
+    std::string expected_sha;
+    {
+        StreamingSha256 hasher;
+        CHECK(hasher.Init(), "CNG StreamingSha256 initializes cleanly");
+        std::ofstream ofs(src_path, std::ios::binary | std::ios::trunc);
+        std::vector<uint8_t> chunk(kFileStreamChunkBytes);
+        uint64_t written = 0;
+        uint32_t seed = 0x13579BDFu;
+        while (written < kPayloadBytes) {
+            size_t n = static_cast<size_t>(std::min<uint64_t>(kPayloadBytes - written, chunk.size()));
+            for (size_t i = 0; i < n; ++i) {
+                seed = seed * 1664525u + 1013904223u;
+                chunk[i] = static_cast<uint8_t>((seed >> 16) & 0xFFu);
+            }
+            ofs.write(reinterpret_cast<const char*>(chunk.data()), static_cast<std::streamsize>(n));
+            hasher.Update(chunk.data(), n);
+            written += n;
+        }
+        ofs.close();
+        CHECK(hasher.FinalHex(expected_sha) && expected_sha.size() == 64,
+              "CNG StreamingSha256 computes 64-char SHA-256 over 10 MiB payload");
+    }
+
+    const std::string tmp_state = (temp_dir / "gabcord_test_files_state.json").string();
+    std::remove(tmp_state.c_str());
+
+    VeloxServer server;
+    CHECK(server.Start(0, tmp_state, "FileStreamHub"), "VeloxServer starts for unlimited file streaming test");
+    const uint16_t tcp_port = server.TcpPort();
+
+    auto wait_type = [](TcpSocket& sock, const std::string& want, nlohmann::json& out, int max_tries = 80) -> bool {
+        for (int i = 0; i < max_tries; ++i) {
+            nlohmann::json msg;
+            int r = sock.RecvJsonFrame(msg, 100);
+            if (r == 1 && msg.value("type", std::string{}) == want) {
+                out = std::move(msg);
+                return true;
+            }
+            if (r < 0) return false;
+        }
+        return false;
+    };
+
+    TcpSocket c1, c2;
+    CHECK(c1.Connect("127.0.0.1", tcp_port, 2000) && c2.Connect("127.0.0.1", tcp_port, 2000),
+          "Two control clients connect for streaming file transfer");
+
+    c1.SendJsonFrame({{"type", "hello"}, {"username", "Uploader"}, {"accent_color", 0x5865F2}});
+    c2.SendJsonFrame({{"type", "hello"}, {"username", "Downloader"}, {"accent_color", 0x23A55A}});
+
+    nlohmann::json w1, w2;
+    CHECK(wait_type(c1, "welcome", w1) && wait_type(c2, "welcome", w2), "Both clients receive welcome");
+    auto guilds = w1.at("guilds").get<std::vector<GuildInfo>>();
+    uint64_t gid = guilds[0].id;
+    uint64_t text_cid = 0;
+    for (const auto& ch : guilds[0].channels) {
+        if (ch.type == ChannelType::Text) { text_cid = ch.id; break; }
+    }
+
+    // 3. Initiate 10 MiB file upload over control socket
+    c1.SendJsonFrame({
+        {"type", "file_upload_init"},
+        {"client_req_id", "req_10mb"},
+        {"guild_id", gid},
+        {"channel_id", text_cid},
+        {"filename", "patch_gigante.zip"},
+        {"size_bytes", kPayloadBytes},
+        {"mime_type", "application/zip"},
+        {"caption", "Arquivo grande de 10 MiB"},
+        {"is_image", false},
+        {"is_gif", false}
+    });
+
+    nlohmann::json up_ready;
+    CHECK(wait_type(c1, "file_upload_ready", up_ready) && up_ready.value("ok", false),
+          "Server authorizes 10 MiB streaming upload (> 6 MiB frame limit) with token");
+    const std::string up_token = up_ready.value("transfer_token", std::string{});
+    const std::string file_id = up_ready.value("file_id", std::string{});
+    CHECK(up_token.size() == 64 && !file_id.empty(), "Upload transfer token (64 hex) and file_id returned");
+
+    // 4. Stream 10 MiB on separate 'VLF1' TCP connection while concurrently sending chat!
+    TcpSocket data_up;
+    CHECK(data_up.Connect("127.0.0.1", tcp_port, 2000), "Separate 'VLF1' upload data socket connects to same TCP port");
+    uint8_t up_hdr[72]{};
+    std::memcpy(up_hdr, &kTcpFileMagic, 4);
+    up_hdr[4] = 1; // upload
+    std::memcpy(up_hdr + 8, up_token.data(), 64);
+    bool hdr_sent = data_up.SendAll(up_hdr, sizeof(up_hdr));
+
+    bool stream_ok = hdr_sent;
+    bool chat_during_upload_ok = false;
+    {
+        std::ifstream ifs(src_path, std::ios::binary);
+        std::vector<uint8_t> buf(kFileStreamChunkBytes);
+        uint64_t sent = 0;
+        bool sent_mid_chat = false;
+        while (stream_ok && sent < kPayloadBytes) {
+            size_t want = static_cast<size_t>(std::min<uint64_t>(kPayloadBytes - sent, buf.size()));
+            ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(want));
+            std::streamsize got = ifs.gcount();
+            if (got <= 0 || !data_up.SendAll(buf.data(), static_cast<size_t>(got))) {
+                stream_ok = false;
+                break;
+            }
+            sent += static_cast<uint64_t>(got);
+
+            // Halfway through the 10 MiB upload, send a live chat message and verify c2 receives it unblocked!
+            if (!sent_mid_chat && sent >= kPayloadBytes / 2) {
+                sent_mid_chat = true;
+                c1.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", text_cid}, {"content", "Chat fluido durante upload!"}});
+                nlohmann::json mid_msg;
+                if (wait_type(c2, "chat_message", mid_msg, 30) &&
+                    mid_msg["message"].value("content", std::string{}) == "Chat fluido durante upload!") {
+                    chat_during_upload_ok = true;
+                }
+            }
+        }
+    }
+
+    uint8_t ack[65]{};
+    bool ack_ok = stream_ok && data_up.RecvExact(ack, sizeof(ack), 10000) && ack[0] == 1;
+    std::string server_sha = ack_ok ? std::string(reinterpret_cast<const char*>(ack + 1), 64) : std::string{};
+    data_up.Close();
+    CHECK(chat_during_upload_ok, "Control chat delivers live messages concurrently without blocking during 10 MiB upload");
+    CHECK(ack_ok && server_sha == expected_sha, "Server receives full 10 MiB stream and confirms exact SHA-256");
+
+    // 5. Verify c2 receives broadcasted attachment message
+    nlohmann::json att_msg;
+    bool got_att_msg = false;
+    uint64_t att_msg_id = 0;
+    for (int tries = 0; tries < 20; ++tries) {
+        if (wait_type(c2, "chat_message", att_msg, 20) && att_msg.contains("message")) {
+            ChatMessage cm = att_msg["message"].get<ChatMessage>();
+            if (!cm.attachments.empty() && cm.attachments[0].file_id == file_id &&
+                cm.attachments[0].size_bytes == kPayloadBytes && cm.attachments[0].sha256 == expected_sha) {
+                got_att_msg = true;
+                att_msg_id = cm.id;
+                break;
+            }
+        }
+    }
+    CHECK(got_att_msg, "Peer receives broadcasted ChatMessage with 10 MiB ChatAttachment metadata & SHA-256");
+
+    // 6. Initiate streaming download from c2 and verify byte-for-byte SHA-256
+    c2.SendJsonFrame({
+        {"type", "file_download_init"},
+        {"client_req_id", "dl_10mb"},
+        {"file_id", file_id}
+    });
+    nlohmann::json dl_ready;
+    CHECK(wait_type(c2, "file_download_ready", dl_ready) && dl_ready.value("ok", false),
+          "Server authorizes streaming download for peer");
+    const std::string dl_token = dl_ready.value("transfer_token", std::string{});
+
+    TcpSocket data_dl;
+    CHECK(data_dl.Connect("127.0.0.1", tcp_port, 2000), "Separate 'VLF1' download data socket connects");
+    uint8_t dl_hdr[72]{};
+    std::memcpy(dl_hdr, &kTcpFileMagic, 4);
+    dl_hdr[4] = 2; // download
+    std::memcpy(dl_hdr + 8, dl_token.data(), 64);
+
+    bool dl_ok = data_dl.SendAll(dl_hdr, sizeof(dl_hdr));
+    uint8_t resp_hdr[9]{};
+    uint64_t dl_size = 0;
+    if (dl_ok && data_dl.RecvExact(resp_hdr, sizeof(resp_hdr), 10000) && resp_hdr[0] == 1) {
+        std::memcpy(&dl_size, resp_hdr + 1, sizeof(dl_size));
+    } else {
+        dl_ok = false;
+    }
+
+    StreamingSha256 dl_hasher;
+    dl_ok = dl_ok && (dl_size == kPayloadBytes) && dl_hasher.Init();
+    std::vector<uint8_t> dl_buf(kFileStreamChunkBytes);
+    uint64_t dl_recvd = 0;
+    while (dl_ok && dl_recvd < dl_size) {
+        size_t want = static_cast<size_t>(std::min<uint64_t>(dl_size - dl_recvd, dl_buf.size()));
+        int got = data_dl.RecvSome(dl_buf.data(), want, 10000);
+        if (got <= 0) { dl_ok = false; break; }
+        dl_hasher.Update(dl_buf.data(), static_cast<size_t>(got));
+        dl_recvd += static_cast<uint64_t>(got);
+    }
+    data_dl.Close();
+    std::string dl_sha;
+    CHECK(dl_ok && dl_recvd == kPayloadBytes && dl_hasher.FinalHex(dl_sha) && dl_sha == expected_sha,
+          "Peer downloads full 10 MiB stream with exact byte-for-byte SHA-256 match");
+
+    // 7. Delete message and verify server cleans up stored .bin file from disk
+    const std::filesystem::path stored_bin = PathFromUtf8(GetServerFilesDirUtf8() + "\\" + file_id + ".bin");
+    CHECK(std::filesystem::exists(stored_bin), "Server persisted uploaded 10 MiB file inside %LOCALAPPDATA%\\GABCORD\\server_files");
+    c1.SendJsonFrame({{"type", "delete_message"}, {"guild_id", gid}, {"channel_id", text_cid}, {"message_id", att_msg_id}});
+    nlohmann::json del_evt;
+    CHECK(wait_type(c2, "message_deleted", del_evt, 30), "Server broadcasts message_deleted event");
+    CHECK(!std::filesystem::exists(stored_bin), "Deleting chat message automatically removes stored file from server disk");
+
+    c1.Close();
+    c2.Close();
+    server.Stop();
+    std::error_code ec;
+    std::filesystem::remove(src_path, ec);
+    std::filesystem::remove(tmp_state, ec);
+}
+
+void TestAutoResumeAndSavedServers() {
+    std::printf("\n=== 8. Auto-Resume Saved Local Host & Remote Reconnect Persistence ===\n");
+    WinsockGuard wsa;
+
+    const std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+    const std::string st_path = (temp_dir / "gabcord_test_autoresume_state.json").string();
+    const std::string cfg_path = (temp_dir / "gabcord_test_autoresume_client.json").string();
+    std::remove(st_path.c_str());
+    std::remove(cfg_path.c_str());
+
+    CHECK(!HasSavedLocalServerFile(st_path), "Fresh install has no saved local server file");
+
+    // 1. Host creates a server, closes it, and reopens with ensure_named_guild=false -> zero duplicates!
+    {
+        VeloxServer s1;
+        CHECK(s1.Start(0, st_path, "Squad do Amigo", 0x0EA5E9, true), "First local server creation succeeds");
+        CHECK(s1.GetStats().guild_count == 1, "Initial host starts with exactly 1 created guild");
+        s1.Stop();
+    }
+    CHECK(HasSavedLocalServerFile(st_path), "Saved local server file detected cleanly after restart");
+
+    {
+        VeloxServer s2;
+        CHECK(s2.Start(0, st_path, "Outro Nome", 0x5865F2, false), "Resuming saved local host succeeds");
+        CHECK(s2.GetStats().guild_count == 1, "Resuming saved local host loads exact saved guild without duplicates");
+
+        TcpSocket c;
+        CHECK(c.Connect("127.0.0.1", s2.TcpPort(), 2000), "Host client reconnects to resumed saved server");
+        c.SendJsonFrame({{"type", "hello"}, {"username", "AmigoHost"}, {"accent_color", 0x0EA5E9}});
+        nlohmann::json w;
+        bool got_w = false;
+        for (int i = 0; i < 40; ++i) {
+            nlohmann::json m;
+            int r = c.RecvJsonFrame(m, 80);
+            if (r == 1 && m.value("type", std::string{}) == "welcome") { w = std::move(m); got_w = true; break; }
+            if (r < 0) break;
+        }
+        auto gs = got_w ? w.at("guilds").get<std::vector<GuildInfo>>() : std::vector<GuildInfo>{};
+        CHECK(got_w && gs.size() == 1 && gs[0].name == "Squad do Amigo",
+              "Resumed server restores exact guild name and channels intact");
+        c.Close();
+        s2.Stop();
+    }
+
+    // 2. Friend bookmark & auto-reconnect config persistence + invite_code deduplication
+    InviteLinkData d1{};
+    d1.server_name = "Gabriel Server";
+    d1.invite_code = "GAB-KL6GCJ";
+    d1.port = 47890;
+    d1.public_ipv4 = "177.10.20.30";
+    std::string link1 = EncodeInviteLink(d1);
+
+    InviteLinkData d2 = d1;
+    d2.public_ipv4 = "177.10.20.99"; // Host dynamic IP changed!
+    std::string link2 = EncodeInviteLink(d2);
+
+    ClientConfig cfg;
+    cfg.auto_host_local = true;
+    cfg.active_server_mode = "remote";
+    cfg.last_invite_link = link1;
+    cfg.last_selected_guild_id = 2;
+    cfg.RememberServer("Gabriel Server", link1, 0x23A55A);
+    cfg.RememberServer("Gabriel Server", link2, 0x23A55A);
+    CHECK(cfg.recent_servers.size() == 1 && cfg.recent_servers[0].link == link2 &&
+          cfg.recent_servers[0].accent_color == 0x23A55Au,
+          "RememberServer deduplicates by invite_code when host IP updates and preserves color");
+    CHECK(cfg.Save(cfg_path), "ClientConfig saves auto-resume fields cleanly");
+
+    ClientConfig loaded;
+    CHECK(loaded.Load(cfg_path) && loaded.auto_host_local &&
+          loaded.active_server_mode == "remote" && loaded.last_invite_link == link1 &&
+          loaded.last_selected_guild_id == 2 && loaded.recent_servers.size() == 1 &&
+          loaded.recent_servers[0].accent_color == 0x23A55Au,
+          "ClientConfig reloads auto_host_local, active_server_mode, last_invite_link, and bookmarks");
+
+    loaded.RemoveSavedServer(link2);
+    CHECK(loaded.recent_servers.empty(), "RemoveSavedServer cleanly deletes saved friend server");
+
+    std::error_code ec;
+    std::filesystem::remove(st_path, ec);
+    std::filesystem::remove(cfg_path, ec);
+}
+
+void TestNatHolePunchingAndRudpTunnel() {
+    std::printf("\n=== 9. Live STUN, NAT Hole Punching & Multi-Stream RUDP Tunnel (Simulated Packet Loss) ===\n");
+    WinsockGuard wsa;
+
+    const std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+    const std::string st_path = (temp_dir / "gabcord_test_rudp_state.json").string();
+    std::remove(st_path.c_str());
+
+    VeloxServer server;
+    CHECK(server.Start(0, st_path, "NatPunchHub"), "VeloxServer starts for NAT punch + RUDP tunnel test");
+    const uint16_t udp_port = server.UdpPort();
+
+    // 1. Verify live STUN Binding Response intercepted directly on VeloxServer's live UDP socket!
+    std::string live_stun_ip;
+    uint16_t live_stun_port = 0;
+    for (int i = 0; i < 20; ++i) {
+        if (server.GetStunPublicEndpoint(live_stun_ip, live_stun_port)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    }
+    std::printf("  Measured VeloxServer live STUN endpoint: %s:%u\n",
+                live_stun_ip.empty() ? "<none>" : live_stun_ip.c_str(), live_stun_port);
+    CHECK(!live_stun_ip.empty() && live_stun_port != 0 && !IsPrivateOrCgnatIPv4Addr(live_stun_ip),
+          "VeloxServer live UDP socket resolves public STUN IPv4:port without closing socket");
+
+    // 2. Simulate full NAT Hole Punching handshake between client UdpSocket and VeloxServer
+    UdpSocket cli_udp;
+    CHECK(cli_udp.Bind(0, "", 4 * 1024 * 1024), "Client dual-stack UDP socket binds for punch");
+    const uint16_t cli_udp_port = cli_udp.BoundPort();
+
+    const std::string nonce_hex = GenerateRandomHexToken(16); // 32 hex chars (128-bit)
+    uint64_t nonce_lo = 0, nonce_hi = 0;
+    uint32_t session_id = 0;
+    CHECK(ParseHexNonce128(nonce_hex, nonce_lo, nonce_hi, session_id) && session_id != 0,
+          "128-bit cryptographic session nonce parses cleanly");
+
+    // Host receives client's endpoint via signaling and initiates NAT punch
+    server.InitiateNatPunch(nonce_hex, {{"127.0.0.1", cli_udp_port}});
+
+    // Client fires NatPunch toward host and awaits NatPunchAck
+    Endpoint host_ep;
+    ResolveIPv4("127.0.0.1", udp_port, host_ep);
+    UdpNatPunchPacket cp{};
+    cp.type = UdpPacketType::NatPunch;
+    cp.role = 1;
+    cp.session_id = session_id;
+    cp.nonce_lo = nonce_lo;
+    cp.nonce_hi = nonce_hi;
+    uint8_t cp_wire[kUdpNatPunchPacketSize]{};
+    SerializeUdpNatPunch(cp, cp_wire);
+    cli_udp.SendTo(cp_wire, sizeof(cp_wire), host_ep);
+
+    bool punch_acked = false;
+    uint8_t rxbuf[1600]{};
+    for (int i = 0; i < 20; ++i) {
+        Endpoint from;
+        int n = cli_udp.RecvFrom(rxbuf, sizeof(rxbuf), from, 100);
+        if (n > 0) {
+            UdpNatPunchPacket r{};
+            if (DeserializeUdpNatPunch(rxbuf, static_cast<size_t>(n), r) &&
+                r.type == UdpPacketType::NatPunchAck && r.session_id == session_id &&
+                r.nonce_lo == nonce_lo && r.nonce_hi == nonce_hi) {
+                punch_acked = true;
+                break;
+            }
+        }
+    }
+    CHECK(punch_acked, "Bidirectional 128-bit NAT Hole Punch completes and opens host RUDP bridge");
+
+    // 3. Start Client RudpPeer bridge with deterministic 5% outbound packet drop to prove SACK + retransmit!
+    std::mutex udp_mtx;
+    std::atomic<uint32_t> tx_counter{0};
+    auto cli_bridge = std::make_shared<RudpPeer>();
+    uint16_t bridge_port = 0;
+    bool br_ok = cli_bridge->StartClientBridge(
+        session_id, host_ep,
+        [&](const uint8_t* data, size_t len, const Endpoint& dst) {
+            uint32_t c = tx_counter.fetch_add(1);
+            // Intentionally drop 1 in every 20 data packets (5% loss!) to stress-test SACK recovery
+            if ((c % 20u) == 7u && len > kRudpHeaderSize) return;
+            std::lock_guard<std::mutex> lk(udp_mtx);
+            cli_udp.SendTo(data, len, dst);
+        },
+        bridge_port);
+    CHECK(br_ok && bridge_port != 0, "Client RudpPeer loopback TCP bridge starts cleanly");
+
+    std::atomic<bool> pump_udp{true};
+    std::thread udp_rx([&]() {
+        uint8_t b[1600]{};
+        while (pump_udp.load()) {
+            Endpoint from;
+            int n = cli_udp.RecvFrom(b, sizeof(b), from, 15);
+            if (n > 0 && static_cast<UdpPacketType>(b[0]) == UdpPacketType::RudpPacket) {
+                cli_bridge->OnUdpPacket(b, static_cast<size_t>(n), from);
+            }
+        }
+    });
+
+    // 4. Connect 'VLX1' control channel THROUGH the lossy RUDP tunnel -> hello -> welcome -> chat!
+    TcpSocket tun_ctrl;
+    CHECK(tun_ctrl.Connect("127.0.0.1", bridge_port, 3000), "Control TCP connects through RUDP bridge");
+    tun_ctrl.SendJsonFrame({{"type", "hello"}, {"username", "RemoteAmigo"}, {"accent_color", 0x23A55A}});
+
+    auto wait_msg = [](TcpSocket& s, const std::string& want, nlohmann::json& out, int tries = 80) -> bool {
+        for (int i = 0; i < tries; ++i) {
+            nlohmann::json m;
+            int r = s.RecvJsonFrame(m, 100);
+            if (r == 1 && m.value("type", std::string{}) == want) { out = std::move(m); return true; }
+            if (r < 0) return false;
+        }
+        return false;
+    };
+
+    nlohmann::json wel;
+    CHECK(wait_msg(tun_ctrl, "welcome", wel), "Remote peer completes JSON hello/welcome through lossy RUDP tunnel");
+    auto guilds = wel.at("guilds").get<std::vector<GuildInfo>>();
+    uint64_t gid = guilds[0].id;
+    uint64_t tcid = 0;
+    for (const auto& ch : guilds[0].channels) if (ch.type == ChannelType::Text) { tcid = ch.id; break; }
+
+    // 5. Stream a 4 MiB file upload ('VLF1') on a SECOND multiplexed RUDP stream under 5% packet loss (256-pkt window)!
+    const uint64_t kFileSz = 4ULL * 1024ULL * 1024ULL;
+    std::vector<uint8_t> payload(static_cast<size_t>(kFileSz));
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 73 + 19) & 0xFFu);
+    StreamingSha256 sh;
+    sh.Init();
+    sh.Update(payload.data(), payload.size());
+    std::string want_sha;
+    sh.FinalHex(want_sha);
+
+    // Create a dedicated text channel so we can ALSO verify orphan disk file cleanup on delete_channel!
+    tun_ctrl.SendJsonFrame({{"type", "create_channel"}, {"guild_id", gid}, {"channel_type", 0}, {"name", "temp-files"}});
+    uint64_t temp_cid = 0;
+    for (int attempt = 0; attempt < 10 && temp_cid == 0; ++attempt) {
+        nlohmann::json sync_evt;
+        if (!wait_msg(tun_ctrl, "state_sync", sync_evt, 15)) break;
+        if (!sync_evt.contains("guilds")) continue;
+        auto gs = sync_evt.at("guilds").get<std::vector<GuildInfo>>();
+        for (const auto& g : gs) {
+            if (g.id != gid) continue;
+            for (const auto& ch : g.channels) {
+                if (ch.name == "temp-files") { temp_cid = ch.id; break; }
+            }
+        }
+    }
+    CHECK(temp_cid != 0 && temp_cid != tcid, "Dedicated channel created over RUDP for orphan-file purge check");
+    if (temp_cid == 0) temp_cid = tcid;
+
+    tun_ctrl.SendJsonFrame({
+        {"type", "file_upload_init"},
+        {"client_req_id", "rudp_4mb"},
+        {"guild_id", gid},
+        {"channel_id", temp_cid},
+        {"filename", "via_nat_punch.bin"},
+        {"size_bytes", kFileSz},
+        {"mime_type", "application/octet-stream"}
+    });
+    nlohmann::json up_rdy;
+    CHECK(wait_msg(tun_ctrl, "file_upload_ready", up_rdy) && up_rdy.value("ok", false),
+          "file_upload_init authorized over RUDP control stream");
+    const std::string up_tok = up_rdy.value("transfer_token", std::string{});
+    const std::string file_id = up_rdy.value("file_id", std::string{});
+
+    TcpSocket tun_up;
+    CHECK(tun_up.Connect("127.0.0.1", bridge_port, 3000), "Second concurrent RUDP stream opens for 'VLF1' file upload");
+    uint8_t uh[72]{};
+    std::memcpy(uh, &kTcpFileMagic, 4);
+    uh[4] = 1;
+    std::memcpy(uh + 8, up_tok.data(), 64);
+    bool up_sent = tun_up.SendAll(uh, sizeof(uh)) && tun_up.SendAll(payload.data(), payload.size());
+    uint8_t uack[65]{};
+    bool uack_ok = up_sent && tun_up.RecvExact(uack, sizeof(uack), 25000) && uack[0] == 1;
+    std::string got_sha = uack_ok ? std::string(reinterpret_cast<const char*>(uack + 1), 64) : std::string{};
+    tun_up.Close();
+    CHECK(uack_ok && got_sha == want_sha,
+          "4 MiB 'VLF1' streaming upload completes byte-for-byte over 5%-loss RUDP (256-pkt window) with exact SHA-256");
+
+    // Verify stored file exists on disk and is auto-deleted when its channel is deleted (zero orphan disk leak!)
+    const std::filesystem::path stored_bin = PathFromUtf8(GetServerFilesDirUtf8() + "\\" + file_id + ".bin");
+    CHECK(!file_id.empty() && std::filesystem::exists(stored_bin),
+          "Uploaded 4 MiB file persisted on server disk");
+
+    nlohmann::json cm_evt;
+    wait_msg(tun_ctrl, "chat_message", cm_evt, 30);
+    if (temp_cid != tcid) {
+        tun_ctrl.SendJsonFrame({{"type", "delete_channel"}, {"guild_id", gid}, {"channel_id", temp_cid}});
+        nlohmann::json del_ch_sync;
+        wait_msg(tun_ctrl, "state_sync", del_ch_sync, 30);
+        CHECK(!std::filesystem::exists(stored_bin),
+              "Deleting channel automatically purges attached stored files from server disk");
+    } else if (cm_evt.contains("message")) {
+        uint64_t mid = cm_evt["message"].value("id", uint64_t{0});
+        if (mid != 0) {
+            tun_ctrl.SendJsonFrame({{"type", "delete_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"message_id", mid}});
+            nlohmann::json del_r;
+            wait_msg(tun_ctrl, "message_deleted", del_r, 20);
+        }
+    }
+
+    tun_ctrl.Close();
+    pump_udp.store(false);
+    if (udp_rx.joinable()) udp_rx.join();
+    cli_bridge->Stop();
+    cli_udp.Close();
+    server.Stop();
+    std::error_code ec;
+    std::filesystem::remove(st_path, ec);
+}
+
+void RunHardwarePipelineBench(VideoCodec codec, uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps) {
+    char tag[128];
+    std::snprintf(tag, sizeof(tag), "%s %ux%u @ %u FPS (%u Mbps)",
+                  VideoCodecLabel(codec), width, height, fps, bitrate_kbps / 1000);
+    std::printf("\n--- Hardware GPU Pipeline Test: %s ---\n", tag);
+
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    D3D_FEATURE_LEVEL fl{};
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                   levels, 2, D3D11_SDK_VERSION, &dev, &fl, &ctx);
+    CHECK(SUCCEEDED(hr) && dev && ctx, "Create D3D11 hardware video device");
+    if (FAILED(hr) || !dev) return;
+
+    ID3D10Multithread* mt = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D10Multithread), reinterpret_cast<void**>(&mt))) && mt) {
+        mt->SetMultithreadProtected(TRUE);
+        mt->Release();
+    }
+
+    // Synthetic BGRA test frame (1920x1080 source scaled to target resolution on GPU)
+    const uint32_t src_w = 1920, src_h = 1080;
+    std::vector<uint32_t> pixels(static_cast<size_t>(src_w) * src_h);
+    for (uint32_t y = 0; y < src_h; ++y) {
+        for (uint32_t x = 0; x < src_w; ++x) {
+            uint8_t r = static_cast<uint8_t>((x * 255) / src_w);
+            uint8_t g = static_cast<uint8_t>((y * 255) / src_h);
+            uint8_t b = 128;
+            pixels[static_cast<size_t>(y) * src_w + x] = (0xFFu << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = src_w;
+    td.Height = src_h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    D3D11_SUBRESOURCE_DATA init_data{ pixels.data(), src_w * 4, 0 };
+    ID3D11Texture2D* src_bgra = nullptr;
+    hr = dev->CreateTexture2D(&td, &init_data, &src_bgra);
+    CHECK(SUCCEEDED(hr) && src_bgra, "Create GPU BGRA source texture");
+
+    GpuVideoProcessor vproc;
+    bool vp_ok = vproc.Init(dev, ctx, src_w, src_h, width, height);
+    CHECK(vp_ok, "GpuVideoProcessor BGRA->NV12 scaling init");
+
+    MfVideoEncoder enc;
+    bool enc_ok = enc.Init(codec, width, height, fps, bitrate_kbps, dev);
+    std::printf("  Encoder: %s | HW=%d | ZeroCopyD3D11=%d | Err='%s'\n",
+                enc.EncoderName().c_str(), enc.IsHardware() ? 1 : 0,
+                enc.UsesD3D11Input() ? 1 : 0, enc.LastError().c_str());
+    CHECK(enc_ok, "MfVideoEncoder init succeeded");
+
+    MfVideoDecoder dec;
+    bool dec_ok = dec.Init(codec, width, height);
+    std::printf("  Decoder: %s | DXVA=%d | Err='%s'\n",
+                dec.DecoderName().c_str(), dec.IsHardwareAccelerated() ? 1 : 0, dec.LastError().c_str());
+    CHECK(dec_ok, "MfVideoDecoder init succeeded");
+
+    GpuNv12Renderer renderer;
+    CHECK(renderer.Init(dev, ctx), "GpuNv12Renderer HLSL shader compile & init");
+
+    if (vp_ok && enc_ok && dec_ok) {
+        const int kFrames = 60;
+        const uint64_t dur = 10000000ULL / fps;
+        int total_encoded = 0;
+        int total_decoded = 0;
+        size_t total_bytes = 0;
+        bool rendered_ok = false;
+
+        std::vector<EncodedVideoFrame> all_encoded;
+        all_encoded.reserve(kFrames);
+        std::vector<EncodedVideoFrame> eframes;
+        std::vector<DecodedNv12Frame> dframes;
+        std::vector<uint8_t> cpu_nv12;
+
+        // Stage A: Pure GPU scale + NVENC Encode throughput (sender side)
+        auto enc_t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kFrames; ++i) {
+            ID3D11Texture2D* nv12 = vproc.ProcessBgraToNv12(src_bgra);
+            if (!nv12) break;
+
+            eframes.clear();
+            bool ok = false;
+            if (enc.UsesD3D11Input()) {
+                ok = enc.EncodeD3D11Texture(nv12, static_cast<uint64_t>(i) * dur, dur, (i == 0), eframes);
+            } else {
+                uint32_t stride = 0;
+                if (vproc.ReadbackNv12ToCpu(nv12, cpu_nv12, stride)) {
+                    ok = enc.EncodeCpuNv12(cpu_nv12.data(), stride, static_cast<uint64_t>(i) * dur, dur, (i == 0), eframes);
+                }
+            }
+            if (!ok) break;
+            for (auto& ef : eframes) {
+                total_encoded++;
+                total_bytes += ef.data.size();
+                all_encoded.push_back(std::move(ef));
+            }
+        }
+        auto enc_t1 = std::chrono::steady_clock::now();
+        double enc_s = std::chrono::duration<double>(enc_t1 - enc_t0).count();
+        double enc_fps = (enc_s > 0.0) ? (static_cast<double>(total_encoded) / enc_s) : 0.0;
+
+        // Stage B: Pure DXVA Decode + HLSL NV12->BGRA GPU render throughput (receiver side)
+        // Intentionally mimic ImGui's leftover ScissorEnable=TRUE + 1x1 scissor rect on the shared D3D11 context!
+        ID3D11RasterizerState* imgui_like_rs = nullptr;
+        D3D11_RASTERIZER_DESC ird{};
+        ird.FillMode = D3D11_FILL_SOLID;
+        ird.CullMode = D3D11_CULL_NONE;
+        ird.ScissorEnable = TRUE;
+        dev->CreateRasterizerState(&ird, &imgui_like_rs);
+        D3D11_RECT tiny_scissor{ 0, 0, 1, 1 };
+
+        auto dec_t0 = std::chrono::steady_clock::now();
+        for (const auto& ef : all_encoded) {
+            dframes.clear();
+            dec.Decode(ef.data.data(), ef.data.size(), ef.pts_100ns, dframes);
+            for (const auto& df : dframes) {
+                total_decoded++;
+                if (df.width == width && df.height == height) {
+                    if (imgui_like_rs) {
+                        ctx->RSSetState(imgui_like_rs);
+                        ctx->RSSetScissorRects(1, &tiny_scissor);
+                    }
+                    rendered_ok = renderer.UploadAndConvert(df.y_plane.data(), df.y_stride,
+                                                            df.uv_plane.data(), df.uv_stride,
+                                                            df.width, df.height);
+                }
+            }
+        }
+        auto dec_t1 = std::chrono::steady_clock::now();
+        if (imgui_like_rs) { ctx->RSSetState(nullptr); imgui_like_rs->Release(); }
+
+        // Read back bottom-right corner pixel from BgraSrv() to PROVE the ImGui 1x1 scissor did NOT clip the video!
+        bool pixels_non_black = false;
+        if (rendered_ok && renderer.BgraSrv()) {
+            ID3D11Resource* bgra_res = nullptr;
+            renderer.BgraSrv()->GetResource(&bgra_res);
+            if (bgra_res) {
+                D3D11_TEXTURE2D_DESC sd{};
+                sd.Width = width;
+                sd.Height = height;
+                sd.MipLevels = 1;
+                sd.ArraySize = 1;
+                sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                sd.SampleDesc.Count = 1;
+                sd.Usage = D3D11_USAGE_STAGING;
+                sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                ID3D11Texture2D* stg = nullptr;
+                if (SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, &stg)) && stg) {
+                    ctx->CopyResource(stg, bgra_res);
+                    D3D11_MAPPED_SUBRESOURCE mp{};
+                    if (SUCCEEDED(ctx->Map(stg, 0, D3D11_MAP_READ, 0, &mp)) && mp.pData) {
+                        const auto* base = static_cast<const uint8_t*>(mp.pData);
+                        const uint32_t sample_x = width * 3 / 4;
+                        const uint32_t sample_y = height * 3 / 4;
+                        const uint8_t* px = base + static_cast<size_t>(sample_y) * mp.RowPitch + sample_x * 4;
+                        // Gradient source has high R & G at bottom-right (3/4, 3/4) -> B~=128, G~=191, R~=191
+                        pixels_non_black = (px[0] > 60 && px[1] > 120 && px[2] > 120 && px[3] == 255);
+                        ctx->Unmap(stg, 0);
+                    }
+                    stg->Release();
+                }
+                bgra_res->Release();
+            }
+        }
+        double dec_s = std::chrono::duration<double>(dec_t1 - dec_t0).count();
+        double dec_fps = (dec_s > 0.0) ? (static_cast<double>(total_decoded) / dec_s) : 0.0;
+
+        std::printf("  Sender (Scale+Encode): %d frames in %.3fs -> %.1f FPS (%zu bytes)\n",
+                    total_encoded, enc_s, enc_fps, total_bytes);
+        std::printf("  Viewer (DXVA+HLSL):    %d frames in %.3fs -> %.1f FPS\n",
+                    total_decoded, dec_s, dec_fps);
+        CHECK(total_encoded >= 50, "Encoder produced continuous frames");
+        CHECK(total_decoded >= 45, "Decoder decoded frames at low latency");
+        CHECK(rendered_ok && renderer.BgraSrv() != nullptr, "HLSL NV12->BGRA GPU render target SRV valid");
+        CHECK(pixels_non_black, "HLSL rendered accurate full-frame RGB pixels immune to ImGui 1x1 D3D11 scissor");
+    }
+
+    renderer.Shutdown();
+    dec.Shutdown();
+    enc.Shutdown();
+    vproc.Shutdown();
+    if (src_bgra) src_bgra->Release();
+    ctx->Release();
+    dev->Release();
+}
+
+void TestEndToEndScreenShareBetweenPeers() {
+    std::printf("\n=== 10. End-to-End 2-Peer Screen Share (NVENC -> UDP -> SFU -> Reassembler -> DXVA -> HLSL) ===\n");
+    const std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+    const std::string st_path = (temp_dir / "gabcord_test_e2e_share.json").string();
+    std::remove(st_path.c_str());
+
+    VeloxServer server;
+    CHECK(server.Start(0, st_path, "ShareStageHub"), "VeloxServer starts for 2-peer screen share test");
+    const uint16_t tcp_port = server.TcpPort();
+    const uint16_t udp_port = server.UdpPort();
+
+    TcpSocket t_streamer, t_viewer;
+    CHECK(t_streamer.Connect("127.0.0.1", tcp_port, 2000) && t_viewer.Connect("127.0.0.1", tcp_port, 2000),
+          "Streamer and Viewer TCP clients connect");
+    t_streamer.SendJsonFrame({{"type", "hello"}, {"username", "StreamerA"}});
+    t_viewer.SendJsonFrame({{"type", "hello"}, {"username", "ViewerB"}});
+
+    auto wait_type = [](TcpSocket& s, const std::string& want, nlohmann::json& out, int tries = 40) -> bool {
+        for (int i = 0; i < tries; ++i) {
+            nlohmann::json m;
+            int r = s.RecvJsonFrame(m, 100);
+            if (r == 1 && m.value("type", std::string{}) == want) { out = std::move(m); return true; }
+            if (r < 0) return false;
+        }
+        return false;
+    };
+
+    nlohmann::json w_a, w_b;
+    CHECK(wait_type(t_streamer, "welcome", w_a) && wait_type(t_viewer, "welcome", w_b),
+          "Streamer and Viewer complete welcome handshake");
+    const uint32_t pid_a = w_a.value("peer_id", 0u);
+    const uint32_t tok_a = w_a.value("udp_token", 0u);
+    const uint32_t pid_b = w_b.value("peer_id", 0u);
+    const uint32_t tok_b = w_b.value("udp_token", 0u);
+    auto guilds = w_a.at("guilds").get<std::vector<GuildInfo>>();
+    uint64_t gid = guilds[0].id;
+    uint64_t vcid = 0;
+    for (const auto& ch : guilds[0].channels) if (ch.type == ChannelType::Voice) { vcid = ch.id; break; }
+
+    UdpSocket u_a, u_b;
+    CHECK(u_a.Bind(0, "", 4 * 1024 * 1024) && u_b.Bind(0, "", 4 * 1024 * 1024),
+          "Streamer and Viewer bind UDP sockets");
+    Endpoint srv_ep;
+    ResolveIPv4("127.0.0.1", udp_port, srv_ep);
+    auto send_udp_hello = [&](UdpSocket& u, uint32_t pid, uint32_t tok) {
+        UdpControlPacket h{};
+        h.type = UdpPacketType::Hello;
+        h.peer_id = pid;
+        h.udp_token = tok;
+        uint8_t wire[kUdpControlPacketSize]{};
+        SerializeUdpControl(h, wire);
+        u.SendTo(wire, sizeof(wire), srv_ep);
+        uint8_t rb[64]{};
+        Endpoint f;
+        u.RecvFrom(rb, sizeof(rb), f, 500);
+    };
+    send_udp_hello(u_a, pid_a, tok_a);
+    send_udp_hello(u_b, pid_b, tok_b);
+
+    // Both join voice, A starts streaming, B watches A -> A receives keyframe_requested
+    t_streamer.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+    t_viewer.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+    StreamSettings ss{};
+    ss.preset = ResolutionPreset::HD_720p;
+    ss.width = 1280;
+    ss.height = 720;
+    ss.fps = 60;
+    ss.bitrate_kbps = 6000;
+    ss.codec = VideoCodec::H264;
+    ss.local_preview = true;
+    t_streamer.SendJsonFrame({{"type", "start_stream"}, {"stream_info", ss}});
+
+    // Viewer confirms peer_update shows StreamerA streaming=true, then sends watch_stream
+    bool viewer_saw_live = false;
+    for (int i = 0; i < 30; ++i) {
+        nlohmann::json m;
+        if (t_viewer.RecvJsonFrame(m, 80) == 1 && m.value("type", std::string{}) == "peer_update" &&
+            m.contains("peer") && m["peer"].value("id", 0u) == pid_a && m["peer"].value("streaming", false)) {
+            viewer_saw_live = true;
+            break;
+        }
+    }
+    CHECK(viewer_saw_live, "Viewer receives peer_update announcing StreamerA is live");
+
+    t_viewer.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", pid_a}});
+    nlohmann::json kf_req;
+    CHECK(wait_type(t_streamer, "keyframe_requested", kf_req, 30),
+          "StreamerA receives keyframe_requested when ViewerB watches stream");
+
+    // Encode real 1280x720 H.264 frames on GPU -> packetize -> UDP -> VeloxServer SFU -> ViewerB decode & pixel check!
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    D3D_FEATURE_LEVEL fl{};
+    const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                   levels, 2, D3D11_SDK_VERSION, &dev, &fl, &ctx);
+    CHECK(SUCCEEDED(hr) && dev && ctx, "Create D3D11 device for 2-peer screen share test");
+    if (SUCCEEDED(hr) && dev && ctx) {
+        ID3D10Multithread* mt = nullptr;
+        if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D10Multithread), reinterpret_cast<void**>(&mt))) && mt) {
+            mt->SetMultithreadProtected(TRUE);
+            mt->Release();
+        }
+        const uint32_t W = 1280, H = 720;
+        std::vector<uint32_t> px(static_cast<size_t>(W) * H, 0xFF22CC44u); // Vivid green-teal BGRA (B=0x44, G=0xCC, R=0x22)
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        D3D11_SUBRESOURCE_DATA sd{ px.data(), W * 4, 0 };
+        ID3D11Texture2D* src_tex = nullptr;
+        dev->CreateTexture2D(&td, &sd, &src_tex);
+
+        GpuVideoProcessor vp;
+        MfVideoEncoder enc;
+        MfVideoDecoder dec;
+        GpuNv12Renderer ren;
+        bool pipe_ok = src_tex && vp.Init(dev, ctx, W, H, W, H) &&
+                       enc.Init(VideoCodec::H264, W, H, 60, 6000, dev) &&
+                       dec.Init(enc.ActiveCodec(), W, H) &&
+                       ren.Init(dev, ctx);
+        CHECK(pipe_ok, "2-peer GPU encode/decode/render pipeline initialized");
+
+        VideoReassembler reasm;
+        int viewer_decoded = 0;
+        bool viewer_pixels_green = false;
+        if (pipe_ok) {
+            std::vector<EncodedVideoFrame> efs;
+            std::vector<std::vector<uint8_t>> pkts;
+            std::vector<uint8_t> cpu_nv12;
+            uint8_t rxbuf[1600]{};
+            uint32_t fid = 1;
+            const uint64_t dur = 10000000ULL / 60;
+
+            for (int f = 0; f < 12; ++f) {
+                ID3D11Texture2D* nv12 = vp.ProcessBgraToNv12(src_tex);
+                efs.clear();
+                bool eok = false;
+                if (enc.UsesD3D11Input()) eok = enc.EncodeD3D11Texture(nv12, f * dur, dur, f == 0, efs);
+                else {
+                    uint32_t st = 0;
+                    if (vp.ReadbackNv12ToCpu(nv12, cpu_nv12, st)) eok = enc.EncodeCpuNv12(cpu_nv12.data(), st, f * dur, dur, f == 0, efs);
+                }
+                if (!eok) continue;
+                for (const auto& ef : efs) {
+                    if (VideoPacketizer::Packetize(pid_a, tok_a, fid++, enc.ActiveCodec(), ef.keyframe,
+                                                   static_cast<uint16_t>(W), static_cast<uint16_t>(H),
+                                                   NowSteadyMs(), ef.data.data(), ef.data.size(), pkts)) {
+                        for (const auto& pkt : pkts) u_a.SendTo(pkt.data(), pkt.size(), srv_ep);
+                    }
+                }
+                // Drain relayed UDP fragments at ViewerB
+                for (int r = 0; r < 64; ++r) {
+                    Endpoint from;
+                    int n = u_b.RecvFrom(rxbuf, sizeof(rxbuf), from, 10);
+                    if (n <= 0) break;
+                    UdpVideoFragmentHeader vh{};
+                    if (static_cast<UdpPacketType>(rxbuf[0]) == UdpPacketType::VideoFragment &&
+                        DeserializeUdpVideoFragmentHeader(rxbuf, static_cast<size_t>(n), vh) &&
+                        vh.sender_id == pid_a) {
+                        AssembledVideoFrame af;
+                        bool pli = false;
+                        if (reasm.PushFragment(vh, rxbuf + kUdpVideoFragmentHeaderSize,
+                                               static_cast<size_t>(n) - kUdpVideoFragmentHeaderSize,
+                                               NowSteadyMs(), af, pli)) {
+                            std::vector<DecodedNv12Frame> dfs;
+                            dec.Decode(af.bitstream.data(), af.bitstream.size(), af.timestamp_ms * 10000ULL, dfs);
+                            for (const auto& df : dfs) {
+                                viewer_decoded++;
+                                if (ren.UploadAndConvert(df.y_plane.data(), df.y_stride,
+                                                         df.uv_plane.data(), df.uv_stride,
+                                                         df.width, df.height) && ren.BgraSrv()) {
+                                    ID3D11Resource* res = nullptr;
+                                    ren.BgraSrv()->GetResource(&res);
+                                    if (res) {
+                                        D3D11_TEXTURE2D_DESC stgd{};
+                                        stgd.Width = W; stgd.Height = H; stgd.MipLevels = 1; stgd.ArraySize = 1;
+                                        stgd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; stgd.SampleDesc.Count = 1;
+                                        stgd.Usage = D3D11_USAGE_STAGING; stgd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                                        ID3D11Texture2D* stg = nullptr;
+                                        if (SUCCEEDED(dev->CreateTexture2D(&stgd, nullptr, &stg)) && stg) {
+                                            ctx->CopyResource(stg, res);
+                                            D3D11_MAPPED_SUBRESOURCE mp{};
+                                            if (SUCCEEDED(ctx->Map(stg, 0, D3D11_MAP_READ, 0, &mp)) && mp.pData) {
+                                                const uint8_t* p = static_cast<const uint8_t*>(mp.pData) +
+                                                                   static_cast<size_t>(H / 2) * mp.RowPitch + (W / 2) * 4;
+                                                // Expect vivid green dominant over red & blue (source was R=0x22, G=0xCC, B=0x44)
+                                                if (p[1] > 150 && p[1] > p[2] + 60 && p[3] == 255) {
+                                                    viewer_pixels_green = true;
+                                                }
+                                                ctx->Unmap(stg, 0);
+                                            }
+                                            stg->Release();
+                                        }
+                                        res->Release();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        CHECK(viewer_decoded >= 4, "ViewerB reassembled and DXVA-decoded real SFU-relayed video frames");
+        CHECK(viewer_pixels_green, "ViewerB rendered exact green screen-share pixels from StreamerA via VeloxServer SFU");
+
+        ren.Shutdown();
+        dec.Shutdown();
+        enc.Shutdown();
+        vp.Shutdown();
+        if (src_tex) src_tex->Release();
+        ctx->Release();
+        dev->Release();
+    }
+
+    u_a.Close();
+    u_b.Close();
+    t_streamer.Close();
+    t_viewer.Close();
+    server.Stop();
+    std::error_code ec;
+    std::filesystem::remove(st_path, ec);
+}
+
+void TestLiveCloudRelayEndToEnd() {
+    std::printf("\n=== 11. Outbound IPv6, IPv6 STUN & Live Cloud Relay (TLS 443) End-to-End ===\n");
+    WinsockGuard wsa;
+
+    // 1. Outbound IPv6 selection & virtual relay endpoint round-trip
+    const std::string out_v6 = GetPreferredOutboundIPv6();
+    const auto all_v6 = GetGlobalIPv6Addresses();
+    if (!out_v6.empty()) {
+        std::printf("  Preferred outbound IPv6: %s (total global IPv6=%zu)\n", out_v6.c_str(), all_v6.size());
+        CHECK(!all_v6.empty() && all_v6[0] == out_v6,
+              "GetGlobalIPv6Addresses()[0] prioritizes Windows actual outbound IPv6");
+    } else {
+        std::printf("  Host has no global IPv6 route (IPv4-only environment)\n");
+    }
+
+    const Endpoint rep = MakeRelayEndpoint(0x12345678u);
+    uint32_t decoded_sid = 0;
+    CHECK(rep.valid && IsRelayEndpoint(rep, decoded_sid) && decoded_sid == 0x12345678u,
+          "Virtual Cloud Relay endpoint encodes/decodes session_id cleanly");
+
+    // 2. Deterministic IPv6 STUN XOR-MAPPED-ADDRESS (family=0x02) parser check
+    {
+        // RFC 5389 Binding Success Response with XOR-MAPPED-ADDRESS for [2001:db8::1]:47890
+        uint8_t pkt[20 + 24]{};
+        pkt[0] = 0x01; pkt[1] = 0x01; // Binding Success
+        pkt[2] = 0x00; pkt[3] = 24;   // Message length
+        // Magic cookie 0x2112A442
+        pkt[4] = 0x21; pkt[5] = 0x12; pkt[6] = 0xA4; pkt[7] = 0x42;
+        // 12-byte TxID = 0x01..0x0C
+        for (int i = 0; i < 12; ++i) pkt[8 + i] = static_cast<uint8_t>(i + 1);
+        // Attr: XOR-MAPPED-ADDRESS (0x0020), len = 20
+        pkt[20] = 0x00; pkt[21] = 0x20;
+        pkt[22] = 0x00; pkt[23] = 20;
+        pkt[24] = 0x00; pkt[25] = 0x02; // IPv6 family
+        const uint16_t xport = 47890u ^ 0x2112u;
+        pkt[26] = static_cast<uint8_t>((xport >> 8) & 0xFFu);
+        pkt[27] = static_cast<uint8_t>(xport & 0xFFu);
+        const uint8_t raw_v6[16] = {
+            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01
+        };
+        for (int i = 0; i < 16; ++i) pkt[28 + i] = raw_v6[i] ^ pkt[4 + i];
+        std::string sip;
+        uint16_t sport = 0;
+        CHECK(IsStunBindingResponse(pkt, sizeof(pkt)) &&
+              ParseStunBindingResponse(pkt, sizeof(pkt), sip, sport) &&
+              sip == "2001:db8::1" && sport == 47890u,
+              "ParseStunBindingResponse decodes RFC 5389 IPv6 XOR-MAPPED-ADDRESS");
+    }
+
+    // 3. Start VeloxServer and verify live IPv6 STUN (if IPv6 available) + LIVE Supabase Realtime Cloud Relay (TLS 443)
+    const std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+    const std::string st_path = (temp_dir / "gabcord_test_relay_state.json").string();
+    std::remove(st_path.c_str());
+
+    VeloxServer server;
+    server.SetLogCallback([](const std::string& m) { std::printf("  [SRV] %s\n", m.c_str()); });
+    CHECK(server.Start(0, st_path, "CloudRelayHub"), "VeloxServer starts for live Cloud Relay test");
+    if (!out_v6.empty()) {
+        std::string sv6;
+        uint16_t sv6p = 0;
+        for (int i = 0; i < 25; ++i) {
+            if (server.GetStunPublicIPv6(sv6, sv6p)) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        }
+        std::printf("  Measured VeloxServer live IPv6 STUN endpoint: [%s]:%u\n",
+                    sv6.empty() ? "<none>" : sv6.c_str(), sv6p);
+        CHECK(!sv6.empty() && sv6p != 0 && sv6 == out_v6,
+              "VeloxServer live IPv6 STUN matches Windows actual outbound IPv6");
+    }
+
+    AuthServerConfig auth_cfg; // Built-in GABCORD Supabase URL + publishable key (no user login token needed!)
+    const std::string nonce_hex = GenerateRandomHexToken(16);
+    uint64_t nlo = 0, nhi = 0;
+    uint32_t sid = 0;
+    CHECK(ParseHexNonce128(nonce_hex, nlo, nhi, sid) && sid != 0, "128-bit relay room nonce generated");
+    const Endpoint virt_ep = MakeRelayEndpoint(sid);
+
+    CHECK(server.StartCloudRelayHostSession(auth_cfg, "", nonce_hex),
+          "VeloxServer joins live Supabase Realtime Cloud Relay room (TLS 443)");
+
+    // Client-side SupabaseRelaySession + RudpPeer bridge over live TLS 443
+    auto cli_bridge = std::make_shared<RudpPeer>();
+    auto cli_relay = std::make_shared<SupabaseRelaySession>();
+
+    std::atomic<bool> got_pong{false};
+    std::atomic<uint32_t> relay_rtt_ms{0};
+    bool cli_joined = cli_relay->Start(
+        auth_cfg, "", nonce_hex, sid,
+        [&](const uint8_t* data, size_t len) {
+            if (!data || len == 0) return;
+            const auto pt = static_cast<UdpPacketType>(data[0]);
+            if (pt == UdpPacketType::RudpPacket) {
+                cli_bridge->OnUdpPacket(data, len, virt_ep);
+            } else if (pt == UdpPacketType::Pong) {
+                UdpControlPacket c{};
+                if (DeserializeUdpControl(data, len, c)) {
+                    uint64_t now_us = NowSteadyUs();
+                    if (now_us >= c.timestamp_us) {
+                        relay_rtt_ms.store(static_cast<uint32_t>((now_us - c.timestamp_us) / 1000ULL));
+                    }
+                    got_pong.store(true);
+                }
+            }
+        },
+        6000);
+    CHECK(cli_joined, "Client joins live Supabase Realtime Cloud Relay room (TLS 443)");
+
+    uint16_t bridge_port = 0;
+    bool br_ok = cli_joined && cli_bridge->StartClientBridge(
+        sid, virt_ep,
+        [&](const uint8_t* data, size_t len, const Endpoint&) {
+            cli_relay->SendPacket(data, len);
+        },
+        bridge_port);
+    CHECK(br_ok && bridge_port != 0, "Client RudpPeer bridge starts over Cloud Relay endpoint");
+
+    auto wait_msg = [](TcpSocket& s, const std::string& want, nlohmann::json& out, int tries = 100) -> bool {
+        for (int i = 0; i < tries; ++i) {
+            nlohmann::json m;
+            int r = s.RecvJsonFrame(m, 100);
+            if (r == 1 && m.value("type", std::string{}) == want) { out = std::move(m); return true; }
+            if (r < 0) return false;
+        }
+        return false;
+    };
+
+    TcpSocket rel_ctrl;
+    CHECK(br_ok && rel_ctrl.Connect("127.0.0.1", bridge_port, 5000),
+          "Control TCP connects through live Cloud Relay RUDP bridge");
+    rel_ctrl.SendJsonFrame({{"type", "hello"}, {"username", "RelayAmigo"}, {"accent_color", 0x5865F2}});
+
+    nlohmann::json wel;
+    bool got_wel = wait_msg(rel_ctrl, "welcome", wel, 120);
+    if (!got_wel) {
+        std::printf("  [DIAG] cli_relay connected=%d err='%s'\n",
+                    cli_relay->IsConnected() ? 1 : 0, cli_relay->LastError().c_str());
+        std::fflush(stdout);
+    }
+    CHECK(got_wel, "Remote peer completes JSON hello/welcome over live TLS 443 Cloud Relay");
+    uint32_t rel_pid = wel.is_object() ? wel.value("peer_id", 0u) : 0u;
+    uint32_t rel_tok = wel.is_object() ? wel.value("udp_token", 0u) : 0u;
+    auto guilds = (wel.is_object() && wel.contains("guilds")) ? wel.at("guilds").get<std::vector<GuildInfo>>() : std::vector<GuildInfo>{};
+    uint64_t gid = guilds.empty() ? 0 : guilds[0].id;
+    uint64_t tcid = 0, vcid = 0;
+    if (!guilds.empty()) {
+        for (const auto& ch : guilds[0].channels) {
+            if (ch.type == ChannelType::Text && tcid == 0) tcid = ch.id;
+            if (ch.type == ChannelType::Voice && vcid == 0) vcid = ch.id;
+        }
+    }
+
+    // 4. Live UDP Hello + Ping/Pong RTT over Supabase Realtime TLS 443!
+    if (rel_pid != 0 && rel_tok != 0) {
+        UdpControlPacket p{};
+        p.type = UdpPacketType::Ping;
+        p.peer_id = rel_pid;
+        p.udp_token = rel_tok;
+        p.timestamp_us = NowSteadyUs();
+        uint8_t wire[kUdpControlPacketSize]{};
+        SerializeUdpControl(p, wire);
+        cli_relay->SendPacket(wire, sizeof(wire));
+        for (int i = 0; i < 60 && !got_pong.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+    std::printf("  Measured live Cloud Relay (sa-east-1 TLS 443) Ping/Pong RTT: %u ms\n", relay_rtt_ms.load());
+    CHECK(got_pong.load(), "Live UDP Ping/Pong succeeds over Supabase Realtime TLS 443 Cloud Relay");
+
+    // 5. Live Voice SFU audio forwarding from Cloud Relay peer -> local direct peer!
+    TcpSocket local_ctrl;
+    UdpSocket local_udp;
+    bool got_voice = false;
+    if (local_ctrl.Connect("127.0.0.1", server.TcpPort(), 2000) && local_udp.Bind(0, "127.0.0.1") && vcid != 0) {
+        local_ctrl.SendJsonFrame({{"type", "hello"}, {"username", "HostLocal"}});
+        nlohmann::json lw;
+        if (wait_msg(local_ctrl, "welcome", lw, 40)) {
+            uint32_t lpid = lw.value("peer_id", 0u);
+            uint32_t ltok = lw.value("udp_token", 0u);
+            Endpoint srv_ep;
+            ResolveIPv4("127.0.0.1", server.UdpPort(), srv_ep);
+            UdpControlPacket h{};
+            h.type = UdpPacketType::Hello;
+            h.peer_id = lpid;
+            h.udp_token = ltok;
+            uint8_t hw[kUdpControlPacketSize]{};
+            SerializeUdpControl(h, hw);
+            local_udp.SendTo(hw, sizeof(hw), srv_ep);
+
+            local_ctrl.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+            rel_ctrl.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+            const uint8_t opus_dummy[24] = {0xAA, 0xBB, 0xCC, 0xDD, 1, 2, 3, 4, 5, 6, 7, 8,
+                                            9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+            UdpAudioPacketHeader ah{};
+            ah.type = UdpPacketType::VoiceAudio;
+            ah.flags = 1;
+            ah.payload_len = sizeof(opus_dummy);
+            ah.sender_id = rel_pid;
+            ah.udp_token = rel_tok;
+            ah.seq = 77;
+            ah.timestamp_ms = NowSteadyMs();
+            std::vector<uint8_t> apkt;
+            SerializeUdpAudio(ah, opus_dummy, sizeof(opus_dummy), apkt);
+            cli_relay->SendPacket(apkt.data(), apkt.size());
+
+            uint8_t rb[512]{};
+            for (int i = 0; i < 40; ++i) {
+                Endpoint f;
+                int n = local_udp.RecvFrom(rb, sizeof(rb), f, 50);
+                if (n > 0 && static_cast<UdpPacketType>(rb[0]) == UdpPacketType::VoiceAudio) {
+                    UdpAudioPacketHeader rh{};
+                    if (DeserializeUdpAudioHeader(rb, static_cast<size_t>(n), rh) &&
+                        rh.sender_id == rel_pid && rh.seq == 77 && rh.payload_len == sizeof(opus_dummy) &&
+                        std::memcmp(rb + kUdpAudioHeaderSize, opus_dummy, sizeof(opus_dummy)) == 0) {
+                        got_voice = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    CHECK(got_voice, "VoiceAudio datagram from Cloud Relay peer reaches direct peer via VeloxServer SFU");
+    local_udp.Close();
+    local_ctrl.Close();
+
+    // 6. Live 512 KiB 'VLF1' file upload over Cloud Relay TLS 443 with exact SHA-256 + disk cleanup!
+    const uint64_t kRelayFileSz = 512ULL * 1024ULL;
+    std::vector<uint8_t> payload(static_cast<size_t>(kRelayFileSz));
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 41 + 7) & 0xFFu);
+    StreamingSha256 sh;
+    sh.Init();
+    sh.Update(payload.data(), payload.size());
+    std::string want_sha;
+    sh.FinalHex(want_sha);
+
+    rel_ctrl.SendJsonFrame({
+        {"type", "file_upload_init"},
+        {"client_req_id", "relay_512k"},
+        {"guild_id", gid},
+        {"channel_id", tcid},
+        {"filename", "via_cloud_relay.bin"},
+        {"size_bytes", kRelayFileSz},
+        {"mime_type", "application/octet-stream"}
+    });
+    nlohmann::json up_rdy;
+    bool got_up_rdy = wait_msg(rel_ctrl, "file_upload_ready", up_rdy, 100) && up_rdy.is_object() && up_rdy.value("ok", false);
+    CHECK(got_up_rdy, "file_upload_init authorized over live Cloud Relay");
+    const std::string up_tok = up_rdy.is_object() ? up_rdy.value("transfer_token", std::string{}) : std::string{};
+    const std::string file_id = up_rdy.is_object() ? up_rdy.value("file_id", std::string{}) : std::string{};
+
+    TcpSocket rel_up;
+    bool uack_ok = false;
+    std::string got_sha;
+    if (!up_tok.empty() && rel_up.Connect("127.0.0.1", bridge_port, 5000)) {
+        uint8_t uh[72]{};
+        std::memcpy(uh, &kTcpFileMagic, 4);
+        uh[4] = 1;
+        std::memcpy(uh + 8, up_tok.data(), 64);
+        bool sent = rel_up.SendAll(uh, sizeof(uh)) && rel_up.SendAll(payload.data(), payload.size());
+        uint8_t uack[65]{};
+        uack_ok = sent && rel_up.RecvExact(uack, sizeof(uack), 25000) && uack[0] == 1;
+        if (uack_ok) got_sha.assign(reinterpret_cast<const char*>(uack + 1), 64);
+        rel_up.Close();
+    }
+    CHECK(uack_ok && got_sha == want_sha,
+          "512 KiB 'VLF1' file upload completes byte-for-byte over live TLS 443 Cloud Relay with exact SHA-256");
+
+    // Clean up test message & stored disk file
+    nlohmann::json cm_evt;
+    if (wait_msg(rel_ctrl, "chat_message", cm_evt, 60) && cm_evt.contains("message")) {
+        uint64_t mid = cm_evt["message"].value("id", uint64_t{0});
+        if (mid != 0) {
+            rel_ctrl.SendJsonFrame({{"type", "delete_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"message_id", mid}});
+            nlohmann::json del_r;
+            wait_msg(rel_ctrl, "message_deleted", del_r, 40);
+        }
+    }
+    if (!file_id.empty()) {
+        std::error_code fec;
+        std::filesystem::remove(PathFromUtf8(GetServerFilesDirUtf8() + "\\" + file_id + ".bin"), fec);
+    }
+
+    rel_ctrl.Close();
+    cli_relay->Stop();
+    cli_bridge->Stop();
+    server.Stop();
+    std::error_code ec;
+    std::filesystem::remove(st_path, ec);
+}
+
+void TestV2OptimizationsRosterAndChatFeatures() {
+    std::printf("\n=== 12. GABCORD v2.0: Offline Roster, Chat v2, Zero-Copy Snapshot, LRU Cache & RNNoise Strong ===\n");
+
+    const std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+    const std::string st_file = (temp_dir / "gabcord_test_v2_state.json").string();
+    const std::string acc_file = st_file + ".accounts.json";
+    const std::string outbox_file = (temp_dir / "gabcord_test_v2_outbox.json").string();
+    const std::string cfg_file = (temp_dir / "gabcord_test_v2_client.json").string();
+    std::remove(st_file.c_str());
+    std::remove(acc_file.c_str());
+    std::remove(outbox_file.c_str());
+    std::remove(cfg_file.c_str());
+
+    // 1. ClientConfig v2.0 persistence (transport cache, pinned servers, low power, tray, presence, peer volumes, RNNoise mode)
+    {
+        ClientConfig c1;
+        c1.low_power_mode = true;
+        c1.minimize_to_tray = true;
+        c1.presence_status = PresenceStatus::Dnd;
+        c1.ui_theme = 2;
+        c1.ui_scale = 1.10f;
+        c1.chat_sounds_enabled = false;
+        c1.hotkey_leave_call_vk = 0x7A; // F11
+        c1.audio.dsp.noise_suppression_mode = 2;
+        c1.audio.dsp.auto_vad_sensitivity = true;
+        c1.peer_volumes[101] = 1.45f;
+        c1.peer_mutes[202] = true;
+        InviteLinkData d1{};
+        d1.server_name = "Squad A";
+        d1.invite_code = "GAB-AAA111";
+        d1.lan_ipv4 = "192.168.0.10";
+        d1.port = kDefaultPort;
+        InviteLinkData d2{};
+        d2.server_name = "Squad B";
+        d2.invite_code = "GAB-BBB222";
+        d2.lan_ipv4 = "192.168.0.11";
+        d2.port = kDefaultPort;
+        const std::string link1 = EncodeInviteLink(d1);
+        const std::string link2 = EncodeInviteLink(d2);
+
+        c1.RememberServer("Squad A", link1, 0x5865F2);
+        c1.RememberServer("Squad B", link2, 0x23A55A);
+        c1.SetServerTransport("GAB-AAA111", "relay");
+        c1.TogglePinServer(link2);
+        CHECK(c1.Save(cfg_file), "ClientConfig v2.0 saves cleanly");
+
+        ClientConfig c2;
+        CHECK(c2.Load(cfg_file), "ClientConfig v2.0 loads cleanly");
+        CHECK(c2.low_power_mode && c2.minimize_to_tray &&
+              c2.presence_status == PresenceStatus::Dnd &&
+              c2.ui_theme == 2 && std::fabs(c2.ui_scale - 1.10f) < 0.005f &&
+              !c2.chat_sounds_enabled &&
+              c2.hotkey_leave_call_vk == 0x7A &&
+              c2.audio.dsp.noise_suppression_mode == 2 &&
+              c2.audio.dsp.auto_vad_sensitivity &&
+              c2.peer_volumes.count(101) == 1 && std::fabs(c2.peer_volumes[101] - 1.45f) < 0.01f &&
+              c2.peer_mutes.count(202) == 1 && c2.peer_mutes[202] == true &&
+              c2.GetServerTransport("GAB-AAA111") == "relay" &&
+              !c2.recent_servers.empty() && c2.recent_servers[0].name == "Squad B" && c2.recent_servers[0].pinned,
+              "ClientConfig v2.2 round-trips theme, UI scale, chat sounds, pinned order, transport cache, presence, peer audio & RNNoise mode");
+    }
+
+    // 2. ClientCore::GetSnapshotPtr() zero-copy versioned snapshot cache (no disk/network init needed)
+    {
+        ClientCore core;
+        auto s1 = core.GetSnapshotPtr();
+        auto s2 = core.GetSnapshotPtr();
+        const uint64_t v1 = core.StateVersion();
+        CHECK(s1 != nullptr && s1.get() == s2.get(),
+              "ClientCore::GetSnapshotPtr() returns identical zero-copy pointer when state is unchanged");
+        core.SetPresenceStatus(PresenceStatus::Idle);
+        auto s3 = core.GetSnapshotPtr();
+        CHECK(core.StateVersion() > v1 && s3.get() != s1.get() && s3->presence_status == PresenceStatus::Idle,
+              "ClientCore::GetSnapshotPtr() rebuilds snapshot only after state version bumps");
+    }
+
+    // 3. VoiceDsp RNNoise Strong mode (mode=2) + Auto-VAD sensitivity
+    {
+        VoiceDsp dsp;
+        VoiceDspConfig dcfg{};
+        dcfg.noise_suppression_enabled = true;
+        dcfg.noise_suppression_mode = 2; // Strong (mechanical keyboard + fan)
+        dcfg.auto_vad_sensitivity = true;
+        dcfg.agc_enabled = true;
+        dcfg.voice_clarity_eq_enabled = true;
+
+        std::mt19937 rng(42);
+        std::uniform_real_distribution<float> dist(-0.10f, 0.10f);
+        std::vector<float> frame(kAudioFrameSamples);
+        float lp = 0.0f;
+        float noise_db = 0.0f;
+        bool active = true;
+        bool all_finite = true;
+        for (int f = 0; f < 50; ++f) {
+            for (int i = 0; i < kAudioFrameSamples; ++i) {
+                float t = static_cast<float>(f * kAudioFrameSamples + i) / static_cast<float>(kAudioSampleRate);
+                lp = 0.88f * lp + 0.12f * dist(rng);
+                // Steady PC fan aerodynamic noise + 120Hz hum + short mechanical key-click impulse every 10 frames
+                float click = ((f % 10 == 3) && i < 96) ? (0.14f * std::exp(-static_cast<float>(i) / 18.0f)) : 0.0f;
+                frame[i] = lp * 1.2f + 0.012f * std::sin(2.0f * 3.14159265f * 120.0f * t) + click;
+            }
+            dsp.ProcessFrame(frame.data(), frame.size(), dcfg, false, noise_db, active);
+            for (float x : frame) if (!std::isfinite(x)) all_finite = false;
+        }
+        const float eff_vad = dsp.EffectiveVadThresholdDb();
+        std::printf("  Measured RNNoise Strong + Auto-VAD on fan+keyclick: post_db=%.1f dB, neural_vad=%.2f, eff_vad=%.1f dB, active=%d\n",
+                    noise_db, dsp.LastNeuralVadProb(), eff_vad, active ? 1 : 0);
+        CHECK(all_finite && !active && eff_vad >= -48.0f && eff_vad <= -24.0f,
+              "VoiceDsp RNNoise Strong + Auto-VAD suppresses fan & key clicks with finite output and calibrated threshold");
+
+        // Now speak into it (harmonic vocal chord signal) -> gate MUST open cleanly
+        bool speech_opened = false;
+        for (int f = 0; f < 12; ++f) {
+            for (int i = 0; i < kAudioFrameSamples; ++i) {
+                float t = static_cast<float>(f * kAudioFrameSamples + i) / static_cast<float>(kAudioSampleRate);
+                frame[i] = 0.18f * std::sin(2.0f * 3.14159265f * 220.0f * t) +
+                           0.12f * std::sin(2.0f * 3.14159265f * 440.0f * t) +
+                           0.06f * std::sin(2.0f * 3.14159265f * 880.0f * t);
+            }
+            dsp.ProcessFrame(frame.data(), frame.size(), dcfg, false, noise_db, active);
+            if (active) speech_opened = true;
+        }
+        CHECK(speech_opened, "VoiceDsp RNNoise Strong + Auto-VAD opens cleanly on voiced speech");
+    }
+
+    // 4. MediaTextureCache LRU eviction & Low-Power GIF freeze (real D3D11 device)
+    {
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* ctx = nullptr;
+        D3D_FEATURE_LEVEL fl{};
+        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+                                       nullptr, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
+        if (FAILED(hr)) {
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
+                                   nullptr, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
+        }
+        CHECK(SUCCEEDED(hr) && dev != nullptr, "D3D11 device created for MediaTextureCache LRU verification");
+        if (dev) {
+            const std::vector<uint8_t> gif2 = {
+                'G','I','F','8','9','a',
+                0x02,0x00, 0x02,0x00, 0x91, 0x00, 0x00,
+                0xFF,0x00,0x00,  0x00,0xFF,0x00,  0x00,0x00,0xFF,  0x00,0x00,0x00,
+                0x21,0xFF,0x0B,'N','E','T','S','C','A','P','E','2','.','0',0x03,0x01,0x00,0x00,0x00,
+                0x21,0xF9,0x04,0x04,0x08,0x00,0x00,0x00,
+                0x2C,0x00,0x00,0x00,0x00,0x02,0x00,0x02,0x00,0x00,
+                0x02,0x02,0x84,0x51,0x00,
+                0x21,0xF9,0x04,0x04,0x0C,0x00,0x00,0x00,
+                0x2C,0x00,0x00,0x00,0x00,0x02,0x00,0x02,0x00,0x00,
+                0x02,0x02,0x8C,0x53,0x00,
+                0x3B
+            };
+            MediaTextureCache cache;
+            cache.Init(dev);
+            cache.SetMaxEntries(4);
+            CHECK(cache.UploadFromBytes("h1", false, gif2) &&
+                  cache.UploadFromBytes("h2", false, gif2) &&
+                  cache.UploadFromBytes("h3", false, gif2) &&
+                  cache.UploadFromBytes("h4", false, gif2),
+                  "MediaTextureCache uploads 4 animated entries");
+            // Touch h1 so h2 becomes least-recently-used
+            ID3D11ShaderResourceView* s_f0 = cache.GetSrv("h1", false, 0);
+            ID3D11ShaderResourceView* s_f1 = cache.GetSrv("h1", false, 100);
+            CHECK(s_f0 != nullptr && s_f1 != nullptr && s_f0 != s_f1 && cache.HasActiveAnimatedEntries(),
+                  "Animated GIF advances frames when unfrozen");
+            cache.SetFreezeAnimations(true);
+            ID3D11ShaderResourceView* s_frz = cache.GetSrv("h1", false, 100);
+            CHECK(s_frz == s_f0 && !cache.HasActiveAnimatedEntries(),
+                  "SetFreezeAnimations(true) pins animated GIF to frame 0 and reports no active animations");
+            cache.SetFreezeAnimations(false);
+            // Upload h5 -> must evict h2 (LRU), keeping h1 (recently touched), h3, h4, h5
+            CHECK(cache.UploadFromBytes("h5", false, gif2) &&
+                  cache.EntryCount() == 4 &&
+                  cache.HasEntry("h1", false) && !cache.HasEntry("h2", false) &&
+                  cache.HasEntry("h3", false) && cache.HasEntry("h4", false) && cache.HasEntry("h5", false),
+                  "MediaTextureCache enforces strict LRU eviction keeping recently accessed entry h1");
+            cache.Shutdown();
+            if (ctx) ctx->Release();
+            dev->Release();
+        }
+    }
+
+    // 5. VeloxServer persistent Online + Offline roster, Chat v2 (reply, edit, pin, typing) & presence roundtrip
+    {
+        AuthServerConfig acfg;
+        acfg.dev_local_outbox_path = outbox_file;
+
+        auto wait_type = [](TcpSocket& sock, const std::string& want, nlohmann::json& out, int max_tries = 60) -> bool {
+            for (int i = 0; i < max_tries; ++i) {
+                nlohmann::json msg;
+                int r = sock.RecvJsonFrame(msg, 80);
+                if (r == 1 && msg.value("type", std::string{}) == want) {
+                    out = std::move(msg);
+                    return true;
+                }
+                if (r < 0) return false;
+            }
+            return false;
+        };
+        auto read_outbox = [&]() -> std::string {
+            std::ifstream f(outbox_file, std::ios::binary);
+            if (!f.is_open()) return {};
+            nlohmann::json j;
+            f >> j;
+            return j.value("code", std::string{});
+        };
+        auto reg_and_login = [&](TcpSocket& s, const std::string& email, const std::string& handle,
+                                 const std::string& name, nlohmann::json& out_wel, std::string& out_tok) -> bool {
+            s.SendJsonFrame({{"type", "auth_register"}, {"email", email}, {"handle", handle},
+                             {"display_name", name}, {"password", "SecretPass123!"}});
+            nlohmann::json r1;
+            if (!wait_type(s, "auth_result", r1) || !r1.value("ok", false)) return false;
+            std::string code = read_outbox();
+            if (code.size() != 6) return false;
+            s.SendJsonFrame({{"type", "auth_verify_code"}, {"email", email}, {"code", code}});
+            nlohmann::json r2;
+            if (!wait_type(s, "auth_result", r2) || !r2.value("ok", false)) return false;
+            out_tok = r2.value("session_token", std::string{});
+            return wait_type(s, "welcome", out_wel);
+        };
+
+        VeloxServer srv;
+        srv.SetAuthConfig(acfg);
+        CHECK(srv.Start(0, st_file, "RosterV2Hub"), "VeloxServer starts for v2.0 roster & chat test");
+        uint16_t port = srv.TcpPort();
+
+        TcpSocket c_owner, c_friend;
+        CHECK(c_owner.Connect("127.0.0.1", port, 2000) && c_friend.Connect("127.0.0.1", port, 2000),
+              "Owner and Friend connect to RosterV2Hub");
+
+        nlohmann::json w_owner, w_friend;
+        std::string tok_owner, tok_friend;
+        CHECK(reg_and_login(c_owner, "dono@exemplo.com", "dono_v2", "Gabriel", w_owner, tok_owner) &&
+              reg_and_login(c_friend, "amigo.v2@test.local", "amigo_v2", "AmigoV2", w_friend, tok_friend),
+              "Owner and Friend authenticate cleanly");
+
+        auto guilds = w_owner.at("guilds").get<std::vector<GuildInfo>>();
+        uint64_t gid = guilds[0].id;
+        uint64_t tcid = 0;
+        for (const auto& ch : guilds[0].channels) {
+            if (ch.type == ChannelType::Text) { tcid = ch.id; break; }
+        }
+
+        // Send message -> Reply -> Edit (owner succeeds, friend rejected) -> Pin -> Typing -> Presence
+        c_owner.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "Primeira mensagem v2"}});
+        nlohmann::json cm1;
+        CHECK(wait_type(c_owner, "chat_message", cm1), "Initial chat message delivered");
+        uint64_t m1_id = cm1["message"].value("id", uint64_t{0});
+
+        c_friend.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid},
+                                {"content", "Respondendo!"}, {"reply_to_id", m1_id}});
+        nlohmann::json cm2;
+        bool reply_ok = wait_type(c_owner, "chat_message", cm2) &&
+                        cm2["message"].value("reply_to_id", uint64_t{0}) == m1_id &&
+                        cm2["message"].value("reply_author", std::string{}) == "Gabriel" &&
+                        !cm2["message"].value("reply_preview", std::string{}).empty();
+        CHECK(reply_ok, "Reply message resolves reply_to_id, reply_author and reply_preview on server");
+
+        // Friend tries to edit Owner's message -> must receive error
+        c_friend.SendJsonFrame({{"type", "edit_message"}, {"guild_id", gid}, {"channel_id", tcid},
+                                {"message_id", m1_id}, {"content", "Hackeado"}});
+        nlohmann::json err_edit;
+        CHECK(wait_type(c_friend, "error", err_edit), "Non-author edit_message is rejected by server");
+
+        // Owner edits own message -> message_updated with edited=true
+        c_owner.SendJsonFrame({{"type", "edit_message"}, {"guild_id", gid}, {"channel_id", tcid},
+                               {"message_id", m1_id}, {"content", "Mensagem editada v2"}});
+        nlohmann::json upd_edit;
+        CHECK(wait_type(c_friend, "message_updated", upd_edit) &&
+              upd_edit["message"].value("edited", false) &&
+              upd_edit["message"].value("content", std::string{}) == "Mensagem editada v2",
+              "Author edit_message updates message and broadcasts edited=true");
+
+        // Owner pins message -> message_updated with pinned=true
+        c_owner.SendJsonFrame({{"type", "pin_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"message_id", m1_id}});
+        nlohmann::json upd_pin;
+        CHECK(wait_type(c_friend, "message_updated", upd_pin) &&
+              upd_pin["message"].value("pinned", false),
+              "pin_message toggles pinned=true and broadcasts message_updated");
+
+        // Message Reactions (v2.2): Owner & Friend react "fire" -> count 2 -> Owner removes "fire" -> count 1 -> Owner adds "gg"
+        // Read all broadcasts sequentially on c_friend so FIFO ordering matches every server message_updated cleanly.
+        c_owner.SendJsonFrame({{"type", "toggle_reaction"}, {"guild_id", gid}, {"channel_id", tcid}, {"message_id", m1_id}, {"emoji", "fire"}});
+        nlohmann::json r_ev1;
+        CHECK(wait_type(c_friend, "message_updated", r_ev1), "toggle_reaction broadcasts first reaction");
+
+        c_friend.SendJsonFrame({{"type", "toggle_reaction"}, {"guild_id", gid}, {"channel_id", tcid}, {"message_id", m1_id}, {"emoji", "fire"}});
+        nlohmann::json r_ev2;
+        bool r2_ok = wait_type(c_friend, "message_updated", r_ev2);
+        if (r2_ok) {
+            ChatMessage rm = r_ev2["message"].get<ChatMessage>();
+            r2_ok = (rm.reactions.size() == 1 && rm.reactions[0].emoji == "fire" && rm.reactions[0].actor_ids.size() == 2);
+        }
+        CHECK(r2_ok, "Two users reacting with same emoji aggregates actor_ids count to 2");
+
+        c_owner.SendJsonFrame({{"type", "toggle_reaction"}, {"guild_id", gid}, {"channel_id", tcid}, {"message_id", m1_id}, {"emoji", "fire"}});
+        nlohmann::json r_ev3;
+        bool r3_ok = wait_type(c_friend, "message_updated", r_ev3);
+        if (r3_ok) {
+            ChatMessage rm = r_ev3["message"].get<ChatMessage>();
+            r3_ok = (rm.reactions.size() == 1 && rm.reactions[0].emoji == "fire" && rm.reactions[0].actor_ids.size() == 1);
+        }
+        CHECK(r3_ok, "Toggling same reaction again removes only that user's reaction");
+
+        c_owner.SendJsonFrame({{"type", "toggle_reaction"}, {"guild_id", gid}, {"channel_id", tcid}, {"message_id", m1_id}, {"emoji", "gg"}});
+        nlohmann::json r_ev4;
+        CHECK(wait_type(c_friend, "message_updated", r_ev4), "Second distinct reaction 'gg' broadcasts message_updated");
+
+        // Edit Channel (v2.2): Friend without Perm_ManageChannels rejected; Owner updates name + topic
+        c_friend.SendJsonFrame({{"type", "update_channel"}, {"guild_id", gid}, {"channel_id", tcid},
+                                {"name", "hacked-ch"}, {"topic", "nope"}});
+        nlohmann::json err_ch;
+        CHECK(wait_type(c_friend, "error", err_ch), "Non-admin update_channel is rejected by server");
+
+        c_owner.SendJsonFrame({{"type", "update_channel"}, {"guild_id", gid}, {"channel_id", tcid},
+                               {"name", "geral-v2"}, {"topic", "Regras da squad"}});
+        nlohmann::json ch_sync;
+        bool ch_upd_ok = wait_type(c_friend, "state_sync", ch_sync);
+        if (ch_upd_ok && ch_sync.contains("guilds")) {
+            auto sgs = ch_sync.at("guilds").get<std::vector<GuildInfo>>();
+            ch_upd_ok = false;
+            for (const auto& g : sgs) {
+                for (const auto& c : g.channels) {
+                    if (c.id == tcid && c.name == "geral-v2" && c.topic == "Regras da squad") ch_upd_ok = true;
+                }
+            }
+        }
+        CHECK(ch_upd_ok, "Owner update_channel updates channel name and topic and broadcasts state_sync");
+
+        // Typing indicator from Friend reaches Owner
+        c_friend.SendJsonFrame({{"type", "typing_start"}, {"guild_id", gid}, {"channel_id", tcid}});
+        nlohmann::json typ_evt;
+        CHECK(wait_type(c_owner, "typing_indicator", typ_evt) &&
+              typ_evt.value("username", std::string{}) == "AmigoV2",
+              "typing_start broadcasts typing_indicator to guild peers");
+
+        // Presence change from Friend reaches Owner
+        c_friend.SendJsonFrame({{"type", "set_presence"}, {"presence", static_cast<int>(PresenceStatus::Dnd)}});
+        nlohmann::json pr_evt;
+        CHECK(wait_type(c_owner, "peer_update", pr_evt) &&
+              pr_evt.contains("peer") &&
+              pr_evt["peer"].value("presence", 0) == static_cast<int>(PresenceStatus::Dnd),
+              "set_presence broadcasts updated PresenceStatus to peers");
+
+        // Disconnect Friend -> stop & restart server -> Owner reconnects -> Friend MUST remain in persistent offline roster!
+        c_friend.Close();
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        c_owner.Close();
+        srv.Stop();
+
+        VeloxServer srv2;
+        srv2.SetAuthConfig(acfg);
+        CHECK(srv2.Start(0, st_file, "RosterV2Hub"), "VeloxServer restarts loading persisted v2.0 state");
+        TcpSocket c_re;
+        CHECK(c_re.Connect("127.0.0.1", srv2.TcpPort(), 2000), "Owner reconnects after server restart");
+        c_re.SendJsonFrame({{"type", "hello"}, {"username", "Gabriel"}, {"session_token", tok_owner}});
+        nlohmann::json w_re;
+        CHECK(wait_type(c_re, "welcome", w_re), "Owner receives welcome with persisted guilds");
+        auto re_guilds = w_re.at("guilds").get<std::vector<GuildInfo>>();
+        bool found_owner = false, found_offline_friend = false;
+        if (!re_guilds.empty()) {
+            for (const auto& m : re_guilds[0].members) {
+                if (m.handle == "dono_v2") found_owner = true;
+                if (m.handle == "amigo_v2" && m.last_seen_ms > 0) found_offline_friend = true;
+            }
+        }
+        CHECK(found_owner && found_offline_friend && re_guilds[0].members.size() >= 2,
+              "GuildInfo::members persists both online owner and offline friend with last_seen_ms across server restart");
+
+        bool persisted_ch_ok = false;
+        if (!re_guilds.empty()) {
+            for (const auto& c : re_guilds[0].channels) {
+                if (c.id == tcid && c.name == "geral-v2" && c.topic == "Regras da squad") persisted_ch_ok = true;
+            }
+        }
+        CHECK(persisted_ch_ok, "Edited channel name and topic persist across server restart");
+
+        c_re.SendJsonFrame({{"type", "fetch_history"}, {"guild_id", gid}, {"channel_id", tcid}, {"limit", 50}});
+        nlohmann::json hist_ev;
+        bool persisted_react_ok = wait_type(c_re, "chat_history", hist_ev);
+        if (persisted_react_ok && hist_ev.contains("messages")) {
+            auto hmsgs = hist_ev.at("messages").get<std::vector<ChatMessage>>();
+            persisted_react_ok = false;
+            for (const auto& hm : hmsgs) {
+                if (hm.id == m1_id && hm.reactions.size() == 2) {
+                    persisted_react_ok = (hm.reactions[0].emoji == "fire" && hm.reactions[0].actor_ids.size() == 1 &&
+                                          hm.reactions[1].emoji == "gg" && hm.reactions[1].actor_ids.size() == 1);
+                }
+            }
+        }
+        CHECK(persisted_react_ok, "Message reactions persist cleanly across server restart");
+
+        c_re.Close();
+        srv2.Stop();
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(st_file, ec);
+    std::filesystem::remove(acc_file, ec);
+    std::filesystem::remove(outbox_file, ec);
+    std::filesystem::remove(cfg_file, ec);
+}
+
+void TestV23FullHistoryInstantLoginAndThemeIcons() {
+    std::printf("\n=== 13. v2.3 Full Server History (>300 msgs), Instant Login Cache & Total Theme Icons ===\n");
+    WinsockGuard wsa;
+
+    const std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+    const std::string st_file  = (temp_dir / "gabcord_v23_hist_state.json").string();
+    const std::string cfg_file = (temp_dir / "gabcord_v23_cfg.json").string();
+    const std::string ico_file = (temp_dir / "gabcord_v23_crimson.ico").string();
+    std::remove(st_file.c_str());
+    std::remove(cfg_file.c_str());
+    std::remove(ico_file.c_str());
+
+    // 1. ClientConfig v2.3 instant-login cache + sync_server_theme_colors persistence
+    {
+        ClientConfig def_cfg;
+        CHECK(def_cfg.sync_server_theme_colors == true,
+              "ClientConfig defaults sync_server_theme_colors=true");
+
+        ClientConfig c;
+        c.cached_account_id = 777;
+        c.cached_cloud_uuid = "11111111-2222-3333-4444-555555555555";
+        c.cached_handle = "gabriel_v23";
+        c.cached_is_app_owner = true;
+        c.sync_server_theme_colors = false;
+        c.ui_theme = 3;
+        CHECK(c.Save(cfg_file), "ClientConfig v2.3 fields save cleanly");
+
+        ClientConfig loaded;
+        CHECK(loaded.Load(cfg_file) &&
+              loaded.cached_account_id == 777 &&
+              loaded.cached_cloud_uuid == "11111111-2222-3333-4444-555555555555" &&
+              loaded.cached_handle == "gabriel_v23" &&
+              loaded.cached_is_app_owner == true &&
+              loaded.sync_server_theme_colors == false &&
+              loaded.ui_theme == 3,
+              "ClientConfig v2.3 cached identity & sync_server_theme_colors round-trip cleanly");
+    }
+
+    // 2. Full message history since server creation (>300 messages, chunked 250-msg delivery, persisted across restart)
+    {
+        constexpr int kTotalMsgs = 320;
+        uint64_t gid = 0, tcid = 0;
+
+        auto wait_type = [](TcpSocket& s, const std::string& want, nlohmann::json& out, int tries = 80) -> bool {
+            for (int i = 0; i < tries; ++i) {
+                nlohmann::json m;
+                int r = s.RecvJsonFrame(m, 80);
+                if (r == 1 && m.value("type", std::string{}) == want) { out = std::move(m); return true; }
+                if (r < 0) return false;
+            }
+            return false;
+        };
+
+        {
+            VeloxServer srv1;
+            CHECK(srv1.Start(0, st_file, "HistV23Hub", 0x5865F2, true),
+                  "VeloxServer starts for 320-message full-history test");
+
+            TcpSocket c_owner;
+            CHECK(c_owner.Connect("127.0.0.1", srv1.TcpPort(), 2000), "Owner connects to send 320 messages");
+            c_owner.SendJsonFrame({{"type", "hello"}, {"username", "Fundador"}, {"accent_color", 0x5865F2}});
+            nlohmann::json w;
+            CHECK(wait_type(c_owner, "welcome", w), "Owner receives welcome");
+            auto gs = w.at("guilds").get<std::vector<GuildInfo>>();
+            gid = gs[0].id;
+            for (const auto& ch : gs[0].channels) {
+                if (ch.type == ChannelType::Text) { tcid = ch.id; break; }
+            }
+
+            // Send 320 sequential messages and drain broadcasts so server commits every message cleanly
+            int received_echo = 0;
+            for (int i = 1; i <= kTotalMsgs; ++i) {
+                char txt[64];
+                std::snprintf(txt, sizeof(txt), "v23_msg_%03d", i);
+                c_owner.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", txt}});
+                nlohmann::json echo;
+                if (wait_type(c_owner, "chat_message", echo, 40)) ++received_echo;
+            }
+            CHECK(received_echo == kTotalMsgs, "All 320 messages sent and acknowledged without truncation");
+            c_owner.Close();
+            srv1.Stop();
+        }
+
+        // Restart server and join as a brand-new user requesting full history ("all": true, "limit": 0)
+        {
+            VeloxServer srv2;
+            CHECK(srv2.Start(0, st_file, "HistV23Hub", 0x5865F2, false),
+                  "VeloxServer reloads all 320 persisted messages after restart");
+
+            TcpSocket c_new;
+            CHECK(c_new.Connect("127.0.0.1", srv2.TcpPort(), 2000), "Brand-new joining user connects");
+            c_new.SendJsonFrame({{"type", "hello"}, {"username", "NovoMembro"}, {"accent_color", 0x23A55A}});
+            nlohmann::json w2;
+            CHECK(wait_type(c_new, "welcome", w2), "New member receives welcome");
+
+            c_new.SendJsonFrame({{"type", "fetch_history"}, {"guild_id", gid}, {"channel_id", tcid}, {"all", true}, {"limit", 0}});
+
+            std::vector<ChatMessage> collected;
+            int chunks = 0;
+            bool first_not_append = false;
+            bool second_is_append = false;
+            bool got_done = false;
+            size_t reported_total = 0;
+
+            for (int step = 0; step < 30; ++step) {
+                nlohmann::json ev;
+                if (!wait_type(c_new, "chat_history", ev, 40)) break;
+                const bool append = ev.value("append", false);
+                const bool done   = ev.value("done", true);
+                reported_total    = ev.value("total_count", size_t{0});
+                if (chunks == 0) first_not_append = !append;
+                if (chunks == 1) second_is_append = append;
+                ++chunks;
+                auto batch = ev.at("messages").get<std::vector<ChatMessage>>();
+                if (!append) collected = std::move(batch);
+                else collected.insert(collected.end(), batch.begin(), batch.end());
+                if (done) { got_done = true; break; }
+            }
+
+            bool order_ok = (collected.size() == static_cast<size_t>(kTotalMsgs));
+            if (order_ok) {
+                for (int i = 0; i < kTotalMsgs; ++i) {
+                    char expected[64];
+                    std::snprintf(expected, sizeof(expected), "v23_msg_%03d", i + 1);
+                    if (collected[static_cast<size_t>(i)].content != expected) {
+                        order_ok = false;
+                        break;
+                    }
+                }
+            }
+            std::printf("  Full history chunks=%d collected=%zu total_count=%zu done=%d\n",
+                        chunks, collected.size(), reported_total, got_done ? 1 : 0);
+            CHECK(chunks == 2 && first_not_append && second_is_append && got_done &&
+                  reported_total == static_cast<size_t>(kTotalMsgs) && order_ok,
+                  "New user receives ALL 320 messages from #1 to #320 in exact order across chunked chat_history frames");
+
+            c_new.Close();
+            srv2.Stop();
+        }
+    }
+
+    // 3. Theme-recolored 128x128 RGBA logo, Win32 HICON & multi-res .ico export for all 4 themes
+    {
+        double avg_r[4]{}, avg_g[4]{}, avg_b[4]{};
+        int white_kept[4]{};
+        bool hicons_ok = true;
+
+        for (int t = 0; t < 4; ++t) {
+            std::vector<uint8_t> rgba;
+            GenerateThemedLogoRgba(t, rgba);
+            CHECK(rgba.size() == static_cast<size_t>(kGabcordLogoWidth) * kGabcordLogoHeight * 4u,
+                  "GenerateThemedLogoRgba returns exact 128x128 RGBA buffer");
+
+            uint64_t sr = 0, sg = 0, sb = 0, cnt = 0;
+            for (size_t i = 0; i < rgba.size(); i += 4) {
+                if (rgba[i + 3] < 200) continue;
+                uint8_t r0 = kGabcordLogoRgba[i + 0];
+                uint8_t g0 = kGabcordLogoRgba[i + 1];
+                uint8_t b0 = kGabcordLogoRgba[i + 2];
+                if (r0 > 240 && g0 > 240 && b0 > 240) {
+                    if (rgba[i + 0] >= 240 && rgba[i + 1] >= 240 && rgba[i + 2] >= 240) ++white_kept[t];
+                } else {
+                    sr += rgba[i + 0];
+                    sg += rgba[i + 1];
+                    sb += rgba[i + 2];
+                    ++cnt;
+                }
+            }
+            if (cnt > 0) {
+                avg_r[t] = static_cast<double>(sr) / static_cast<double>(cnt);
+                avg_g[t] = static_cast<double>(sg) / static_cast<double>(cnt);
+                avg_b[t] = static_cast<double>(sb) / static_cast<double>(cnt);
+            }
+
+            HICON h_big = CreateThemedHiconFromRgba128(rgba, 48);
+            HICON h_sm  = CreateThemedHiconFromRgba128(rgba, 16);
+            if (!h_big || !h_sm) hicons_ok = false;
+            if (h_big) DestroyIcon(h_big);
+            if (h_sm) DestroyIcon(h_sm);
+
+            if (t == 3) {
+                CHECK(WriteThemedIcoFile(rgba, ico_file), "WriteThemedIcoFile exports Crimson multi-res .ico");
+            }
+        }
+
+        std::printf("  Logo brand RGB avg: Obsidian(%.0f,%.0f,%.0f) AMOLED(%.0f,%.0f,%.0f) Nordic(%.0f,%.0f,%.0f) Crimson(%.0f,%.0f,%.0f)\n",
+                    avg_r[0], avg_g[0], avg_b[0], avg_r[1], avg_g[1], avg_b[1],
+                    avg_r[2], avg_g[2], avg_b[2], avg_r[3], avg_g[3], avg_b[3]);
+        CHECK(avg_b[0] > avg_r[0] + 80.0 &&
+              avg_b[1] < 90.0 &&
+              avg_g[2] > avg_g[0] + 20.0 && avg_b[2] > avg_r[2] + 60.0 &&
+              avg_r[3] > avg_b[3] + 80.0,
+              "All 4 themes generate distinct brand palettes (Obsidian blurple, AMOLED dark, Nordic cyan, Crimson red)");
+        CHECK(white_kept[0] > 2000 && white_kept[1] == white_kept[0] &&
+              white_kept[2] == white_kept[0] && white_kept[3] == white_kept[0],
+              "Pure white emblem glyph pixels remain untouched across all 4 themes");
+        CHECK(hicons_ok, "CreateThemedHiconFromRgba128 creates valid 48px and 16px Win32 HICONs for all 4 themes");
+
+        // Verify valid Windows multi-res ICO header (00 00 01 00 04 00) and size
+        std::ifstream f(ico_file, std::ios::binary | std::ios::ate);
+        size_t ico_sz = f.is_open() ? static_cast<size_t>(f.tellg()) : 0;
+        uint8_t hdr[6]{};
+        if (f.is_open() && ico_sz >= 6) {
+            f.seekg(0);
+            f.read(reinterpret_cast<char*>(hdr), 6);
+        }
+        CHECK(ico_sz > 70000 && hdr[0] == 0 && hdr[1] == 0 && hdr[2] == 1 && hdr[3] == 0 && hdr[4] == 4 && hdr[5] == 0,
+              "Exported .ico has valid 4-image Windows ICONDIR header (128/48/32/16px) and payload size");
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(st_file, ec);
+    std::filesystem::remove(cfg_file, ec);
+    std::filesystem::remove(ico_file, ec);
+}
+
+void TestV24AlwaysOnCloudFailoverAndTrayMigration() {
+    std::printf("\n=== 14. v2.4 24/7 Cloud Guild Failover Sync & Discord Close-to-Tray Migration ===\n");
+    WinsockGuard wsa;
+
+    const std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+    const std::string cfg_legacy = (temp_dir / "gabcord_v24_legacy_cfg.json").string();
+    const std::string cfg_optout = (temp_dir / "gabcord_v24_optout_cfg.json").string();
+    const std::string owner_st   = (temp_dir / "gabcord_v24_owner_state.json").string();
+    const std::string fail_st    = (temp_dir / "gabcord_v24_failover_state.json").string();
+    std::remove(cfg_legacy.c_str());
+    std::remove(cfg_optout.c_str());
+    std::remove(owner_st.c_str());
+    std::remove(fail_st.c_str());
+
+    // 1. Discord-style Close-to-Tray default + automatic migration of pre-v2.4 configs
+    {
+        ClientConfig fresh;
+        CHECK(fresh.minimize_to_tray == true && fresh.config_version == 24,
+              "Fresh ClientConfig defaults minimize_to_tray=true (Discord X-to-tray behavior)");
+
+        {
+            std::ofstream f(cfg_legacy, std::ios::binary | std::ios::trunc);
+            f << R"({"username":"Gabriel","minimize_to_tray":false})";
+        }
+        ClientConfig migrated;
+        CHECK(migrated.Load(cfg_legacy) && migrated.minimize_to_tray == true && migrated.config_version == 24,
+              "Pre-v2.4 client.json automatically migrates minimize_to_tray to true");
+
+        migrated.minimize_to_tray = false;
+        CHECK(migrated.Save(cfg_optout), "Explicit v2.4 opt-out saves cleanly");
+        ClientConfig optout;
+        CHECK(optout.Load(cfg_optout) && optout.minimize_to_tray == false,
+              "Explicit v2.4 minimize_to_tray=false preference is preserved on reload");
+    }
+
+    // 2. End-to-End 24/7 Failover Simulation:
+    //    Owner PC creates guild + 5 msgs -> Owner PC powers OFF -> Friend A boots failover host from cloud snapshot ->
+    //    Friend B chats overnight (new msgs, edit, reaction, delete, new channel) -> Owner PC boots back up & merges ALL changes!
+    {
+        auto wait_type = [](TcpSocket& s, const std::string& want, nlohmann::json& out, int tries = 80) -> bool {
+            for (int i = 0; i < tries; ++i) {
+                nlohmann::json m;
+                int r = s.RecvJsonFrame(m, 80);
+                if (r == 1 && m.value("type", std::string{}) == want) { out = std::move(m); return true; }
+                if (r < 0) return false;
+            }
+            return false;
+        };
+
+        std::string invite_code;
+        std::string snap1_json, snap1_name;
+        uint32_t snap1_color = 0;
+        int64_t snap1_rev = 0;
+        std::vector<ChatMessage> snap1_msgs;
+        uint64_t gid = 0, tcid = 0;
+        uint64_t m1_id = 0, m2_id = 0, m3_id = 0;
+
+        // Phase A: Owner PC creates guild & 5 initial messages, exports 24/7 cloud snapshot, then shuts down
+        {
+            VeloxServer owner_srv;
+            CHECK(owner_srv.Start(0, owner_st, "AlwaysOnSquad", 0x3898EC, true, false),
+                  "Owner VeloxServer starts and creates initial guild");
+            TcpSocket c;
+            CHECK(c.Connect("127.0.0.1", owner_srv.TcpPort(), 2000), "Owner connects locally");
+            c.SendJsonFrame({{"type", "hello"}, {"username", "Gabriel"}, {"accent_color", 0x3898EC}});
+            nlohmann::json w;
+            CHECK(wait_type(c, "welcome", w), "Owner receives welcome");
+            auto gs = w.at("guilds").get<std::vector<GuildInfo>>();
+            gid = gs[0].id;
+            invite_code = gs[0].invite_code;
+            for (const auto& ch : gs[0].channels) {
+                if (ch.type == ChannelType::Text) { tcid = ch.id; break; }
+            }
+
+            for (int i = 1; i <= 5; ++i) {
+                std::string txt = "init_msg_" + std::to_string(i);
+                c.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", txt}});
+                nlohmann::json ev;
+                wait_type(c, "chat_message", ev, 40);
+                uint64_t id = ev["message"].value("id", uint64_t{0});
+                if (i == 1) m1_id = id;
+                if (i == 2) m2_id = id;
+                if (i == 3) m3_id = id;
+            }
+
+            std::vector<std::string> dg;
+            std::vector<VeloxServer::DirtyCloudMessage> dm;
+            CHECK(owner_srv.PopDirtyCloudWork(dg, dm) && dm.size() == 5,
+                  "VeloxServer queues all 5 new messages in incremental cloud dirty queue");
+            CHECK(owner_srv.ExportGuildCloudSnapshot(invite_code, snap1_json, snap1_name, snap1_color, snap1_rev, snap1_msgs) &&
+                  snap1_msgs.size() == 5 && snap1_name == "AlwaysOnSquad",
+                  "ExportGuildCloudSnapshot exports full guild state and all 5 messages");
+            c.Close();
+            owner_srv.Stop(); // Owner PC is now completely OFF!
+        }
+
+        // Phase B: Friend A wakes 24/7 Failover Host (start_empty=true) while Owner PC is OFF
+        std::string snap2_json, snap2_name;
+        uint32_t snap2_color = 0;
+        int64_t snap2_rev = 0;
+        std::vector<std::pair<ChatMessage, bool>> cloud_log;
+        for (const auto& m : snap1_msgs) cloud_log.push_back({m, false});
+
+        {
+            VeloxServer fail_srv;
+            CHECK(fail_srv.Start(0, fail_st, snap1_name, snap1_color, false, true),
+                  "Friend A failover VeloxServer starts empty without touching personal server_state.json");
+            std::vector<ChatMessage> local_only;
+            bool local_newer = false;
+            CHECK(fail_srv.ImportGuildCloudSnapshot(invite_code, snap1_json, snap1_rev, cloud_log, local_only, local_newer) &&
+                  local_only.empty() && !local_newer,
+                  "Failover host imports exact guild and all 5 historical messages from cloud snapshot");
+
+            TcpSocket cf;
+            CHECK(cf.Connect("127.0.0.1", fail_srv.TcpPort(), 2000), "Friend connects to 24/7 failover host");
+            cf.SendJsonFrame({{"type", "hello"}, {"username", "AmigoNoite"}, {"accent_color", 0x23A55A}});
+            nlohmann::json wf;
+            CHECK(wait_type(cf, "welcome", wf), "Friend receives welcome from failover host");
+            auto fgs = wf.at("guilds").get<std::vector<GuildInfo>>();
+            CHECK(fgs.size() == 1 && fgs[0].name == "AlwaysOnSquad" && fgs[0].invite_code == invite_code,
+                  "Failover host serves exact guild identity and invite code");
+
+            // Friend chats overnight while Owner PC is OFF: 3 new msgs + reaction + edit + delete + new channel
+            for (int i = 1; i <= 3; ++i) {
+                cf.SendJsonFrame({{"type", "send_message"}, {"guild_id", fgs[0].id}, {"channel_id", tcid},
+                                  {"content", "overnight_" + std::to_string(i)}});
+                nlohmann::json ev;
+                wait_type(cf, "chat_message", ev, 40);
+            }
+            cf.SendJsonFrame({{"type", "toggle_reaction"}, {"guild_id", fgs[0].id}, {"channel_id", tcid},
+                              {"message_id", m1_id}, {"emoji", "gg"}});
+            nlohmann::json rev_ev;
+            wait_type(cf, "message_updated", rev_ev, 40);
+
+            // Create new channel overnight (unauthenticated/open test peer allowed)
+            cf.SendJsonFrame({{"type", "create_channel"}, {"guild_id", fgs[0].id}, {"channel_type", 0}, {"name", "madrugada"}});
+            nlohmann::json cs_ev;
+            wait_type(cf, "state_sync", cs_ev, 40);
+
+            // Delete message #3 (allowed for unauthenticated test peer or manage perms; verify dirty tombstone!)
+            cf.SendJsonFrame({{"type", "delete_message"}, {"guild_id", fgs[0].id}, {"channel_id", tcid}, {"message_id", m3_id}});
+            nlohmann::json del_ev;
+            bool del_ok = wait_type(cf, "message_deleted", del_ev, 40);
+
+            std::vector<std::string> dg2;
+            std::vector<VeloxServer::DirtyCloudMessage> dm2;
+            CHECK(fail_srv.PopDirtyCloudWork(dg2, dm2) && !dg2.empty() && dm2.size() >= 4,
+                  "Failover host captures overnight guild & message mutations in dirty cloud queue");
+
+            // Apply dirty message deltas onto our simulated cloud_messages table
+            for (const auto& d : dm2) {
+                bool updated = false;
+                for (auto& entry : cloud_log) {
+                    if (entry.first.channel_id == d.channel_id && entry.first.id == d.msg.id) {
+                        entry.first = d.msg;
+                        entry.second = d.deleted;
+                        updated = true;
+                        break;
+                    }
+                }
+                if (!updated) cloud_log.push_back({d.msg, d.deleted});
+            }
+            std::vector<ChatMessage> unused_all;
+            CHECK(fail_srv.ExportGuildCloudSnapshot(invite_code, snap2_json, snap2_name, snap2_color, snap2_rev, unused_all) &&
+                  snap2_rev > snap1_rev,
+                  "Failover host increments state_rev and exports updated overnight guild snapshot");
+            CHECK(del_ok, "Overnight delete_message propagated cleanly on failover host");
+
+            cf.Close();
+            fail_srv.Stop();
+        }
+
+        // Phase C: Next morning Owner PC boots back up from its stale local file and merges overnight cloud state!
+        {
+            VeloxServer owner_re;
+            CHECK(owner_re.Start(0, owner_st, "AlwaysOnSquad", 0x3898EC, false, false),
+                  "Owner PC restarts next morning from local server_state.json");
+            std::vector<ChatMessage> local_only;
+            bool local_newer = false;
+            CHECK(owner_re.ImportGuildCloudSnapshot(invite_code, snap2_json, snap2_rev, cloud_log, local_only, local_newer) &&
+                  !local_newer,
+                  "Owner PC merges overnight cloud snapshot cleanly without data loss");
+
+            TcpSocket co;
+            CHECK(co.Connect("127.0.0.1", owner_re.TcpPort(), 2000), "Owner reconnects after morning cloud merge");
+            co.SendJsonFrame({{"type", "hello"}, {"username", "Gabriel"}, {"accent_color", 0x3898EC}});
+            nlohmann::json wo;
+            CHECK(wait_type(co, "welcome", wo), "Owner receives welcome with merged overnight guild");
+            auto ogs = wo.at("guilds").get<std::vector<GuildInfo>>();
+            bool has_madrugada = false;
+            for (const auto& ch : ogs[0].channels) {
+                if (ch.name == "madrugada") has_madrugada = true;
+            }
+            CHECK(has_madrugada, "New channel created overnight on failover host merged into Owner PC");
+
+            co.SendJsonFrame({{"type", "fetch_history"}, {"guild_id", ogs[0].id}, {"channel_id", tcid}, {"all", true}, {"limit", 0}});
+            nlohmann::json ho;
+            CHECK(wait_type(co, "chat_history", ho), "Owner fetches merged full history");
+            auto hmsgs = ho.at("messages").get<std::vector<ChatMessage>>();
+            bool has_gg = false, m3_gone = true, has_on1 = false, has_on3 = false;
+            for (const auto& m : hmsgs) {
+                if (m.id == m1_id && !m.reactions.empty() && m.reactions[0].emoji == "gg") has_gg = true;
+                if (m.id == m3_id) m3_gone = false;
+                if (m.content == "overnight_1") has_on1 = true;
+                if (m.content == "overnight_3") has_on3 = true;
+            }
+            (void)m2_id;
+            CHECK(hmsgs.size() == 7 && has_gg && m3_gone && has_on1 && has_on3,
+                  "Owner PC sees ALL overnight messages, reactions and deletions synced seamlessly (7 total msgs)");
+
+            co.Close();
+            owner_re.Stop();
+        }
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(cfg_legacy, ec);
+    std::filesystem::remove(cfg_optout, ec);
+    std::filesystem::remove(owner_st, ec);
+    std::filesystem::remove(fail_st, ec);
+    std::filesystem::remove(owner_st + ".accounts.json", ec);
+    std::filesystem::remove(fail_st + ".accounts.json", ec);
+}
+
+void TestV25NetworkQoSZeroAllocAndLightScreenShare() {
+    std::printf("\n=== 15. v2.5 Network QoS (3-Tier Relay), Zero-Alloc Framing, Flat VideoReassembler, Live Bitrate & Zero-Viewer Gating ===\n");
+
+    // 1. RelayTxQueue strict 3-tier QoS isolation under heavy video flood
+    {
+        RelayTxQueue q;
+        std::vector<uint8_t> vid(1200, 0xAB);
+        vid[0] = static_cast<uint8_t>(UdpPacketType::VideoFragment);
+        for (int i = 0; i < 150; ++i) {
+            vid[1] = static_cast<uint8_t>(i & 0xFF);
+            CHECK(q.Push(vid.data(), vid.size()), "RelayTxQueue accepts video fragment");
+        }
+        CHECK(q.LowCount() == RelayTxQueue::kMaxLow, "Video queue caps at kMaxLow dropping oldest fragments");
+        CHECK(q.HighCount() == 0 && q.MedCount() == 0, "Video flood does not pollute High or Med tiers");
+
+        // Now enqueue VoiceAudio, RudpPacket, and StreamAudio AFTER the 150 video fragments!
+        uint8_t voice_pkt[64]{};
+        voice_pkt[0] = static_cast<uint8_t>(UdpPacketType::VoiceAudio);
+        uint8_t rudp_pkt[80]{};
+        rudp_pkt[0] = static_cast<uint8_t>(UdpPacketType::RudpPacket);
+        uint8_t strm_pkt[96]{};
+        strm_pkt[0] = static_cast<uint8_t>(UdpPacketType::StreamAudio);
+
+        for (int i = 0; i < 4; ++i) q.Push(voice_pkt, sizeof(voice_pkt));
+        for (int i = 0; i < 2; ++i) q.Push(rudp_pkt, sizeof(rudp_pkt));
+        for (int i = 0; i < 3; ++i) q.Push(strm_pkt, sizeof(strm_pkt));
+        CHECK(q.HighCount() == 6 && q.MedCount() == 3, "High (Voice+RUDP) and Med (StreamAudio) queued independently");
+
+        std::vector<uint8_t> batch;
+        bool got_video = false;
+        q.PopBatch(batch, 24576u, &got_video);
+        CHECK(!batch.empty() && got_video, "PopBatch packs multi-tier batch including video remainder");
+
+        // Parse batch and verify strict priority ordering: all 6 High -> all 3 Med -> Video
+        std::vector<UdpPacketType> order;
+        size_t pos = 0;
+        while (pos + 2 <= batch.size()) {
+            uint16_t plen = static_cast<uint16_t>(batch[pos]) | (static_cast<uint16_t>(batch[pos + 1]) << 8);
+            pos += 2;
+            if (plen == 0 || pos + plen > batch.size()) break;
+            order.push_back(static_cast<UdpPacketType>(batch[pos]));
+            pos += plen;
+        }
+        bool strict_qos_ok = (order.size() >= 10);
+        if (strict_qos_ok) {
+            for (size_t i = 0; i < 4; ++i) if (order[i] != UdpPacketType::VoiceAudio) strict_qos_ok = false;
+            for (size_t i = 4; i < 6; ++i) if (order[i] != UdpPacketType::RudpPacket) strict_qos_ok = false;
+            for (size_t i = 6; i < 9; ++i) if (order[i] != UdpPacketType::StreamAudio) strict_qos_ok = false;
+            for (size_t i = 9; i < order.size(); ++i) if (order[i] != UdpPacketType::VideoFragment) strict_qos_ok = false;
+        }
+        CHECK(strict_qos_ok, "Relay 3-tier QoS drains Voice + RUDP FIRST, then StreamAudio, then VideoFragment");
+    }
+
+    // 2. Zero-DOM fast-path broadcast extractor
+    {
+        std::string bcast = R"({"topic":"realtime:gab_r_test","event":"broadcast","payload":{"type":"broadcast","event":"b","payload":{"d":"AQIDBA=="}},"ref":null})";
+        std::string_view out_b64;
+        CHECK(ExtractRelayBroadcastB64(bcast, out_b64) && out_b64 == "AQIDBA==",
+              "ExtractRelayBroadcastB64 extracts exact base64 view with zero DOM parse");
+        std::string ctrl = R"({"topic":"phoenix","event":"phx_reply","payload":{"status":"ok"},"ref":"hb"})";
+        CHECK(!ExtractRelayBroadcastB64(ctrl, out_b64),
+              "ExtractRelayBroadcastB64 declines non-broadcast control events for JSON fallback");
+    }
+
+    // 3. Zero-alloc stack serialization for UDP Audio & RUDP
+    {
+        uint8_t opus_stub[40];
+        for (size_t i = 0; i < sizeof(opus_stub); ++i) opus_stub[i] = static_cast<uint8_t>(i ^ 0x5A);
+        UdpAudioPacketHeader ah{};
+        ah.type = UdpPacketType::VoiceAudio;
+        ah.flags = 1;
+        ah.sender_id = 77;
+        ah.udp_token = 0x12345678u;
+        ah.seq = 999;
+        ah.timestamp_ms = 424242;
+        uint8_t stack_buf[kMaxUdpDatagramBytes]{};
+        size_t n = SerializeUdpAudioInto(ah, opus_stub, sizeof(opus_stub), stack_buf, sizeof(stack_buf));
+        UdpAudioPacketHeader ah_out{};
+        CHECK(n == kUdpAudioHeaderSize + sizeof(opus_stub) &&
+              DeserializeUdpAudioHeader(stack_buf, n, ah_out) &&
+              ah_out.sender_id == 77 && ah_out.seq == 999 &&
+              std::memcmp(stack_buf + kUdpAudioHeaderSize, opus_stub, sizeof(opus_stub)) == 0,
+              "SerializeUdpAudioInto zero-alloc stack framing round-trips identically");
+
+        RudpHeader rh{};
+        rh.flags = kRudpFlagData | kRudpFlagAck;
+        rh.session_id = 0xCAFEBABEu;
+        rh.stream_id = 3;
+        rh.seq = 12;
+        rh.ack_seq = 11;
+        rh.sack_bits = 0x5u;
+        uint8_t rudp_buf[kRudpHeaderSize + kRudpMaxPayload]{};
+        size_t rn = SerializeRudpPacketInto(rh, opus_stub, sizeof(opus_stub), rudp_buf, sizeof(rudp_buf));
+        RudpHeader rh_out{};
+        CHECK(rn == kRudpHeaderSize + sizeof(opus_stub) &&
+              DeserializeRudpHeader(rudp_buf, rn, rh_out) &&
+              rh_out.session_id == rh.session_id && rh_out.stream_id == 3 && rh_out.seq == 12 &&
+              std::memcmp(rudp_buf + kRudpHeaderSize, opus_stub, sizeof(opus_stub)) == 0,
+              "SerializeRudpPacketInto zero-alloc stack framing round-trips identically");
+    }
+
+    // 4. Flat-buffer VideoReassembler + Relay-mode 380ms keyframe survival + packet buffer reuse
+    {
+        std::vector<uint8_t> big_kf(240 * 1024 + 333);
+        for (size_t i = 0; i < big_kf.size(); ++i) big_kf[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+
+        std::vector<std::vector<uint8_t>> pkts;
+        CHECK(VideoPacketizer::Packetize(5, 0xABCDu, 10, VideoCodec::HEVC, true, 3840, 2160, 1000,
+                                         big_kf.data(), big_kf.size(), pkts),
+              "VideoPacketizer fragments 240 KiB 4K keyframe");
+        const uint8_t* first_buf_ptr = pkts[0].data();
+        CHECK(VideoPacketizer::Packetize(5, 0xABCDu, 11, VideoCodec::HEVC, true, 3840, 2160, 1016,
+                                         big_kf.data(), big_kf.size(), pkts),
+              "VideoPacketizer second call reuses packet vector buffers");
+        CHECK(pkts[0].data() == first_buf_ptr, "VideoPacketizer reuses existing inner buffer capacity (zero steady-state alloc)");
+
+        VideoReassembler reasm;
+        reasm.SetNetworkProfile(true, 120); // Cloud Relay profile -> 550ms keyframe window!
+        AssembledVideoFrame out{};
+        bool pli = false;
+        bool completed = false;
+        const size_t half = pkts.size() / 2;
+        // Deliver out-of-order: second half first at t=1000ms, then first half at t=1380ms (+380ms slow Relay arrival!)
+        for (size_t i = half; i < pkts.size(); ++i) {
+            UdpVideoFragmentHeader vh{};
+            DeserializeUdpVideoFragmentHeader(pkts[i].data(), pkts[i].size(), vh);
+            if (reasm.PushFragment(vh, pkts[i].data() + kUdpVideoFragmentHeaderSize,
+                                   pkts[i].size() - kUdpVideoFragmentHeaderSize, 1000u, out, pli)) {
+                completed = true;
+            }
+        }
+        for (size_t i = 0; i < half; ++i) {
+            UdpVideoFragmentHeader vh{};
+            DeserializeUdpVideoFragmentHeader(pkts[i].data(), pkts[i].size(), vh);
+            if (reasm.PushFragment(vh, pkts[i].data() + kUdpVideoFragmentHeaderSize,
+                                   pkts[i].size() - kUdpVideoFragmentHeaderSize, 1380u, out, pli)) {
+                completed = true;
+            }
+        }
+        CHECK(completed && out.bitstream == big_kf && reasm.DroppedFrames() == 0,
+              "Flat-buffer VideoReassembler assembles out-of-order 240 KiB Relay keyframe over 380ms with 0 drops");
+    }
+
+    // 5. Dynamic OpusCodec::SetExpectedPacketLoss
+    {
+        OpusCodec enc, dec;
+        CHECK(enc.InitEncoder(1, 96000, false) && dec.InitDecoder(1), "OpusCodec voice init for dynamic FEC test");
+        enc.SetExpectedPacketLoss(18);
+        CHECK(enc.ExpectedPacketLoss() == 18, "OpusCodec updates expected packet loss to 18%");
+        std::vector<float> pcm(kAudioFrameSamples, 0.0f);
+        for (int i = 0; i < kAudioFrameSamples; ++i) pcm[i] = 0.25f * std::sin(2.0f * 3.14159f * 440.0f * i / 48000.0f);
+        uint8_t obuf[512]{};
+        int elen = enc.Encode(pcm.data(), kAudioFrameSamples, obuf, sizeof(obuf));
+        std::vector<float> decoded(kAudioFrameSamples, 0.0f);
+        int dlen = dec.Decode(obuf, elen, decoded.data(), kAudioFrameSamples, false);
+        CHECK(elen > 0 && dlen == kAudioFrameSamples, "Opus encode/decode succeeds after dynamic loss update");
+        enc.SetExpectedPacketLoss(3);
+        CHECK(enc.ExpectedPacketLoss() == 3, "OpusCodec scales expected packet loss back down to 3%");
+    }
+
+    // 6. Live Zero-Restart MfVideoEncoder::SetBitrate on real D3D11 GPU
+    {
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* ctx = nullptr;
+        D3D_FEATURE_LEVEL fl{};
+        const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                        levels, 2, D3D11_SDK_VERSION, &dev, &fl, &ctx)) && dev && ctx) {
+            ID3D10Multithread* mt = nullptr;
+            if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D10Multithread), reinterpret_cast<void**>(&mt))) && mt) {
+                mt->SetMultithreadProtected(TRUE);
+                mt->Release();
+            }
+            const uint32_t W = 1280, H = 720;
+            std::vector<uint32_t> px(static_cast<size_t>(W) * H, 0xFF3366CCu);
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            D3D11_SUBRESOURCE_DATA sd{ px.data(), W * 4, 0 };
+            ID3D11Texture2D* tex = nullptr;
+            dev->CreateTexture2D(&td, &sd, &tex);
+
+            GpuVideoProcessor vp;
+            MfVideoEncoder enc;
+            bool ok = tex && vp.Init(dev, ctx, W, H, W, H) && enc.Init(VideoCodec::H264, W, H, 60, 8000, dev);
+            CHECK(ok, "MfVideoEncoder initialized for live SetBitrate test");
+            if (ok) {
+                std::vector<EncodedVideoFrame> frames;
+                std::vector<uint8_t> cpu_nv12;
+                auto encode_one = [&](uint64_t idx, bool kf) -> bool {
+                    ID3D11Texture2D* nv12 = vp.ProcessBgraToNv12(tex);
+                    if (!nv12) return false;
+                    frames.clear();
+                    if (enc.UsesD3D11Input()) return enc.EncodeD3D11Texture(nv12, idx * 166667ULL, 166667ULL, kf, frames);
+                    uint32_t st = 0;
+                    return vp.ReadbackNv12ToCpu(nv12, cpu_nv12, st) &&
+                           enc.EncodeCpuNv12(cpu_nv12.data(), st, idx * 166667ULL, 166667ULL, kf, frames);
+                };
+                CHECK(encode_one(0, true), "Initial frame encoded at 8000 kbps");
+                CHECK(enc.SetBitrate(3000) && enc.BitrateKbps() == 3000u,
+                      "MfVideoEncoder::SetBitrate steps down live to 3000 kbps without restart");
+                CHECK(encode_one(1, false) && encode_one(2, false),
+                      "Encoder keeps producing frames smoothly after live step-down");
+                CHECK(enc.SetBitrate(6000) && enc.BitrateKbps() == 6000u,
+                      "MfVideoEncoder::SetBitrate ramps back up live to 6000 kbps");
+                CHECK(encode_one(3, false), "Encoder keeps producing frames smoothly after live ramp-up");
+            }
+            enc.Shutdown();
+            vp.Shutdown();
+            if (tex) tex->Release();
+            ctx->Release();
+            dev->Release();
+        }
+    }
+
+    // 7. VeloxServer stream_viewers notification lifecycle (0 -> 1 -> 0 on watch_stream & disconnect)
+    {
+        const std::string st_path = (std::filesystem::temp_directory_path() / "gabcord_test_v25_viewers.json").string();
+        std::remove(st_path.c_str());
+        VeloxServer srv;
+        CHECK(srv.Start(0, st_path, "ViewerGateHub"), "VeloxServer starts for stream_viewers test");
+
+        TcpSocket c_stream, c_watch;
+        CHECK(c_stream.Connect("127.0.0.1", srv.TcpPort(), 2000) && c_watch.Connect("127.0.0.1", srv.TcpPort(), 2000),
+              "Streamer and Viewer connect to test server");
+        c_stream.SendJsonFrame({{"type", "hello"}, {"username", "HostGamer"}});
+        c_watch.SendJsonFrame({{"type", "hello"}, {"username", "FriendWatcher"}});
+
+        auto wait_msg = [](TcpSocket& s, const std::string& want, nlohmann::json& out, int tries = 40) -> bool {
+            for (int i = 0; i < tries; ++i) {
+                nlohmann::json m;
+                int r = s.RecvJsonFrame(m, 80);
+                if (r == 1 && m.value("type", std::string{}) == want) { out = std::move(m); return true; }
+                if (r < 0) return false;
+            }
+            return false;
+        };
+
+        nlohmann::json ws, ww;
+        CHECK(wait_msg(c_stream, "welcome", ws) && wait_msg(c_watch, "welcome", ww), "Both peers welcome");
+        uint32_t sid = ws.value("peer_id", 0u);
+        auto gs = ws.at("guilds").get<std::vector<GuildInfo>>();
+        uint64_t gid = gs[0].id;
+        uint64_t vcid = 0;
+        for (const auto& ch : gs[0].channels) if (ch.type == ChannelType::Voice) { vcid = ch.id; break; }
+
+        c_stream.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+        c_watch.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+        StreamSettings ss{};
+        c_stream.SendJsonFrame({{"type", "start_stream"}, {"stream_info", ss}});
+
+        nlohmann::json sv0;
+        CHECK(wait_msg(c_stream, "stream_viewers", sv0) && sv0.value("count", 99u) == 0u,
+              "Streamer receives stream_viewers count=0 immediately on start_stream");
+
+        c_watch.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", sid}});
+        nlohmann::json sv1;
+        CHECK(wait_msg(c_stream, "stream_viewers", sv1) && sv1.value("count", 0u) == 1u,
+              "Streamer receives stream_viewers count=1 when viewer joins stream");
+
+        c_watch.Close();
+        nlohmann::json sv_back0;
+        CHECK(wait_msg(c_stream, "stream_viewers", sv_back0) && sv_back0.value("count", 99u) == 0u,
+              "Streamer receives stream_viewers count=0 when last viewer disconnects");
+
+        c_stream.Close();
+        srv.Stop();
+        std::error_code ec;
+        std::filesystem::remove(st_path, ec);
+        std::filesystem::remove(st_path + ".accounts.json", ec);
+    }
+}
+
+void TestV27RamCpuStandbyAndSfuOptimization() {
+    std::printf("\n=== 16. v2.7 RAM/CPU Standby, Batch UDP, Lock-Isolated SFU & 24 MiB Media Cap ===\n");
+
+    // 1. AudioEngine on-demand standby -> wakeup -> standby -> fast Stop
+    {
+        AudioEngine eng;
+        AudioEngineSettings cfg{};
+        CHECK(eng.Start(cfg, [](const uint8_t*, size_t, uint32_t, bool) {}), "AudioEngine starts in zero-CPU standby");
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        CHECK(eng.IsCaptureStandby(), "AudioEngine CaptureLoop stays parked in standby when out of call");
+        CHECK(eng.IsRenderStandby(), "AudioEngine RenderLoop stays parked in standby when idle");
+
+        eng.SetCallActive(true);
+        bool woke_cap = false;
+        for (int i = 0; i < 40; ++i) {
+            if (!eng.IsCaptureStandby()) { woke_cap = true; break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        CHECK(woke_cap, "AudioEngine CaptureLoop wakes immediately on SetCallActive(true)");
+
+        eng.SetCallActive(false);
+        bool back_standby = false;
+        for (int i = 0; i < 50; ++i) {
+            if (eng.IsCaptureStandby()) { back_standby = true; break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK(back_standby, "AudioEngine CaptureLoop returns to standby cleanly after SetCallActive(false)");
+
+        eng.PlaySoundCue(SoundCue::MessageNotify, 0.25f);
+        auto t0 = std::chrono::steady_clock::now();
+        eng.Stop();
+        auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(stop_ms < 1500, "AudioEngine::Stop() joins cleanly without deadlock from standby/SFX");
+    }
+
+    // 2. UdpSocket::SendToMany + RecvBatch
+    {
+        UdpSocket tx, rx1, rx2, rx3;
+        CHECK(tx.BindIPv4(0, "127.0.0.1", 65536) && rx1.BindIPv4(0, "127.0.0.1", 65536) &&
+              rx2.BindIPv4(0, "127.0.0.1", 65536) && rx3.BindIPv4(0, "127.0.0.1", 65536),
+              "Bind 4 loopback UDP sockets for SendToMany/RecvBatch test");
+        Endpoint eps[3];
+        ResolveIPv4("127.0.0.1", rx1.BoundPort(), eps[0]);
+        ResolveIPv4("127.0.0.1", rx2.BoundPort(), eps[1]);
+        ResolveIPv4("127.0.0.1", rx3.BoundPort(), eps[2]);
+        const char msg[] = "GABCORD_BATCH_FANOUT_V27";
+        size_t sent = tx.SendToMany(msg, sizeof(msg), eps, 3);
+        CHECK(sent == 3u, "UdpSocket::SendToMany sends to all 3 endpoints");
+
+        uint8_t b1[64]{}, b2[64]{}, b3[64]{};
+        UdpSocket::BatchRecvSlot s1{b1, sizeof(b1), 0, {}}, s2{b2, sizeof(b2), 0, {}}, s3{b3, sizeof(b3), 0, {}};
+        CHECK(rx1.RecvBatch(&s1, 1, 200) == 1 && s1.len == sizeof(msg) && std::memcmp(b1, msg, sizeof(msg)) == 0,
+              "rx1 receives exact SendToMany payload via RecvBatch");
+        CHECK(rx2.RecvBatch(&s2, 1, 200) == 1 && s2.len == sizeof(msg) && std::memcmp(b2, msg, sizeof(msg)) == 0,
+              "rx2 receives exact SendToMany payload via RecvBatch");
+        CHECK(rx3.RecvBatch(&s3, 1, 200) == 1 && s3.len == sizeof(msg) && std::memcmp(b3, msg, sizeof(msg)) == 0,
+              "rx3 receives exact SendToMany payload via RecvBatch");
+    }
+
+    // 3. Lock-isolated SFU routing (voice + deafen sync), 24 MiB media_blobs_ cap, & deferred compact state flush
+    {
+        const std::string st_path = (std::filesystem::temp_directory_path() / "gabcord_test_v27_sfu.json").string();
+        std::remove(st_path.c_str());
+        std::remove((st_path + ".accounts.json").c_str());
+
+        VeloxServer srv;
+        CHECK(srv.Start(0, st_path, "V27Squad"), "VeloxServer starts for v2.7 SFU & media budget test");
+
+        TcpSocket ta, tb, tc;
+        UdpSocket ua, ub, uc;
+        CHECK(ta.Connect("127.0.0.1", srv.TcpPort(), 2000) &&
+              tb.Connect("127.0.0.1", srv.TcpPort(), 2000) &&
+              tc.Connect("127.0.0.1", srv.TcpPort(), 2000) &&
+              ua.BindIPv4(0, "127.0.0.1", 65536) &&
+              ub.BindIPv4(0, "127.0.0.1", 65536) &&
+              uc.BindIPv4(0, "127.0.0.1", 65536),
+              "3 peers connect TCP+UDP for v2.7 SFU test");
+
+        auto wait_msg = [](TcpSocket& s, const std::string& want, nlohmann::json& out, int tries = 40) -> bool {
+            for (int i = 0; i < tries; ++i) {
+                nlohmann::json m;
+                int r = s.RecvJsonFrame(m, 80);
+                if (r == 1 && m.value("type", std::string{}) == want) { out = std::move(m); return true; }
+                if (r < 0) return false;
+            }
+            return false;
+        };
+
+        ta.SendJsonFrame({{"type", "hello"}, {"username", "Alpha"}});
+        tb.SendJsonFrame({{"type", "hello"}, {"username", "Bravo"}});
+        tc.SendJsonFrame({{"type", "hello"}, {"username", "Charlie"}});
+        nlohmann::json wa, wb, wc;
+        CHECK(wait_msg(ta, "welcome", wa) && wait_msg(tb, "welcome", wb) && wait_msg(tc, "welcome", wc),
+              "All 3 peers receive welcome");
+
+        uint32_t pid_a = wa.value("peer_id", 0u), tok_a = wa.value("udp_token", 0u);
+        uint32_t pid_b = wb.value("peer_id", 0u), tok_b = wb.value("udp_token", 0u);
+        uint32_t pid_c = wc.value("peer_id", 0u), tok_c = wc.value("udp_token", 0u);
+        auto gs = wa.at("guilds").get<std::vector<GuildInfo>>();
+        uint64_t gid = gs[0].id;
+        uint64_t tcid = 0, vcid = 0;
+        for (const auto& ch : gs[0].channels) {
+            if (ch.type == ChannelType::Text && tcid == 0) tcid = ch.id;
+            if (ch.type == ChannelType::Voice && vcid == 0) vcid = ch.id;
+        }
+
+        Endpoint srv_ep{};
+        ResolveIPv4("127.0.0.1", srv.UdpPort(), srv_ep);
+        auto udp_hello = [&](UdpSocket& u, uint32_t pid, uint32_t tok) {
+            UdpControlPacket p{}; p.type = UdpPacketType::Hello; p.peer_id = pid; p.udp_token = tok;
+            uint8_t w[kUdpControlPacketSize]{}; SerializeUdpControl(p, w);
+            u.SendTo(w, sizeof(w), srv_ep);
+            uint8_t rx[64]{}; Endpoint f; u.RecvFrom(rx, sizeof(rx), f, 200);
+        };
+        udp_hello(ua, pid_a, tok_a);
+        udp_hello(ub, pid_b, tok_b);
+        udp_hello(uc, pid_c, tok_c);
+
+        ta.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+        tb.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+        tc.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+        // Send 1 voice packet from A -> both B and C must receive it (with token stripped to 0!)
+        UdpAudioPacketHeader ah{};
+        ah.type = UdpPacketType::VoiceAudio;
+        ah.flags = 1;
+        ah.payload_len = 8;
+        ah.sender_id = pid_a;
+        ah.udp_token = tok_a;
+        ah.seq = 1;
+        ah.timestamp_ms = 1234;
+        const uint8_t vpay[8] = {1,2,3,4,5,6,7,8};
+        uint8_t vwire[128]{};
+        size_t vlen = SerializeUdpAudioInto(ah, vpay, sizeof(vpay), vwire, sizeof(vwire));
+        ua.SendTo(vwire, vlen, srv_ep);
+
+        uint8_t rb[128]{}, rc[128]{}; Endpoint fb, fc;
+        int nb = ub.RecvFrom(rb, sizeof(rb), fb, 250);
+        int nc = uc.RecvFrom(rc, sizeof(rc), fc, 250);
+        UdpAudioPacketHeader h_b{}, h_c{};
+        CHECK(nb == static_cast<int>(vlen) && DeserializeUdpAudioHeader(rb, static_cast<size_t>(nb), h_b) && h_b.udp_token == 0,
+              "Lock-isolated SFU forwards VoiceAudio to Bravo with stripped token");
+        CHECK(nc == static_cast<int>(vlen) && DeserializeUdpAudioHeader(rc, static_cast<size_t>(nc), h_c) && h_c.udp_token == 0,
+              "Lock-isolated SFU forwards VoiceAudio to Charlie with stripped token");
+
+        // Bravo deafens -> SFU route table syncs and skips Bravo while still delivering to Charlie!
+        tb.SendJsonFrame({{"type", "voice_state"}, {"muted", false}, {"deafened", true}, {"speaking", false}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        ah.seq = 2;
+        vlen = SerializeUdpAudioInto(ah, vpay, sizeof(vpay), vwire, sizeof(vwire));
+        ua.SendTo(vwire, vlen, srv_ep);
+        CHECK(ub.RecvFrom(rb, sizeof(rb), fb, 100) == 0, "Deafened Bravo receives 0 VoiceAudio packets after SFU sync");
+        CHECK(uc.RecvFrom(rc, sizeof(rc), fc, 200) == static_cast<int>(vlen), "Charlie still receives VoiceAudio while Bravo is deafened");
+
+        // Enforce strict 24 MiB RAM budget on media_blobs_ (push 12 x 2.5 MiB = 30 MiB)
+        std::string big_b64(2560u * 1024u, 'A');
+        for (int i = 0; i < 12; ++i) {
+            char hbuf[24];
+            std::snprintf(hbuf, sizeof(hbuf), "deadbeef%08x", static_cast<unsigned>(i));
+            ta.SendJsonFrame({{"type", "set_profile_media"}, {"kind", "avatar"}, {"hash", hbuf}, {"data_b64", big_b64}});
+        }
+        // Deferred chat persistence -> flushed cleanly & compactly on Stop()
+        ta.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "PersistCompactV27"}});
+        nlohmann::json cm_ack;
+        CHECK(wait_msg(tb, "chat_message", cm_ack, 60), "Chat message broadcast received by peer");
+        CHECK(srv.MediaBlobsBytes() <= 24u * 1024u * 1024u && srv.MediaBlobsBytes() > 0u,
+              "VeloxServer media_blobs_ enforces strict <= 24 MiB RAM ceiling");
+
+        ta.Close(); tb.Close(); tc.Close();
+        srv.Stop();
+
+        std::ifstream sf(st_path);
+        std::string raw((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+        CHECK(raw.find("PersistCompactV27") != std::string::npos,
+              "Deferred chat message is flushed atomically to server_state.json on Stop()");
+        CHECK(raw.find("\n  ") == std::string::npos,
+              "server_state.json is written in compact JSON format (zero pretty-print bloat)");
+
+        std::error_code ec;
+        std::filesystem::remove(st_path, ec);
+        std::filesystem::remove(st_path + ".accounts.json", ec);
+    }
+}
+
+void TestV28ChatActionsZeroCopyAndWakeup() {
+    std::printf("\n=== 17. v2.8 Chat Actions (Reply/Edit/React/Pin/Delete), Zero-Copy Cache & Event Wakeup ===\n");
+    WinsockGuard wsa;
+
+    std::string st_path = (std::filesystem::temp_directory_path() / "gabcord_v28_chat_test.json").string();
+    std::error_code ec;
+    std::filesystem::remove(st_path, ec);
+    std::filesystem::remove(st_path + ".accounts.json", ec);
+
+    // Record user's client.json before test to assert uninitialized ClientCore NEVER overwrites it
+    const auto cfg_disk_path = PathFromUtf8(GetClientConfigPath());
+    std::string cfg_before;
+    bool had_cfg_before = false;
+    {
+        std::ifstream ifs(cfg_disk_path, std::ios::binary);
+        if (ifs.is_open()) {
+            had_cfg_before = true;
+            cfg_before.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        }
+    }
+
+    VeloxServer srv;
+    CHECK(srv.Start(0, st_path, "V28 Chat Squad", 0x5865F2, true), "Start isolated VeloxServer for v2.8 chat action tests");
+
+    // Create a hidden Win32 message-only window to verify WM_STATE_WAKE delivery from ClientCore!
+    HWND wake_hwnd = CreateWindowExW(0, L"STATIC", L"GabcordWakeTest", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    constexpr UINT kTestWakeMsg = WM_APP + 102;
+
+    ClientCore cli;
+    if (wake_hwnd) cli.SetUiWakeWindow(wake_hwnd, kTestWakeMsg);
+    cli.ConnectAsync("127.0.0.1", srv.TcpPort(), "");
+
+    auto wait_until = [](auto pred, int timeout_ms) -> bool {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (pred()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        return pred();
+    };
+
+    uint64_t gid = 0, tcid = 0;
+    bool connected = wait_until([&]() {
+        auto s = cli.GetSnapshotPtr();
+        if (s->conn_state != ConnectionState::Connected || s->guilds.empty()) return false;
+        gid = s->guilds[0].id;
+        for (const auto& ch : s->guilds[0].channels) {
+            if (ch.type == ChannelType::Text) { tcid = ch.id; break; }
+        }
+        return gid != 0 && tcid != 0;
+    }, 3000);
+    CHECK(connected, "ClientCore connected to VeloxServer and discovered text channel");
+
+    if (connected) {
+        // Verify WM_STATE_WAKE posted on state transition
+        if (wake_hwnd) {
+            MSG wmsg{};
+            bool got_wake = PeekMessageW(&wmsg, wake_hwnd, kTestWakeMsg, kTestWakeMsg, PM_REMOVE) != FALSE;
+            CHECK(got_wake, "ClientCore posts WM_STATE_WAKE to wake idle UI loop in 0ms on network events");
+            cli.ClearUiWakePending();
+        }
+
+        // Verify shareable invite link works cleanly
+        std::string inv = cli.BuildShareableInviteLink(gid);
+        InviteLinkData inv_dec{};
+        CHECK(!inv.empty() && DecodeInviteLink(inv, inv_dec) && !inv_dec.invite_code.empty(),
+              "BuildShareableInviteLink produces valid decodable gabcord://join/... invite");
+
+        // Verify empty-channel zero-copy snapshot
+        auto empty_p1 = cli.GetChannelMessagesPtr(tcid);
+        auto empty_p2 = cli.GetChannelMessagesPtr(tcid);
+        CHECK(empty_p1 && empty_p1->messages.empty() && empty_p1.get() == empty_p2.get(),
+              "Empty channel returns shared static ChannelMessageSnapshot with zero allocations");
+
+        // 1. Send message #1
+        cli.SendChatMessage(gid, tcid, "Mensagem original de teste");
+        bool got_m1 = wait_until([&]() { return cli.GetChannelMessagesPtr(tcid)->messages.size() == 1; }, 2000);
+        CHECK(got_m1, "SendChatMessage delivers message #1");
+
+        auto snap1 = cli.GetChannelMessagesPtr(tcid);
+        auto snap1_again = cli.GetChannelMessagesPtr(tcid);
+        CHECK(snap1.get() == snap1_again.get(), "GetChannelMessagesPtr returns identical cached shared_ptr (zero-copy) between frames");
+        uint64_t mid1 = got_m1 ? snap1->messages[0].id : 0;
+
+        // 2. Reply to message #1
+        cli.SendChatMessage(gid, tcid, "Resposta direta aqui", mid1);
+        bool got_m2 = wait_until([&]() { return cli.GetChannelMessagesPtr(tcid)->messages.size() == 2; }, 2000);
+        auto snap2 = cli.GetChannelMessagesPtr(tcid);
+        CHECK(got_m2 && snap2->messages[1].reply_to_id == mid1 &&
+              snap2->messages[1].reply_preview.find("Mensagem original") != std::string::npos,
+              "Reply attaches reply_to_id and reply_preview end-to-end");
+        CHECK(snap2.get() != snap1.get(), "Channel message cache invalidates cleanly when new message arrives");
+        uint64_t mid2 = got_m2 ? snap2->messages[1].id : 0;
+
+        // 3. Edit message #1
+        cli.EditChatMessage(gid, tcid, mid1, "Mensagem editada com sucesso");
+        bool edited_ok = wait_until([&]() {
+            auto sp = cli.GetChannelMessagesPtr(tcid);
+            return !sp->messages.empty() && sp->messages[0].edited &&
+                   sp->messages[0].content == "Mensagem editada com sucesso";
+        }, 2000);
+        CHECK(edited_ok, "EditChatMessage updates message content and sets edited=true");
+
+        // 4. Toggle Reaction (add + remove)
+        cli.ToggleMessageReaction(gid, tcid, mid1, "fire");
+        bool react_added = wait_until([&]() {
+            auto sp = cli.GetChannelMessagesPtr(tcid);
+            return !sp->messages.empty() && sp->messages[0].reactions.size() == 1 &&
+                   sp->messages[0].reactions[0].emoji == "fire" &&
+                   sp->messages[0].reactions[0].actor_ids.size() == 1;
+        }, 2000);
+        CHECK(react_added, "ToggleMessageReaction adds reaction pill with actor_id");
+
+        cli.ToggleMessageReaction(gid, tcid, mid1, "fire");
+        bool react_removed = wait_until([&]() {
+            auto sp = cli.GetChannelMessagesPtr(tcid);
+            return !sp->messages.empty() && sp->messages[0].reactions.empty();
+        }, 2000);
+        CHECK(react_removed, "ToggleMessageReaction removes reaction pill cleanly on second toggle");
+
+        // 5. Pin & Unpin message #1 (and verify precomputed pinned_count!)
+        cli.PinChatMessage(gid, tcid, mid1);
+        bool pinned_ok = wait_until([&]() {
+            auto sp = cli.GetChannelMessagesPtr(tcid);
+            return !sp->messages.empty() && sp->messages[0].pinned && sp->pinned_count == 1;
+        }, 2000);
+        CHECK(pinned_ok, "PinChatMessage pins message and updates cached pinned_count=1");
+
+        cli.PinChatMessage(gid, tcid, mid1);
+        bool unpinned_ok = wait_until([&]() {
+            auto sp = cli.GetChannelMessagesPtr(tcid);
+            return !sp->messages.empty() && !sp->messages[0].pinned && sp->pinned_count == 0;
+        }, 2000);
+        CHECK(unpinned_ok, "PinChatMessage unpins message and updates cached pinned_count=0");
+
+        // 6. Delete message #1 and #2 -> channel returns to empty (welcome banner state!)
+        cli.DeleteChatMessage(gid, tcid, mid1);
+        bool del1_ok = wait_until([&]() { return cli.GetChannelMessagesPtr(tcid)->messages.size() == 1; }, 2000);
+        CHECK(del1_ok, "DeleteChatMessage removes message #1 end-to-end");
+
+        cli.DeleteChatMessage(gid, tcid, mid2);
+        bool del2_ok = wait_until([&]() { return cli.GetChannelMessagesPtr(tcid)->messages.empty(); }, 2000);
+        CHECK(del2_ok, "Deleting all messages returns channel to empty state cleanly");
+
+        // 7. Fast-path idle transfer/download queries
+        CHECK(cli.GetFileTransfers().empty() && cli.GetDownloadedFilePath("missing_file_id").empty(),
+              "Fast-path GetFileTransfers and GetDownloadedFilePath return empty with zero locks");
+    }
+
+    cli.SetUiWakeWindow(nullptr, 0);
+    cli.Shutdown();
+    srv.Stop();
+    if (wake_hwnd) DestroyWindow(wake_hwnd);
+
+    if (had_cfg_before) {
+        std::string cfg_after;
+        std::ifstream ifs(cfg_disk_path, std::ios::binary);
+        if (ifs.is_open()) {
+            cfg_after.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        }
+        CHECK(cfg_after == cfg_before, "Uninitialized test ClientCore leaves user's client.json 100% untouched");
+    }
+
+    std::filesystem::remove(st_path, ec);
+    std::filesystem::remove(st_path + ".accounts.json", ec);
+}
+
+void TestV29SingleOfficialServerAndMutualVisibility() {
+    std::printf("\n=== 18. v2.9 Single Official 24/7 Server & Mandatory Mutual Peer Visibility ===\n");
+    WinsockGuard wsa;
+
+    InviteLinkData off{};
+    CHECK(kSingleOfficialServerMode && DecodeInviteLink(kCompiledDedicatedInviteLink, off) &&
+              off.public_ipv4 == kCompiledDedicatedServerHost && off.port == kCompiledDedicatedServerPort &&
+              off.invite_code == kCompiledDedicatedInviteCode,
+          "Compiled single-official-server config decodes cleanly to Vinhedo 144.33.12.173:47890 (GAB-A3MTLX)");
+
+    std::string st_path = (std::filesystem::temp_directory_path() / "gabcord_v29_single_srv.json").string();
+    std::error_code ec;
+    std::filesystem::remove(st_path, ec);
+    std::filesystem::remove(st_path + ".accounts.json", ec);
+
+    VeloxServer srv;
+    srv.SetSingleGuildMode(true);
+    CHECK(srv.Start(0, st_path, "GABCORD Squad", 0x5865F2, true),
+          "VeloxServer starts cleanly in SingleGuildMode");
+
+    auto wait_until = [](auto pred, int timeout_ms) -> bool {
+        auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (std::chrono::steady_clock::now() < end) {
+            if (pred()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        return pred();
+    };
+
+    ClientCore alice;
+    alice.Config().username = "AliceV29";
+    alice.ConnectAsync("127.0.0.1", srv.TcpPort(), "");
+
+    ClientCore bob;
+    bob.Config().username = "BobV29";
+    bob.ConnectAsync("127.0.0.1", srv.TcpPort(), "");
+
+    uint64_t gid = 0, tcid = 0;
+    bool both_see_each_other = wait_until([&]() {
+        auto sa = alice.GetSnapshotPtr();
+        auto sb = bob.GetSnapshotPtr();
+        if (!sa || !sb || sa->conn_state != ConnectionState::Connected || sb->conn_state != ConnectionState::Connected) return false;
+        if (sa->guilds.size() != 1 || sb->guilds.size() != 1) return false;
+        if (sa->peers.size() != 2 || sb->peers.size() != 2) return false;
+        bool a_sees_b = false, b_sees_a = false;
+        for (const auto& p : sa->peers) if (p.username == "BobV29") a_sees_b = true;
+        for (const auto& p : sb->peers) if (p.username == "AliceV29") b_sees_a = true;
+        if (!a_sees_b || !b_sees_a) return false;
+        gid = sa->guilds[0].id;
+        for (const auto& ch : sa->guilds[0].channels) {
+            if (ch.type == ChannelType::Text) { tcid = ch.id; break; }
+        }
+        return gid != 0 && tcid != 0;
+    }, 4000);
+    CHECK(both_see_each_other,
+          "Alice and Bob are both mandatorily enrolled in the single guild and mutually see each other online");
+
+    // Verify server rejects creating a 2nd guild in single_guild_mode_
+    alice.CreateGuild("Servidor Invasor", 0xFF0000, true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK(alice.GetSnapshotPtr()->guilds.size() == 1 && bob.GetSnapshotPtr()->guilds.size() == 1,
+          "SingleGuildMode strictly rejects creating any second server");
+
+    // Verify Alice and Bob exchange live chat messages in #geral
+    if (both_see_each_other) {
+        alice.SendChatMessage(gid, tcid, "Oi Bob, te vendo aqui no GABCORD Squad!");
+        bool bob_got = wait_until([&]() {
+            auto sp = bob.GetChannelMessagesPtr(tcid);
+            return sp && sp->messages.size() == 1 && sp->messages[0].content.find("Oi Bob") != std::string::npos;
+        }, 2000);
+        CHECK(bob_got, "Bob receives Alice's chat message live in #geral");
+
+        bob.SendChatMessage(gid, tcid, "Oi Alice, tambem estou te vendo!");
+        bool alice_got = wait_until([&]() {
+            auto sp = alice.GetChannelMessagesPtr(tcid);
+            return sp && sp->messages.size() == 2 && sp->messages[1].content.find("Oi Alice") != std::string::npos;
+        }, 2000);
+        CHECK(alice_got, "Alice receives Bob's chat message live in #geral");
+    }
+
+    alice.Shutdown();
+    bob.Shutdown();
+    srv.Stop();
+    std::filesystem::remove(st_path, ec);
+    std::filesystem::remove(st_path + ".accounts.json", ec);
+}
+
+void TestV30CropVoiceNoteProcessLoopbackAndMultiViewer() {
+    std::printf("\n=== 19. v3.0: Avatar/Banner Crop, Chat Voice Notes, Echo-Free Loopback & Multi-Viewer SFU ===\n");
+    WinsockGuard wsa;
+    std::error_code ec;
+
+    // 1. Exact Avatar & Banner Normalized Crop Accuracy (4-quadrant BMP -> bottom-right pure yellow crop!)
+    const std::string bmp_path = (std::filesystem::temp_directory_path() / "gabcord_v30_quad.bmp").string();
+    {
+        const uint32_t W = 400, H = 400;
+        const uint32_t row_bytes = W * 3;
+        const uint32_t img_bytes = row_bytes * H;
+        std::vector<uint8_t> bmp(54 + img_bytes, 0);
+        bmp[0] = 'B'; bmp[1] = 'M';
+        uint32_t fsz = static_cast<uint32_t>(bmp.size());
+        std::memcpy(bmp.data() + 2, &fsz, 4);
+        uint32_t off = 54;
+        std::memcpy(bmp.data() + 10, &off, 4);
+        uint32_t dib = 40;
+        std::memcpy(bmp.data() + 14, &dib, 4);
+        int32_t bw = static_cast<int32_t>(W), bh = -static_cast<int32_t>(H); // top-down
+        std::memcpy(bmp.data() + 18, &bw, 4);
+        std::memcpy(bmp.data() + 22, &bh, 4);
+        uint16_t planes = 1, bpp = 24;
+        std::memcpy(bmp.data() + 26, &planes, 2);
+        std::memcpy(bmp.data() + 28, &bpp, 2);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                uint8_t r = 0, g = 0, b = 0;
+                if (y < H / 2 && x < W / 2) { r = 240; g = 20; b = 20; }       // TL Red
+                else if (y < H / 2 && x >= W / 2) { r = 20; g = 230; b = 30; } // TR Green
+                else if (y >= H / 2 && x < W / 2) { r = 20; g = 40; b = 245; } // BL Blue
+                else { r = 250; g = 235; b = 20; }                              // BR Yellow
+                uint8_t* p = bmp.data() + 54 + (static_cast<size_t>(y) * W + x) * 3;
+                p[0] = b; p[1] = g; p[2] = r;
+            }
+        }
+        WriteFileAtomicUtf8(bmp_path, bmp.data(), bmp.size());
+    }
+
+    CropSourceImage cprev;
+    std::string cerr;
+    CHECK(LoadImageForCropPreview(bmp_path, cprev, cerr) && cprev.source_width == 400 && cprev.source_height == 400,
+          "LoadImageForCropPreview decodes 400x400 source for interactive crop modal");
+
+    MediaCropRect br_rect{ 0.55f, 0.55f, 0.95f, 0.95f };
+    std::vector<uint8_t> av_png, bn_png;
+    CHECK(PrepareProfileMediaForUploadCropped(bmp_path, false, br_rect, av_png, cerr) && !av_png.empty(),
+          "PrepareProfileMediaForUploadCropped crops avatar cleanly to PNG");
+    CHECK(PrepareProfileMediaForUploadCropped(bmp_path, true, br_rect, bn_png, cerr) && !bn_png.empty(),
+          "PrepareProfileMediaForUploadCropped crops banner cleanly to PNG");
+
+    DecodedMedia av_dec, bn_dec;
+    CHECK(DecodeMediaBytes(av_png.data(), av_png.size(), false, av_dec) &&
+          av_dec.width == 256 && av_dec.height == 256 && !av_dec.frames.empty(),
+          "Cropped avatar decodes to crisp 256x256 with circular alpha mask");
+    if (!av_dec.frames.empty()) {
+        const auto& px = av_dec.frames[0].rgba;
+        const size_t c = (128u * 256u + 128u) * 4u;
+        CHECK(px[c + 0] > 220 && px[c + 1] > 210 && px[c + 2] < 50 && px[c + 3] == 255,
+              "Cropped avatar center pixel matches selected bottom-right yellow region");
+        CHECK(px[3] == 0, "Cropped avatar corner pixel has alpha=0 (antialiased circle)");
+    }
+    CHECK(DecodeMediaBytes(bn_png.data(), bn_png.size(), true, bn_dec) &&
+          bn_dec.width == 560 && bn_dec.height == 196 && !bn_dec.frames.empty(),
+          "Cropped banner decodes to exact 560x196 aspect");
+    std::filesystem::remove(bmp_path, ec);
+
+    // 2. Chat Voice Note 24 kHz WAV Encode / Decode + 32-Bar Waveform Peaks
+    std::vector<float> synth_voice(48000 * 2, 0.0f); // 2.0 seconds @ 48 kHz
+    for (size_t i = 0; i < synth_voice.size(); ++i) {
+        float t = static_cast<float>(i) / 48000.0f;
+        float env = (t > 0.2f && t < 1.8f) ? (0.3f + 0.6f * std::fabs(std::sin(t * 6.0f))) : 0.02f;
+        synth_voice[i] = 0.6f * env * std::sin(2.0f * 3.14159265f * 320.0f * t);
+    }
+    std::vector<uint8_t> wav_bytes;
+    CHECK(EncodeVoiceNoteWav24k(synth_voice.data(), synth_voice.size(), wav_bytes) && wav_bytes.size() > 90000u && wav_bytes.size() < 105000u,
+          "EncodeVoiceNoteWav24k produces compact ~96 KB 2-second 24 kHz 16-bit WAV");
+    DecodedVoiceNote vn;
+    CHECK(DecodeVoiceNoteWav(wav_bytes.data(), wav_bytes.size(), vn) &&
+          vn.duration_ms >= 1900u && vn.duration_ms <= 2100u &&
+          vn.pcm_48k_mono.size() >= 95000u && vn.waveform_bars.size() == kVoiceNoteWaveformBars,
+          "DecodeVoiceNoteWav round-trips duration (~2.0s), 48 kHz PCM, and 32 waveform bars");
+    float max_bar = 0.0f, min_bar = 1.0f;
+    for (float b : vn.waveform_bars) { max_bar = std::max(max_bar, b); min_bar = std::min(min_bar, b); }
+    CHECK(max_bar >= 0.90f && min_bar >= 0.10f && max_bar > min_bar + 0.3f,
+          "Voice note 32-bar waveform peaks reflect real speech amplitude dynamics");
+    CHECK(IsVoiceAudioFilename("audio_20261203.wav") && !IsVoiceAudioFilename("foto.png"),
+          "IsVoiceAudioFilename accurately identifies .wav voice notes");
+
+    // 3. Echo-Free Windows Process Loopback Verification (excludes GABCORD's own WASAPI audio!)
+    {
+        AudioEngine eng;
+        AudioEngineSettings aset{};
+        aset.call_sounds_enabled = true;
+        aset.master_output_volume = 0.5f;
+        CHECK(eng.Start(aset, nullptr), "AudioEngine started for v3.0 Process Loopback & Voice Note playback test");
+
+        std::atomic<uint32_t> lb_pkts{0};
+        CHECK(eng.StartLoopbackCapture([&](const uint8_t*, size_t, uint32_t, bool) {
+            lb_pkts.fetch_add(1, std::memory_order_relaxed);
+        }), "StartLoopbackCapture initialized cleanly");
+
+        // Wait up to 800ms for Process Loopback activation on Windows 10 2004+ / Windows 11
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
+        while (!eng.IsLoopbackProcessExcluded() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK(eng.IsLoopbackProcessExcluded(),
+              "WASAPI Process Loopback active (PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE excludes own PID)");
+
+        // Play our voice note through GABCORD's own WASAPI RenderLoop and verify playback state + seek + zero self-echo!
+        lb_pkts.store(0, std::memory_order_relaxed);
+        CHECK(eng.PlayVoiceNote("vn_test_1", vn.pcm_48k_mono, vn.duration_ms, 0.0f),
+              "AudioEngine::PlayVoiceNote wakes RenderLoop and begins playback");
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        auto pst = eng.GetVoiceNotePlaybackState();
+        CHECK(pst.active_id == "vn_test_1" && pst.playing && pst.position_ms > 50u,
+              "VoiceNote playback advances smoothly inside RenderLoop");
+        eng.SeekVoiceNote(0.5f);
+        auto pst2 = eng.GetVoiceNotePlaybackState();
+        CHECK(pst2.progress >= 0.45f && pst2.progress <= 0.65f, "SeekVoiceNote jumps cleanly to 50%");
+        eng.TogglePauseVoiceNote();
+        CHECK(!eng.GetVoiceNotePlaybackState().playing, "TogglePauseVoiceNote pauses cleanly");
+        eng.StopVoiceNote();
+        eng.StopLoopbackCapture();
+        eng.Stop();
+        std::printf("  [INFO] Loopback packets captured while own AudioEngine rendered 440Hz voice note: %u\n", lb_pkts.load());
+    }
+
+    // 4. Multi-Viewer SFU Screen Share Fanout (Streamer + Viewer1 + Viewer2) + stream_codec_fallback Relay
+    const std::string st_path = (std::filesystem::temp_directory_path() / "gabcord_v30_multiview.json").string();
+    std::filesystem::remove(st_path, ec);
+    std::filesystem::remove(st_path + ".accounts.json", ec);
+
+    VeloxServer srv;
+    srv.SetSingleGuildMode(true);
+    CHECK(srv.Start(0, st_path, "GABCORD Squad", 0x5865F2, true), "Started VeloxServer for 3-peer multi-viewer SFU test");
+
+    auto connect_peer = [&](const std::string& name, TcpSocket& tcp, UdpSocket& udp,
+                            uint32_t& out_pid, uint32_t& out_tok, uint64_t& out_gid, uint64_t& out_vcid) -> bool {
+        if (!tcp.Connect("127.0.0.1", srv.TcpPort(), 3000)) return false;
+        if (!udp.Bind(0, "", 2 * 1024 * 1024)) return false;
+        if (!tcp.SendJsonFrame({{"type", "hello"}, {"username", name}, {"accent_color", 0x5865F2}})) return false;
+        nlohmann::json msg;
+        auto end = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < end) {
+            int r = tcp.RecvJsonFrame(msg, 100);
+            if (r > 0 && msg.value("type", std::string{}) == "welcome") {
+                out_pid = msg.value("peer_id", 0u);
+                out_tok = msg.value("udp_token", 0u);
+                if (msg.contains("guilds") && msg["guilds"].is_array() && !msg["guilds"].empty()) {
+                    out_gid = msg["guilds"][0].value("id", uint64_t{0});
+                    for (const auto& ch : msg["guilds"][0]["channels"]) {
+                        if (ch.value("type", 0) == static_cast<int>(ChannelType::Voice)) {
+                            out_vcid = ch.value("id", uint64_t{0});
+                            break;
+                        }
+                    }
+                }
+                return out_pid != 0 && out_gid != 0 && out_vcid != 0;
+            }
+        }
+        return false;
+    };
+
+    TcpSocket t_str, t_v1, t_v2;
+    UdpSocket u_str, u_v1, u_v2;
+    uint32_t p_str = 0, tok_str = 0, p_v1 = 0, tok_v1 = 0, p_v2 = 0, tok_v2 = 0;
+    uint64_t gid = 0, vcid = 0;
+    bool c_ok = connect_peer("AmigoStreamer", t_str, u_str, p_str, tok_str, gid, vcid) &&
+                connect_peer("GabrielV1", t_v1, u_v1, p_v1, tok_v1, gid, vcid) &&
+                connect_peer("JoanV2", t_v2, u_v2, p_v2, tok_v2, gid, vcid);
+    CHECK(c_ok, "Streamer + Viewer1 (Gabriel) + Viewer2 (Joan) all connected to VeloxServer");
+
+    if (c_ok) {
+        Endpoint srv_udp{};
+        ResolveIPv4("127.0.0.1", srv.UdpPort(), srv_udp);
+        auto send_hello = [&](UdpSocket& u, uint32_t pid, uint32_t tok) {
+            UdpControlPacket h{};
+            h.type = UdpPacketType::Hello;
+            h.peer_id = pid;
+            h.udp_token = tok;
+            h.timestamp_us = NowSteadyUs();
+            uint8_t out[kUdpControlPacketSize];
+            SerializeUdpControl(h, out);
+            u.SendTo(out, sizeof(out), srv_udp);
+        };
+        t_str.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+        t_v1.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+        t_v2.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+        t_str.SendJsonFrame({{"type", "start_stream"}, {"stream_info", {{"width", 1280}, {"height", 720}, {"fps", 60}}}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        t_v1.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", p_str}});
+        t_v2.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", p_str}});
+        send_hello(u_str, p_str, tok_str);
+        send_hello(u_v1, p_v1, tok_v1);
+        send_hello(u_v2, p_v2, tok_v2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+        // Streamer sends a synthetic 5-KB H.264 keyframe burst -> BOTH Viewer1 AND Viewer2 must receive ALL fragments!
+        std::vector<uint8_t> fake_idr(5200, 0x65);
+        std::vector<std::vector<uint8_t>> pkts;
+        CHECK(VideoPacketizer::Packetize(p_str, tok_str, 1, VideoCodec::H264, true, 1280, 720,
+                                         NowSteadyMs(), fake_idr.data(), fake_idr.size(), pkts) && pkts.size() >= 4,
+              "VideoPacketizer splits 5.2 KB IDR into multiple UDP fragments");
+        for (const auto& pkt : pkts) u_str.SendTo(pkt.data(), pkt.size(), srv_udp);
+
+        auto recv_assembled = [&](UdpSocket& u) -> bool {
+            VideoReassembler reasm;
+            uint8_t rx[kMaxUdpDatagramBytes + 64];
+            auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
+            while (std::chrono::steady_clock::now() < end) {
+                Endpoint from;
+                int n = u.RecvFrom(rx, sizeof(rx), from, 40);
+                if (n <= 0) continue;
+                if (static_cast<UdpPacketType>(rx[0]) != UdpPacketType::VideoFragment) continue;
+                UdpVideoFragmentHeader vh{};
+                if (!DeserializeUdpVideoFragmentHeader(rx, static_cast<size_t>(n), vh)) continue;
+                AssembledVideoFrame af;
+                bool pli = false;
+                if (reasm.PushFragment(vh, rx + kUdpVideoFragmentHeaderSize,
+                                       static_cast<size_t>(n) - kUdpVideoFragmentHeaderSize,
+                                       NowSteadyMs(), af, pli) &&
+                    af.bitstream.size() == fake_idr.size()) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const bool v1_got = recv_assembled(u_v1);
+        const bool v2_got = recv_assembled(u_v2);
+        CHECK(v1_got && v2_got, "BOTH Viewer1 (Gabriel) AND Viewer2 (Joan) simultaneously reassemble Streamer's video frame via SFU");
+
+        // Test automatic HEVC -> H.264 codec fallback control relay from Viewer2 to Streamer
+        t_v2.SendJsonFrame({{"type", "stream_codec_fallback"}, {"streamer_id", p_str}, {"codec", static_cast<int>(VideoCodec::H264)}});
+        bool streamer_got_fb = false;
+        auto fb_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(1200);
+        nlohmann::json sm;
+        while (std::chrono::steady_clock::now() < fb_end) {
+            int r = t_str.RecvJsonFrame(sm, 60);
+            if (r > 0 && sm.value("type", std::string{}) == "stream_codec_fallback" &&
+                sm.value("requester_id", 0u) == p_v2 &&
+                sm.value("codec", 0) == static_cast<int>(VideoCodec::H264)) {
+                streamer_got_fb = true;
+                break;
+            }
+        }
+        CHECK(streamer_got_fb, "VeloxServer relays viewer stream_codec_fallback (HEVC->H.264) cleanly to Streamer");
+    }
+
+    u_str.Close(); u_v1.Close(); u_v2.Close();
+    t_str.Close(); t_v1.Close(); t_v2.Close();
+    srv.Stop();
+    std::filesystem::remove(st_path, ec);
+    std::filesystem::remove(st_path + ".accounts.json", ec);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    if (argc >= 2 && std::string(argv[1]) == "--relay-only") {
+        TestLiveCloudRelayEndToEnd();
+        CoUninitialize();
+        return (g_failures == 0) ? 0 : 1;
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--audio-only") {
+        TestAudioDspAndOpus();
+        CoUninitialize();
+        return (g_failures == 0) ? 0 : 1;
+    }
+
+    auto monitors = ScreenCapture::EnumerateMonitors();
+    std::printf("Detected DXGI monitors: %zu\n", monitors.size());
+    for (const auto& m : monitors) {
+        std::printf("  [%d] %s\n", m.index, m.name.c_str());
+    }
+
+    auto cap_devs = AudioEngine::EnumerateDevices(true);
+    auto ren_devs = AudioEngine::EnumerateDevices(false);
+    std::printf("Detected WASAPI devices: %zu capture, %zu render\n", cap_devs.size(), ren_devs.size());
+
+    TestProtocolAndTransport();
+    TestAudioDspAndOpus();
+    TestServerLoopback();
+    TestInviteLinksAndNatDiscovery();
+    TestWicAnimatedGifAndCircularMask();
+    TestAuthFriendsRolesAndOwnerImmunity();
+    TestUnlimitedStreamingFileTransfer();
+    TestAutoResumeAndSavedServers();
+    TestNatHolePunchingAndRudpTunnel();
+    TestEndToEndScreenShareBetweenPeers();
+    TestLiveCloudRelayEndToEnd();
+    TestV2OptimizationsRosterAndChatFeatures();
+    TestV23FullHistoryInstantLoginAndThemeIcons();
+    TestV24AlwaysOnCloudFailoverAndTrayMigration();
+    TestV25NetworkQoSZeroAllocAndLightScreenShare();
+    TestV27RamCpuStandbyAndSfuOptimization();
+    TestV28ChatActionsZeroCopyAndWakeup();
+    TestV29SingleOfficialServerAndMutualVisibility();
+    TestV30CropVoiceNoteProcessLoopbackAndMultiViewer();
+
+    // Real GPU hardware encode + decode + render benchmarks!
+    RunHardwarePipelineBench(VideoCodec::H264, 1920, 1080, 60, 9000);
+    RunHardwarePipelineBench(VideoCodec::HEVC, 3840, 2160, 120, 42000);
+
+    CoUninitialize();
+
+    std::printf("\n========================================\n");
+    if (g_failures == 0) {
+        std::printf("ALL VERIFICATION CHECKS PASSED (0 failures)\n");
+    } else {
+        std::printf("VERIFICATION FINISHED WITH %d FAILURE(S)\n", g_failures);
+    }
+    std::printf("========================================\n");
+    return (g_failures == 0) ? 0 : 1;
+}

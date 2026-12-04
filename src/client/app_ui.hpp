@@ -1,0 +1,320 @@
+#pragma once
+
+#include "audio/voice_note.hpp"
+#include "client/client_core.hpp"
+#include "client/media_cache.hpp"
+#include "video/video_processor.hpp"
+
+#include <windows.h>
+#include <d3d11.h>
+#include <imgui.h>
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace velox {
+
+enum class ToastKind : uint8_t {
+    Info    = 0,
+    Success = 1,
+    Error   = 2
+};
+
+class AppUI {
+public:
+    AppUI() = default;
+    ~AppUI();
+
+    bool Init(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* ctx, ClientCore* core);
+    void Shutdown();
+    void OnDeviceLost();
+    bool OnDeviceRestored(ID3D11Device* device, ID3D11DeviceContext* ctx);
+    void OnEnterBackground();
+
+    void ApplyThemeAndFonts(float dpi_scale = 1.0f);
+    void ApplyThemeColors(int theme_id);
+    bool ConsumePendingFontRebuild();
+    bool ConsumePendingThemeIcon(int& out_theme_id);
+    ImVec4 GetClearColor() const;
+    void Render();
+
+    void HandleExternalInviteLink(const std::string& link);
+    void HandleDroppedFiles(const std::vector<std::string>& utf8_paths);
+    bool WantsHighFps() const { return wants_high_fps_; }
+    bool WantsActiveAnimation() const { return wants_active_anim_; }
+
+private:
+    float S(float px) const;
+    bool BeginCleanModal(const char* name, ImVec2 unscaled_size, bool& out_should_close,
+                         bool allow_esc = true, bool dynamic_height = false, bool no_scrollbar = false);
+
+    bool CreateLogoTexture(ID3D11Device* device, int theme_id = 0);
+    uint32_t ResolveServerColorRgb(uint32_t guild_accent_rgb) const;
+    ID3D11ShaderResourceView* ResolveMediaSrv(const std::string& hash, bool is_banner, uint32_t now_ms);
+    ID3D11ShaderResourceView* ResolveChatPreviewSrv(const std::string& hash, uint32_t now_ms,
+                                                    uint32_t* out_w = nullptr, uint32_t* out_h = nullptr);
+    void DrawUserAvatar(ImDrawList* dl, ImVec2 center, float radius, uint32_t accent_rgb,
+                        const std::string& username, const std::string& avatar_hash,
+                        ImFont* initials_font, uint32_t now_ms);
+    void DrawProfileBanner(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float top_rounding,
+                           uint32_t banner_rgb, const std::string& banner_hash, uint32_t now_ms);
+    void DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active_guild,
+                                const ClientSnapshot& snap, bool is_self, bool is_preview,
+                                float card_w, uint32_t now_ms, bool& out_close_popout);
+    PeerInfo BuildSelfPeerInfo(const ClientSnapshot& snap) const;
+    void OpenProfilePopout(const PeerInfo& peer, bool is_self, ImVec2 anchor, bool prefer_left);
+    void RenderUserProfilePopout(const ClientSnapshot& snap, const GuildInfo* active_guild);
+    void RenderToast(const ImGuiViewport* vp);
+    void RenderImageLightbox();
+
+    // Auth Screen & Config Modal
+    void RenderAuthScreen(const ClientSnapshot& snap);
+    void RenderAuthConfigModal();
+
+    // Main Views
+    void RenderServerRail(const ClientSnapshot& snap);
+    void RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* active_guild);
+    void RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h);
+    void RenderEmptyCanvas(const ClientSnapshot& snap);
+    void RenderFriendsView(const ClientSnapshot& snap);
+    void RenderCenterArea(const ClientSnapshot& snap, const GuildInfo* active_guild);
+    void RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_guild, const ChannelInfo* active_text_ch);
+    void RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active_guild, const VideoTelemetry& telem);
+    void RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active_guild);
+    void RenderPeerContextMenu(const PeerInfo& peer, const GuildInfo* active_guild, const ClientSnapshot& snap, bool is_self);
+
+    // Clean Static Modals (all support X, ESC, and click-outside backdrop close)
+    void RenderCreateOrJoinModal(const ClientSnapshot& snap);
+    void RenderInviteModal(const ClientSnapshot& snap, const GuildInfo* active_guild);
+    void RenderCreateChannelModal(const GuildInfo* active_guild);
+    void RenderEditChannelModal(const GuildInfo* active_guild);
+    void RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* active_guild);
+    void RenderFormattedChatText(const std::string& content, const GuildInfo* active_guild,
+                                 const ClientSnapshot& snap, float max_w,
+                                 const std::string& self_h_low, const std::string& self_u_low);
+    void RenderScreenShareModal(const ClientSnapshot& snap);
+    void RenderSettingsModal(const ClientSnapshot& snap);
+    void RenderMediaCropModal(const ClientSnapshot& snap);
+    bool BeginMediaCrop(const std::string& utf8_path, bool is_banner);
+    void ReleaseMediaCropResources();
+    void RenderQuickSwitcherModal(const ClientSnapshot& snap);
+    void DrawSignalBars(ImDrawList* dl, ImVec2 origin, float height, uint32_t rtt_ms, uint8_t loss_pct) const;
+    static std::string FormatCallDuration(uint32_t elapsed_ms);
+    static void OpenExternalUrl(const std::string& url);
+
+    void RefreshDevicesAndMonitors();
+    void EnsureValidSelections(const ClientSnapshot& snap);
+    void ShowToast(const std::string& msg, ToastKind kind = ToastKind::Info, uint32_t duration_ms = 2600);
+    void ShowToast(const std::string& msg, uint32_t duration_ms);
+
+    static std::string TruncateToWidth(const std::string& text, float max_px);
+    static ImU32 RgbToImU32(uint32_t rgb, uint8_t alpha = 255);
+    static ImVec4 RgbToImVec4(uint32_t rgb, float alpha = 1.0f);
+    static std::string InitialsOf(const std::string& name);
+    static std::string FormatTimeHHMM(int64_t epoch_ms);
+    static std::string FormatDateDayLabel(int64_t epoch_ms, int64_t today_day_key, int64_t yesterday_day_key);
+    static int64_t LocalDayKey(int64_t epoch_ms);
+    static std::string FoldSearchText(const std::string& utf8);
+    static std::string VirtualKeyName(int vk);
+
+    HWND hwnd_ = nullptr;
+    ID3D11Device* device_ = nullptr;
+    ClientCore* core_ = nullptr;
+    GpuNv12Renderer nv12_renderer_;
+    MediaTextureCache media_cache_;
+
+    ID3D11Texture2D* logo_tex_ = nullptr;
+    ID3D11ShaderResourceView* logo_srv_ = nullptr;
+    int logo_tex_theme_ = -1;
+    bool pending_theme_icon_sync_ = false;
+    int pending_theme_icon_id_ = 0;
+
+    float os_dpi_scale_ = 1.0f;
+    float dpi_scale_ = 1.0f;
+    int applied_theme_ = -1;
+    float applied_ui_scale_ = 1.0f;
+    bool pending_font_rebuild_ = false;
+    ImFont* font_regular_ = nullptr;
+    ImFont* font_semibold_ = nullptr;
+    ImFont* font_title_ = nullptr;
+    ImFont* font_small_ = nullptr;
+
+    uint64_t selected_guild_id_ = 0;
+    uint64_t selected_text_channel_id_ = 0;
+    std::string pending_select_guild_name_;
+    bool viewing_friends_ = false;
+    int friends_tab_ = 0; // 0 = Online, 1 = Todos, 2 = Pendentes, 3 = Adicionar amigo
+    bool viewing_voice_stage_ = false;
+    bool show_voice_side_chat_ = false;
+    bool show_member_list_ = true;
+    bool stream_theatre_mode_ = false;
+    bool show_stream_stats_ = false;
+    bool wants_high_fps_ = false;
+    bool wants_active_anim_ = false;
+    uint32_t last_rendered_stream_key_ = 0;
+    uint32_t last_audio_topo_ver_ = 0;
+
+    // Collapsible sidebar categories
+    bool collapse_text_channels_ = false;
+    bool collapse_voice_channels_ = false;
+
+    // Chat v2 state: Reply, Edit, Search (Ctrl+F), Pinned popover, @Mentions, Quick Switcher (Ctrl+K)
+    uint64_t replying_to_msg_id_ = 0;
+    std::string replying_to_author_;
+    std::string replying_to_preview_;
+    uint64_t editing_msg_id_ = 0;
+    char buf_edit_msg_[2048]{};
+    bool focus_edit_input_ = false;
+    bool show_chat_search_ = false;
+    bool focus_chat_search_ = false;
+    char buf_chat_search_[128]{};
+    int last_search_match_count_ = 0;
+    bool show_pinned_popup_ = false;
+    bool show_channel_files_popup_ = false;
+    bool was_pinned_popup_open_ = false;
+    bool was_files_popup_open_ = false;
+    uint32_t pinned_popup_closed_ms_ = 0;
+    uint32_t files_popup_closed_ms_ = 0;
+    int channel_files_filter_ = 0; // 0=Todos, 1=Imagens, 2=Arquivos
+    uint64_t reaction_picker_msg_id_ = 0;
+    bool open_reaction_picker_ = false;
+    ImVec2 reaction_picker_anchor_{0.0f, 0.0f};
+    uint64_t hovered_msg_id_ = 0;
+    ImVec2 hovered_msg_bar_min_{0.0f, 0.0f};
+    ImVec2 hovered_msg_bar_max_{0.0f, 0.0f};
+    uint64_t ctx_menu_msg_id_ = 0;
+    bool any_rail_animating_ = false;
+    uint32_t copied_code_until_ms_ = 0;
+    bool chat_at_bottom_ = true;
+    int chat_unread_below_ = 0;
+    bool force_scroll_bottom_ = false;
+    bool open_edit_channel_modal_ = false;
+    uint64_t edit_channel_id_ = 0;
+    char buf_edit_ch_name_[64]{};
+    char buf_edit_ch_topic_[128]{};
+    char buf_quick_status_[96]{};
+    bool open_quick_switcher_ = false;
+    bool focus_quick_switcher_ = false;
+    char buf_quick_switch_[128]{};
+    bool stream_audio_muted_ = false;
+    float saved_stream_vol_ = 0.85f;
+
+    // Smooth per-guild server rail hover/selection lerp
+    std::unordered_map<uint64_t, float> rail_anim_;
+
+    // Modal triggers & state
+    bool open_create_join_modal_ = false;
+    int create_join_tab_ = 0; // 0 = Criar servidor, 1 = Entrar com convite
+    bool open_invite_modal_ = false;
+    bool open_channel_modal_ = false;
+    bool open_roles_modal_ = false;
+    bool open_share_modal_ = false;
+    bool open_settings_modal_ = false;
+    bool open_auth_cfg_modal_ = false;
+    bool auto_open_invite_on_connect_ = false;
+    bool settings_was_open_ = false;
+    uint32_t copied_btn_until_ms_ = 0;
+    uint32_t modal_ignore_outside_until_ms_ = 0;
+
+    // Chat Image Lightbox state
+    bool open_lightbox_ = false;
+    ChatAttachment lightbox_att_{};
+
+    // Discord-style Interactive Avatar & Banner Crop/Zoom Modal state
+    bool open_crop_modal_ = false;
+    bool crop_modal_active_ = false;
+    bool crop_is_banner_ = false;
+    bool crop_is_animated_gif_ = false;
+    std::string crop_source_path_;
+    uint32_t crop_src_w_ = 0;
+    uint32_t crop_src_h_ = 0;
+    uint32_t crop_prev_w_ = 0;
+    uint32_t crop_prev_h_ = 0;
+    ID3D11Texture2D* crop_tex_ = nullptr;
+    ID3D11ShaderResourceView* crop_srv_ = nullptr;
+    float crop_zoom_ = 1.0f;
+    float crop_pan_x_ = 0.0f; // pixel offset in unscaled stage coordinates
+    float crop_pan_y_ = 0.0f;
+    bool crop_dragging_ = false;
+
+    // Chat Voice Message cache & pending autoplay (decoded 48 kHz mono PCM + 32 waveform bars per file_id)
+    struct CachedVoiceNote {
+        bool ready = false;
+        bool failed = false;
+        std::string local_path;
+        DecodedVoiceNote decoded;
+    };
+    std::unordered_map<std::string, CachedVoiceNote> voice_note_cache_;
+    std::string pending_autoplay_voice_file_id_;
+    uint64_t voice_rec_guild_id_ = 0;
+    uint64_t voice_rec_channel_id_ = 0;
+
+    // Auth screen buffers & UX toggles
+    int auth_mode_ = 0; // 0 = Login, 1 = Register
+    bool auth_show_pw_ = false;
+    bool auth_show_pw2_ = false;
+    char buf_auth_email_[128]{};
+    char buf_auth_password_[128]{};
+    char buf_auth_password2_[128]{};
+    char buf_auth_name_[64]{};
+    char buf_auth_handle_[40]{};
+    char buf_auth_code_[16]{};
+
+    // Cloud auth setup buffers (only shown while Supabase URL/Key are not yet compiled into binary)
+    char buf_cfg_sb_url_[192]{};
+    char buf_cfg_sb_key_[256]{};
+
+    // Friends & Roles editor buffers
+    char buf_add_friend_[128]{};
+    int roles_modal_tab_ = 0; // 0 = Cargos, 1 = Banidos
+    uint64_t selected_role_id_ = 0;
+    RoleInfo draft_role_{};
+    bool draft_role_loaded_ = false;
+    char buf_role_name_[48]{};
+
+    // Discord-style User Profile Popout Card state
+    bool profile_popout_just_opened_ = false;
+    bool profile_popout_is_self_ = false;
+    uint32_t profile_popout_peer_id_ = 0;
+    PeerInfo profile_popout_fallback_{};
+    ImVec2 profile_popout_anchor_{0.0f, 0.0f};
+    bool profile_popout_prefer_left_ = false;
+    float profile_popout_last_h_ = 330.0f;
+
+    // Form buffers
+    char buf_username_[64]{};
+    char buf_custom_status_[96]{};
+    char buf_bio_[256]{};
+    char buf_join_link_[512]{};
+    char buf_new_server_name_[64]{};
+    int new_server_color_idx_ = 0;
+    int input_host_port_ = kDefaultPort;
+
+    char buf_channel_name_[64]{};
+    int new_channel_type_ = 0;
+
+    char buf_chat_input_[2048]{};
+    bool focus_chat_input_ = false;
+    uint64_t last_scrolled_channel_id_ = 0;
+    size_t last_chat_msg_count_ = 0;
+    int settings_section_ = 0;
+    bool show_share_advanced_ = false;
+
+    std::vector<AudioDeviceInfo> cap_devices_;
+    std::vector<AudioDeviceInfo> ren_devices_;
+    std::vector<MonitorInfo> monitors_;
+    StreamSettings draft_stream_{};
+    bool capturing_ptt_key_ = false;
+    bool capturing_mute_key_ = false;
+    bool capturing_deafen_key_ = false;
+    bool capturing_leave_key_ = false;
+    uint32_t key_capture_ignore_until_ms_ = 0;
+
+    std::string toast_text_;
+    ToastKind toast_kind_ = ToastKind::Info;
+    uint32_t toast_until_ms_ = 0;
+};
+
+} // namespace velox

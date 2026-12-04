@@ -1,0 +1,491 @@
+#include "video/mf_decoder.hpp"
+
+#include <strmif.h>
+#include <codecapi.h>
+#include <mferror.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+namespace velox {
+
+namespace {
+
+const GUID kGuidDecLowLatencyMode = { STATIC_CODECAPI_AVLowLatencyMode };
+
+std::string WideToUtf8Dec(const wchar_t* ws) {
+    if (!ws || !*ws) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 1) return {};
+    std::string out(static_cast<size_t>(len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+} // namespace
+
+MfVideoDecoder::~MfVideoDecoder() {
+    Shutdown();
+}
+
+bool MfVideoDecoder::IsCodecSupported(VideoCodec codec) {
+    HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool mf_ok = SUCCEEDED(MFStartup(MF_VERSION));
+    bool found = false;
+    if (mf_ok) {
+        MFT_REGISTER_TYPE_INFO in_info = { MFMediaType_Video,
+            (codec == VideoCodec::HEVC) ? MFVideoFormat_HEVC : MFVideoFormat_H264 };
+        IMFActivate** acts = nullptr;
+        UINT32 count = 0;
+        if (SUCCEEDED(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
+                                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                                &in_info, nullptr, &acts, &count))) {
+            found = (count > 0);
+            for (UINT32 i = 0; i < count; ++i) acts[i]->Release();
+            CoTaskMemFree(acts);
+        }
+        MFShutdown();
+    }
+    if (co_hr == S_OK || co_hr == S_FALSE) CoUninitialize();
+    return found;
+}
+
+bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t initial_height) {
+    Shutdown();
+    if (FAILED(MFStartup(MF_VERSION))) {
+        last_error_ = "MFStartup falhou no decoder.";
+        return false;
+    }
+    mf_started_ = true;
+    codec_ = codec;
+    coded_w_ = display_w_ = (initial_width >= 16) ? initial_width : 1920;
+    coded_h_ = display_h_ = (initial_height >= 16) ? initial_height : 1080;
+
+    // Create dedicated D3D11 device for DXVA hardware-accelerated decoding
+    D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    D3D_FEATURE_LEVEL chosen{};
+    if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                    D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                    levels, 2, D3D11_SDK_VERSION, &d3d_device_, &chosen, &d3d_ctx_))) {
+        ID3D10Multithread* mt = nullptr;
+        if (SUCCEEDED(d3d_device_->QueryInterface(__uuidof(ID3D10Multithread), reinterpret_cast<void**>(&mt))) && mt) {
+            mt->SetMultithreadProtected(TRUE);
+            mt->Release();
+        }
+        if (SUCCEEDED(MFCreateDXGIDeviceManager(&dxgi_reset_token_, &dxgi_mgr_)) && dxgi_mgr_) {
+            dxgi_mgr_->ResetDevice(d3d_device_, dxgi_reset_token_);
+        }
+    }
+
+    MFT_REGISTER_TYPE_INFO in_info = {
+        MFMediaType_Video,
+        (codec_ == VideoCodec::HEVC) ? MFVideoFormat_HEVC : MFVideoFormat_H264
+    };
+    IMFActivate** activates = nullptr;
+    UINT32 count = 0;
+    HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
+                           MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                           &in_info, nullptr, &activates, &count);
+    if (FAILED(hr) || count == 0 || !activates) {
+        last_error_ = (codec_ == VideoCodec::HEVC)
+            ? "Decoder HEVC nao encontrado (instale a Extensao de Video HEVC do Windows ou use H.264)."
+            : "Decoder H.264 do Windows nao encontrado.";
+        Shutdown();
+        return false;
+    }
+
+    bool ok = false;
+    for (UINT32 i = 0; i < count && !ok; ++i) {
+        IMFTransform* cand = nullptr;
+        if (FAILED(activates[i]->ActivateObject(__uuidof(IMFTransform), reinterpret_cast<void**>(&cand))) || !cand) {
+            continue;
+        }
+
+        WCHAR* fname = nullptr;
+        UINT32 flen = 0;
+        std::string friendly = "MF Video Decoder";
+        if (SUCCEEDED(activates[i]->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &fname, &flen)) && fname) {
+            friendly = WideToUtf8Dec(fname);
+            CoTaskMemFree(fname);
+        }
+
+        IMFAttributes* attrs = nullptr;
+        bool d3d11_aware = false;
+        if (SUCCEEDED(cand->GetAttributes(&attrs)) && attrs) {
+            if (MFGetAttributeUINT32(attrs, MF_TRANSFORM_ASYNC, 0) != 0) {
+                attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+            }
+            attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+            d3d11_aware = (MFGetAttributeUINT32(attrs, MF_SA_D3D11_AWARE, 0) != 0);
+            attrs->Release();
+        }
+
+        // Enable zero-buffering low latency via ICodecAPI
+        ICodecAPI* capi = nullptr;
+        if (SUCCEEDED(cand->QueryInterface(IID_ICodecAPI, reinterpret_cast<void**>(&capi))) && capi) {
+            VARIANT v{};
+            VariantInit(&v);
+            v.vt = VT_BOOL;
+            v.boolVal = VARIANT_TRUE;
+            capi->SetValue(&kGuidDecLowLatencyMode, &v);
+            capi->Release();
+        }
+
+        bool bound_dxva = false;
+        if (d3d11_aware && dxgi_mgr_) {
+            if (SUCCEEDED(cand->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgi_mgr_)))) {
+                bound_dxva = true;
+            }
+        }
+
+        IMFMediaType* in_type = nullptr;
+        MFCreateMediaType(&in_type);
+        in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        in_type->SetGUID(MF_MT_SUBTYPE, (codec_ == VideoCodec::HEVC) ? MFVideoFormat_HEVC : MFVideoFormat_H264);
+        in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        MFSetAttributeSize(in_type, MF_MT_FRAME_SIZE, display_w_, display_h_);
+
+        hr = cand->SetInputType(0, in_type, 0);
+        in_type->Release();
+        if (FAILED(hr)) {
+            cand->Release();
+            continue;
+        }
+
+        mft_ = cand;
+        d3d_accel_ = bound_dxva;
+        decoder_name_ = friendly + (bound_dxva ? " (DXVA HW)" : " (SW)");
+
+        if (!ConfigureOutputType()) {
+            mft_->Release();
+            mft_ = nullptr;
+            continue;
+        }
+
+        mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        ok = true;
+    }
+
+    for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
+    CoTaskMemFree(activates);
+
+    if (!ok) {
+        if (last_error_.empty()) last_error_ = "Falha ao configurar MFT decoder.";
+        Shutdown();
+        return false;
+    }
+    return true;
+}
+
+bool MfVideoDecoder::ConfigureOutputType() {
+    if (!mft_) return false;
+    for (DWORD idx = 0; ; ++idx) {
+        IMFMediaType* out_type = nullptr;
+        HRESULT hr = mft_->GetOutputAvailableType(0, idx, &out_type);
+        if (FAILED(hr) || !out_type) break;
+
+        GUID sub{};
+        if (SUCCEEDED(out_type->GetGUID(MF_MT_SUBTYPE, &sub)) && sub == MFVideoFormat_NV12) {
+            hr = mft_->SetOutputType(0, out_type, 0);
+            if (SUCCEEDED(hr)) {
+                UINT32 w = 0, h = 0;
+                if (SUCCEEDED(MFGetAttributeSize(out_type, MF_MT_FRAME_SIZE, &w, &h)) && w > 0 && h > 0) {
+                    coded_w_ = w;
+                    coded_h_ = h;
+                    display_w_ = w;
+                    display_h_ = h;
+                }
+                MFVideoArea area{};
+                UINT32 blob_sz = 0;
+                if (SUCCEEDED(out_type->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE,
+                                                reinterpret_cast<UINT8*>(&area), sizeof(area), &blob_sz)) &&
+                    blob_sz == sizeof(area) && area.Area.cx > 0 && area.Area.cy > 0) {
+                    display_w_ = static_cast<uint32_t>(area.Area.cx);
+                    display_h_ = static_cast<uint32_t>(area.Area.cy);
+                }
+                UINT32 stride_u32 = 0;
+                if (SUCCEEDED(out_type->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride_u32))) {
+                    default_stride_ = static_cast<int32_t>(stride_u32);
+                } else {
+                    default_stride_ = static_cast<int32_t>(coded_w_);
+                }
+                out_type->Release();
+
+                MFT_OUTPUT_STREAM_INFO osi{};
+                if (SUCCEEDED(mft_->GetOutputStreamInfo(0, &osi))) {
+                    output_provides_samples_ = ((osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0) ||
+                                               ((osi.dwFlags & MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES) != 0);
+                }
+                return true;
+            }
+        }
+        out_type->Release();
+    }
+    return false;
+}
+
+void MfVideoDecoder::Shutdown() {
+    if (mft_) {
+        mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        mft_->Release();
+        mft_ = nullptr;
+    }
+    if (staging_tex_) { staging_tex_->Release(); staging_tex_ = nullptr; }
+    staging_w_ = staging_h_ = 0;
+    if (dxgi_mgr_) { dxgi_mgr_->Release(); dxgi_mgr_ = nullptr; }
+    if (d3d_ctx_) { d3d_ctx_->Release(); d3d_ctx_ = nullptr; }
+    if (d3d_device_) { d3d_device_->Release(); d3d_device_ = nullptr; }
+    if (mf_started_) {
+        MFShutdown();
+        mf_started_ = false;
+    }
+    d3d_accel_ = false;
+}
+
+bool MfVideoDecoder::Decode(const uint8_t* annexb_data, size_t len, uint64_t pts_100ns,
+                            std::vector<DecodedNv12Frame>& out_frames) {
+    out_frames.clear();
+    if (!mft_ || !annexb_data || len == 0) return false;
+
+    IMFMediaBuffer* buf = nullptr;
+    if (FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(len), &buf)) || !buf) return false;
+    BYTE* dst = nullptr;
+    if (SUCCEEDED(buf->Lock(&dst, nullptr, nullptr)) && dst) {
+        std::memcpy(dst, annexb_data, len);
+        buf->Unlock();
+        buf->SetCurrentLength(static_cast<DWORD>(len));
+    } else {
+        buf->Release();
+        return false;
+    }
+
+    IMFSample* sample = nullptr;
+    if (FAILED(MFCreateSample(&sample)) || !sample) {
+        buf->Release();
+        return false;
+    }
+    sample->AddBuffer(buf);
+    buf->Release();
+    sample->SetSampleTime(static_cast<LONGLONG>(pts_100ns));
+
+    HRESULT hr = mft_->ProcessInput(0, sample, 0);
+    if (hr == MF_E_NOTACCEPTING) {
+        // Drain first then retry
+        std::vector<DecodedNv12Frame> dummy;
+        MFT_OUTPUT_DATA_BUFFER odb{};
+        DWORD status = 0;
+        if (SUCCEEDED(mft_->ProcessOutput(0, 1, &odb, &status))) {
+            if (odb.pSample) {
+                DecodedNv12Frame f;
+                if (ExtractNv12Sample(odb.pSample, f)) out_frames.push_back(std::move(f));
+                odb.pSample->Release();
+            }
+            if (odb.pEvents) odb.pEvents->Release();
+        }
+        hr = mft_->ProcessInput(0, sample, 0);
+    }
+    sample->Release();
+    if (FAILED(hr)) {
+        return false;
+    }
+
+    // Drain all decoded frames ready now
+    while (true) {
+        MFT_OUTPUT_DATA_BUFFER odb{};
+        odb.dwStreamID = 0;
+        IMFSample* alloc_sample = nullptr;
+
+        if (!output_provides_samples_) {
+            MFT_OUTPUT_STREAM_INFO osi{};
+            mft_->GetOutputStreamInfo(0, &osi);
+            DWORD need_bytes = std::max<DWORD>(osi.cbSize, coded_w_ * coded_h_ * 3 / 2 + 4096);
+            if (SUCCEEDED(MFCreateSample(&alloc_sample)) && alloc_sample) {
+                IMFMediaBuffer* obuf = nullptr;
+                if (SUCCEEDED(MFCreateMemoryBuffer(need_bytes, &obuf)) && obuf) {
+                    alloc_sample->AddBuffer(obuf);
+                    obuf->Release();
+                }
+            }
+            odb.pSample = alloc_sample;
+        }
+
+        DWORD status = 0;
+        hr = mft_->ProcessOutput(0, 1, &odb, &status);
+        if (odb.pEvents) odb.pEvents->Release();
+
+        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            if (alloc_sample) alloc_sample->Release();
+            if (!ConfigureOutputType()) break;
+            continue;
+        }
+        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(hr)) {
+            if (alloc_sample) alloc_sample->Release();
+            break;
+        }
+
+        if (odb.pSample) {
+            DecodedNv12Frame f;
+            if (ExtractNv12Sample(odb.pSample, f)) {
+                out_frames.push_back(std::move(f));
+            }
+            odb.pSample->Release();
+        }
+    }
+
+    return true;
+}
+
+bool MfVideoDecoder::CopyD3D11Nv12ToCpu(ID3D11Texture2D* tex, UINT subresource, DecodedNv12Frame& out) {
+    if (!d3d_device_ || !d3d_ctx_ || !tex) return false;
+    D3D11_TEXTURE2D_DESC td{};
+    tex->GetDesc(&td);
+
+    if (!staging_tex_ || staging_w_ != td.Width || staging_h_ != td.Height) {
+        if (staging_tex_) { staging_tex_->Release(); staging_tex_ = nullptr; }
+        D3D11_TEXTURE2D_DESC sd{};
+        sd.Width = td.Width;
+        sd.Height = td.Height;
+        sd.MipLevels = 1;
+        sd.ArraySize = 1;
+        sd.Format = DXGI_FORMAT_NV12;
+        sd.SampleDesc.Count = 1;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(d3d_device_->CreateTexture2D(&sd, nullptr, &staging_tex_)) || !staging_tex_) {
+            return false;
+        }
+        staging_w_ = td.Width;
+        staging_h_ = td.Height;
+    }
+
+    d3d_ctx_->CopySubresourceRegion(staging_tex_, 0, 0, 0, 0, tex, subresource, nullptr);
+
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if (FAILED(d3d_ctx_->Map(staging_tex_, 0, D3D11_MAP_READ, 0, &map))) return false;
+
+    const uint32_t w = std::min(display_w_, td.Width);
+    const uint32_t h = std::min(display_h_, td.Height);
+    const uint32_t uv_h = (h + 1) / 2;
+    const uint32_t uv_w_bytes = ((w + 1) / 2) * 2;
+
+    out.width = w;
+    out.height = h;
+    out.y_stride = w;
+    out.uv_stride = uv_w_bytes;
+    out.y_plane.resize(static_cast<size_t>(w) * h);
+    out.uv_plane.resize(static_cast<size_t>(uv_w_bytes) * uv_h);
+
+    const auto* base = static_cast<const uint8_t*>(map.pData);
+    if (map.RowPitch == w) {
+        std::memcpy(out.y_plane.data(), base, static_cast<size_t>(w) * h);
+    } else {
+        for (uint32_t r = 0; r < h; ++r) {
+            std::memcpy(out.y_plane.data() + static_cast<size_t>(r) * w, base + static_cast<size_t>(r) * map.RowPitch, w);
+        }
+    }
+    const auto* uv_base = base + static_cast<size_t>(td.Height) * map.RowPitch;
+    if (map.RowPitch == uv_w_bytes) {
+        std::memcpy(out.uv_plane.data(), uv_base, static_cast<size_t>(uv_w_bytes) * uv_h);
+    } else {
+        for (uint32_t r = 0; r < uv_h; ++r) {
+            std::memcpy(out.uv_plane.data() + static_cast<size_t>(r) * uv_w_bytes,
+                        uv_base + static_cast<size_t>(r) * map.RowPitch, uv_w_bytes);
+        }
+    }
+
+    d3d_ctx_->Unmap(staging_tex_, 0);
+    return true;
+}
+
+bool MfVideoDecoder::ExtractNv12Sample(IMFSample* sample, DecodedNv12Frame& out) {
+    IMFMediaBuffer* buf = nullptr;
+    if (FAILED(sample->GetBufferByIndex(0, &buf)) || !buf) return false;
+
+    // 1. DXVA GPU texture path (fastest)
+    IMFDXGIBuffer* dxgi_buf = nullptr;
+    if (SUCCEEDED(buf->QueryInterface(__uuidof(IMFDXGIBuffer), reinterpret_cast<void**>(&dxgi_buf))) && dxgi_buf) {
+        ID3D11Texture2D* tex = nullptr;
+        UINT sub = 0;
+        bool ok = false;
+        if (SUCCEEDED(dxgi_buf->GetResource(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))) && tex) {
+            dxgi_buf->GetSubresourceIndex(&sub);
+            ok = CopyD3D11Nv12ToCpu(tex, sub, out);
+            tex->Release();
+        }
+        dxgi_buf->Release();
+        buf->Release();
+        return ok;
+    }
+
+    // 2. IMF2DBuffer CPU path
+    IMF2DBuffer* buf2d = nullptr;
+    if (SUCCEEDED(buf->QueryInterface(__uuidof(IMF2DBuffer), reinterpret_cast<void**>(&buf2d))) && buf2d) {
+        BYTE* scan0 = nullptr;
+        LONG pitch = 0;
+        if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch)) && scan0 && pitch > 0) {
+            const uint32_t w = display_w_;
+            const uint32_t h = display_h_;
+            const uint32_t uv_h = (h + 1) / 2;
+            const uint32_t uv_w_bytes = ((w + 1) / 2) * 2;
+            out.width = w;
+            out.height = h;
+            out.y_stride = w;
+            out.uv_stride = uv_w_bytes;
+            out.y_plane.resize(static_cast<size_t>(w) * h);
+            out.uv_plane.resize(static_cast<size_t>(uv_w_bytes) * uv_h);
+
+            for (uint32_t r = 0; r < h; ++r) {
+                std::memcpy(out.y_plane.data() + static_cast<size_t>(r) * w, scan0 + static_cast<size_t>(r) * pitch, w);
+            }
+            const BYTE* uv_base = scan0 + static_cast<size_t>(coded_h_) * pitch;
+            for (uint32_t r = 0; r < uv_h; ++r) {
+                std::memcpy(out.uv_plane.data() + static_cast<size_t>(r) * uv_w_bytes,
+                            uv_base + static_cast<size_t>(r) * pitch, uv_w_bytes);
+            }
+            buf2d->Unlock2D();
+            buf2d->Release();
+            buf->Release();
+            return true;
+        }
+        buf2d->Release();
+    }
+
+    // 3. Flat IMFMediaBuffer fallback
+    BYTE* ptr = nullptr;
+    DWORD cur_len = 0;
+    bool ok = false;
+    if (SUCCEEDED(buf->Lock(&ptr, nullptr, &cur_len)) && ptr) {
+        const uint32_t stride = (default_stride_ > 0) ? static_cast<uint32_t>(default_stride_) : coded_w_;
+        const size_t min_needed = static_cast<size_t>(stride) * coded_h_ +
+                                  static_cast<size_t>(stride) * ((display_h_ + 1) / 2);
+        if (cur_len >= min_needed) {
+            const uint32_t w = display_w_;
+            const uint32_t h = display_h_;
+            const uint32_t uv_h = (h + 1) / 2;
+            const uint32_t uv_w_bytes = ((w + 1) / 2) * 2;
+            out.width = w;
+            out.height = h;
+            out.y_stride = w;
+            out.uv_stride = uv_w_bytes;
+            out.y_plane.resize(static_cast<size_t>(w) * h);
+            out.uv_plane.resize(static_cast<size_t>(uv_w_bytes) * uv_h);
+
+            for (uint32_t r = 0; r < h; ++r) {
+                std::memcpy(out.y_plane.data() + static_cast<size_t>(r) * w, ptr + static_cast<size_t>(r) * stride, w);
+            }
+            const BYTE* uv_base = ptr + static_cast<size_t>(coded_h_) * stride;
+            for (uint32_t r = 0; r < uv_h; ++r) {
+                std::memcpy(out.uv_plane.data() + static_cast<size_t>(r) * uv_w_bytes,
+                            uv_base + static_cast<size_t>(r) * stride, uv_w_bytes);
+            }
+            ok = true;
+        }
+        buf->Unlock();
+    }
+    buf->Release();
+    return ok;
+}
+
+} // namespace velox

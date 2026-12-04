@@ -1,0 +1,306 @@
+#include "video/screen_capture.hpp"
+
+#include <windows.h>
+#include <cstdio>
+
+namespace velox {
+
+namespace {
+std::string WideToUtf8Local(const wchar_t* ws) {
+    if (!ws || !*ws) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 1) return {};
+    std::string out(static_cast<size_t>(len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), len, nullptr, nullptr);
+    return out;
+}
+} // namespace
+
+ScreenCapture::~ScreenCapture() {
+    Shutdown();
+}
+
+std::vector<MonitorInfo> ScreenCapture::EnumerateMonitors() {
+    std::vector<MonitorInfo> list;
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) {
+        return list;
+    }
+
+    int flat_idx = 0;
+    for (UINT a = 0; ; ++a) {
+        IDXGIAdapter1* adapter = nullptr;
+        if (factory->EnumAdapters1(a, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+        if (!adapter) continue;
+
+        for (UINT o = 0; ; ++o) {
+            IDXGIOutput* output = nullptr;
+            if (adapter->EnumOutputs(o, &output) == DXGI_ERROR_NOT_FOUND) break;
+            if (!output) continue;
+
+            DXGI_OUTPUT_DESC desc{};
+            if (SUCCEEDED(output->GetDesc(&desc)) && desc.AttachedToDesktop) {
+                MonitorInfo mi;
+                mi.index = flat_idx++;
+                mi.adapter_index = static_cast<int>(a);
+                mi.output_index = static_cast<int>(o);
+                mi.width = static_cast<uint32_t>(desc.DesktopCoordinates.right - desc.DesktopCoordinates.left);
+                mi.height = static_cast<uint32_t>(desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top);
+
+                DEVMODEW dm{};
+                dm.dmSize = sizeof(dm);
+                if (EnumDisplaySettingsW(desc.DeviceName, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 0) {
+                    mi.refresh_hz = static_cast<int>(dm.dmDisplayFrequency);
+                } else {
+                    mi.refresh_hz = 60;
+                }
+
+                std::string dev = WideToUtf8Local(desc.DeviceName);
+                mi.name = "Monitor " + std::to_string(mi.index + 1) + " (" +
+                          std::to_string(mi.width) + "x" + std::to_string(mi.height) +
+                          " @" + std::to_string(mi.refresh_hz) + "Hz)";
+                list.push_back(std::move(mi));
+            }
+            output->Release();
+        }
+        adapter->Release();
+    }
+
+    factory->Release();
+    return list;
+}
+
+bool ScreenCapture::Init(int monitor_index) {
+    Shutdown();
+    auto monitors = EnumerateMonitors();
+    if (monitors.empty()) {
+        last_error_ = "Nenhum monitor ativo encontrado via DXGI.";
+        return false;
+    }
+    if (monitor_index < 0 || monitor_index >= static_cast<int>(monitors.size())) {
+        monitor_index = 0;
+    }
+
+    const auto& mi = monitors[static_cast<size_t>(monitor_index)];
+    monitor_index_ = mi.index;
+    adapter_index_ = mi.adapter_index;
+    output_index_ = mi.output_index;
+    width_ = mi.width;
+    height_ = mi.height;
+
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) {
+        last_error_ = "CreateDXGIFactory1 falhou.";
+        return false;
+    }
+
+    IDXGIAdapter1* adapter = nullptr;
+    HRESULT hr = factory->EnumAdapters1(static_cast<UINT>(adapter_index_), &adapter);
+    factory->Release();
+    if (FAILED(hr) || !adapter) {
+        last_error_ = "Adapter DXGI nao encontrado.";
+        return false;
+    }
+
+    D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    D3D_FEATURE_LEVEL chosen{};
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
+                           levels, 2, D3D11_SDK_VERSION, &device_, &chosen, &context_);
+    if (FAILED(hr)) {
+        // Fallback without VIDEO_SUPPORT if adapter driver rejects it
+        hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                               levels, 2, D3D11_SDK_VERSION, &device_, &chosen, &context_);
+    }
+    adapter->Release();
+
+    if (FAILED(hr) || !device_ || !context_) {
+        last_error_ = "D3D11CreateDevice para captura falhou.";
+        Shutdown();
+        return false;
+    }
+
+    ID3D10Multithread* mt = nullptr;
+    if (SUCCEEDED(device_->QueryInterface(__uuidof(ID3D10Multithread), reinterpret_cast<void**>(&mt))) && mt) {
+        mt->SetMultithreadProtected(TRUE);
+        mt->Release();
+    }
+
+    if (!InitDuplicationOnly()) {
+        Shutdown();
+        return false;
+    }
+
+    return true;
+}
+
+bool ScreenCapture::InitDuplicationOnly() {
+    ReleaseDuplication();
+    if (!device_) return false;
+
+    IDXGIDevice* dxgi_dev = nullptr;
+    if (FAILED(device_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev))) || !dxgi_dev) {
+        last_error_ = "QueryInterface IDXGIDevice falhou.";
+        return false;
+    }
+    IDXGIAdapter* adapter = nullptr;
+    HRESULT hr = dxgi_dev->GetParent(__uuidof(IDXGIAdapter), reinterpret_cast<void**>(&adapter));
+    dxgi_dev->Release();
+    if (FAILED(hr) || !adapter) {
+        last_error_ = "GetParent IDXGIAdapter falhou.";
+        return false;
+    }
+
+    IDXGIOutput* output = nullptr;
+    hr = adapter->EnumOutputs(static_cast<UINT>(output_index_), &output);
+    adapter->Release();
+    if (FAILED(hr) || !output) {
+        last_error_ = "EnumOutputs falhou.";
+        return false;
+    }
+
+    IDXGIOutput1* output1 = nullptr;
+    hr = output->QueryInterface(__uuidof(IDXGIOutput1), reinterpret_cast<void**>(&output1));
+    output->Release();
+    if (FAILED(hr) || !output1) {
+        last_error_ = "IDXGIOutput1 nao suportado.";
+        return false;
+    }
+
+    hr = output1->DuplicateOutput(device_, &dupl_);
+    output1->Release();
+    if (FAILED(hr) || !dupl_) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "DuplicateOutput falhou (hr=0x%08lX).", (unsigned long)hr);
+        last_error_ = buf;
+        return false;
+    }
+
+    DXGI_OUTDUPL_DESC ddesc{};
+    dupl_->GetDesc(&ddesc);
+    if (ddesc.ModeDesc.Width > 0 && ddesc.ModeDesc.Height > 0) {
+        width_ = ddesc.ModeDesc.Width;
+        height_ = ddesc.ModeDesc.Height;
+    }
+
+    // Create persistent cached GPU texture matching monitor size
+    if (cached_tex_) {
+        cached_tex_->Release();
+        cached_tex_ = nullptr;
+    }
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = width_;
+    td.Height = height_;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    hr = device_->CreateTexture2D(&td, nullptr, &cached_tex_);
+    if (FAILED(hr) || !cached_tex_) {
+        last_error_ = "Falha ao criar textura de cache BGRA.";
+        ReleaseDuplication();
+        return false;
+    }
+    has_cached_frame_ = false;
+    return true;
+}
+
+void ScreenCapture::ReleaseDuplication() {
+    if (dupl_) {
+        dupl_->Release();
+        dupl_ = nullptr;
+    }
+}
+
+void ScreenCapture::Shutdown() {
+    ReleaseDuplication();
+    if (cached_tex_) {
+        cached_tex_->Release();
+        cached_tex_ = nullptr;
+    }
+    if (context_) {
+        context_->Release();
+        context_ = nullptr;
+    }
+    if (device_) {
+        device_->Release();
+        device_ = nullptr;
+    }
+    has_cached_frame_ = false;
+    width_ = height_ = 0;
+}
+
+bool ScreenCapture::AcquireFrame(ID3D11Texture2D** out_tex, uint32_t timeout_ms, bool& out_new_frame) {
+    out_new_frame = false;
+    if (!out_tex) return false;
+    *out_tex = nullptr;
+
+    if (!dupl_) {
+        if (!InitDuplicationOnly()) return false;
+    }
+
+    IDXGIResource* desktop_res = nullptr;
+    DXGI_OUTDUPL_FRAME_INFO frame_info{};
+    const uint32_t wait_ms = has_cached_frame_ ? timeout_ms : std::max<uint32_t>(timeout_ms, 50u);
+    HRESULT hr = dupl_->AcquireNextFrame(wait_ms, &frame_info, &desktop_res);
+
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        if (has_cached_frame_ && cached_tex_) {
+            *out_tex = cached_tex_;
+            return true;
+        }
+        return false;
+    }
+
+    if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
+        // Fullscreen mode switch, resolution change, or UAC secure desktop
+        InitDuplicationOnly();
+        if (has_cached_frame_ && cached_tex_) {
+            *out_tex = cached_tex_;
+            return true;
+        }
+        return false;
+    }
+
+    if (FAILED(hr) || !desktop_res) {
+        return false;
+    }
+
+    ID3D11Texture2D* acquired_tex = nullptr;
+    hr = desktop_res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&acquired_tex));
+    desktop_res->Release();
+
+    if (SUCCEEDED(hr) && acquired_tex) {
+        D3D11_TEXTURE2D_DESC ad{};
+        acquired_tex->GetDesc(&ad);
+        if (ad.Width != width_ || ad.Height != height_ || !cached_tex_) {
+            if (cached_tex_) cached_tex_->Release();
+            width_ = ad.Width;
+            height_ = ad.Height;
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = width_;
+            td.Height = height_;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = ad.Format;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            device_->CreateTexture2D(&td, nullptr, &cached_tex_);
+        }
+        if (cached_tex_) {
+            context_->CopyResource(cached_tex_, acquired_tex);
+            has_cached_frame_ = true;
+            out_new_frame = true;
+            *out_tex = cached_tex_;
+        }
+        acquired_tex->Release();
+    }
+
+    dupl_->ReleaseFrame();
+    return (*out_tex != nullptr);
+}
+
+} // namespace velox

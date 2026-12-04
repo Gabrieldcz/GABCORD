@@ -1,0 +1,12 @@
+build/
+dist/
+*.exe
+*.dll
+*.pdb
+*.obj
+*.o
+*.pfx
+*.keystore
+*.jks
+.vs/
+.vscode/

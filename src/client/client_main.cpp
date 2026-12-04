@@ -1,0 +1,801 @@
+#include "client/app_ui.hpp"
+#include "client/client_core.hpp"
+#include "client/theme_icon_gen.hpp"
+#include "common/app_paths.hpp"
+
+#include <windows.h>
+#include <d3d11.h>
+#include <dwmapi.h>
+#include <dxgi1_3.h>
+#include <dxgi1_5.h>
+#include <imgui.h>
+#include <imgui_impl_dx11.h>
+#include <imgui_impl_win32.h>
+#include <shellapi.h>
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+#ifndef DWMWA_CAPTION_COLOR
+#define DWMWA_CAPTION_COLOR 35
+#endif
+#ifndef DWMWA_TEXT_COLOR
+#define DWMWA_TEXT_COLOR 36
+#endif
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+namespace {
+
+constexpr wchar_t kGabcordWndClass[] = L"GabcordClientWindow";
+constexpr ULONG_PTR kCopyDataInviteLink = 0x47414231u; // 'GAB1'
+constexpr UINT WM_TRAYICON = WM_APP + 101;
+constexpr UINT WM_STATE_WAKE = WM_APP + 102;
+constexpr UINT kTrayIconId = 1;
+constexpr UINT kCmdTrayOpen = 4001;
+constexpr UINT kCmdTrayMute = 4002;
+constexpr UINT kCmdTrayDeafen = 4003;
+constexpr UINT kCmdTrayLeaveCall = 4004;
+constexpr UINT kCmdTrayExit = 4005;
+
+ID3D11Device* g_d3d_device = nullptr;
+ID3D11DeviceContext* g_d3d_ctx = nullptr;
+IDXGISwapChain* g_swap_chain = nullptr;
+ID3D11RenderTargetView* g_main_rtv = nullptr;
+bool g_allow_tearing = false;
+UINT g_swapchain_flags = 0;
+bool g_swapchain_occluded = false;
+UINT g_resize_w = 0;
+UINT g_resize_h = 0;
+UINT g_pending_dpi = 0;
+DWORD g_last_input_tick = 0;
+bool g_force_exit = false;
+bool g_tray_installed = false;
+bool g_shown_tray_hint = false;
+UINT g_wm_taskbar_created = 0;
+HICON g_current_tray_icon = nullptr;
+NOTIFYICONDATAW g_tray_nid{};
+velox::ClientCore* g_core_ptr = nullptr;
+
+std::wstring Utf8ToWideMain(const std::string& s) {
+    if (s.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (len <= 0) return {};
+    std::wstring out(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
+    return out;
+}
+
+void InstallTrayIcon(HWND hwnd, HICON icon) {
+    g_current_tray_icon = icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
+    std::memset(&g_tray_nid, 0, sizeof(g_tray_nid));
+    g_tray_nid.cbSize = sizeof(g_tray_nid);
+    g_tray_nid.hWnd = hwnd;
+    g_tray_nid.uID = kTrayIconId;
+    g_tray_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    g_tray_nid.uCallbackMessage = WM_TRAYICON;
+    g_tray_nid.hIcon = g_current_tray_icon;
+    wcsncpy_s(g_tray_nid.szTip, L"GABCORD", _TRUNCATE);
+    g_tray_installed = (Shell_NotifyIconW(NIM_ADD, &g_tray_nid) != FALSE);
+}
+
+void UpdateTrayIcon(HICON icon) {
+    if (!icon) return;
+    g_current_tray_icon = icon;
+    if (!g_tray_installed) return;
+    g_tray_nid.hIcon = icon;
+    g_tray_nid.uFlags = NIF_ICON;
+    Shell_NotifyIconW(NIM_MODIFY, &g_tray_nid);
+}
+
+void UpdateTrayTooltip(const wchar_t* tip) {
+    if (!g_tray_installed || !tip) return;
+    if (std::wcscmp(g_tray_nid.szTip, tip) == 0) return;
+    g_tray_nid.uFlags = NIF_TIP;
+    wcsncpy_s(g_tray_nid.szTip, tip, _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &g_tray_nid);
+}
+
+void RemoveTrayIcon() {
+    if (g_tray_installed) {
+        Shell_NotifyIconW(NIM_DELETE, &g_tray_nid);
+        g_tray_installed = false;
+    }
+}
+
+void ShowTrayBalloon(const std::string& title, const std::string& body) {
+    if (!g_tray_installed) return;
+    NOTIFYICONDATAW nid = g_tray_nid;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+    std::wstring wt = Utf8ToWideMain(title);
+    std::wstring wb = Utf8ToWideMain(body);
+    wcsncpy_s(nid.szInfoTitle, wt.c_str(), _TRUNCATE);
+    wcsncpy_s(nid.szInfo, wb.c_str(), _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void RestoreMainWindow(HWND hwnd) {
+    ShowWindow(hwnd, SW_SHOW);
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    SetForegroundWindow(hwnd);
+    g_last_input_tick = GetTickCount();
+}
+
+void ShowTrayContextMenu(HWND hwnd) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    const bool muted = g_core_ptr ? g_core_ptr->IsMuted() : false;
+    const bool deafened = g_core_ptr ? g_core_ptr->IsDeafened() : false;
+    bool in_call = false;
+    if (g_core_ptr) {
+        auto snap = g_core_ptr->GetSnapshotPtr();
+        in_call = (snap && snap->active_voice_channel_id != 0);
+    }
+    AppendMenuW(menu, MF_STRING, kCmdTrayOpen, L"Abrir GABCORD");
+    SetMenuDefaultItem(menu, kCmdTrayOpen, FALSE);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (muted ? MF_CHECKED : MF_UNCHECKED), kCmdTrayMute,
+                muted ? L"Desmutar microfone" : L"Mutar microfone");
+    AppendMenuW(menu, MF_STRING | (deafened ? MF_CHECKED : MF_UNCHECKED), kCmdTrayDeafen,
+                deafened ? L"Reativar áudio" : L"Ensurdecer");
+    AppendMenuW(menu, MF_STRING | (in_call ? MF_ENABLED : MF_GRAYED), kCmdTrayLeaveCall, L"Sair da call");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCmdTrayExit, L"Fechar GABCORD");
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, nullptr);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+}
+
+LONG WINAPI GabUnhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
+    char buf[256];
+    DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+    void* addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+    std::snprintf(buf, sizeof(buf), "[CRASH] Unhandled SEH exception code=0x%08lX addr=%p",
+                  static_cast<unsigned long>(code), addr);
+    velox::AppendAppLog(buf);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+std::mutex g_ipc_mtx;
+std::string g_pending_external_link;
+std::vector<std::string> g_pending_dropped_files;
+
+std::string WideToUtf8Main(const wchar_t* ws) {
+    if (!ws || !*ws) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 1) return {};
+    std::string out(static_cast<size_t>(len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+std::string ExtractInviteArgFromCmdLine() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::string found;
+    if (argv) {
+        for (int i = 1; i < argc; ++i) {
+            std::string arg = WideToUtf8Main(argv[i]);
+            if (arg.rfind("gabcord://", 0) == 0) {
+                found = arg;
+                break;
+            }
+        }
+        LocalFree(argv);
+    }
+    return found;
+}
+
+void CreateRenderTarget() {
+    ID3D11Texture2D* back_buf = nullptr;
+    if (SUCCEEDED(g_swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back_buf))) && back_buf) {
+        g_d3d_device->CreateRenderTargetView(back_buf, nullptr, &g_main_rtv);
+        back_buf->Release();
+    }
+}
+
+void CleanupRenderTarget() {
+    if (g_main_rtv) {
+        g_main_rtv->Release();
+        g_main_rtv = nullptr;
+    }
+}
+
+bool CreateDeviceD3D(HWND hwnd) {
+    IDXGIFactory5* factory5 = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory5), reinterpret_cast<void**>(&factory5))) && factory5) {
+        BOOL tearing = FALSE;
+        if (SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing)))) {
+            g_allow_tearing = (tearing == TRUE);
+        }
+        factory5->Release();
+    }
+
+    DXGI_SWAP_CHAIN_DESC sd{};
+    sd.BufferCount = 2;
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferDesc.RefreshRate.Numerator = 0;
+    sd.BufferDesc.RefreshRate.Denominator = 1;
+    // Windowed swap chain: match exact creation flags during ResizeBuffers (critical on CS2 4:3 resolution switches!)
+    g_swapchain_flags = g_allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    sd.Flags = g_swapchain_flags;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow = hwnd;
+    sd.SampleDesc.Count = 1;
+    sd.Windowed = TRUE;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+    D3D_FEATURE_LEVEL fl{};
+    const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                               D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                               levels, 2, D3D11_SDK_VERSION,
+                                               &sd, &g_swap_chain, &g_d3d_device, &fl, &g_d3d_ctx);
+    if (FAILED(hr)) {
+        sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+        g_swapchain_flags = 0;
+        sd.Flags = 0;
+        g_allow_tearing = false;
+        hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                           D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                           levels, 2, D3D11_SDK_VERSION,
+                                           &sd, &g_swap_chain, &g_d3d_device, &fl, &g_d3d_ctx);
+    }
+    if (FAILED(hr)) return false;
+
+    CreateRenderTarget();
+    return g_main_rtv != nullptr;
+}
+
+void TrimDxgiDriverMemory(ID3D11Device* dev) {
+    if (!dev) return;
+    IDXGIDevice3* dxgi3 = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice3), reinterpret_cast<void**>(&dxgi3))) && dxgi3) {
+        dxgi3->Trim();
+        dxgi3->Release();
+    }
+}
+
+void TrimProcessMemoryForBackground(ID3D11Device* dev) {
+    TrimDxgiDriverMemory(dev);
+    // Soft working-set trim: releases cold startup/UI pages back to Windows without starving live audio/network threads!
+    SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0);
+}
+
+void CleanupDeviceD3D() {
+    CleanupRenderTarget();
+    if (g_swap_chain) { g_swap_chain->Release(); g_swap_chain = nullptr; }
+    if (g_d3d_ctx) { g_d3d_ctx->Release(); g_d3d_ctx = nullptr; }
+    if (g_d3d_device) { g_d3d_device->Release(); g_d3d_device = nullptr; }
+}
+
+LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if ((msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) ||
+        (msg >= WM_KEYFIRST && msg <= WM_KEYLAST) ||
+        msg == WM_SETFOCUS || msg == WM_ACTIVATE || msg == WM_SIZING || msg == WM_MOVING) {
+        g_last_input_tick = GetTickCount();
+    }
+    if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return 1;
+    if (g_wm_taskbar_created != 0 && msg == g_wm_taskbar_created) {
+        InstallTrayIcon(hwnd, g_current_tray_icon);
+        return 0;
+    }
+    switch (msg) {
+        case WM_STATE_WAKE: {
+            if (g_core_ptr) g_core_ptr->ClearUiWakePending();
+            return 0;
+        }
+        case WM_TRAYICON: {
+            if (lp == WM_LBUTTONDBLCLK || lp == WM_LBUTTONUP) {
+                RestoreMainWindow(hwnd);
+            } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+                ShowTrayContextMenu(hwnd);
+            }
+            return 0;
+        }
+        case WM_COMMAND: {
+            switch (LOWORD(wp)) {
+                case kCmdTrayOpen:
+                    RestoreMainWindow(hwnd);
+                    return 0;
+                case kCmdTrayMute:
+                    if (g_core_ptr) g_core_ptr->SetMuted(!g_core_ptr->IsMuted());
+                    return 0;
+                case kCmdTrayDeafen:
+                    if (g_core_ptr) g_core_ptr->SetDeafened(!g_core_ptr->IsDeafened());
+                    return 0;
+                case kCmdTrayLeaveCall:
+                    if (g_core_ptr) g_core_ptr->LeaveVoiceChannel();
+                    return 0;
+                case kCmdTrayExit:
+                    g_force_exit = true;
+                    DestroyWindow(hwnd);
+                    return 0;
+            }
+            break;
+        }
+        case WM_POWERBROADCAST: {
+            if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
+                if (g_core_ptr) g_core_ptr->OnSystemResume();
+                g_last_input_tick = GetTickCount();
+            }
+            return TRUE;
+        }
+        case WM_QUERYENDSESSION:
+            return TRUE;
+        case WM_ENDSESSION:
+            if (wp == TRUE) {
+                g_force_exit = true;
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        case WM_CLOSE: {
+            const bool to_tray = !g_force_exit && (!g_core_ptr || g_core_ptr->Config().minimize_to_tray);
+            if (to_tray) {
+                if (!g_tray_installed) InstallTrayIcon(hwnd, g_current_tray_icon);
+                ShowWindow(hwnd, SW_HIDE);
+                if (!g_shown_tray_hint) {
+                    g_shown_tray_hint = true;
+                    ShowTrayBalloon("GABCORD continua ativo na bandeja",
+                                    "Sua call e notificações continuam rodando. Clique com o botão direito no ícone na setinha para fechar.");
+                }
+                return 0;
+            }
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        case WM_COPYDATA: {
+            const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lp);
+            if (cds && cds->dwData == kCopyDataInviteLink && cds->lpData && cds->cbData > 0 && cds->cbData < 2048) {
+                std::lock_guard<std::mutex> lk(g_ipc_mtx);
+                g_pending_external_link.assign(static_cast<const char*>(cds->lpData), cds->cbData);
+                RestoreMainWindow(hwnd);
+                return TRUE;
+            }
+            return FALSE;
+        }
+        case WM_DROPFILES: {
+            HDROP drop = reinterpret_cast<HDROP>(wp);
+            if (drop) {
+                UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
+                std::vector<std::string> dropped;
+                for (UINT i = 0; i < count && i < 32u; ++i) {
+                    UINT len = DragQueryFileW(drop, i, nullptr, 0);
+                    if (len > 0 && len < 32768u) {
+                        std::wstring path(len, L'\0');
+                        DragQueryFileW(drop, i, path.data(), len + 1);
+                        DWORD attr = GetFileAttributesW(path.c_str());
+                        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                            dropped.push_back(WideToUtf8Main(path.c_str()));
+                        }
+                    }
+                }
+                DragFinish(drop);
+                if (!dropped.empty()) {
+                    std::lock_guard<std::mutex> lk(g_ipc_mtx);
+                    for (auto& s : dropped) g_pending_dropped_files.push_back(std::move(s));
+                }
+            }
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            g_pending_dpi = HIWORD(wp);
+            const auto* suggested = reinterpret_cast<const RECT*>(lp);
+            if (suggested) {
+                SetWindowPos(hwnd, nullptr,
+                             suggested->left, suggested->top,
+                             suggested->right - suggested->left,
+                             suggested->bottom - suggested->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            return 0;
+        }
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+            mmi->ptMinTrackSize.x = 840;
+            mmi->ptMinTrackSize.y = 560;
+            return 0;
+        }
+        case WM_SIZE:
+            if (wp != SIZE_MINIMIZED) {
+                g_resize_w = LOWORD(lp);
+                g_resize_h = HIWORD(lp);
+            }
+            return 0;
+        case WM_SYSCOMMAND:
+            if ((wp & 0xfff0) == SC_KEYMENU) return 0;
+            break;
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
+    SetUnhandledExceptionFilter(GabUnhandledExceptionFilter);
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    // Single-instance behavior (just like Discord):
+    // If GABCORD is already running (even hidden in system tray!), restore it or forward gabcord:// invite link!
+    std::string startup_link = ExtractInviteArgFromCmdLine();
+    {
+        HWND existing = FindWindowW(kGabcordWndClass, nullptr);
+        if (existing) {
+            if (!startup_link.empty()) {
+                COPYDATASTRUCT cds{};
+                cds.dwData = kCopyDataInviteLink;
+                cds.cbData = static_cast<DWORD>(startup_link.size());
+                cds.lpData = startup_link.data();
+                SendMessageW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds));
+            } else {
+                PostMessageW(existing, WM_COMMAND, kCmdTrayOpen, 0);
+            }
+            return 0;
+        }
+    }
+
+    g_wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    HICON app_icon_big = static_cast<HICON>(LoadImageW(hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON, 48, 48, 0));
+    HICON app_icon_small = static_cast<HICON>(LoadImageW(hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON, 16, 16, 0));
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_CLASSDC;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInstance;
+    wc.lpszClassName = kGabcordWndClass;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = app_icon_big;
+    wc.hIconSm = app_icon_small;
+    RegisterClassExW(&wc);
+
+    HWND hwnd = CreateWindowW(kGabcordWndClass, L"GABCORD",
+                              WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1320, 820,
+                              nullptr, nullptr, wc.hInstance, nullptr);
+    if (!hwnd) {
+        CoUninitialize();
+        return 1;
+    }
+
+    // Native Windows 11 Obsidian Titlebar matching #0E1015 L0 deep rail!
+    BOOL dark_mode = TRUE;
+    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode, sizeof(dark_mode));
+    COLORREF caption_col = RGB(14, 16, 21);
+    COLORREF text_col = RGB(244, 246, 250);
+    DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption_col, sizeof(caption_col));
+    DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &text_col, sizeof(text_col));
+    DragAcceptFiles(hwnd, TRUE);
+
+    if (!CreateDeviceD3D(hwnd)) {
+        CleanupDeviceD3D();
+        DestroyWindow(hwnd);
+        UnregisterClassW(kGabcordWndClass, wc.hInstance);
+        CoUninitialize();
+        return 1;
+    }
+
+    ShowWindow(hwnd, SW_SHOWDEFAULT);
+    UpdateWindow(hwnd);
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+
+    ImGui_ImplWin32_Init(hwnd);
+    ImGui_ImplDX11_Init(g_d3d_device, g_d3d_ctx);
+
+    velox::ClientCore core;
+    g_core_ptr = &core;
+    core.SetUiWakeWindow(hwnd, WM_STATE_WAKE);
+    core.Initialize();
+    InstallTrayIcon(hwnd, app_icon_small ? app_icon_small : app_icon_big);
+    g_last_input_tick = GetTickCount();
+
+    HICON dyn_icon_big = nullptr;
+    HICON dyn_icon_small = nullptr;
+    auto apply_live_theme_icons = [&](int theme_id, bool sync_shortcuts) {
+        std::vector<uint8_t> rgba;
+        velox::GenerateThemedLogoRgba(theme_id, rgba);
+        HICON new_big = velox::CreateThemedHiconFromRgba128(rgba, 48);
+        HICON new_small = velox::CreateThemedHiconFromRgba128(rgba, 16);
+        if (new_big) {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(new_big));
+            if (dyn_icon_big) DestroyIcon(dyn_icon_big);
+            dyn_icon_big = new_big;
+        }
+        if (new_small) {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(new_small));
+            UpdateTrayIcon(new_small);
+            if (dyn_icon_small) DestroyIcon(dyn_icon_small);
+            dyn_icon_small = new_small;
+        }
+        if (sync_shortcuts) {
+            // Update any existing GABCORD.lnk shortcut on Desktop / Start Menu without blocking UI!
+            std::thread([theme_id]() {
+                CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                velox::SyncGabcordShortcutsWithThemeIcon(theme_id, false);
+                CoUninitialize();
+            }).detach();
+        }
+    };
+
+    velox::AppUI ui;
+    UINT dpi = GetDpiForWindow(hwnd);
+    float dpi_scale = (dpi > 0) ? (static_cast<float>(dpi) / 96.0f) : 1.0f;
+    ui.Init(hwnd, g_d3d_device, g_d3d_ctx, &core);
+    ui.ApplyThemeAndFonts(dpi_scale);
+    {
+        int init_theme = core.Config().ui_theme;
+        int dummy_t = 0;
+        ui.ConsumePendingThemeIcon(dummy_t);
+        if (init_theme != 0) {
+            apply_live_theme_icons(init_theme, true);
+        }
+    }
+
+    if (!startup_link.empty()) {
+        ui.HandleExternalInviteLink(startup_link);
+    }
+
+    // Pre-measure AutoResizeY cards (e.g. ##AuthCard) on 1 silent layout frame before the first Present(),
+    // eliminating the 1-frame empty-card flash on startup and ensuring PrintWindow/Alt-Tab always sees full UI.
+    if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+        ImGui_ImplDX11_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        ImGui::NewFrame();
+        ui.Render();
+        ImGui::EndFrame();
+    }
+
+    bool done = false;
+    uint64_t last_rendered_state_ver = 0;
+    bool was_background = false;
+    bool did_startup_dxgi_trim = false;
+    const DWORD startup_tick = GetTickCount();
+
+    while (!done) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            if (msg.message == WM_QUIT) done = true;
+        }
+        if (done) break;
+
+        {
+            std::string ext;
+            std::vector<std::string> dropped;
+            {
+                std::lock_guard<std::mutex> lk(g_ipc_mtx);
+                if (!g_pending_external_link.empty()) {
+                    ext = std::move(g_pending_external_link);
+                    g_pending_external_link.clear();
+                }
+                if (!g_pending_dropped_files.empty()) {
+                    dropped.swap(g_pending_dropped_files);
+                }
+            }
+            if (!ext.empty()) {
+                ui.HandleExternalInviteLink(ext);
+                g_last_input_tick = GetTickCount();
+            }
+            if (!dropped.empty()) {
+                ui.HandleDroppedFiles(dropped);
+                g_last_input_tick = GetTickCount();
+            }
+        }
+
+        // Handle @mention / friend-request taskbar flash + native tray balloon when unfocused or minimized
+        {
+            std::string ftitle, fbody;
+            if (core.ConsumeFlashRequest(ftitle, fbody)) {
+                if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || GetForegroundWindow() != hwnd) {
+                    if (IsWindowVisible(hwnd)) {
+                        FLASHWINFO fw{};
+                        fw.cbSize = sizeof(fw);
+                        fw.hwnd = hwnd;
+                        fw.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG;
+                        fw.uCount = 4;
+                        fw.dwTimeout = 0;
+                        FlashWindowEx(&fw);
+                    }
+                    ShowTrayBalloon(ftitle, fbody);
+                }
+            }
+        }
+
+        // Keep tray hover tooltip reflecting active voice call / mute state
+        bool in_voice_call = false;
+        {
+            auto snap_tip = core.GetSnapshotPtr();
+            in_voice_call = (snap_tip && snap_tip->active_voice_channel_id != 0);
+            if (in_voice_call) {
+                if (core.IsDeafened()) UpdateTrayTooltip(L"GABCORD — Em call (Ensurdecido)");
+                else if (core.IsMuted()) UpdateTrayTooltip(L"GABCORD — Em call (Mutado)");
+                else UpdateTrayTooltip(L"GABCORD — Em call");
+            } else {
+                UpdateTrayTooltip(L"GABCORD");
+            }
+        }
+
+        // One-time post-startup DXGI trim releases one-shot shader compiler scratch memory even while visible!
+        if (!did_startup_dxgi_trim && (GetTickCount() - startup_tick) >= 2200u) {
+            did_startup_dxgi_trim = true;
+            TrimDxgiDriverMemory(g_d3d_device);
+        }
+
+        // Hidden to tray OR minimized -> zero GPU rendering, deep DXGI+working-set trim once, instant wakeup on input!
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+            if (!was_background) {
+                was_background = true;
+                ui.OnEnterBackground();
+                TrimProcessMemoryForBackground(g_d3d_device);
+            }
+            core.SetWindowVisible(false);
+            core.TickUi();
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, in_voice_call ? 45u : 150u, QS_ALLINPUT);
+            continue;
+        }
+
+        // Fullscreen game (e.g. CS2 4:3 stretched) occluded our swapchain -> trim GPU scratch & keep ~0% CPU/GPU!
+        if (g_swapchain_occluded) {
+            if (!was_background) {
+                was_background = true;
+                ui.OnEnterBackground();
+                TrimProcessMemoryForBackground(g_d3d_device);
+            }
+            core.SetWindowVisible(false);
+            core.TickUi();
+            if (g_swap_chain && g_swap_chain->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) {
+                MsgWaitForMultipleObjects(0, nullptr, FALSE, in_voice_call ? 45u : 120u, QS_ALLINPUT);
+                continue;
+            }
+            g_swapchain_occluded = false;
+        }
+        was_background = false;
+        core.SetWindowVisible(true);
+
+        if (g_pending_dpi != 0) {
+            float new_scale = static_cast<float>(g_pending_dpi) / 96.0f;
+            g_pending_dpi = 0;
+            ui.ApplyThemeAndFonts(new_scale);
+            ImGui_ImplDX11_InvalidateDeviceObjects();
+            ImGui_ImplDX11_CreateDeviceObjects();
+        } else if (ui.ConsumePendingFontRebuild()) {
+            ImGui_ImplDX11_InvalidateDeviceObjects();
+            ImGui_ImplDX11_CreateDeviceObjects();
+        }
+
+        auto recover_d3d_device = [&]() {
+            velox::AppendAppLog("[D3D11] Device lost/reset detectado (Alt-Tab/troca de resolução) — recuperando sem fechar a call...");
+            ui.OnDeviceLost();
+            ImGui_ImplDX11_Shutdown();
+            CleanupDeviceD3D();
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            if (CreateDeviceD3D(hwnd)) {
+                ImGui_ImplDX11_Init(g_d3d_device, g_d3d_ctx);
+                ui.OnDeviceRestored(g_d3d_device, g_d3d_ctx);
+                g_resize_w = g_resize_h = 0;
+                g_swapchain_occluded = false;
+                velox::AppendAppLog("[D3D11] Device restaurado com sucesso.");
+            }
+        };
+
+        if (g_resize_w != 0 && g_resize_h != 0) {
+            CleanupRenderTarget();
+            HRESULT rhr = g_swap_chain ? g_swap_chain->ResizeBuffers(0, g_resize_w, g_resize_h, DXGI_FORMAT_UNKNOWN, g_swapchain_flags) : E_FAIL;
+            g_resize_w = g_resize_h = 0;
+            if (rhr == DXGI_ERROR_DEVICE_REMOVED || rhr == DXGI_ERROR_DEVICE_RESET) {
+                recover_d3d_device();
+                continue;
+            }
+            CreateRenderTarget();
+        }
+
+        if (!g_d3d_device || !g_d3d_ctx || !g_swap_chain || !g_main_rtv) {
+            if (g_swap_chain && !g_main_rtv) CreateRenderTarget();
+            if (!g_main_rtv) {
+                core.TickUi();
+                MsgWaitForMultipleObjects(0, nullptr, FALSE, 33, QS_ALLINPUT);
+                continue;
+            }
+        }
+
+        const uint64_t cur_state_ver = core.StateVersion();
+        ImGui_ImplDX11_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        ImGui::NewFrame();
+
+        ui.Render();
+
+        int new_icon_theme = 0;
+        if (ui.ConsumePendingThemeIcon(new_icon_theme)) {
+            apply_live_theme_icons(new_icon_theme, true);
+        }
+
+        ImGui::Render();
+        const ImVec4 cc = ui.GetClearColor();
+        const float clear_col[4] = { cc.x, cc.y, cc.z, cc.w };
+        g_d3d_ctx->OMSetRenderTargets(1, &g_main_rtv, nullptr);
+        g_d3d_ctx->ClearRenderTargetView(g_main_rtv, clear_col);
+        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+
+        HRESULT phr = S_OK;
+        const bool high_fps = ui.WantsHighFps();
+        const bool low_power = core.Config().low_power_mode;
+        if (high_fps) {
+            if (g_allow_tearing) {
+                phr = g_swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING);
+                if (phr == S_OK) std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            } else {
+                phr = g_swap_chain->Present(1, 0);
+            }
+        } else {
+            phr = g_swap_chain->Present(1, 0);
+        }
+
+        if (phr == DXGI_STATUS_OCCLUDED) {
+            g_swapchain_occluded = true;
+        } else if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
+            recover_d3d_device();
+        } else if (!high_fps) {
+            // Event-Driven Adaptive Frame Pacing:
+            // - Always let the first 3 layout frames settle without sleeping
+            // - 0ms wakeup on any mouse/key/window event OR incoming network state update (WM_STATE_WAKE)
+            // - Deep 350-450ms sleep when completely idle (~2 FPS / 0.00% CPU / ~0% GPU!)
+            const DWORD since_input = GetTickCount() - g_last_input_tick;
+            const bool state_changed = (cur_state_ver != last_rendered_state_ver);
+            last_rendered_state_ver = cur_state_ver;
+            if (!state_changed && ImGui::GetFrameCount() >= 3) {
+                if (since_input > 450u && !ui.WantsActiveAnimation()) {
+                    DWORD idle_wait = low_power ? 450u : (in_voice_call ? 250u : 400u);
+                    MsgWaitForMultipleObjects(0, nullptr, FALSE, idle_wait, QS_ALLINPUT);
+                } else if (low_power || ui.WantsActiveAnimation()) {
+                    DWORD wait_ms = low_power ? 32u : 28u;
+                    if (since_input > 120u) {
+                        MsgWaitForMultipleObjects(0, nullptr, FALSE, wait_ms, QS_ALLINPUT);
+                    }
+                }
+            }
+        }
+    }
+
+    core.SetUiWakeWindow(nullptr, 0);
+    RemoveTrayIcon();
+    ui.Shutdown();
+    g_core_ptr = nullptr;
+    core.Shutdown();
+
+    ImGui_ImplDX11_Shutdown();
+    ImGui_ImplWin32_Shutdown();
+    ImGui::DestroyContext();
+
+    CleanupDeviceD3D();
+    DestroyWindow(hwnd);
+    UnregisterClassW(kGabcordWndClass, wc.hInstance);
+    if (dyn_icon_big) DestroyIcon(dyn_icon_big);
+    if (dyn_icon_small) DestroyIcon(dyn_icon_small);
+    if (app_icon_big) DestroyIcon(app_icon_big);
+    if (app_icon_small) DestroyIcon(app_icon_small);
+    CoUninitialize();
+    return 0;
+}

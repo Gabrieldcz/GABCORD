@@ -1,0 +1,260 @@
+cmake_minimum_required(VERSION 3.24)
+project(GABCORD VERSION 1.0.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(WIN32)
+    enable_language(RC)
+    add_compile_definitions(
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        UNICODE
+        _UNICODE
+        _WIN32_WINNT=0x0A00
+        WINVER=0x0A00
+    )
+endif()
+
+include(FetchContent)
+
+# nlohmann/json (shared by both Windows Desktop and Linux Dedicated Server)
+find_package(nlohmann_json 3.11 QUIET)
+if(NOT nlohmann_json_FOUND)
+    set(JSON_BuildTests OFF CACHE INTERNAL "")
+    set(JSON_Install OFF CACHE INTERNAL "")
+    FetchContent_Declare(
+        nlohmann_json
+        GIT_REPOSITORY https://github.com/nlohmann/json.git
+        GIT_TAG        v3.11.3
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_MakeAvailable(nlohmann_json)
+endif()
+
+if(WIN32)
+    # 1. Dear ImGui v1.91.9 (GPU-accelerated immediate-mode UI, zero Electron/Chromium bloat)
+    FetchContent_Declare(
+        imgui
+        GIT_REPOSITORY https://github.com/ocornut/imgui.git
+        GIT_TAG        v1.91.9
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_MakeAvailable(imgui)
+
+    add_library(velox_imgui STATIC
+        ${imgui_SOURCE_DIR}/imgui.cpp
+        ${imgui_SOURCE_DIR}/imgui_draw.cpp
+        ${imgui_SOURCE_DIR}/imgui_tables.cpp
+        ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp
+    )
+    target_include_directories(velox_imgui PUBLIC
+        ${imgui_SOURCE_DIR}
+        ${imgui_SOURCE_DIR}/backends
+    )
+    target_link_libraries(velox_imgui PUBLIC d3d11 dxgi dwmapi)
+
+    # 2. Xiph libopus v1.5.2 (Ultra-low-latency VOIP & stereo stream audio codec)
+    set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+    set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+    set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+    set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        opus
+        GIT_REPOSITORY https://github.com/xiph/opus.git
+        GIT_TAG        v1.5.2
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_MakeAvailable(opus)
+
+    # 3. Xiph/Mozilla RNNoise v0.1.1 (Embedded GRU neural network noise suppression & neural VAD)
+    FetchContent_Declare(
+        rnnoise
+        GIT_REPOSITORY https://github.com/xiph/rnnoise.git
+        GIT_TAG        v0.1.1
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_MakeAvailable(rnnoise)
+
+    add_library(velox_rnnoise STATIC
+        ${rnnoise_SOURCE_DIR}/src/celt_lpc.c
+        ${rnnoise_SOURCE_DIR}/src/denoise.c
+        ${rnnoise_SOURCE_DIR}/src/kiss_fft.c
+        ${rnnoise_SOURCE_DIR}/src/pitch.c
+        ${rnnoise_SOURCE_DIR}/src/rnn.c
+        ${rnnoise_SOURCE_DIR}/src/rnn_data.c
+    )
+    target_include_directories(velox_rnnoise
+        PUBLIC  ${rnnoise_SOURCE_DIR}/include
+        PRIVATE ${rnnoise_SOURCE_DIR}/src
+    )
+    if(MSVC)
+        target_compile_options(velox_rnnoise PRIVATE /O2 /W0)
+    else()
+        target_compile_options(velox_rnnoise PRIVATE -O3 -w)
+    endif()
+endif()
+
+function(gabcord_apply_warnings target_name)
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE /W4 /utf-8 /EHsc)
+    else()
+        target_compile_options(${target_name} PRIVATE
+            -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
+            -finput-charset=UTF-8 -fexec-charset=UTF-8
+            -O3
+        )
+    endif()
+endfunction()
+
+# Shared protocol, dual-stack networking, auth & NAT traversal
+if(WIN32)
+    add_library(velox_common STATIC
+        src/common/app_paths.cpp
+        src/common/protocol.cpp
+        src/common/net_socket.cpp
+        src/common/nat_traversal.cpp
+        src/common/rudp_tunnel.cpp
+        src/common/cloud_relay.cpp
+        src/common/auth_crypto.cpp
+        src/common/supabase_client.cpp
+    )
+    target_include_directories(velox_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(velox_common PUBLIC nlohmann_json::nlohmann_json ws2_32 iphlpapi advapi32 bcrypt winhttp secur32 crypt32 shell32 ole32)
+else()
+    find_package(OpenSSL REQUIRED)
+    find_package(CURL REQUIRED)
+    find_package(Threads REQUIRED)
+    add_library(velox_common STATIC
+        src/common/app_paths.cpp
+        src/common/protocol.cpp
+        src/common/net_socket.cpp
+        src/common/nat_traversal.cpp
+        src/common/rudp_tunnel.cpp
+        src/common/cloud_relay_linux.cpp
+        src/common/auth_crypto_linux.cpp
+        src/common/supabase_client_linux.cpp
+    )
+    target_include_directories(velox_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(velox_common PUBLIC nlohmann_json::nlohmann_json OpenSSL::Crypto CURL::libcurl Threads::Threads)
+endif()
+gabcord_apply_warnings(velox_common)
+
+# Reusable server core (linked by both gabcord_server AND Windows GABCORD.exe)
+add_library(velox_server_core STATIC
+    src/server/velox_server.cpp
+)
+target_include_directories(velox_server_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(velox_server_core PUBLIC velox_common)
+gabcord_apply_warnings(velox_server_core)
+
+# Standalone headless server executable (Windows + Linux ARM64/x86_64)
+add_executable(gabcord_server
+    src/server/server_main.cpp
+)
+target_link_libraries(gabcord_server PRIVATE velox_server_core)
+if(MINGW)
+    target_link_options(gabcord_server PRIVATE -static)
+endif()
+gabcord_apply_warnings(gabcord_server)
+
+if(WIN32)
+# Audio engine (WASAPI Capture/Loopback/Render + RNNoise Neural Denoiser/VAD/EQ/AGC + Call Sounds + Voice Notes + Opus)
+add_library(velox_audio STATIC
+    src/audio/audio_dsp.cpp
+    src/audio/sound_effects.cpp
+    src/audio/voice_note.cpp
+    src/audio/wasapi_audio.cpp
+)
+target_include_directories(velox_audio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(velox_audio PUBLIC velox_common opus velox_rnnoise ole32 avrt mmdevapi winmm ksuser)
+gabcord_apply_warnings(velox_audio)
+
+# Video engine (DXGI Desktop Duplication + D3D11 VideoProcessor + MF HW H.264/HEVC + UDP Video Transport)
+add_library(velox_video STATIC
+    src/video/screen_capture.cpp
+    src/video/video_processor.cpp
+    src/video/mf_encoder.cpp
+    src/video/mf_decoder.cpp
+    src/video/video_transport.cpp
+)
+target_include_directories(velox_video PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(velox_video PUBLIC
+    velox_common
+    d3d11
+    dxgi
+    d3dcompiler
+    mfplat
+    mfuuid
+    mf
+    ole32
+    strmiids
+    winmm
+)
+gabcord_apply_warnings(velox_video)
+
+# Desktop Client executable: GABCORD.exe (with embedded multi-res app icon & version metadata)
+add_executable(GABCORD WIN32
+    src/client/client_config.cpp
+    src/client/media_cache.cpp
+    src/client/client_core.cpp
+    src/client/app_ui.cpp
+    src/client/client_main.cpp
+    src/client/gabcord.rc
+)
+target_include_directories(GABCORD PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/assets
+)
+target_link_libraries(GABCORD PRIVATE
+    velox_common
+    velox_server_core
+    velox_audio
+    velox_video
+    velox_imgui
+    dwmapi
+    gdi32
+    imm32
+    psapi
+    shell32
+    uuid
+    windowscodecs
+    comdlg32
+)
+if(MINGW)
+    target_link_options(GABCORD PRIVATE -static)
+endif()
+gabcord_apply_warnings(GABCORD)
+
+# Verification test runner
+add_executable(gabcord_tests
+    tests/velox_tests.cpp
+    src/client/client_config.cpp
+    src/client/media_cache.cpp
+    src/client/client_core.cpp
+)
+target_include_directories(gabcord_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/assets
+)
+target_link_libraries(gabcord_tests PRIVATE
+    velox_common
+    velox_server_core
+    velox_audio
+    velox_video
+    gdi32
+    psapi
+    shell32
+    uuid
+    windowscodecs
+    comdlg32
+)
+if(MINGW)
+    target_link_options(gabcord_tests PRIVATE -static)
+endif()
+gabcord_apply_warnings(gabcord_tests)
+endif()

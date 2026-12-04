@@ -1,0 +1,211 @@
+#pragma once
+
+#include "audio/audio_dsp.hpp"
+#include "audio/sound_effects.hpp"
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace velox {
+
+struct AudioDeviceInfo {
+    std::string id;   // UTF-8 Windows endpoint ID ("" = system default)
+    std::string name; // UTF-8 friendly name
+    bool is_default = false;
+};
+
+struct AudioEngineSettings {
+    std::string capture_device_id;
+    std::string render_device_id;
+    VoiceDspConfig dsp{};
+    int voice_bitrate_kbps = 96; // 32 .. 128
+    float master_output_volume = 1.0f; // 0.0 .. 1.5
+    float stream_output_volume = 0.85f; // 0.0 .. 1.5
+    bool call_sounds_enabled = true;
+    float call_sounds_volume = 0.85f; // 0.0 .. 1.5
+    int ptt_virtual_key = 0x56; // 'V' key
+};
+
+class AudioEngine {
+public:
+    using PacketCallback = std::function<void(const uint8_t* opus_data, size_t len, uint32_t seq, bool speaking)>;
+
+    AudioEngine();
+    ~AudioEngine();
+
+    AudioEngine(const AudioEngine&) = delete;
+    AudioEngine& operator=(const AudioEngine&) = delete;
+
+    static std::vector<AudioDeviceInfo> EnumerateDevices(bool capture);
+
+    bool Start(const AudioEngineSettings& settings, PacketCallback on_voice_packet);
+    void Stop();
+    bool IsRunning() const { return running_.load(); }
+
+    void UpdateSettings(const AudioEngineSettings& settings);
+    AudioEngineSettings GetSettings() const;
+
+    void SetMuted(bool muted) { muted_.store(muted); }
+    void SetDeafened(bool deafened) { deafened_.store(deafened); }
+    void SetCallActive(bool active);
+    void SetMicTestEnabled(bool enabled);
+    bool IsMuted() const { return muted_.load(); }
+    bool IsDeafened() const { return deafened_.load(); }
+    bool IsCallActive() const { return call_active_.load(); }
+    bool IsMicTestEnabled() const { return mic_test_.load(); }
+    bool IsCaptureStandby() const { return capture_standby_.load(std::memory_order_acquire); }
+    bool IsRenderStandby() const { return render_standby_.load(std::memory_order_acquire); }
+
+    // System/game loopback capture (for screen sharing; excludes GABCORD's own call voices on Win10 2004+/Win11!)
+    bool StartLoopbackCapture(PacketCallback on_stream_audio_packet);
+    void StopLoopbackCapture();
+    bool IsLoopbackRunning() const { return loopback_running_.load(); }
+    bool IsLoopbackProcessExcluded() const { return loopback_process_excluded_.load(std::memory_order_acquire); }
+
+    // Chat voice message recording & inline playback (uses existing WASAPI standby threads — 0% idle CPU!)
+    struct VoiceNotePlaybackState {
+        std::string active_id;
+        bool playing = false;
+        uint32_t position_ms = 0;
+        uint32_t duration_ms = 0;
+        float progress = 0.0f;
+    };
+    bool StartVoiceNoteRecording();
+    void CancelVoiceNoteRecording();
+    bool StopVoiceNoteRecording(std::vector<float>& out_pcm_48k, uint32_t& out_duration_ms);
+    bool IsVoiceNoteRecording() const { return voice_note_recording_.load(std::memory_order_acquire); }
+    uint32_t GetVoiceNoteRecordingMs() const;
+    std::array<float, 24> GetVoiceNoteLiveBars() const;
+
+    bool PlayVoiceNote(const std::string& id, std::vector<float> pcm_48k_mono,
+                       uint32_t duration_ms, float start_progress = 0.0f);
+    void TogglePauseVoiceNote();
+    void SeekVoiceNote(float progress_01);
+    void StopVoiceNote();
+    VoiceNotePlaybackState GetVoiceNotePlaybackState() const;
+
+    // Feed incoming remote audio packets
+    void PushRemoteVoicePacket(uint32_t peer_id, uint32_t seq, const uint8_t* opus_data, size_t len);
+    void PushRemoteStreamAudioPacket(uint32_t seq, const uint8_t* opus_data, size_t len);
+    void ClearRemoteStreamAudio();
+
+    // Live network condition hint (tunes Opus In-Band FEC & adaptive voice/stream jitter buffer)
+    void SetNetworkHint(uint32_t jitter_ms, uint8_t loss_pct, bool relay_mode);
+
+    // Real-time stereo synthesized call/UI cues (Join, Leave, PeerJoin, PeerLeave, Mute, Deafen, StreamStart)
+    void PlaySoundCue(SoundCue cue, float gain = 1.0f);
+
+    // Per-user playback mixing controls
+    void SetPeerVolume(uint32_t peer_id, float volume); // 0.0 .. 2.0
+    float GetPeerVolume(uint32_t peer_id) const;
+    void SetPeerLocalMute(uint32_t peer_id, bool muted);
+    bool GetPeerLocalMute(uint32_t peer_id) const;
+
+    // Live UI telemetry
+    float GetLocalMicLevelDb() const { return local_mic_db_.load(); }
+    float GetLocalNeuralVadProb() const { return local_neural_vad_.load(); }
+    float GetEffectiveVadDb() const { return local_effective_vad_db_.load(); }
+    bool IsLocalSpeaking() const { return local_speaking_.load(); }
+    bool IsSpeakingWhileMuted() const { return speaking_while_muted_.load(); }
+    uint32_t DeviceTopologyVersion() const { return device_topology_version_.load(); }
+    bool IsPeerSpeaking(uint32_t peer_id) const;
+
+    // Hot-plug callback hooks invoked by COM IMMNotificationClient
+    void NotifyDefaultDeviceChanged(bool is_capture);
+    void NotifyDeviceStateChanged(const std::string& device_id);
+    void NotifyDeviceListChanged();
+
+private:
+    struct JitterSlot {
+        std::vector<uint8_t> opus;
+    };
+
+    struct PeerPlaybackState {
+        OpusCodec decoder;
+        std::map<uint32_t, JitterSlot> jitter_buf;
+        uint32_t next_seq = 0;
+        bool seq_init = false;
+        bool prebuffering = true;
+        uint32_t prebuf_start_ms = 0;
+        int consecutive_missing = 0;
+        uint32_t last_rx_ms = 0;
+        float volume = 1.0f;
+        bool local_mute = false;
+    };
+
+    void CaptureLoop();
+    void RenderLoop();
+    void LoopbackLoop();
+
+    std::atomic<bool> running_{false};
+    std::atomic<bool> restart_capture_{false};
+    std::atomic<bool> restart_render_{false};
+    std::atomic<bool> muted_{false};
+    std::atomic<bool> deafened_{false};
+    std::atomic<bool> call_active_{false};
+    std::atomic<bool> mic_test_{false};
+    std::atomic<bool> capture_standby_{true};
+    std::atomic<bool> render_standby_{true};
+    std::mutex wake_mtx_;
+    std::condition_variable cap_cv_;
+    std::condition_variable ren_cv_;
+
+    std::atomic<float> local_mic_db_{-90.0f};
+    std::atomic<float> local_neural_vad_{0.0f};
+    std::atomic<float> local_effective_vad_db_{-42.0f};
+    std::atomic<bool> local_speaking_{false};
+    std::atomic<bool> speaking_while_muted_{false};
+    std::atomic<uint32_t> device_topology_version_{1};
+    std::atomic<uint32_t> net_jitter_ms_{0};
+    std::atomic<uint8_t> net_loss_pct_{0};
+    std::atomic<bool> net_relay_mode_{false};
+
+    mutable std::mutex settings_mtx_;
+    AudioEngineSettings settings_{};
+    PacketCallback voice_cb_;
+
+    std::thread capture_thread_;
+    std::thread render_thread_;
+
+    // Loopback capture
+    std::atomic<bool> loopback_running_{false};
+    std::atomic<bool> restart_loopback_{false};
+    std::atomic<bool> loopback_process_excluded_{false};
+    std::mutex loopback_cb_mtx_;
+    PacketCallback loopback_cb_;
+    std::thread loopback_thread_;
+
+    // Chat voice message recording & playback
+    std::atomic<bool> voice_note_recording_{false};
+    mutable std::mutex voice_rec_mtx_;
+    std::vector<float> voice_rec_pcm_;
+    std::array<float, 24> voice_rec_bars_{};
+    size_t voice_rec_bar_cursor_ = 0;
+
+    std::atomic<bool> voice_note_playing_{false};
+    mutable std::mutex voice_play_mtx_;
+    std::string voice_play_id_;
+    std::vector<float> voice_play_pcm_;
+    size_t voice_play_pos_ = 0;
+    uint32_t voice_play_duration_ms_ = 0;
+
+    // Remote voice & stream audio playback state
+    mutable std::mutex playback_mtx_;
+    std::unordered_map<uint32_t, std::unique_ptr<PeerPlaybackState>> peer_streams_;
+    std::unique_ptr<PeerPlaybackState> remote_stream_audio_;
+    std::deque<std::vector<float>> mic_test_fifo_;
+    SoundEffectsMixer sfx_;
+};
+
+} // namespace velox

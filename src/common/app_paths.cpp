@@ -1,0 +1,337 @@
+#include "common/app_paths.hpp"
+
+#ifdef _WIN32
+#include <windows.h>
+#include <shlobj.h>
+#else
+#include <cstdlib>
+#include <ctime>
+#include <unistd.h>
+#endif
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <mutex>
+
+namespace velox {
+
+namespace {
+
+#ifdef _WIN32
+std::wstring Utf8ToWidePaths(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+std::string WideToUtf8Paths(const std::wstring& ws) {
+    if (ws.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::wstring ResolveLocalAppDataWide() {
+    PWSTR known = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &known)) && known) {
+        std::wstring res(known);
+        CoTaskMemFree(known);
+        if (!res.empty()) return res;
+    }
+
+    wchar_t env_buf[MAX_PATH * 4]{};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", env_buf, static_cast<DWORD>(sizeof(env_buf) / sizeof(wchar_t)));
+    if (n > 0 && n < sizeof(env_buf) / sizeof(wchar_t)) {
+        return std::wstring(env_buf, n);
+    }
+
+    n = GetEnvironmentVariableW(L"APPDATA", env_buf, static_cast<DWORD>(sizeof(env_buf) / sizeof(wchar_t)));
+    if (n > 0 && n < sizeof(env_buf) / sizeof(wchar_t)) {
+        return std::wstring(env_buf, n);
+    }
+
+    // Last-resort fallback: Windows temp directory (NEVER write to Desktop/CWD!)
+    n = GetTempPathW(static_cast<DWORD>(sizeof(env_buf) / sizeof(wchar_t)), env_buf);
+    if (n > 0) return std::wstring(env_buf, n);
+    return L"C:\\ProgramData";
+}
+#else
+std::string ResolveLinuxDataDir() {
+    if (const char* custom = std::getenv("GABCORD_DATA_DIR"); custom && *custom) {
+        return std::string(custom);
+    }
+    if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
+        return std::string(xdg) + "/gabcord";
+    }
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        return std::string(home) + "/.local/share/gabcord";
+    }
+    return "/var/lib/gabcord";
+}
+#endif
+
+std::filesystem::path EnsureDir(const std::filesystem::path& p) {
+    std::error_code ec;
+    std::filesystem::create_directories(p, ec);
+    return p;
+}
+
+} // namespace
+
+std::filesystem::path PathFromUtf8(const std::string& utf8) {
+#ifdef _WIN32
+    return std::filesystem::path(Utf8ToWidePaths(utf8));
+#else
+    return std::filesystem::path(utf8);
+#endif
+}
+
+std::string GetAppDataDirUtf8() {
+    static std::mutex mtx;
+    static std::string cached;
+    std::lock_guard<std::mutex> lk(mtx);
+    if (!cached.empty()) return cached;
+
+#ifdef _WIN32
+    std::filesystem::path base(ResolveLocalAppDataWide());
+    std::filesystem::path dir = EnsureDir(base / L"GABCORD");
+    cached = WideToUtf8Paths(dir.wstring());
+#else
+    std::filesystem::path dir = EnsureDir(std::filesystem::path(ResolveLinuxDataDir()));
+    cached = dir.string();
+#endif
+    return cached;
+}
+
+std::string GetClientConfigPath() {
+#ifdef _WIN32
+    std::filesystem::path p = PathFromUtf8(GetAppDataDirUtf8()) / L"client.json";
+    return WideToUtf8Paths(p.wstring());
+#else
+    return (PathFromUtf8(GetAppDataDirUtf8()) / "client.json").string();
+#endif
+}
+
+std::string GetAuthConfigPath() {
+#ifdef _WIN32
+    std::filesystem::path p = PathFromUtf8(GetAppDataDirUtf8()) / L"auth_config.json";
+    return WideToUtf8Paths(p.wstring());
+#else
+    return (PathFromUtf8(GetAppDataDirUtf8()) / "auth_config.json").string();
+#endif
+}
+
+std::string GetServerStatePath() {
+#ifdef _WIN32
+    std::filesystem::path p = PathFromUtf8(GetAppDataDirUtf8()) / L"server_state.json";
+    return WideToUtf8Paths(p.wstring());
+#else
+    return (PathFromUtf8(GetAppDataDirUtf8()) / "server_state.json").string();
+#endif
+}
+
+std::string GetAccountsPath() {
+#ifdef _WIN32
+    std::filesystem::path p = PathFromUtf8(GetAppDataDirUtf8()) / L"accounts.json";
+    return WideToUtf8Paths(p.wstring());
+#else
+    return (PathFromUtf8(GetAppDataDirUtf8()) / "accounts.json").string();
+#endif
+}
+
+std::string GetAvatarCachePath() {
+#ifdef _WIN32
+    std::filesystem::path dir = EnsureDir(PathFromUtf8(GetAppDataDirUtf8()) / L"media");
+    return WideToUtf8Paths((dir / L"avatar.dat").wstring());
+#else
+    std::filesystem::path dir = EnsureDir(PathFromUtf8(GetAppDataDirUtf8()) / "media");
+    return (dir / "avatar.dat").string();
+#endif
+}
+
+std::string GetBannerCachePath() {
+#ifdef _WIN32
+    std::filesystem::path dir = EnsureDir(PathFromUtf8(GetAppDataDirUtf8()) / L"media");
+    return WideToUtf8Paths((dir / L"banner.dat").wstring());
+#else
+    std::filesystem::path dir = EnsureDir(PathFromUtf8(GetAppDataDirUtf8()) / "media");
+    return (dir / "banner.dat").string();
+#endif
+}
+
+std::string GetServerFilesDirUtf8() {
+#ifdef _WIN32
+    std::filesystem::path dir = EnsureDir(PathFromUtf8(GetAppDataDirUtf8()) / L"server_files");
+    return WideToUtf8Paths(dir.wstring());
+#else
+    std::filesystem::path dir = EnsureDir(PathFromUtf8(GetAppDataDirUtf8()) / "server_files");
+    return dir.string();
+#endif
+}
+
+std::string GetDownloadsDirUtf8() {
+#ifdef _WIN32
+    std::filesystem::path dir = EnsureDir(PathFromUtf8(GetAppDataDirUtf8()) / L"downloads");
+    return WideToUtf8Paths(dir.wstring());
+#else
+    std::filesystem::path dir = EnsureDir(PathFromUtf8(GetAppDataDirUtf8()) / "downloads");
+    return dir.string();
+#endif
+}
+
+std::string GetAppLogPath() {
+#ifdef _WIN32
+    std::filesystem::path p = PathFromUtf8(GetAppDataDirUtf8()) / L"gabcord.log";
+    return WideToUtf8Paths(p.wstring());
+#else
+    return (PathFromUtf8(GetAppDataDirUtf8()) / "gabcord.log").string();
+#endif
+}
+
+void AppendAppLog(const std::string& line) {
+    if (line.empty()) return;
+    static std::mutex log_mtx;
+    std::lock_guard<std::mutex> lk(log_mtx);
+    try {
+        std::filesystem::path p = PathFromUtf8(GetAppLogPath());
+        std::error_code ec;
+        auto sz = std::filesystem::file_size(p, ec);
+        if (!ec && sz > 256u * 1024u) {
+            // Rotate once to keep bounded disk usage
+            std::filesystem::path old_p = p;
+            old_p += ".prev";
+            std::filesystem::remove(old_p, ec);
+            std::filesystem::rename(p, old_p, ec);
+        }
+        char ts[64];
+#ifdef _WIN32
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        std::snprintf(ts, sizeof(ts), "[%04u-%02u-%02u %02u:%02u:%02u.%03u] ",
+                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+#else
+        auto now = std::chrono::system_clock::now();
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000;
+        std::time_t tt = std::chrono::system_clock::to_time_t(now);
+        std::tm lt{};
+        localtime_r(&tt, &lt);
+        std::snprintf(ts, sizeof(ts), "[%04d-%02d-%02d %02d:%02d:%02d.%03d] ",
+                      lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
+                      lt.tm_hour, lt.tm_min, lt.tm_sec, static_cast<int>(ms < 0 ? 0 : ms));
+#endif
+        std::ofstream out(p, std::ios::binary | std::ios::app);
+        if (out.is_open()) {
+            out.write(ts, static_cast<std::streamsize>(std::strlen(ts)));
+            out.write(line.data(), static_cast<std::streamsize>(line.size()));
+            out.put('\n');
+        }
+    } catch (...) {
+    }
+}
+
+std::string SanitizeAttachmentFilename(const std::string& raw) {
+    std::string base = raw;
+    size_t slash = base.find_last_of("/\\");
+    if (slash != std::string::npos) {
+        base = base.substr(slash + 1);
+    }
+    std::string out;
+    out.reserve(base.size());
+    for (unsigned char c : base) {
+        if (c < 32 || c == '<' || c == '>' || c == ':' || c == '"' ||
+            c == '/' || c == '\\' || c == '|' || c == '?' || c == '*') {
+            out.push_back('_');
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    while (!out.empty() && (out.front() == ' ' || out.front() == '.')) out.erase(out.begin());
+    while (!out.empty() && (out.back() == ' ' || out.back() == '.')) out.pop_back();
+    if (out.size() > 180) {
+        size_t dot = out.rfind('.');
+        if (dot != std::string::npos && dot > 0 && out.size() - dot <= 16) {
+            std::string ext = out.substr(dot);
+            out = out.substr(0, 180 - ext.size()) + ext;
+        } else {
+            out.resize(180);
+        }
+    }
+    if (out.empty()) out = "arquivo.bin";
+    return out;
+}
+
+std::string FormatHumanBytes(uint64_t bytes) {
+    char buf[48];
+    const double d = static_cast<double>(bytes);
+    if (bytes < 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
+    } else if (bytes < 1024ULL * 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.1f KB", d / 1024.0);
+    } else if (bytes < 1024ULL * 1024ULL * 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.1f MB", d / (1024.0 * 1024.0));
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.2f GB", d / (1024.0 * 1024.0 * 1024.0));
+    }
+    return buf;
+}
+
+bool WriteFileAtomicUtf8(const std::string& utf8_path, const void* data, size_t len) {
+    if (utf8_path.empty()) return false;
+    std::filesystem::path dst = PathFromUtf8(utf8_path);
+    if (dst.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(dst.parent_path(), ec);
+    }
+    std::filesystem::path tmp = dst;
+    tmp += ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return false;
+        if (len > 0 && data) {
+            out.write(static_cast<const char*>(data), static_cast<std::streamsize>(len));
+        }
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+#ifdef _WIN32
+    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+#else
+    if (std::rename(tmp.c_str(), dst.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool WriteFileAtomicUtf8(const std::string& utf8_path, const std::string& data) {
+    return WriteFileAtomicUtf8(utf8_path, data.data(), data.size());
+}
+
+bool DeleteFileUtf8(const std::string& utf8_path) {
+    if (utf8_path.empty()) return false;
+    std::filesystem::path p = PathFromUtf8(utf8_path);
+#ifdef _WIN32
+    return DeleteFileW(p.c_str()) != FALSE;
+#else
+    return ::unlink(p.c_str()) == 0;
+#endif
+}
+
+} // namespace velox

@@ -1,0 +1,629 @@
+#include "video/mf_encoder.hpp"
+
+#include <strmif.h>
+#include <codecapi.h>
+#include <mferror.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+
+namespace velox {
+
+namespace {
+
+// Define CODECAPI GUIDs directly from STATIC_CODECAPI_* macros to guarantee zero linker issues on MinGW & MSVC
+const GUID kGuidAvLowLatencyMode = { STATIC_CODECAPI_AVLowLatencyMode };
+const GUID kGuidAvEncRateControlMode = { STATIC_CODECAPI_AVEncCommonRateControlMode };
+const GUID kGuidAvEncMeanBitRate = { STATIC_CODECAPI_AVEncCommonMeanBitRate };
+const GUID kGuidAvEncForceKeyFrame = { STATIC_CODECAPI_AVEncVideoForceKeyFrame };
+const GUID kGuidAvEncGopSize = { STATIC_CODECAPI_AVEncMPVGOPSize };
+const GUID kGuidAvEncDefaultBPics = { STATIC_CODECAPI_AVEncMPVDefaultBPictureCount };
+const GUID kGuidAvEncQualityVsSpeed = { STATIC_CODECAPI_AVEncCommonQualityVsSpeed };
+
+std::string WideToUtf8Enc(const wchar_t* ws) {
+    if (!ws || !*ws) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 1) return {};
+    std::string out(static_cast<size_t>(len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+bool SetCodecApiU32(ICodecAPI* api, const GUID& guid, UINT32 val) {
+    if (!api) return false;
+    VARIANT v{};
+    VariantInit(&v);
+    v.vt = VT_UI4;
+    v.ulVal = val;
+    return SUCCEEDED(api->SetValue(&guid, &v));
+}
+
+void SetCodecApiBool(ICodecAPI* api, const GUID& guid, bool val) {
+    if (!api) return;
+    VARIANT v{};
+    VariantInit(&v);
+    v.vt = VT_BOOL;
+    v.boolVal = val ? VARIANT_TRUE : VARIANT_FALSE;
+    api->SetValue(&guid, &v);
+}
+
+} // namespace
+
+MfVideoEncoder::~MfVideoEncoder() {
+    Shutdown();
+}
+
+bool MfVideoEncoder::IsHardwareEncoderAvailable(VideoCodec codec) {
+    HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool mf_ok = SUCCEEDED(MFStartup(MF_VERSION));
+    bool found = false;
+    if (mf_ok) {
+        MFT_REGISTER_TYPE_INFO out_info = { MFMediaType_Video,
+            (codec == VideoCodec::HEVC) ? MFVideoFormat_HEVC : MFVideoFormat_H264 };
+        IMFActivate** acts = nullptr;
+        UINT32 count = 0;
+        if (SUCCEEDED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,
+                                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                                nullptr, &out_info, &acts, &count))) {
+            found = (count > 0);
+            for (UINT32 i = 0; i < count; ++i) acts[i]->Release();
+            CoTaskMemFree(acts);
+        }
+        MFShutdown();
+    }
+    if (co_hr == S_OK || co_hr == S_FALSE) CoUninitialize();
+    return found;
+}
+
+bool MfVideoEncoder::Init(VideoCodec codec, uint32_t width, uint32_t height, uint32_t fps,
+                          uint32_t bitrate_kbps, ID3D11Device* d3d_device) {
+    Shutdown();
+    if (FAILED(MFStartup(MF_VERSION))) {
+        last_error_ = "MFStartup falhou.";
+        return false;
+    }
+    mf_started_ = true;
+
+    codec_ = codec;
+    width_ = width & ~1u;
+    height_ = height & ~1u;
+    fps_ = std::clamp(fps, 15u, 120u);
+    bitrate_kbps_ = std::clamp(bitrate_kbps, 1000u, 100000u);
+    cached_param_sets_.clear();
+
+    // 1. Try Hardware Encoder MFT first (NVENC / AMF / QuickSync)
+    if (TryActivateAndConfigure(true, codec_, d3d_device)) {
+        return true;
+    }
+    // 2. Fallback to Software Encoder MFT for chosen codec
+    if (TryActivateAndConfigure(false, codec_, nullptr)) {
+        return true;
+    }
+    // 3. If HEVC failed completely, fall back to H.264 HW then SW
+    if (codec_ == VideoCodec::HEVC) {
+        codec_ = VideoCodec::H264;
+        if (TryActivateAndConfigure(true, VideoCodec::H264, d3d_device)) return true;
+        if (TryActivateAndConfigure(false, VideoCodec::H264, nullptr)) return true;
+    }
+
+    Shutdown();
+    return false;
+}
+
+bool MfVideoEncoder::TryActivateAndConfigure(bool hardware, VideoCodec codec, ID3D11Device* d3d_device) {
+    MFT_REGISTER_TYPE_INFO out_info = {
+        MFMediaType_Video,
+        (codec == VideoCodec::HEVC) ? MFVideoFormat_HEVC : MFVideoFormat_H264
+    };
+    UINT32 enum_flags = hardware
+        ? (MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER)
+        : (MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER);
+
+    IMFActivate** activates = nullptr;
+    UINT32 count = 0;
+    HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, enum_flags, nullptr, &out_info, &activates, &count);
+    if (FAILED(hr) || count == 0 || !activates) {
+        last_error_ = hardware ? "Nenhum encoder MFT de hardware encontrado." : "Nenhum encoder MFT de software encontrado.";
+        return false;
+    }
+
+    bool configured = false;
+    for (UINT32 idx = 0; idx < count && !configured; ++idx) {
+        IMFTransform* cand_mft = nullptr;
+        hr = activates[idx]->ActivateObject(__uuidof(IMFTransform), reinterpret_cast<void**>(&cand_mft));
+        if (FAILED(hr) || !cand_mft) continue;
+
+        WCHAR* fname = nullptr;
+        UINT32 flen = 0;
+        std::string friendly = hardware ? "HW Encoder MFT" : "SW Encoder MFT";
+        if (SUCCEEDED(activates[idx]->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &fname, &flen)) && fname) {
+            friendly = WideToUtf8Enc(fname);
+            CoTaskMemFree(fname);
+        }
+
+        IMFAttributes* attrs = nullptr;
+        bool async_mft = false;
+        bool d3d11_aware = false;
+        if (SUCCEEDED(cand_mft->GetAttributes(&attrs)) && attrs) {
+            async_mft = (MFGetAttributeUINT32(attrs, MF_TRANSFORM_ASYNC, 0) != 0);
+            if (async_mft) {
+                attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+            }
+            attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+            d3d11_aware = (MFGetAttributeUINT32(attrs, MF_SA_D3D11_AWARE, 0) != 0);
+            attrs->Release();
+        }
+
+        IMFMediaEventGenerator* ev_gen = nullptr;
+        if (async_mft) {
+            if (FAILED(cand_mft->QueryInterface(__uuidof(IMFMediaEventGenerator), reinterpret_cast<void**>(&ev_gen))) || !ev_gen) {
+                cand_mft->Release();
+                continue;
+            }
+        }
+
+        IMFDXGIDeviceManager* mgr = nullptr;
+        UINT reset_tok = 0;
+        bool d3d_bound = false;
+        if (d3d_device && d3d11_aware) {
+            if (SUCCEEDED(MFCreateDXGIDeviceManager(&reset_tok, &mgr)) && mgr) {
+                if (SUCCEEDED(mgr->ResetDevice(d3d_device, reset_tok))) {
+                    if (SUCCEEDED(cand_mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(mgr)))) {
+                        d3d_bound = true;
+                    }
+                }
+                if (!d3d_bound) {
+                    mgr->Release();
+                    mgr = nullptr;
+                }
+            }
+        }
+
+        // Configure output media type
+        IMFMediaType* out_type = nullptr;
+        MFCreateMediaType(&out_type);
+        out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        out_type->SetGUID(MF_MT_SUBTYPE, (codec == VideoCodec::HEVC) ? MFVideoFormat_HEVC : MFVideoFormat_H264);
+        out_type->SetUINT32(MF_MT_AVG_BITRATE, bitrate_kbps_ * 1000);
+        out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        MFSetAttributeSize(out_type, MF_MT_FRAME_SIZE, width_, height_);
+        MFSetAttributeRatio(out_type, MF_MT_FRAME_RATE, fps_, 1);
+        MFSetAttributeRatio(out_type, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        if (codec == VideoCodec::H264) {
+            out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+        }
+
+        hr = cand_mft->SetOutputType(0, out_type, 0);
+        if (FAILED(hr) && codec == VideoCodec::H264) {
+            // Retry with Main profile (wider level support on some encoders)
+            out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+            hr = cand_mft->SetOutputType(0, out_type, 0);
+        }
+        if (FAILED(hr)) {
+            // Retry without explicit profile
+            out_type->DeleteItem(MF_MT_MPEG2_PROFILE);
+            hr = cand_mft->SetOutputType(0, out_type, 0);
+        }
+        out_type->Release();
+
+        if (FAILED(hr)) {
+            char errb[160];
+            std::snprintf(errb, sizeof(errb), "%s rejeitou SetOutputType %ux%u@%u (hr=0x%08lX)",
+                          friendly.c_str(), width_, height_, fps_, (unsigned long)hr);
+            last_error_ = errb;
+            if (mgr) mgr->Release();
+            if (ev_gen) ev_gen->Release();
+            cand_mft->Release();
+            continue;
+        }
+
+        // Configure input media type (NV12)
+        IMFMediaType* in_type = nullptr;
+        MFCreateMediaType(&in_type);
+        in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        MFSetAttributeSize(in_type, MF_MT_FRAME_SIZE, width_, height_);
+        MFSetAttributeRatio(in_type, MF_MT_FRAME_RATE, fps_, 1);
+        MFSetAttributeRatio(in_type, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+
+        hr = cand_mft->SetInputType(0, in_type, 0);
+        in_type->Release();
+        if (FAILED(hr)) {
+            char errb[160];
+            std::snprintf(errb, sizeof(errb), "%s rejeitou SetInputType NV12 (hr=0x%08lX)",
+                          friendly.c_str(), (unsigned long)hr);
+            last_error_ = errb;
+            if (mgr) mgr->Release();
+            if (ev_gen) ev_gen->Release();
+            cand_mft->Release();
+            continue;
+        }
+
+        // Tune ultra-low-latency streaming settings via ICodecAPI (retain interface for live SetBitrate & ForceKeyFrame)
+        ICodecAPI* capi = nullptr;
+        if (SUCCEEDED(cand_mft->QueryInterface(IID_ICodecAPI, reinterpret_cast<void**>(&capi))) && capi) {
+            SetCodecApiBool(capi, kGuidAvLowLatencyMode, true);
+            SetCodecApiU32(capi, kGuidAvEncRateControlMode, eAVEncCommonRateControlMode_CBR);
+            SetCodecApiU32(capi, kGuidAvEncMeanBitRate, bitrate_kbps_ * 1000);
+            SetCodecApiU32(capi, kGuidAvEncGopSize, fps_ * 2); // Keyframe every 2 seconds
+            SetCodecApiU32(capi, kGuidAvEncDefaultBPics, 0);   // Zero B-frames = zero reorder delay
+            SetCodecApiU32(capi, kGuidAvEncQualityVsSpeed, 33); // Fast low-latency preset
+        }
+
+        MFT_OUTPUT_STREAM_INFO osi{};
+        bool provides_samples = false;
+        if (SUCCEEDED(cand_mft->GetOutputStreamInfo(0, &osi))) {
+            provides_samples = ((osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0) ||
+                               ((osi.dwFlags & MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES) != 0);
+        }
+
+        cand_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        cand_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+
+        mft_ = cand_mft;
+        codec_api_ = capi;
+        event_gen_ = ev_gen;
+        dxgi_mgr_ = mgr;
+        dxgi_reset_token_ = reset_tok;
+        is_async_ = async_mft;
+        is_hardware_ = hardware;
+        uses_d3d11_input_ = d3d_bound;
+        output_provides_samples_ = provides_samples;
+        pending_need_input_ = 0;
+        encoder_name_ = friendly + (hardware ? " (HW)" : " (SW)");
+        configured = true;
+    }
+
+    for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
+    CoTaskMemFree(activates);
+    return configured;
+}
+
+void MfVideoEncoder::Shutdown() {
+    if (codec_api_) {
+        codec_api_->Release();
+        codec_api_ = nullptr;
+    }
+    if (mft_) {
+        mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+        mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        mft_->Release();
+        mft_ = nullptr;
+    }
+    if (event_gen_) {
+        event_gen_->Release();
+        event_gen_ = nullptr;
+    }
+    if (dxgi_mgr_) {
+        dxgi_mgr_->Release();
+        dxgi_mgr_ = nullptr;
+    }
+    if (mf_started_) {
+        MFShutdown();
+        mf_started_ = false;
+    }
+    is_async_ = false;
+    is_hardware_ = false;
+    uses_d3d11_input_ = false;
+    pending_need_input_ = 0;
+    cached_param_sets_.clear();
+}
+
+void MfVideoEncoder::PumpAsyncEvents(uint32_t max_wait_ms, bool wait_for_need_input,
+                                     std::vector<EncodedVideoFrame>& out_frames) {
+    if (!is_async_ || !event_gen_) return;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_wait_ms);
+
+    while (true) {
+        IMFMediaEvent* ev = nullptr;
+        HRESULT hr = event_gen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
+        if (SUCCEEDED(hr) && ev) {
+            MediaEventType met = MEUnknown;
+            ev->GetType(&met);
+            ev->Release();
+
+            if (met == METransformNeedInput) {
+                pending_need_input_++;
+            } else if (met == METransformHaveOutput) {
+                DrainAvailableOutputs(out_frames);
+            }
+            continue;
+        }
+
+        if (!wait_for_need_input || pending_need_input_ > 0) {
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+    }
+}
+
+bool MfVideoEncoder::EncodeD3D11Texture(ID3D11Texture2D* nv12_tex, uint64_t pts_100ns, uint64_t duration_100ns,
+                                        bool force_keyframe, std::vector<EncodedVideoFrame>& out_frames) {
+    out_frames.clear();
+    if (!mft_ || !nv12_tex || !uses_d3d11_input_) return false;
+
+    IMFMediaBuffer* buf = nullptr;
+    HRESULT hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12_tex, 0, FALSE, &buf);
+    if (FAILED(hr) || !buf) return false;
+
+    IMF2DBuffer* buf2d = nullptr;
+    if (SUCCEEDED(buf->QueryInterface(__uuidof(IMF2DBuffer), reinterpret_cast<void**>(&buf2d))) && buf2d) {
+        DWORD len2d = 0;
+        if (SUCCEEDED(buf2d->GetContiguousLength(&len2d))) {
+            buf->SetCurrentLength(len2d);
+        }
+        buf2d->Release();
+    }
+
+    IMFSample* sample = nullptr;
+    hr = MFCreateSample(&sample);
+    if (FAILED(hr) || !sample) {
+        buf->Release();
+        return false;
+    }
+    sample->AddBuffer(buf);
+    buf->Release();
+    sample->SetSampleTime(static_cast<LONGLONG>(pts_100ns));
+    sample->SetSampleDuration(static_cast<LONGLONG>(duration_100ns));
+
+    bool ok = SubmitSample(sample, force_keyframe, out_frames);
+    sample->Release();
+    return ok;
+}
+
+bool MfVideoEncoder::EncodeCpuNv12(const uint8_t* nv12_data, uint32_t stride, uint64_t pts_100ns,
+                                   uint64_t duration_100ns, bool force_keyframe,
+                                   std::vector<EncodedVideoFrame>& out_frames) {
+    out_frames.clear();
+    if (!mft_ || !nv12_data) return false;
+
+    const uint32_t total_rows = height_ * 3 / 2;
+    const DWORD byte_len = width_ * total_rows;
+    IMFMediaBuffer* buf = nullptr;
+    if (FAILED(MFCreateMemoryBuffer(byte_len, &buf)) || !buf) return false;
+
+    BYTE* dst = nullptr;
+    if (SUCCEEDED(buf->Lock(&dst, nullptr, nullptr)) && dst) {
+        for (uint32_t r = 0; r < total_rows; ++r) {
+            std::memcpy(dst + r * width_, nv12_data + r * stride, width_);
+        }
+        buf->Unlock();
+        buf->SetCurrentLength(byte_len);
+    } else {
+        buf->Release();
+        return false;
+    }
+
+    IMFSample* sample = nullptr;
+    if (FAILED(MFCreateSample(&sample)) || !sample) {
+        buf->Release();
+        return false;
+    }
+    sample->AddBuffer(buf);
+    buf->Release();
+    sample->SetSampleTime(static_cast<LONGLONG>(pts_100ns));
+    sample->SetSampleDuration(static_cast<LONGLONG>(duration_100ns));
+
+    bool ok = SubmitSample(sample, force_keyframe, out_frames);
+    sample->Release();
+    return ok;
+}
+
+bool MfVideoEncoder::SetBitrate(uint32_t bitrate_kbps) {
+    if (!mft_ || !codec_api_) return false;
+    const uint32_t clamped = std::clamp(bitrate_kbps, 600u, 100000u);
+    if (clamped == bitrate_kbps_) return true;
+    if (SetCodecApiU32(codec_api_, kGuidAvEncMeanBitRate, clamped * 1000u)) {
+        bitrate_kbps_ = clamped;
+        return true;
+    }
+    return false;
+}
+
+bool MfVideoEncoder::SubmitSample(IMFSample* sample, bool force_keyframe,
+                                  std::vector<EncodedVideoFrame>& out_frames) {
+    auto apply_force_kf = [&]() {
+        if (!force_keyframe) return;
+        sample->SetUINT32(MFSampleExtension_CleanPoint, 1);
+        if (codec_api_) {
+            SetCodecApiU32(codec_api_, kGuidAvEncForceKeyFrame, 1);
+        }
+    };
+
+    if (is_async_) {
+        PumpAsyncEvents(50, true, out_frames);
+        if (pending_need_input_ <= 0) {
+            // Encoder still busy with previous frame; return false so caller preserves force_keyframe
+            return false;
+        }
+        apply_force_kf();
+        HRESULT hr = mft_->ProcessInput(0, sample, 0);
+        pending_need_input_--;
+        if (FAILED(hr)) {
+            char errb[96];
+            std::snprintf(errb, sizeof(errb), "Async ProcessInput falhou (0x%08lX)", (unsigned long)hr);
+            last_error_ = errb;
+            return false;
+        }
+        // Pump immediate output (low-latency NVENC usually finishes in 1-4ms)
+        PumpAsyncEvents(2, false, out_frames);
+        return true;
+    } else {
+        apply_force_kf();
+        HRESULT hr = mft_->ProcessInput(0, sample, 0);
+        if (hr == MF_E_NOTACCEPTING) {
+            DrainAvailableOutputs(out_frames);
+            apply_force_kf();
+            hr = mft_->ProcessInput(0, sample, 0);
+        }
+        if (FAILED(hr)) {
+            char errb[96];
+            std::snprintf(errb, sizeof(errb), "Sync ProcessInput falhou (0x%08lX)", (unsigned long)hr);
+            last_error_ = errb;
+            return false;
+        }
+        DrainAvailableOutputs(out_frames);
+        return true;
+    }
+}
+
+bool MfVideoEncoder::DrainAvailableOutputs(std::vector<EncodedVideoFrame>& out_frames) {
+    while (true) {
+        MFT_OUTPUT_DATA_BUFFER odb{};
+        odb.dwStreamID = 0;
+
+        IMFSample* alloc_sample = nullptr;
+        if (!output_provides_samples_) {
+            MFT_OUTPUT_STREAM_INFO osi{};
+            mft_->GetOutputStreamInfo(0, &osi);
+            DWORD buf_size = std::max<DWORD>(osi.cbSize, 1024 * 1024);
+            if (SUCCEEDED(MFCreateSample(&alloc_sample)) && alloc_sample) {
+                IMFMediaBuffer* obuf = nullptr;
+                if (SUCCEEDED(MFCreateMemoryBuffer(buf_size, &obuf)) && obuf) {
+                    alloc_sample->AddBuffer(obuf);
+                    obuf->Release();
+                }
+            }
+            odb.pSample = alloc_sample;
+        }
+
+        DWORD status = 0;
+        HRESULT hr = mft_->ProcessOutput(0, 1, &odb, &status);
+        if (odb.pEvents) odb.pEvents->Release();
+
+        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+            if (alloc_sample) alloc_sample->Release();
+            break;
+        }
+        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            if (alloc_sample) alloc_sample->Release();
+            IMFMediaType* nt = nullptr;
+            if (SUCCEEDED(mft_->GetOutputAvailableType(0, 0, &nt)) && nt) {
+                mft_->SetOutputType(0, nt, 0);
+                nt->Release();
+            }
+            continue;
+        }
+        if (FAILED(hr)) {
+            if (alloc_sample) alloc_sample->Release();
+            break;
+        }
+
+        if (odb.pSample) {
+            ProcessEncodedSample(odb.pSample, out_frames);
+            odb.pSample->Release();
+        }
+        if (is_async_) {
+            // In Async MFT, each METransformHaveOutput corresponds to exactly one ProcessOutput call!
+            break;
+        }
+    }
+    return true;
+}
+
+void MfVideoEncoder::ProcessEncodedSample(IMFSample* sample, std::vector<EncodedVideoFrame>& out_frames) {
+    IMFMediaBuffer* contiguous = nullptr;
+    if (FAILED(sample->ConvertToContiguousBuffer(&contiguous)) || !contiguous) return;
+
+    BYTE* data = nullptr;
+    DWORD cur_len = 0;
+    if (SUCCEEDED(contiguous->Lock(&data, nullptr, &cur_len)) && data && cur_len > 0) {
+        EncodedVideoFrame frame;
+        frame.data.assign(data, data + cur_len);
+        frame.keyframe = (MFGetAttributeUINT32(sample, MFSampleExtension_CleanPoint, 0) != 0);
+        LONGLONG pts = 0;
+        if (SUCCEEDED(sample->GetSampleTime(&pts)) && pts >= 0) {
+            frame.pts_100ns = static_cast<uint64_t>(pts);
+        }
+        contiguous->Unlock();
+
+        InspectAndFixBitstream(frame);
+        out_frames.push_back(std::move(frame));
+    }
+    contiguous->Release();
+}
+
+void MfVideoEncoder::InspectAndFixBitstream(EncodedVideoFrame& frame) {
+    // Single-pass zero-allocation Annex-B NALU scanner (eliminates per-frame vector allocations)
+    const uint8_t* data = frame.data.data();
+    const size_t len = frame.data.size();
+    bool has_param_set = false;
+    bool has_idr = false;
+    std::vector<uint8_t> extracted_params;
+
+    auto find_next_sc = [&](size_t from, size_t& out_sc, size_t& out_nh) -> bool {
+        size_t i = from;
+        while (i + 3 < len) {
+            if (data[i] == 0 && data[i + 1] == 0) {
+                if (data[i + 2] == 1) {
+                    out_sc = i;
+                    out_nh = i + 3;
+                    return true;
+                }
+                if (i + 4 < len && data[i + 2] == 0 && data[i + 3] == 1) {
+                    out_sc = i;
+                    out_nh = i + 4;
+                    return true;
+                }
+            }
+            ++i;
+        }
+        return false;
+    };
+
+    size_t cur_sc = 0, cur_nh = 0;
+    if (find_next_sc(0, cur_sc, cur_nh)) {
+        for (;;) {
+            size_t next_sc = 0, next_nh = 0;
+            const bool has_next = find_next_sc(cur_nh, next_sc, next_nh);
+            const size_t end_pos = has_next ? next_sc : len;
+            if (cur_nh < end_pos) {
+                const uint8_t nal_type = (codec_ == VideoCodec::H264)
+                    ? static_cast<uint8_t>(data[cur_nh] & 0x1Fu)
+                    : static_cast<uint8_t>((data[cur_nh] >> 1) & 0x3Fu);
+                if (codec_ == VideoCodec::H264) {
+                    if (nal_type == 7 || nal_type == 8) { // SPS or PPS
+                        has_param_set = true;
+                        extracted_params.insert(extracted_params.end(), data + cur_sc, data + end_pos);
+                    } else if (nal_type == 5) { // IDR
+                        has_idr = true;
+                    }
+                } else {
+                    if (nal_type == 32 || nal_type == 33 || nal_type == 34) { // VPS/SPS/PPS
+                        has_param_set = true;
+                        extracted_params.insert(extracted_params.end(), data + cur_sc, data + end_pos);
+                    } else if (nal_type == 19 || nal_type == 20 || nal_type == 21) { // IDR / CRA
+                        has_idr = true;
+                    }
+                }
+            }
+            if (!has_next) break;
+            cur_sc = next_sc;
+            cur_nh = next_nh;
+        }
+    }
+
+    if (has_param_set && !extracted_params.empty()) {
+        cached_param_sets_ = std::move(extracted_params);
+    }
+    if (has_idr) {
+        frame.keyframe = true;
+    }
+    // Guarantee every keyframe begins with VPS/SPS/PPS so new viewers decode instantly
+    if (frame.keyframe && !has_param_set && !cached_param_sets_.empty()) {
+        std::vector<uint8_t> combined;
+        combined.reserve(cached_param_sets_.size() + frame.data.size());
+        combined.insert(combined.end(), cached_param_sets_.begin(), cached_param_sets_.end());
+        combined.insert(combined.end(), frame.data.begin(), frame.data.end());
+        frame.data = std::move(combined);
+    }
+}
+
+} // namespace velox

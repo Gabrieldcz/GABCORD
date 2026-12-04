@@ -1,0 +1,4144 @@
+#include "server/velox_server.hpp"
+#include "common/app_paths.hpp"
+#include "common/nat_traversal.hpp"
+#include "common/supabase_client.hpp"
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <random>
+
+namespace velox {
+
+namespace {
+constexpr size_t kMaxMessagesPerChannel = 100000;
+constexpr size_t kHistoryChunkSize = 250;
+
+std::string SanitizeName(const std::string& s, size_t max_len, const std::string& fallback) {
+    std::string out;
+    out.reserve(std::min(s.size(), max_len));
+    for (unsigned char c : s) {
+        if (c >= 0x20 && c != 0x7F) {
+            out.push_back(static_cast<char>(c));
+            if (out.size() >= max_len) break;
+        }
+    }
+    // Trim leading/trailing spaces
+    while (!out.empty() && out.front() == ' ') out.erase(out.begin());
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out.empty() ? fallback : out;
+}
+
+std::string SanitizeMultiline(const std::string& s, size_t max_len) {
+    std::string out;
+    out.reserve(std::min(s.size(), max_len));
+    for (unsigned char c : s) {
+        if ((c >= 0x20 && c != 0x7F) || c == '\n') {
+            out.push_back(static_cast<char>(c));
+            if (out.size() >= max_len) break;
+        }
+    }
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\n')) out.pop_back();
+    return out;
+}
+
+std::string SanitizeMediaHash(const std::string& s) {
+    std::string out;
+    out.reserve(std::min<size_t>(s.size(), 32));
+    for (unsigned char c : s) {
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+            out.push_back(static_cast<char>(std::tolower(c)));
+            if (out.size() >= 32) break;
+        }
+    }
+    return out;
+}
+} // namespace
+
+VeloxServer::VeloxServer() = default;
+
+VeloxServer::~VeloxServer() {
+    Stop();
+}
+
+void VeloxServer::SetLogCallback(std::function<void(const std::string&)> cb) {
+    std::lock_guard<std::mutex> lk(log_mtx_);
+    log_cb_ = std::move(cb);
+}
+
+void VeloxServer::SetAuthConfig(const AuthServerConfig& cfg) {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    auth_config_ = cfg;
+    auth_config_explicit_ = true;
+    // Re-evaluate App Owner status for all connected authenticated sessions immediately
+    for (auto& [pid, s] : sessions_) {
+        if (!s->alive.load() || !s->authenticated || s->account_id == 0) continue;
+        bool is_owner = IsAccountAppOwnerLocked(s->account_id);
+        s->info.is_app_owner = is_owner;
+        if (is_owner) {
+            s->info.server_muted = false;
+            s->info.server_deafened = false;
+        }
+    }
+    SyncSfuRoutesLocked();
+}
+
+AuthServerConfig VeloxServer::GetAuthConfig() const {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    return auth_config_;
+}
+
+void VeloxServer::EnsureDefaultRolesLocked(GuildInfo& g) {
+    bool has_everyone = false;
+    bool has_mod = false;
+    bool has_admin = false;
+    for (auto& r : g.roles) {
+        if (r.id >= next_role_id_) next_role_id_ = r.id + 1;
+        if (r.is_default || r.name == "@everyone") {
+            r.is_default = true;
+            has_everyone = true;
+        }
+        if (r.name == "Moderador") has_mod = true;
+        if (r.name == "Admin") has_admin = true;
+    }
+    if (!has_everyone) {
+        RoleInfo r{};
+        r.id = next_role_id_++;
+        r.name = "@everyone";
+        r.color = 0x99AAB5;
+        r.position = 0;
+        r.permissions = kDefaultEveryonePerms;
+        r.hoist = false;
+        r.is_default = true;
+        g.roles.push_back(r);
+    }
+    if (!has_mod && g.roles.size() <= 1) {
+        RoleInfo m{};
+        m.id = next_role_id_++;
+        m.name = "Moderador";
+        m.color = 0x23A55A;
+        m.position = 10;
+        m.permissions = kDefaultModPerms;
+        m.hoist = true;
+        m.is_default = false;
+        g.roles.push_back(m);
+    }
+    if (!has_admin && g.roles.size() <= 2) {
+        RoleInfo a{};
+        a.id = next_role_id_++;
+        a.name = "Admin";
+        a.color = 0xE11D48;
+        a.position = 20;
+        a.permissions = kAllRolePerms;
+        a.hoist = true;
+        a.is_default = false;
+        g.roles.push_back(a);
+    }
+    std::sort(g.roles.begin(), g.roles.end(), [](const RoleInfo& a, const RoleInfo& b) {
+        if (a.position != b.position) return a.position > b.position;
+        return a.id < b.id;
+    });
+}
+
+bool VeloxServer::IsAccountOnlineLocked(uint64_t account_id) const {
+    if (account_id == 0) return false;
+    for (const auto& [pid, s] : sessions_) {
+        if (s->alive.load() && s->authenticated && s->account_id == account_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool VeloxServer::IsAccountAppOwnerLocked(uint64_t account_id) const {
+    if (account_id == 0) return false;
+    if (verified_cloud_owner_ids_.count(account_id) > 0) return true;
+    auto it = accounts_.find(account_id);
+    if (it == accounts_.end() || !it->second.email_verified) return false;
+    return auth_config_.IsAppOwnerEmail(it->second.email);
+}
+
+bool VeloxServer::IsAccountBannedLocked(const StoredGuild& sg, uint64_t account_id) const {
+    if (account_id == 0 || IsAccountAppOwnerLocked(account_id)) return false;
+    for (const auto& b : sg.info.bans) {
+        if (b.account_id == account_id) return true;
+    }
+    return false;
+}
+
+std::string VeloxServer::MakeUniqueHandleLocked(const std::string& base) const {
+    std::string clean = NormalizeHandle(base);
+    if (clean.size() < 3) clean = "user";
+    auto taken = [&](const std::string& cand) {
+        for (const auto& [id, acc] : accounts_) {
+            if (acc.handle == cand) return true;
+        }
+        return false;
+    };
+    if (!taken(clean)) return clean;
+    for (int i = 1; i < 9999; ++i) {
+        std::string cand = clean.substr(0, 18) + std::to_string(i);
+        if (!taken(cand)) return cand;
+    }
+    return clean.substr(0, 16) + std::to_string(next_account_id_);
+}
+
+void VeloxServer::LoadAccounts() {
+    if (accounts_file_.empty()) return;
+    std::ifstream f(PathFromUtf8(accounts_file_), std::ios::binary);
+    if (!f.is_open()) return;
+    try {
+        nlohmann::json root;
+        f >> root;
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        next_account_id_ = std::max<uint64_t>(1, root.value("next_account_id", uint64_t{1}));
+        accounts_.clear();
+        if (root.contains("accounts") && root["accounts"].is_array()) {
+            for (const auto& aj : root["accounts"]) {
+                StoredAccount a;
+                a.id = aj.value("id", uint64_t{0});
+                if (a.id == 0) continue;
+                a.email = NormalizeEmail(aj.value("email", std::string{}));
+                a.handle = NormalizeHandle(aj.value("handle", std::string{}));
+                a.display_name = aj.value("display_name", std::string{"Jogador"});
+                a.password_hash = aj.value("password_hash", std::string{});
+                a.google_sub = aj.value("google_sub", std::string{});
+                a.email_verified = aj.value("email_verified", false);
+                a.pending_code_hash = aj.value("pending_code_hash", std::string{});
+                a.pending_code_expires_ms = aj.value("pending_code_expires_ms", int64_t{0});
+                a.last_code_sent_ms = aj.value("last_code_sent_ms", int64_t{0});
+                a.failed_code_attempts = aj.value("failed_code_attempts", 0);
+                a.session_token_hash = aj.value("session_token_hash", std::string{});
+                a.accent_color = aj.value("accent_color", 0x5865F2u) & 0xFFFFFFu;
+                a.banner_color = aj.value("banner_color", a.accent_color) & 0xFFFFFFu;
+                a.custom_status = aj.value("custom_status", std::string{});
+                a.bio = aj.value("bio", std::string{});
+                a.avatar_hash = aj.value("avatar_hash", std::string{});
+                a.banner_hash = aj.value("banner_hash", std::string{});
+                if (aj.contains("friends") && aj["friends"].is_array()) {
+                    for (const auto& x : aj["friends"]) a.friends.insert(x.get<uint64_t>());
+                }
+                if (aj.contains("incoming_requests") && aj["incoming_requests"].is_array()) {
+                    for (const auto& x : aj["incoming_requests"]) a.incoming_requests.insert(x.get<uint64_t>());
+                }
+                if (aj.contains("outgoing_requests") && aj["outgoing_requests"].is_array()) {
+                    for (const auto& x : aj["outgoing_requests"]) a.outgoing_requests.insert(x.get<uint64_t>());
+                }
+                next_account_id_ = std::max(next_account_id_, a.id + 1);
+                accounts_[a.id] = std::move(a);
+            }
+        }
+    } catch (...) {
+        Log("[Server] Aviso: falha ao carregar gabcord_accounts.json.");
+    }
+}
+
+void VeloxServer::SaveAccountsLocked() {
+    if (accounts_file_.empty()) return;
+    try {
+        nlohmann::json root;
+        root["next_account_id"] = next_account_id_;
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& [aid, a] : accounts_) {
+            arr.push_back({
+                {"id", a.id},
+                {"email", a.email},
+                {"handle", a.handle},
+                {"display_name", a.display_name},
+                {"password_hash", a.password_hash},
+                {"google_sub", a.google_sub},
+                {"email_verified", a.email_verified},
+                {"pending_code_hash", a.pending_code_hash},
+                {"pending_code_expires_ms", a.pending_code_expires_ms},
+                {"last_code_sent_ms", a.last_code_sent_ms},
+                {"failed_code_attempts", a.failed_code_attempts},
+                {"session_token_hash", a.session_token_hash},
+                {"accent_color", a.accent_color},
+                {"banner_color", a.banner_color},
+                {"custom_status", a.custom_status},
+                {"bio", a.bio},
+                {"avatar_hash", a.avatar_hash},
+                {"banner_hash", a.banner_hash},
+                {"friends", std::vector<uint64_t>(a.friends.begin(), a.friends.end())},
+                {"incoming_requests", std::vector<uint64_t>(a.incoming_requests.begin(), a.incoming_requests.end())},
+                {"outgoing_requests", std::vector<uint64_t>(a.outgoing_requests.begin(), a.outgoing_requests.end())}
+            });
+        }
+        root["accounts"] = std::move(arr);
+
+        WriteFileAtomicUtf8(accounts_file_, root.dump(2));
+    } catch (...) {
+    }
+}
+
+void VeloxServer::SendFriendsSyncLocked(const std::shared_ptr<ClientSession>& session) {
+    if (!session || !session->alive.load() || !session->authenticated || session->account_id == 0) return;
+    auto it = accounts_.find(session->account_id);
+    if (it == accounts_.end()) return;
+    const StoredAccount& self = it->second;
+
+    std::vector<FriendEntry> flist;
+    for (uint64_t fid : self.friends) {
+        auto fit = accounts_.find(fid);
+        if (fit == accounts_.end()) continue;
+        const StoredAccount& fa = fit->second;
+        FriendEntry fe;
+        fe.account_id = fa.id;
+        fe.handle = fa.handle;
+        fe.display_name = fa.display_name;
+        fe.accent_color = fa.accent_color;
+        fe.banner_color = fa.banner_color;
+        fe.custom_status = fa.custom_status;
+        fe.bio = fa.bio;
+        fe.avatar_hash = media_blobs_.count(fa.avatar_hash) ? fa.avatar_hash : std::string{};
+        fe.banner_hash = media_blobs_.count(fa.banner_hash) ? fa.banner_hash : std::string{};
+        fe.online = IsAccountOnlineLocked(fa.id);
+        fe.is_app_owner = IsAccountAppOwnerLocked(fa.id);
+        flist.push_back(std::move(fe));
+    }
+    std::sort(flist.begin(), flist.end(), [](const FriendEntry& a, const FriendEntry& b) {
+        if (a.online != b.online) return a.online > b.online;
+        return a.display_name < b.display_name;
+    });
+
+    std::vector<FriendRequestEntry> reqs;
+    for (uint64_t rid : self.incoming_requests) {
+        auto rit = accounts_.find(rid);
+        if (rit == accounts_.end()) continue;
+        FriendRequestEntry r{};
+        r.account_id = rit->second.id;
+        r.handle = rit->second.handle;
+        r.display_name = rit->second.display_name;
+        r.accent_color = rit->second.accent_color;
+        r.avatar_hash = media_blobs_.count(rit->second.avatar_hash) ? rit->second.avatar_hash : std::string{};
+        r.incoming = true;
+        reqs.push_back(std::move(r));
+    }
+    for (uint64_t rid : self.outgoing_requests) {
+        auto rit = accounts_.find(rid);
+        if (rit == accounts_.end()) continue;
+        FriendRequestEntry r{};
+        r.account_id = rit->second.id;
+        r.handle = rit->second.handle;
+        r.display_name = rit->second.display_name;
+        r.accent_color = rit->second.accent_color;
+        r.avatar_hash = media_blobs_.count(rit->second.avatar_hash) ? rit->second.avatar_hash : std::string{};
+        r.incoming = false;
+        reqs.push_back(std::move(r));
+    }
+
+    SendToClient(session, nlohmann::json{
+        {"type", "friends_sync"},
+        {"friends", flist},
+        {"requests", reqs}
+    });
+}
+
+void VeloxServer::PushFriendsSyncForAccountLocked(uint64_t account_id) {
+    if (account_id == 0) return;
+    for (const auto& [pid, s] : sessions_) {
+        if (s->alive.load() && s->authenticated && s->account_id == account_id) {
+            SendFriendsSyncLocked(s);
+        }
+    }
+}
+
+void VeloxServer::CompleteAuthenticatedLoginLocked(const std::shared_ptr<ClientSession>& session,
+                                                   StoredAccount& acc,
+                                                   const std::string& raw_session_token) {
+    session->authenticated = true;
+    session->account_id = acc.id;
+    session->info.account_id = acc.id;
+    session->info.handle = acc.handle;
+    session->info.username = acc.display_name;
+    session->info.accent_color = acc.accent_color;
+    session->info.banner_color = acc.banner_color;
+    session->info.custom_status = acc.custom_status;
+    session->info.bio = acc.bio;
+    session->info.avatar_hash = media_blobs_.count(acc.avatar_hash) ? acc.avatar_hash : std::string{};
+    session->info.banner_hash = media_blobs_.count(acc.banner_hash) ? acc.banner_hash : std::string{};
+    session->info.online = true;
+
+    // Server-side authoritative App Owner derivation (NEVER trusted from client!)
+    const bool is_owner = auth_config_.IsAppOwnerEmail(acc.email);
+    session->info.is_app_owner = is_owner;
+    if (is_owner) {
+        session->info.server_muted = false;
+        session->info.server_deafened = false;
+        SyncSfuRoutesLocked();
+    }
+
+    // Enroll into non-banned guilds (App Owner has access to every guild)
+    session->member_guilds.clear();
+    bool members_changed = false;
+    for (auto& [gid, sg] : guilds_) {
+        if (is_owner) {
+            session->member_guilds.insert(gid);
+            if (UpsertGuildMemberLocked(sg, session->info)) members_changed = true;
+        } else if (!IsAccountBannedLocked(sg, acc.id) &&
+                   (sg.open_to_all || sg.allowed_accounts.count(acc.id) > 0 ||
+                    sg.allowed_usernames.count(acc.display_name) > 0)) {
+            session->member_guilds.insert(gid);
+            if (UpsertGuildMemberLocked(sg, session->info)) members_changed = true;
+        }
+    }
+    if (members_changed) SaveStateLocked();
+
+    AccountProfile ap{};
+    ap.account_id = acc.id;
+    ap.email = acc.email;
+    ap.handle = acc.handle;
+    ap.display_name = acc.display_name;
+    ap.email_verified = acc.email_verified;
+    ap.is_app_owner = is_owner;
+    ap.has_google = !acc.google_sub.empty();
+
+    SendToClient(session, nlohmann::json{
+        {"type", "auth_result"},
+        {"ok", true},
+        {"needs_verification", false},
+        {"session_token", raw_session_token},
+        {"account", ap},
+        {"message", is_owner ? "Bem-vindo, Dono do GABCORD!" : "Login realizado com sucesso!"}
+    });
+
+    SendToClient(session, nlohmann::json{
+        {"type", "welcome"},
+        {"peer_id", session->peer_id},
+        {"udp_token", session->udp_token},
+        {"udp_port", udp_port_},
+        {"server_name", server_name_},
+        {"account", ap},
+        {"guilds", VisibleGuildsForLocked(*session)},
+        {"peers", SnapshotPeersLocked()}
+    });
+
+    SendFriendsSyncLocked(session);
+    for (uint64_t fid : acc.friends) {
+        PushFriendsSyncForAccountLocked(fid);
+    }
+    BroadcastStateSyncLocked();
+}
+
+void VeloxServer::Log(const std::string& msg) {
+    std::lock_guard<std::mutex> lk(log_mtx_);
+    if (log_cb_) {
+        log_cb_(msg);
+    }
+}
+
+uint32_t VeloxServer::GenerateRandomToken() {
+    static thread_local std::mt19937 rng(std::random_device{}());
+    uint32_t t = 0;
+    while (t == 0) {
+        t = rng();
+    }
+    return t;
+}
+
+std::string VeloxServer::GenerateInviteCodeLocked() {
+    static const char kAlphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    static thread_local std::mt19937 rng(std::random_device{}());
+    std::uniform_int_distribution<size_t> dist(0, sizeof(kAlphabet) - 2);
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        std::string code = "GAB-";
+        for (int i = 0; i < 6; ++i) {
+            code.push_back(kAlphabet[dist(rng)]);
+        }
+        bool dup = false;
+        for (const auto& [id, g] : guilds_) {
+            if (g.info.invite_code == code) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) return code;
+    }
+    return "GAB-" + std::to_string(next_guild_id_);
+}
+
+void VeloxServer::CreateDefaultGuildIfEmptyLocked(uint32_t accent_color, bool ensure_named) {
+    std::string target_name = SanitizeName(server_name_, 40, "GABCORD");
+    if (!guilds_.empty()) {
+        if (!ensure_named) return;
+        for (const auto& [gid, sg] : guilds_) {
+            if (sg.info.name == target_name) return;
+        }
+    }
+
+    StoredGuild g;
+    g.info.id = next_guild_id_++;
+    g.info.name = target_name;
+    g.info.invite_code = GenerateInviteCodeLocked();
+    g.info.accent_color = accent_color & 0xFFFFFFu;
+    g.info.owner_id = 0;
+    g.open_to_all = true;
+
+    auto add_ch = [&](const std::string& name, ChannelType type, const std::string& topic) {
+        ChannelInfo ch;
+        ch.id = next_channel_id_++;
+        ch.guild_id = g.info.id;
+        ch.name = name;
+        ch.type = type;
+        ch.topic = topic;
+        g.info.channels.push_back(ch);
+    };
+
+    add_ch("geral", ChannelType::Text, "");
+    add_ch("clips", ChannelType::Text, "");
+    add_ch("Call Principal", ChannelType::Voice, "");
+    add_ch("Duo", ChannelType::Voice, "");
+    EnsureDefaultRolesLocked(g.info);
+
+    guilds_[g.info.id] = std::move(g);
+}
+
+void VeloxServer::LoadState() {
+    if (state_file_.empty()) return;
+    std::ifstream f(PathFromUtf8(state_file_), std::ios::binary);
+    if (!f.is_open()) return;
+    try {
+        nlohmann::json root;
+        f >> root;
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        next_guild_id_ = std::max<uint64_t>(1, root.value("next_guild_id", uint64_t{1}));
+        next_channel_id_ = std::max<uint64_t>(1, root.value("next_channel_id", uint64_t{1}));
+        next_role_id_ = std::max<uint64_t>(1, root.value("next_role_id", uint64_t{1}));
+        next_message_id_ = std::max<uint64_t>(1, root.value("next_message_id", uint64_t{1}));
+
+        guilds_.clear();
+        if (root.contains("guilds") && root["guilds"].is_array()) {
+            for (const auto& gj : root["guilds"]) {
+                StoredGuild sg;
+                sg.info = gj.at("info").get<GuildInfo>();
+                sg.open_to_all = gj.value("open_to_all", true);
+                if (gj.contains("allowed_usernames") && gj["allowed_usernames"].is_array()) {
+                    for (const auto& u : gj["allowed_usernames"]) {
+                        sg.allowed_usernames.insert(u.get<std::string>());
+                    }
+                }
+                if (gj.contains("allowed_accounts") && gj["allowed_accounts"].is_array()) {
+                    for (const auto& a : gj["allowed_accounts"]) {
+                        sg.allowed_accounts.insert(a.get<uint64_t>());
+                    }
+                }
+                next_guild_id_ = std::max(next_guild_id_, sg.info.id + 1);
+                for (const auto& ch : sg.info.channels) {
+                    next_channel_id_ = std::max(next_channel_id_, ch.id + 1);
+                }
+                EnsureDefaultRolesLocked(sg.info);
+                // Backfill known_members on migration from older server_state.json
+                if (sg.info.members.empty() && !accounts_.empty()) {
+                    auto add_acc_member = [&](const StoredAccount& a) {
+                        if (a.id == 0 || !a.email_verified) return;
+                        if (IsAccountBannedLocked(sg, a.id)) return;
+                        for (const auto& existing : sg.info.members) {
+                            if (existing.account_id == a.id) return;
+                        }
+                        GuildMemberRecord rec{};
+                        rec.account_id = a.id;
+                        rec.handle = a.handle;
+                        rec.username = a.display_name;
+                        rec.accent_color = a.accent_color;
+                        rec.banner_color = a.banner_color;
+                        rec.custom_status = a.custom_status;
+                        rec.bio = a.bio;
+                        rec.avatar_hash = a.avatar_hash;
+                        rec.banner_hash = a.banner_hash;
+                        rec.is_app_owner = auth_config_.IsAppOwnerEmail(a.email);
+                        rec.last_seen_ms = 0;
+                        sg.info.members.push_back(std::move(rec));
+                    };
+                    if (sg.open_to_all) {
+                        for (const auto& [aid, a] : accounts_) add_acc_member(a);
+                    } else {
+                        if (sg.info.owner_account_id != 0) {
+                            auto oit = accounts_.find(sg.info.owner_account_id);
+                            if (oit != accounts_.end()) add_acc_member(oit->second);
+                        }
+                        for (uint64_t aid : sg.allowed_accounts) {
+                            auto ait = accounts_.find(aid);
+                            if (ait != accounts_.end()) add_acc_member(ait->second);
+                        }
+                    }
+                }
+                guilds_[sg.info.id] = std::move(sg);
+            }
+        }
+
+        channel_messages_.clear();
+        if (root.contains("messages") && root["messages"].is_object()) {
+            for (auto it = root["messages"].begin(); it != root["messages"].end(); ++it) {
+                uint64_t cid = std::stoull(it.key());
+                auto& dq = channel_messages_[cid];
+                for (const auto& mj : it.value()) {
+                    ChatMessage m = mj.get<ChatMessage>();
+                    next_message_id_ = std::max(next_message_id_, m.id + 1);
+                    dq.push_back(std::move(m));
+                    if (dq.size() > kMaxMessagesPerChannel) dq.pop_front();
+                }
+            }
+        }
+
+        stored_files_.clear();
+        if (root.contains("stored_files") && root["stored_files"].is_array()) {
+            for (const auto& fj : root["stored_files"]) {
+                StoredFileRecord rec{};
+                rec.file_id = fj.value("file_id", std::string{});
+                rec.guild_id = fj.value("guild_id", uint64_t{0});
+                rec.channel_id = fj.value("channel_id", uint64_t{0});
+                rec.filename = fj.value("filename", std::string{});
+                rec.size_bytes = fj.value("size_bytes", uint64_t{0});
+                rec.mime_type = fj.value("mime_type", std::string{});
+                rec.sha256 = fj.value("sha256", std::string{});
+                rec.is_image = fj.value("is_image", false);
+                rec.is_gif = fj.value("is_gif", false);
+                rec.thumb_hash = fj.value("thumb_hash", std::string{});
+                rec.disk_path = fj.value("disk_path", std::string{});
+                if (!rec.file_id.empty() && !rec.disk_path.empty()) {
+                    stored_files_[rec.file_id] = std::move(rec);
+                }
+            }
+        }
+
+        guild_cloud_revs_.clear();
+        if (root.contains("guild_cloud_revs") && root["guild_cloud_revs"].is_object()) {
+            for (auto it = root["guild_cloud_revs"].begin(); it != root["guild_cloud_revs"].end(); ++it) {
+                if (it.value().is_number_integer()) {
+                    guild_cloud_revs_[it.key()] = std::max<int64_t>(1, it.value().get<int64_t>());
+                }
+            }
+        }
+    } catch (...) {
+        Log("[Server] Aviso: nao foi possivel carregar estado salvo; iniciando limpo.");
+    }
+}
+
+std::string VeloxServer::BuildStateJsonStringLocked() const {
+    nlohmann::json root;
+    root["next_guild_id"] = next_guild_id_;
+    root["next_channel_id"] = next_channel_id_;
+    root["next_role_id"] = next_role_id_;
+    root["next_message_id"] = next_message_id_;
+
+    nlohmann::json garr = nlohmann::json::array();
+    for (const auto& [gid, sg] : guilds_) {
+        nlohmann::json item;
+        item["info"] = sg.info;
+        item["open_to_all"] = sg.open_to_all;
+        item["allowed_usernames"] = std::vector<std::string>(sg.allowed_usernames.begin(), sg.allowed_usernames.end());
+        item["allowed_accounts"] = std::vector<uint64_t>(sg.allowed_accounts.begin(), sg.allowed_accounts.end());
+        garr.push_back(std::move(item));
+    }
+    root["guilds"] = std::move(garr);
+
+    nlohmann::json msgs = nlohmann::json::object();
+    for (const auto& [cid, dq] : channel_messages_) {
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& m : dq) arr.push_back(m);
+        msgs[std::to_string(cid)] = std::move(arr);
+    }
+    root["messages"] = std::move(msgs);
+
+    nlohmann::json farr = nlohmann::json::array();
+    for (const auto& [fid, rec] : stored_files_) {
+        farr.push_back({
+            {"file_id", rec.file_id},
+            {"guild_id", rec.guild_id},
+            {"channel_id", rec.channel_id},
+            {"filename", rec.filename},
+            {"size_bytes", rec.size_bytes},
+            {"mime_type", rec.mime_type},
+            {"sha256", rec.sha256},
+            {"is_image", rec.is_image},
+            {"is_gif", rec.is_gif},
+            {"thumb_hash", rec.thumb_hash},
+            {"disk_path", rec.disk_path}
+        });
+    }
+    root["stored_files"] = std::move(farr);
+
+    if (!guild_cloud_revs_.empty()) {
+        nlohmann::json revs = nlohmann::json::object();
+        for (const auto& [code, rev] : guild_cloud_revs_) revs[code] = rev;
+        root["guild_cloud_revs"] = std::move(revs);
+    }
+
+    // Compact JSON cuts state file size & serialization CPU by ~40% vs dump(2)
+    return root.dump();
+}
+
+void VeloxServer::SaveStateLocked() {
+    if (state_file_.empty()) return;
+    try {
+        std::string payload = BuildStateJsonStringLocked();
+        state_dirty_ = false;
+        std::lock_guard<std::mutex> dlk(disk_io_mtx_);
+        WriteFileAtomicUtf8(state_file_, payload);
+    } catch (...) {
+    }
+}
+
+void VeloxServer::MarkStateDirtyLocked() {
+    if (state_file_.empty()) return;
+    if (!state_dirty_) {
+        state_dirty_ = true;
+        state_dirty_since_ms_ = NowSteadyMs();
+    }
+}
+
+void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
+    if (state_file_.empty()) return;
+    std::string payload;
+    std::string target_file;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (!state_dirty_) return;
+        const uint32_t now_ms = NowSteadyMs();
+        if (!force && (now_ms - state_dirty_since_ms_) < 1500u) return;
+        try {
+            payload = BuildStateJsonStringLocked();
+            target_file = state_file_;
+            state_dirty_ = false;
+        } catch (...) {
+            return;
+        }
+    }
+    // Perform atomic disk write completely OUTSIDE state_mtx_ so chat & control never stall!
+    if (!target_file.empty() && !payload.empty()) {
+        std::lock_guard<std::mutex> dlk(disk_io_mtx_);
+        WriteFileAtomicUtf8(target_file, payload);
+    }
+}
+
+void VeloxServer::StoreMediaBlobLocked(const std::string& hash, std::string data_b64) {
+    if (hash.empty() || data_b64.empty() || data_b64.size() > kMaxMediaBlobsTotalBytes) return;
+    auto existing = media_blobs_.find(hash);
+    if (existing != media_blobs_.end()) {
+        media_blobs_bytes_ -= existing->second.size();
+        media_blobs_bytes_ += data_b64.size();
+        existing->second = std::move(data_b64);
+    } else {
+        media_blobs_bytes_ += data_b64.size();
+        media_blob_order_.push_back(hash);
+        media_blobs_[hash] = std::move(data_b64);
+    }
+    // Enforce BOTH strict 24 MiB RAM budget AND 128-entry ceiling (protects 1 GB RAM cloud VMs from OOM!)
+    while ((media_blobs_bytes_ > kMaxMediaBlobsTotalBytes || media_blob_order_.size() > 128u) &&
+           media_blob_order_.size() > 1u) {
+        std::string old_h = std::move(media_blob_order_.front());
+        media_blob_order_.pop_front();
+        if (old_h == hash) {
+            media_blob_order_.push_back(std::move(old_h));
+            break;
+        }
+        auto oit = media_blobs_.find(old_h);
+        if (oit != media_blobs_.end()) {
+            if (media_blobs_bytes_ >= oit->second.size()) media_blobs_bytes_ -= oit->second.size();
+            else media_blobs_bytes_ = 0;
+            media_blobs_.erase(oit);
+        }
+    }
+}
+
+void VeloxServer::SyncSfuRoutesLocked() {
+    std::lock_guard<std::mutex> slk(sfu_mtx_);
+    std::vector<SfuPeerRoute> next;
+    next.reserve(sessions_.size());
+    for (const auto& [pid, s] : sessions_) {
+        if (!s || !s->alive.load()) continue;
+        SfuPeerRoute r{};
+        r.peer_id = s->peer_id;
+        r.udp_token = s->udp_token;
+        r.voice_channel_id = s->info.voice_channel_id;
+        r.watching_streamer_id = s->watching_streamer_id;
+        r.alive = true;
+        r.streaming = s->info.streaming;
+        r.server_muted = s->info.server_muted;
+        r.deafened = (s->info.deafened || s->info.server_deafened);
+        // Preserve already-learned live UDP endpoint from the current routing table
+        for (const auto& prev : sfu_routes_) {
+            if (prev.peer_id == r.peer_id) {
+                r.udp_ep = prev.udp_ep;
+                break;
+            }
+        }
+        next.push_back(r);
+    }
+    sfu_routes_.swap(next);
+}
+
+void VeloxServer::MarkGuildCloudDirtyLocked(uint64_t guild_id) {
+    auto it = guilds_.find(guild_id);
+    if (it == guilds_.end() || it->second.info.invite_code.empty()) return;
+    const std::string& code = it->second.info.invite_code;
+    guild_cloud_revs_[code] = std::max<int64_t>(1, guild_cloud_revs_[code] + 1);
+    dirty_cloud_guilds_.insert(code);
+}
+
+void VeloxServer::QueueCloudMessageDirtyLocked(uint64_t guild_id, uint64_t channel_id,
+                                               const ChatMessage& msg, bool deleted) {
+    auto it = guilds_.find(guild_id);
+    if (it == guilds_.end() || it->second.info.invite_code.empty() || channel_id == 0 || msg.id == 0) return;
+    const std::string& code = it->second.info.invite_code;
+    const std::string key = code + ":" + std::to_string(channel_id) + ":" + std::to_string(msg.id);
+    DirtyCloudMessage d{};
+    d.invite_code = code;
+    d.channel_id = channel_id;
+    d.msg = msg;
+    d.deleted = deleted;
+    dirty_cloud_messages_[key] = std::move(d);
+}
+
+bool VeloxServer::ExportGuildCloudSnapshot(const std::string& invite_code,
+                                           std::string& out_state_json,
+                                           std::string& out_server_name,
+                                           uint32_t& out_accent_color,
+                                           int64_t& out_rev,
+                                           std::vector<ChatMessage>& out_all_messages) const {
+    out_state_json.clear();
+    out_server_name.clear();
+    out_accent_color = 0x5865F2;
+    out_rev = 1;
+    out_all_messages.clear();
+
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    const StoredGuild* found = nullptr;
+    for (const auto& [gid, sg] : guilds_) {
+        if (sg.info.invite_code == invite_code) { found = &sg; break; }
+    }
+    if (!found) return false;
+
+    nlohmann::json st;
+    st["info"] = found->info;
+    st["open_to_all"] = found->open_to_all;
+    st["allowed_usernames"] = std::vector<std::string>(found->allowed_usernames.begin(), found->allowed_usernames.end());
+    st["allowed_accounts"] = std::vector<uint64_t>(found->allowed_accounts.begin(), found->allowed_accounts.end());
+    st["next_channel_id"] = next_channel_id_;
+    st["next_role_id"] = next_role_id_;
+    st["next_message_id"] = next_message_id_;
+
+    out_state_json = st.dump();
+    out_server_name = found->info.name;
+    out_accent_color = found->info.accent_color;
+    auto rit = guild_cloud_revs_.find(invite_code);
+    out_rev = (rit != guild_cloud_revs_.end()) ? std::max<int64_t>(1, rit->second) : 1;
+
+    for (const auto& ch : found->info.channels) {
+        if (ch.type != ChannelType::Text) continue;
+        auto cit = channel_messages_.find(ch.id);
+        if (cit == channel_messages_.end()) continue;
+        for (const auto& m : cit->second) {
+            out_all_messages.push_back(m);
+        }
+    }
+    return true;
+}
+
+bool VeloxServer::ImportGuildCloudSnapshot(const std::string& invite_code,
+                                           const std::string& state_json,
+                                           int64_t cloud_rev,
+                                           const std::vector<std::pair<ChatMessage, bool>>& cloud_messages,
+                                           std::vector<ChatMessage>& out_local_only_messages,
+                                           bool& out_local_was_newer) {
+    out_local_only_messages.clear();
+    out_local_was_newer = false;
+    if (invite_code.empty() || state_json.empty()) return false;
+
+    nlohmann::json st;
+    try {
+        st = nlohmann::json::parse(state_json);
+    } catch (...) {
+        return false;
+    }
+    if (!st.is_object() || !st.contains("info")) return false;
+
+    StoredGuild incoming;
+    try {
+        incoming.info = st.at("info").get<GuildInfo>();
+        incoming.info.invite_code = invite_code;
+        incoming.open_to_all = st.value("open_to_all", true);
+        if (st.contains("allowed_usernames") && st["allowed_usernames"].is_array()) {
+            for (const auto& u : st["allowed_usernames"]) incoming.allowed_usernames.insert(u.get<std::string>());
+        }
+        if (st.contains("allowed_accounts") && st["allowed_accounts"].is_array()) {
+            for (const auto& a : st["allowed_accounts"]) incoming.allowed_accounts.insert(a.get<uint64_t>());
+        }
+    } catch (...) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    next_channel_id_ = std::max(next_channel_id_, st.value("next_channel_id", uint64_t{1}));
+    next_role_id_    = std::max(next_role_id_,    st.value("next_role_id", uint64_t{1}));
+    next_message_id_ = std::max(next_message_id_, st.value("next_message_id", uint64_t{1}));
+    for (const auto& ch : incoming.info.channels) next_channel_id_ = std::max(next_channel_id_, ch.id + 1);
+    for (const auto& rl : incoming.info.roles)    next_role_id_    = std::max(next_role_id_, rl.id + 1);
+
+    // Find existing guild by invite_code (if owner returning online) or insert fresh (failover host)
+    StoredGuild* target = nullptr;
+    for (auto& [gid, sg] : guilds_) {
+        if (sg.info.invite_code == invite_code) { target = &sg; break; }
+    }
+
+    const int64_t local_rev = guild_cloud_revs_.count(invite_code) ? guild_cloud_revs_[invite_code] : 0;
+    if (!target) {
+        if (incoming.info.id == 0 || guilds_.count(incoming.info.id) > 0) {
+            incoming.info.id = next_guild_id_++;
+        } else {
+            next_guild_id_ = std::max(next_guild_id_, incoming.info.id + 1);
+        }
+        for (auto& ch : incoming.info.channels) ch.guild_id = incoming.info.id;
+        EnsureDefaultRolesLocked(incoming.info);
+        const uint64_t new_gid = incoming.info.id;
+        guilds_[new_gid] = std::move(incoming);
+        target = &guilds_[new_gid];
+        guild_cloud_revs_[invite_code] = std::max<int64_t>(1, cloud_rev);
+    } else {
+        if (cloud_rev >= local_rev) {
+            const uint64_t keep_gid = target->info.id;
+            const uint64_t keep_owner = (incoming.info.owner_account_id != 0)
+                                            ? incoming.info.owner_account_id
+                                            : target->info.owner_account_id;
+            target->info.name = incoming.info.name;
+            target->info.accent_color = incoming.info.accent_color;
+            target->info.owner_account_id = keep_owner;
+            target->open_to_all = incoming.open_to_all;
+            for (const auto& u : incoming.allowed_usernames) target->allowed_usernames.insert(u);
+            for (uint64_t a : incoming.allowed_accounts) target->allowed_accounts.insert(a);
+
+            // Replace channels/roles/member_roles/bans with newer cloud state while keeping guild_id intact
+            if (!incoming.info.channels.empty()) {
+                target->info.channels = incoming.info.channels;
+                for (auto& ch : target->info.channels) ch.guild_id = keep_gid;
+            }
+            if (!incoming.info.roles.empty()) {
+                target->info.roles = incoming.info.roles;
+            }
+            target->info.member_roles = incoming.info.member_roles;
+            target->info.bans = incoming.info.bans;
+            EnsureDefaultRolesLocked(target->info);
+            guild_cloud_revs_[invite_code] = std::max<int64_t>(1, cloud_rev);
+        } else {
+            out_local_was_newer = true;
+            // Still adopt any channels created remotely on another failover host
+            for (const auto& rch : incoming.info.channels) {
+                bool exists = false;
+                for (const auto& lch : target->info.channels) {
+                    if (lch.id == rch.id) { exists = true; break; }
+                }
+                if (!exists) {
+                    ChannelInfo cp = rch;
+                    cp.guild_id = target->info.id;
+                    target->info.channels.push_back(std::move(cp));
+                }
+            }
+        }
+
+        // Union member rosters cleanly (keep newest last_seen_ms & richest profile info)
+        for (const auto& rm : incoming.info.members) {
+            auto mit = std::find_if(target->info.members.begin(), target->info.members.end(),
+                                    [&](const GuildMemberRecord& lm) {
+                                        if (rm.account_id != 0 && lm.account_id == rm.account_id) return true;
+                                        if (!rm.handle.empty() && lm.handle == rm.handle) return true;
+                                        return false;
+                                    });
+            if (mit == target->info.members.end()) {
+                target->info.members.push_back(rm);
+            } else if (rm.last_seen_ms > mit->last_seen_ms) {
+                mit->last_seen_ms = rm.last_seen_ms;
+                if (!rm.username.empty()) mit->username = rm.username;
+                if (!rm.handle.empty()) mit->handle = rm.handle;
+                if (!rm.bio.empty()) mit->bio = rm.bio;
+                if (!rm.avatar_hash.empty()) mit->avatar_hash = rm.avatar_hash;
+                if (!rm.banner_hash.empty()) mit->banner_hash = rm.banner_hash;
+                mit->accent_color = rm.accent_color;
+                mit->banner_color = rm.banner_color;
+                mit->is_app_owner = mit->is_app_owner || rm.is_app_owner;
+            }
+        }
+    }
+
+    // Merge ALL cloud messages into channel_messages_ by (channel_id, message_id)
+    std::unordered_map<uint64_t, std::unordered_set<uint64_t>> cloud_ids_by_ch;
+    for (const auto& [cm, is_del] : cloud_messages) {
+        if (cm.channel_id == 0 || cm.id == 0) continue;
+        next_message_id_ = std::max(next_message_id_, cm.id + 1);
+        cloud_ids_by_ch[cm.channel_id].insert(cm.id);
+        auto& dq = channel_messages_[cm.channel_id];
+        auto it = std::find_if(dq.begin(), dq.end(), [&](const ChatMessage& m) { return m.id == cm.id; });
+        if (is_del) {
+            if (it != dq.end()) dq.erase(it);
+        } else {
+            if (it == dq.end()) dq.push_back(cm);
+            else *it = cm;
+        }
+    }
+
+    // Sort merged messages per channel & detect any local-only messages not yet pushed to cloud
+    for (const auto& ch : target->info.channels) {
+        if (ch.type != ChannelType::Text) continue;
+        auto cit = channel_messages_.find(ch.id);
+        if (cit == channel_messages_.end()) continue;
+        auto& dq = cit->second;
+        std::sort(dq.begin(), dq.end(), [](const ChatMessage& a, const ChatMessage& b) {
+            return a.id < b.id;
+        });
+        const auto& seen_set = cloud_ids_by_ch[ch.id];
+        for (const auto& m : dq) {
+            next_message_id_ = std::max(next_message_id_, m.id + 1);
+            if (seen_set.count(m.id) == 0) {
+                out_local_only_messages.push_back(m);
+            }
+        }
+    }
+
+    SaveStateLocked();
+    if (!sessions_.empty()) {
+        // Ensure connected loopback / active sessions can see imported guild immediately
+        for (auto& [pid, s] : sessions_) {
+            if (s->info.is_app_owner || target->open_to_all ||
+                (s->account_id != 0 && target->allowed_accounts.count(s->account_id) > 0)) {
+                s->member_guilds.insert(target->info.id);
+            }
+        }
+        BroadcastStateSyncLocked();
+        BroadcastToGuildMembersLocked(target->info.id, nlohmann::json{
+            {"type", "cloud_history_synced"},
+            {"guild_id", target->info.id}
+        });
+    }
+    return true;
+}
+
+bool VeloxServer::PopDirtyCloudWork(std::vector<std::string>& out_dirty_guild_codes,
+                                    std::vector<DirtyCloudMessage>& out_dirty_messages) {
+    out_dirty_guild_codes.clear();
+    out_dirty_messages.clear();
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    if (dirty_cloud_guilds_.empty() && dirty_cloud_messages_.empty()) return false;
+    out_dirty_guild_codes.assign(dirty_cloud_guilds_.begin(), dirty_cloud_guilds_.end());
+    dirty_cloud_guilds_.clear();
+    out_dirty_messages.reserve(dirty_cloud_messages_.size());
+    for (auto& [k, v] : dirty_cloud_messages_) {
+        out_dirty_messages.push_back(std::move(v));
+    }
+    dirty_cloud_messages_.clear();
+    return true;
+}
+
+void VeloxServer::RequeueDirtyCloudWork(const std::vector<std::string>& guild_codes,
+                                        const std::vector<DirtyCloudMessage>& messages) {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    for (const auto& c : guild_codes) {
+        if (!c.empty()) dirty_cloud_guilds_.insert(c);
+    }
+    for (const auto& m : messages) {
+        if (m.invite_code.empty() || m.channel_id == 0 || m.msg.id == 0) continue;
+        const std::string key = m.invite_code + ":" + std::to_string(m.channel_id) + ":" + std::to_string(m.msg.id);
+        if (dirty_cloud_messages_.find(key) == dirty_cloud_messages_.end()) {
+            dirty_cloud_messages_[key] = m;
+        }
+    }
+}
+
+bool VeloxServer::HasDirtyCloudWork() const {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    return !dirty_cloud_guilds_.empty() || !dirty_cloud_messages_.empty();
+}
+
+bool VeloxServer::Start(uint16_t port, const std::string& state_file, const std::string& server_name,
+                        uint32_t default_accent_color, bool ensure_named_guild, bool start_empty) {
+    if (running_.load()) return false;
+    if (!wsa_.Ok()) return false;
+
+    is_failover_host_ = start_empty;
+    const std::string default_state = GetServerStatePath();
+    state_file_ = state_file.empty() ? default_state : state_file;
+    if (state_file_ == default_state) {
+        accounts_file_ = GetAccountsPath();
+    } else {
+        accounts_file_ = state_file_ + ".accounts.json";
+    }
+    server_name_ = server_name;
+    if (!auth_config_explicit_) {
+        auth_config_.Load();
+    }
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        media_blobs_.clear();
+        media_blob_order_.clear();
+        media_blobs_bytes_ = 0;
+        state_dirty_ = false;
+    }
+    {
+        std::lock_guard<std::mutex> slk(sfu_mtx_);
+        sfu_routes_.clear();
+    }
+    if (!start_empty) {
+        LoadAccounts();
+        LoadState();
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        CreateDefaultGuildIfEmptyLocked(default_accent_color, ensure_named_guild);
+        if (single_guild_mode_ && !guilds_.empty()) {
+            uint64_t keep_id = UINT64_MAX;
+            for (const auto& [gid, sg] : guilds_) {
+                if (gid < keep_id) keep_id = gid;
+            }
+            for (auto it = guilds_.begin(); it != guilds_.end(); ) {
+                if (it->first != keep_id) it = guilds_.erase(it);
+                else {
+                    it->second.open_to_all = true;
+                    ++it;
+                }
+            }
+        }
+        SaveStateLocked();
+    } else {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        guilds_.clear();
+        channel_messages_.clear();
+        stored_files_.clear();
+        guild_cloud_revs_.clear();
+        dirty_cloud_guilds_.clear();
+        dirty_cloud_messages_.clear();
+        next_guild_id_ = 1;
+        next_channel_id_ = 1;
+        next_role_id_ = 1;
+        next_message_id_ = 1;
+    }
+
+    if (!tcp_listener_.Listen(port)) {
+        Log("[Server] Falha ao abrir porta TCP " + std::to_string(port));
+        return false;
+    }
+    tcp_port_ = tcp_listener_.BoundPort();
+
+    uint16_t udp_bind_port = (port == 0) ? 0 : tcp_port_;
+    if (!udp_socket_.Bind(udp_bind_port, "", 8 * 1024 * 1024)) {
+        Log("[Server] Falha ao abrir porta UDP " + std::to_string(udp_bind_port));
+        tcp_listener_.Close();
+        return false;
+    }
+    udp_port_ = udp_socket_.BoundPort();
+
+    running_.store(true);
+    accept_thread_ = std::thread(&VeloxServer::AcceptLoop, this);
+    udp_thread_ = std::thread(&VeloxServer::UdpLoop, this);
+
+    Log("[Server] GABCORD Server ativo em TCP:" + std::to_string(tcp_port_) + " / UDP:" + std::to_string(udp_port_) +
+        (tcp_listener_.IsDualStack() ? " (Dual-Stack IPv4+IPv6)" : " (IPv4)"));
+    SendStunRefreshProbe();
+    return true;
+}
+
+void VeloxServer::SendStunRefreshProbe() {
+    if (!running_.load()) return;
+    const std::pair<const char*, uint16_t> stun_servers[] = {
+        {"stun.l.google.com", 19302},
+        {"stun.cloudflare.com", 3478},
+        {"stun.sipgate.net", 3478},
+        {"stun.nextcloud.com", 443}
+    };
+    for (const auto& [host, port] : stun_servers) {
+        uint8_t req4[20]{};
+        BuildStunBindingRequest(req4);
+        Endpoint ep4;
+        if (ResolveEndpoint(host, port, ep4, AF_INET)) {
+            std::lock_guard<std::mutex> lk(udp_send_mtx_);
+            udp_socket_.SendTo(req4, sizeof(req4), ep4);
+        }
+        uint8_t req6[20]{};
+        BuildStunBindingRequest(req6);
+        Endpoint ep6;
+        if (ResolveEndpoint(host, port, ep6, AF_INET6)) {
+            std::lock_guard<std::mutex> lk(udp_send_mtx_);
+            udp_socket_.SendTo(req6, sizeof(req6), ep6);
+        }
+    }
+}
+
+bool VeloxServer::GetStunPublicEndpoint(std::string& out_ip, uint16_t& out_port) const {
+    std::lock_guard<std::mutex> lk(nat_mtx_);
+    out_ip = stun_public_ipv4_;
+    out_port = stun_public_port_;
+    return !out_ip.empty() && out_port != 0;
+}
+
+bool VeloxServer::GetStunPublicIPv6(std::string& out_ip, uint16_t& out_port) const {
+    std::lock_guard<std::mutex> lk(nat_mtx_);
+    out_ip = stun_public_ipv6_;
+    out_port = stun_public_v6_port_;
+    return !out_ip.empty() && out_port != 0;
+}
+
+void VeloxServer::SendUdpRouted(const uint8_t* data, size_t len, const Endpoint& dst) {
+    if (!data || len == 0 || !dst.valid) return;
+    uint32_t rsid = 0;
+    if (IsRelayEndpoint(dst, rsid)) {
+        std::shared_ptr<SupabaseRelaySession> relay;
+        {
+            std::lock_guard<std::mutex> nlk(nat_mtx_);
+            auto it = relay_sessions_.find(rsid);
+            if (it != relay_sessions_.end()) relay = it->second;
+        }
+        if (relay) relay->SendPacket(data, len);
+        return;
+    }
+    std::lock_guard<std::mutex> lk(udp_send_mtx_);
+    udp_socket_.SendTo(data, len, dst);
+}
+
+void VeloxServer::SendUdpFanout(const uint8_t* data, size_t len, const Endpoint* eps, size_t count) {
+    if (!data || len == 0 || !eps || count == 0) return;
+    if (count == 1) {
+        SendUdpRouted(data, len, eps[0]);
+        return;
+    }
+
+    // Fast path for dedicated / direct UDP squad: zero Relay endpoints -> single sendmmsg() batch + single lock!
+    bool any_relay = false;
+    uint32_t rsid_tmp = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (IsRelayEndpoint(eps[i], rsid_tmp)) {
+            any_relay = true;
+            break;
+        }
+    }
+    if (!any_relay) {
+        std::lock_guard<std::mutex> lk(udp_send_mtx_);
+        udp_socket_.SendToMany(data, len, eps, count);
+        return;
+    }
+
+    // Mixed path (Direct UDP + Cloud Relay peers): batch all direct peers in one sendmmsg() and route relays individually
+    constexpr size_t kStackDirect = 64;
+    Endpoint direct_stack[kStackDirect];
+    size_t direct_n = 0;
+    std::vector<Endpoint> direct_overflow;
+    for (size_t i = 0; i < count; ++i) {
+        if (IsRelayEndpoint(eps[i], rsid_tmp)) {
+            SendUdpRouted(data, len, eps[i]);
+        } else if (direct_n < kStackDirect) {
+            direct_stack[direct_n++] = eps[i];
+        } else {
+            direct_overflow.push_back(eps[i]);
+        }
+    }
+    if (direct_n > 0 || !direct_overflow.empty()) {
+        std::lock_guard<std::mutex> lk(udp_send_mtx_);
+        if (direct_n > 0) udp_socket_.SendToMany(data, len, direct_stack, direct_n);
+        if (!direct_overflow.empty()) udp_socket_.SendToMany(data, len, direct_overflow.data(), direct_overflow.size());
+    }
+}
+
+bool VeloxServer::StartCloudRelayHostSession(const AuthServerConfig& cfg,
+                                             const std::string& access_token,
+                                             const std::string& session_nonce_hex) {
+    if (!running_.load()) return false;
+    uint64_t lo = 0, hi = 0;
+    uint32_t sid = 0;
+    if (!ParseHexNonce128(session_nonce_hex, lo, hi, sid) || sid == 0) return false;
+
+    {
+        std::lock_guard<std::mutex> lk(nat_mtx_);
+        auto it = relay_sessions_.find(sid);
+        if (it != relay_sessions_.end() && it->second && it->second->IsConnected()) {
+            return true;
+        }
+    }
+
+    const Endpoint virt_ep = MakeRelayEndpoint(sid);
+    auto bridge = std::make_shared<RudpPeer>();
+    bool bridge_ok = bridge->StartHostBridge(
+        sid, virt_ep, tcp_port_,
+        [this](const uint8_t* data, size_t len, const Endpoint& dst) {
+            SendUdpRouted(data, len, dst);
+        },
+        [this](uint16_t local_src_port) {
+            std::lock_guard<std::mutex> nlk(nat_mtx_);
+            bridged_loopback_ports_[local_src_port] = NowSteadyMs();
+        },
+        [this](uint16_t failed_src_port) {
+            std::lock_guard<std::mutex> nlk(nat_mtx_);
+            bridged_loopback_ports_.erase(failed_src_port);
+        });
+    if (!bridge_ok) return false;
+
+    auto relay = std::make_shared<SupabaseRelaySession>();
+    bool ok = relay->Start(
+        cfg, access_token, session_nonce_hex, sid,
+        [this, virt_ep](const uint8_t* data, size_t len) {
+            if (!running_.load() || !data || len == 0 || len > kMaxUdpDatagramBytes + 64) return;
+            uint8_t pkt[kMaxUdpDatagramBytes + 64];
+            std::memcpy(pkt, data, len);
+            HandleIncomingUdpDatagram(pkt, len, virt_ep);
+        },
+        5000);
+
+    if (!ok) {
+        relay->Stop();
+        bridge->Stop();
+        Log("[Server] Falha ao iniciar Relay na Nuvem: " + relay->LastError());
+        return false;
+    }
+
+    // Publish into maps ONLY after relay->Start() succeeded (joined_ == true) so UdpLoop maintenance never reaps it mid-handshake!
+    {
+        std::lock_guard<std::mutex> nlk(nat_mtx_);
+        rudp_peers_[sid] = bridge;
+        relay_sessions_[sid] = relay;
+    }
+
+    Log("[Server] Sessão Relay na Nuvem ativa (TLS 443, sid=" + std::to_string(sid) + ").");
+    return true;
+}
+
+std::vector<GuildInfo> VeloxServer::GetHostedGuildSummaries() const {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    std::vector<GuildInfo> out;
+    out.reserve(guilds_.size());
+    for (const auto& [gid, sg] : guilds_) {
+        out.push_back(sg.info);
+    }
+    return out;
+}
+
+void VeloxServer::InitiateNatPunch(const std::string& session_nonce_hex,
+                                   const std::vector<std::pair<std::string, uint16_t>>& peer_endpoints) {
+    if (!running_.load()) return;
+    uint64_t lo = 0, hi = 0;
+    uint32_t sid = 0;
+    if (!ParseHexNonce128(session_nonce_hex, lo, hi, sid)) return;
+
+    std::vector<Endpoint> targets;
+    targets.reserve(peer_endpoints.size() + 10);
+    auto add_ep = [&](const std::string& ip, uint16_t port) {
+        if (ip.empty() || port == 0) return;
+        Endpoint ep;
+        if (!ResolveEndpoint(ip, port, ep, AF_UNSPEC)) return;
+        for (const auto& ex : targets) {
+            if (ex.Equals(ep)) return;
+        }
+        targets.push_back(ep);
+    };
+
+    for (const auto& [ip, port] : peer_endpoints) {
+        add_ep(ip, port);
+        // For public IPv4 targets, also spray a tiny symmetric-NAT port fan around mapped port
+        if (ip.find(':') == std::string::npos && !IsPrivateOrCgnatIPv4Addr(ip) && port > 4 && port < 65525) {
+            for (int delta : {-2, -1, 1, 2, 3, 4, 5, 6}) {
+                add_ep(ip, static_cast<uint16_t>(static_cast<int>(port) + delta));
+            }
+        }
+    }
+
+    const uint32_t now_ms = NowSteadyMs();
+    PendingNatPunch p{};
+    p.session_id = sid;
+    p.nonce_lo = lo;
+    p.nonce_hi = hi;
+    p.targets = targets;
+    p.expires_ms = now_ms + 15000u;
+    p.last_burst_ms = now_ms;
+    p.punched = false;
+
+    {
+        std::lock_guard<std::mutex> lk(nat_mtx_);
+        pending_punches_[sid] = std::move(p);
+    }
+
+    UdpNatPunchPacket pkt{};
+    pkt.type = UdpPacketType::NatPunch;
+    pkt.role = 2; // host -> client
+    pkt.session_id = sid;
+    pkt.nonce_lo = lo;
+    pkt.nonce_hi = hi;
+    uint8_t wire[kUdpNatPunchPacketSize]{};
+    SerializeUdpNatPunch(pkt, wire);
+    {
+        std::lock_guard<std::mutex> lk(udp_send_mtx_);
+        for (const auto& ep : targets) {
+            udp_socket_.SendTo(wire, sizeof(wire), ep);
+        }
+    }
+}
+
+void VeloxServer::Stop() {
+    if (!running_.exchange(false)) return;
+
+    // Stop all Cloud Relay sessions & RUDP bridges first so callbacks and loopback sockets close cleanly
+    std::vector<std::shared_ptr<SupabaseRelaySession>> relays;
+    std::vector<std::shared_ptr<RudpPeer>> bridges;
+    {
+        std::lock_guard<std::mutex> lk(nat_mtx_);
+        for (auto& [sid, rel] : relay_sessions_) relays.push_back(rel);
+        relay_sessions_.clear();
+        for (auto& [sid, peer] : rudp_peers_) bridges.push_back(peer);
+        rudp_peers_.clear();
+        pending_punches_.clear();
+        bridged_loopback_ports_.clear();
+        stun_public_ipv4_.clear();
+        stun_public_port_ = 0;
+        stun_public_ipv6_.clear();
+        stun_public_v6_port_ = 0;
+    }
+    for (auto& r : relays) if (r) r->Stop();
+    for (auto& b : bridges) if (b) b->Stop();
+
+    tcp_listener_.Close();
+    udp_socket_.Close();
+
+    if (accept_thread_.joinable()) accept_thread_.join();
+    if (udp_thread_.joinable()) udp_thread_.join();
+
+    std::vector<std::shared_ptr<ClientSession>> to_join;
+    std::vector<std::shared_ptr<ConnectionWorker>> workers_to_join;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        for (auto& [id, s] : sessions_) {
+            s->alive.store(false);
+            s->tcp.Close();
+            to_join.push_back(s);
+        }
+        sessions_.clear();
+        {
+            std::lock_guard<std::mutex> slk(sfu_mtx_);
+            sfu_routes_.clear();
+        }
+        for (auto& s : retired_sessions_) {
+            to_join.push_back(s);
+        }
+        retired_sessions_.clear();
+        for (auto& cw : conn_workers_) {
+            cw->tcp.Close();
+            workers_to_join.push_back(cw);
+        }
+        conn_workers_.clear();
+        pending_transfers_.clear();
+        if (!guilds_.empty() || state_dirty_) SaveStateLocked();
+        if (!accounts_.empty()) SaveAccountsLocked();
+    }
+
+    for (auto& s : to_join) {
+        if (s->reader_thread.joinable()) {
+            s->reader_thread.join();
+        }
+    }
+    for (auto& cw : workers_to_join) {
+        if (cw->worker_thread.joinable()) {
+            cw->worker_thread.join();
+        }
+    }
+    Log("[Server] Velox Server encerrado.");
+}
+
+ServerStats VeloxServer::GetStats() const {
+    ServerStats st{};
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        st.connected_peers = static_cast<uint32_t>(sessions_.size());
+        st.guild_count = static_cast<uint32_t>(guilds_.size());
+    }
+    st.udp_voice_packets_relayed = stat_voice_pkts_.load();
+    st.udp_video_packets_relayed = stat_video_pkts_.load();
+    st.udp_bytes_relayed = stat_udp_bytes_.load();
+    return st;
+}
+
+size_t VeloxServer::MediaBlobsBytes() const {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    return media_blobs_bytes_;
+}
+
+bool VeloxServer::SendToClient(const std::shared_ptr<ClientSession>& session, const nlohmann::json& j) {
+    if (!session || !session->alive.load()) return false;
+    std::lock_guard<std::mutex> lk(session->send_mtx);
+    return session->tcp.SendJsonFrame(j);
+}
+
+std::vector<GuildInfo> VeloxServer::VisibleGuildsForLocked(const ClientSession& session) const {
+    std::vector<GuildInfo> out;
+    out.reserve(guilds_.size());
+    for (const auto& [gid, sg] : guilds_) {
+        if (session.info.is_app_owner) {
+            out.push_back(sg.info);
+            continue;
+        }
+        if (session.account_id != 0 && IsAccountBannedLocked(sg, session.account_id)) {
+            continue;
+        }
+        if (sg.open_to_all || session.member_guilds.count(gid) > 0 ||
+            (session.account_id != 0 && sg.allowed_accounts.count(session.account_id) > 0) ||
+            sg.allowed_usernames.count(session.info.username) > 0) {
+            out.push_back(sg.info);
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const GuildInfo& a, const GuildInfo& b) { return a.id < b.id; });
+    return out;
+}
+
+std::vector<PeerInfo> VeloxServer::SnapshotPeersLocked() const {
+    std::vector<PeerInfo> out;
+    out.reserve(sessions_.size());
+    for (const auto& [id, s] : sessions_) {
+        if (s->alive.load()) {
+            out.push_back(s->info);
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const PeerInfo& a, const PeerInfo& b) { return a.id < b.id; });
+    return out;
+}
+
+void VeloxServer::BroadcastStateSyncLocked() {
+    auto peers = SnapshotPeersLocked();
+    for (const auto& [id, s] : sessions_) {
+        if (!s->alive.load()) continue;
+        nlohmann::json msg{
+            {"type", "state_sync"},
+            {"guilds", VisibleGuildsForLocked(*s)},
+            {"peers", peers}
+        };
+        SendToClient(s, msg);
+    }
+}
+
+void VeloxServer::BroadcastPeerUpdateLocked(const PeerInfo& peer) {
+    nlohmann::json msg{
+        {"type", "peer_update"},
+        {"peer", peer}
+    };
+    for (const auto& [id, s] : sessions_) {
+        if (s->alive.load()) {
+            SendToClient(s, msg);
+        }
+    }
+}
+
+void VeloxServer::BroadcastToGuildMembersLocked(uint64_t guild_id, const nlohmann::json& j, uint32_t exclude_peer_id) {
+    auto git = guilds_.find(guild_id);
+    if (git == guilds_.end()) return;
+    const auto& sg = git->second;
+    for (const auto& [id, s] : sessions_) {
+        if (!s->alive.load() || (exclude_peer_id != 0 && id == exclude_peer_id)) continue;
+        if (s->info.is_app_owner) {
+            SendToClient(s, j);
+            continue;
+        }
+        if (s->account_id != 0 && IsAccountBannedLocked(sg, s->account_id)) continue;
+        if (sg.open_to_all || s->member_guilds.count(guild_id) > 0 ||
+            (s->account_id != 0 && sg.allowed_accounts.count(s->account_id) > 0) ||
+            sg.allowed_usernames.count(s->info.username) > 0) {
+            SendToClient(s, j);
+        }
+    }
+}
+
+bool VeloxServer::UpsertGuildMemberLocked(StoredGuild& sg, const PeerInfo& info) {
+    if (info.account_id == 0 || info.username.empty()) return false;
+    const int64_t now_ms = NowEpochMs();
+    for (auto& m : sg.info.members) {
+        if (m.account_id == info.account_id) {
+            bool changed = (m.handle != info.handle || m.username != info.username ||
+                            m.accent_color != info.accent_color || m.banner_color != info.banner_color ||
+                            m.custom_status != info.custom_status || m.bio != info.bio ||
+                            m.avatar_hash != info.avatar_hash || m.banner_hash != info.banner_hash ||
+                            m.is_app_owner != info.is_app_owner);
+            m.handle = info.handle;
+            m.username = info.username;
+            m.accent_color = info.accent_color;
+            m.banner_color = info.banner_color;
+            m.custom_status = info.custom_status;
+            m.bio = info.bio;
+            m.avatar_hash = info.avatar_hash;
+            m.banner_hash = info.banner_hash;
+            m.is_app_owner = info.is_app_owner;
+            m.last_seen_ms = now_ms;
+            if (changed) MarkGuildCloudDirtyLocked(sg.info.id);
+            return changed;
+        }
+    }
+    GuildMemberRecord rec{};
+    rec.account_id = info.account_id;
+    rec.handle = info.handle;
+    rec.username = info.username;
+    rec.accent_color = info.accent_color;
+    rec.banner_color = info.banner_color;
+    rec.custom_status = info.custom_status;
+    rec.bio = info.bio;
+    rec.avatar_hash = info.avatar_hash;
+    rec.banner_hash = info.banner_hash;
+    rec.is_app_owner = info.is_app_owner;
+    rec.last_seen_ms = now_ms;
+    sg.info.members.push_back(std::move(rec));
+    std::sort(sg.info.members.begin(), sg.info.members.end(),
+              [](const GuildMemberRecord& a, const GuildMemberRecord& b) {
+                  if (a.is_app_owner != b.is_app_owner) return a.is_app_owner > b.is_app_owner;
+                  return a.username < b.username;
+              });
+    MarkGuildCloudDirtyLocked(sg.info.id);
+    return true;
+}
+
+bool VeloxServer::SyncMemberProfileAcrossGuildsLocked(const ClientSession& session) {
+    if (session.account_id == 0) return false;
+    bool changed = false;
+    for (uint64_t gid : session.member_guilds) {
+        auto git = guilds_.find(gid);
+        if (git != guilds_.end() && UpsertGuildMemberLocked(git->second, session.info)) {
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+void VeloxServer::DeleteStoredFileLocked(const std::string& file_id) {
+    if (file_id.empty()) return;
+    auto fit = stored_files_.find(file_id);
+    if (fit != stored_files_.end()) {
+        DeleteFileUtf8(fit->second.disk_path);
+        stored_files_.erase(fit);
+    }
+}
+
+void VeloxServer::DeleteStoredFilesForChannelLocked(uint64_t channel_id) {
+    for (auto it = stored_files_.begin(); it != stored_files_.end(); ) {
+        if (it->second.channel_id == channel_id) {
+            DeleteFileUtf8(it->second.disk_path);
+            it = stored_files_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void VeloxServer::DeleteStoredFilesForGuildLocked(uint64_t guild_id) {
+    for (auto it = stored_files_.begin(); it != stored_files_.end(); ) {
+        if (it->second.guild_id == guild_id) {
+            DeleteFileUtf8(it->second.disk_path);
+            it = stored_files_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void VeloxServer::EvictOverflowMessagesLocked(uint64_t channel_id) {
+    auto cit = channel_messages_.find(channel_id);
+    if (cit == channel_messages_.end()) return;
+    auto& dq = cit->second;
+    while (dq.size() > kMaxMessagesPerChannel) {
+        const auto& oldest = dq.front();
+        for (const auto& att : oldest.attachments) {
+            DeleteStoredFileLocked(att.file_id);
+        }
+        dq.pop_front();
+    }
+}
+
+void VeloxServer::ReapRetiredWorkersLocked() {
+    for (auto it = conn_workers_.begin(); it != conn_workers_.end(); ) {
+        if ((*it)->done.load()) {
+            if ((*it)->worker_thread.joinable()) (*it)->worker_thread.join();
+            it = conn_workers_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = retired_sessions_.begin(); it != retired_sessions_.end(); ) {
+        if (!(*it)->alive.load()) {
+            if ((*it)->reader_thread.joinable()) (*it)->reader_thread.join();
+            it = retired_sessions_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void VeloxServer::AcceptLoop() {
+    uint32_t last_reap_ms = NowSteadyMs();
+    while (running_.load()) {
+        TcpSocket client_sock;
+        Endpoint ep;
+        if (!tcp_listener_.Accept(client_sock, &ep, 100)) {
+            const uint32_t now_ms = NowSteadyMs();
+            if (now_ms - last_reap_ms >= 1500u) {
+                last_reap_ms = now_ms;
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    ReapRetiredWorkersLocked();
+                }
+                FlushDeferredStateIfNeeded(false);
+            }
+            continue;
+        }
+        if (!running_.load()) break;
+
+        auto cw = std::make_shared<ConnectionWorker>();
+        cw->tcp = std::move(client_sock);
+        const std::string peer_ip = ep.IpString();
+        bool raw_loopback = (peer_ip == "127.0.0.1" || peer_ip == "::1" || peer_ip == "::ffff:127.0.0.1");
+        if (raw_loopback) {
+            std::lock_guard<std::mutex> nlk(nat_mtx_);
+            auto bit = bridged_loopback_ports_.find(ep.Port());
+            if (bit != bridged_loopback_ports_.end()) {
+                bridged_loopback_ports_.erase(bit);
+                raw_loopback = false; // Bridged remote peer over RUDP must NEVER claim local host ownership!
+            }
+        }
+        cw->is_loopback = raw_loopback;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            ReapRetiredWorkersLocked();
+            conn_workers_.push_back(cw);
+        }
+
+        cw->worker_thread = std::thread(&VeloxServer::ConnectionDispatchLoop, this, cw);
+    }
+}
+
+void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
+    uint32_t magic = 0;
+    while (running_.load()) {
+        int r = cw->tcp.PeekMagic(magic, 150);
+        if (r == 0) continue;
+        if (r < 0) {
+            cw->tcp.Close();
+            cw->done.store(true);
+            return;
+        }
+        break;
+    }
+    if (!running_.load()) {
+        cw->tcp.Close();
+        cw->done.store(true);
+        return;
+    }
+
+    if (magic == kTcpFileMagic) {
+        HandleFileStreamConnection(cw->tcp);
+        cw->tcp.Close();
+        cw->done.store(true);
+        return;
+    }
+
+    // Standard 'VLX1' control channel session
+    auto session = std::make_shared<ClientSession>();
+    session->tcp = std::move(cw->tcp);
+    session->is_loopback = cw->is_loopback;
+    session->udp_token = GenerateRandomToken();
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        session->peer_id = next_peer_id_++;
+        session->info.id = session->peer_id;
+        session->info.username = "Jogador" + std::to_string(session->peer_id);
+        session->info.online = true;
+        sessions_[session->peer_id] = session;
+        SyncSfuRoutesLocked();
+    }
+    ClientLoop(session);
+    cw->done.store(true);
+}
+
+void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
+    uint8_t hdr[72]{};
+    if (!sock.RecvExact(hdr, sizeof(hdr), 10000)) return;
+    uint32_t magic = 0;
+    std::memcpy(&magic, hdr, 4);
+    if (magic != kTcpFileMagic) return;
+    const uint8_t dir = hdr[4];
+    std::string token(reinterpret_cast<const char*>(hdr + 8), 64);
+
+    PendingFileTransfer xfer{};
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auto it = pending_transfers_.find(token);
+        if (it != pending_transfers_.end()) {
+            if (NowEpochMs() <= it->second.expires_ms &&
+                ((dir == 1 && it->second.is_upload) || (dir == 2 && !it->second.is_upload))) {
+                xfer = std::move(it->second);
+                found = true;
+            }
+            pending_transfers_.erase(it);
+        }
+    }
+    if (!found) {
+        uint8_t fail = 0;
+        sock.SendAll(&fail, 1);
+        return;
+    }
+
+    std::vector<uint8_t> buf(kFileStreamChunkBytes);
+
+    if (dir == 1) {
+        // Streaming Upload: client -> server disk (O(1) RAM, 64-bit unlimited file size)
+        std::filesystem::path dir_p = PathFromUtf8(GetServerFilesDirUtf8());
+        std::filesystem::path part_p = dir_p / (PathFromUtf8(xfer.file_id + ".part"));
+        std::filesystem::path final_p = dir_p / (PathFromUtf8(xfer.file_id + ".bin"));
+
+#ifdef _WIN32
+        HANDLE hf = CreateFileW(part_p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) {
+            uint8_t fail = 0;
+            sock.SendAll(&fail, 1);
+            return;
+        }
+#else
+        int fd = ::open(part_p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) {
+            uint8_t fail = 0;
+            sock.SendAll(&fail, 1);
+            return;
+        }
+#endif
+
+        StreamingSha256 hasher;
+        if (!hasher.Init()) {
+#ifdef _WIN32
+            CloseHandle(hf);
+            DeleteFileW(part_p.c_str());
+#else
+            ::close(fd);
+            ::unlink(part_p.c_str());
+#endif
+            uint8_t fail = 0;
+            sock.SendAll(&fail, 1);
+            return;
+        }
+
+        uint64_t remaining = xfer.size_bytes;
+        bool ok = true;
+        while (remaining > 0 && running_.load()) {
+            size_t want = static_cast<size_t>(std::min<uint64_t>(remaining, buf.size()));
+            int got = sock.RecvSome(buf.data(), want, 15000);
+            if (got <= 0) {
+                ok = false;
+                break;
+            }
+#ifdef _WIN32
+            DWORD written = 0;
+            if (!WriteFile(hf, buf.data(), static_cast<DWORD>(got), &written, nullptr) ||
+                written != static_cast<DWORD>(got)) {
+                ok = false;
+                break;
+            }
+#else
+            size_t off = 0;
+            while (off < static_cast<size_t>(got)) {
+                ssize_t w = ::write(fd, buf.data() + off, static_cast<size_t>(got) - off);
+                if (w <= 0) {
+                    ok = false;
+                    break;
+                }
+                off += static_cast<size_t>(w);
+            }
+            if (!ok) break;
+#endif
+            if (!hasher.Update(buf.data(), static_cast<size_t>(got))) {
+                ok = false;
+                break;
+            }
+            remaining -= static_cast<uint64_t>(got);
+        }
+#ifdef _WIN32
+        CloseHandle(hf);
+#else
+        ::close(fd);
+#endif
+
+        std::string sha_hex;
+        if (!ok || remaining != 0 || !hasher.FinalHex(sha_hex) || sha_hex.size() != 64) {
+#ifdef _WIN32
+            DeleteFileW(part_p.c_str());
+#else
+            ::unlink(part_p.c_str());
+#endif
+            uint8_t fail = 0;
+            sock.SendAll(&fail, 1);
+            return;
+        }
+
+#ifdef _WIN32
+        if (!MoveFileExW(part_p.c_str(), final_p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(part_p.c_str());
+            uint8_t fail = 0;
+            sock.SendAll(&fail, 1);
+            return;
+        }
+        std::string disk_utf8 = GetServerFilesDirUtf8() + "\\" + xfer.file_id + ".bin";
+#else
+        if (std::rename(part_p.c_str(), final_p.c_str()) != 0) {
+            ::unlink(part_p.c_str());
+            uint8_t fail = 0;
+            sock.SendAll(&fail, 1);
+            return;
+        }
+        std::string disk_utf8 = GetServerFilesDirUtf8() + "/" + xfer.file_id + ".bin";
+#endif
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            StoredFileRecord rec{};
+            rec.file_id = xfer.file_id;
+            rec.guild_id = xfer.guild_id;
+            rec.channel_id = xfer.channel_id;
+            rec.filename = xfer.filename;
+            rec.size_bytes = xfer.size_bytes;
+            rec.mime_type = xfer.mime_type;
+            rec.sha256 = sha_hex;
+            rec.is_image = xfer.is_image;
+            rec.is_gif = xfer.is_gif;
+            rec.thumb_hash = xfer.thumb_hash;
+            rec.disk_path = disk_utf8;
+            stored_files_[rec.file_id] = rec;
+
+            auto git = guilds_.find(xfer.guild_id);
+            if (git != guilds_.end()) {
+                std::string author_name = "Jogador";
+                uint32_t author_color = 0x5865F2u;
+                auto sit = sessions_.find(xfer.peer_id);
+                if (sit != sessions_.end()) {
+                    author_name = sit->second->info.username;
+                    author_color = ResolveMemberDisplayColor(git->second.info, sit->second->info);
+                }
+
+                ChatAttachment att{};
+                att.file_id = rec.file_id;
+                att.filename = rec.filename;
+                att.size_bytes = rec.size_bytes;
+                att.mime_type = rec.mime_type;
+                att.sha256 = rec.sha256;
+                att.is_image = rec.is_image;
+                att.is_gif = rec.is_gif;
+                att.thumb_hash = rec.thumb_hash;
+
+                ChatMessage cm{};
+                cm.id = next_message_id_++;
+                cm.channel_id = xfer.channel_id;
+                cm.author_id = xfer.peer_id;
+                cm.author_account_id = xfer.account_id;
+                cm.author_name = author_name;
+                cm.author_color = author_color;
+                cm.content = xfer.caption;
+                cm.timestamp_ms = NowEpochMs();
+                cm.is_system = false;
+                cm.attachments.push_back(std::move(att));
+
+                auto& dq = channel_messages_[xfer.channel_id];
+                dq.push_back(cm);
+                EvictOverflowMessagesLocked(xfer.channel_id);
+                QueueCloudMessageDirtyLocked(xfer.guild_id, xfer.channel_id, cm, false);
+                SaveStateLocked();
+
+                BroadcastToGuildMembersLocked(xfer.guild_id, nlohmann::json{
+                    {"type", "chat_message"},
+                    {"guild_id", xfer.guild_id},
+                    {"message", cm}
+                });
+            }
+        }
+
+        uint8_t ack[65]{};
+        ack[0] = 1;
+        std::memcpy(ack + 1, sha_hex.data(), 64);
+        sock.SendAll(ack, sizeof(ack));
+        return;
+    }
+
+    if (dir == 2) {
+        // Streaming Download: server disk -> client (O(1) RAM, 64-bit unlimited file size)
+        std::string disk_path;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            auto fit = stored_files_.find(xfer.file_id);
+            if (fit != stored_files_.end()) {
+                disk_path = fit->second.disk_path;
+            }
+        }
+        if (disk_path.empty()) {
+            uint8_t fail = 0;
+            sock.SendAll(&fail, 1);
+            return;
+        }
+
+#ifdef _WIN32
+        HANDLE hf = CreateFileW(PathFromUtf8(disk_path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) {
+            uint8_t fail = 0;
+            sock.SendAll(&fail, 1);
+            return;
+        }
+        LARGE_INTEGER li{};
+        if (!GetFileSizeEx(hf, &li) || li.QuadPart < 0) {
+            CloseHandle(hf);
+            uint8_t fail = 0;
+            sock.SendAll(&fail, 1);
+            return;
+        }
+        uint64_t total_sz = static_cast<uint64_t>(li.QuadPart);
+#else
+        int fd = ::open(PathFromUtf8(disk_path).c_str(), O_RDONLY);
+        if (fd < 0) {
+            uint8_t fail = 0;
+            sock.SendAll(&fail, 1);
+            return;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+            ::close(fd);
+            uint8_t fail = 0;
+            sock.SendAll(&fail, 1);
+            return;
+        }
+        uint64_t total_sz = static_cast<uint64_t>(st.st_size);
+#endif
+        uint8_t resp_hdr[9]{};
+        resp_hdr[0] = 1;
+        std::memcpy(resp_hdr + 1, &total_sz, sizeof(total_sz));
+        if (!sock.SendAll(resp_hdr, sizeof(resp_hdr))) {
+#ifdef _WIN32
+            CloseHandle(hf);
+#else
+            ::close(fd);
+#endif
+            return;
+        }
+
+        uint64_t remaining = total_sz;
+        while (remaining > 0 && running_.load()) {
+#ifdef _WIN32
+            DWORD want = static_cast<DWORD>(std::min<uint64_t>(remaining, buf.size()));
+            DWORD got = 0;
+            if (!ReadFile(hf, buf.data(), want, &got, nullptr) || got == 0) break;
+            if (!sock.SendAll(buf.data(), static_cast<size_t>(got))) break;
+            remaining -= static_cast<uint64_t>(got);
+#else
+            size_t want = static_cast<size_t>(std::min<uint64_t>(remaining, buf.size()));
+            ssize_t got = ::read(fd, buf.data(), want);
+            if (got <= 0) break;
+            if (!sock.SendAll(buf.data(), static_cast<size_t>(got))) break;
+            remaining -= static_cast<uint64_t>(got);
+#endif
+        }
+#ifdef _WIN32
+        CloseHandle(hf);
+#else
+        ::close(fd);
+#endif
+    }
+}
+
+void VeloxServer::ClientLoop(std::shared_ptr<ClientSession> session) {
+    while (running_.load() && session->alive.load()) {
+        nlohmann::json msg;
+        int r = session->tcp.RecvJsonFrame(msg, 150);
+        if (r == 0) continue;
+        if (r < 0) break;
+        if (!msg.is_object()) continue;
+        try {
+            HandleControlMessage(session, msg);
+        } catch (const std::exception& e) {
+            Log(std::string("[Server] Exceção ao processar mensagem de cliente: ") + e.what());
+        } catch (...) {
+            Log("[Server] Exceção desconhecida ao processar mensagem de cliente.");
+        }
+    }
+    HandleDisconnect(session);
+}
+
+void VeloxServer::HandleDisconnect(const std::shared_ptr<ClientSession>& session) {
+    if (!session->alive.exchange(false)) return;
+    session->tcp.Close();
+
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    uint32_t pid = session->peer_id;
+    uint64_t aid = session->account_id;
+    uint32_t prev_watching = session->watching_streamer_id;
+    session->watching_streamer_id = 0;
+    std::string uname = session->info.username;
+    auto it = sessions_.find(pid);
+    if (it != sessions_.end()) {
+        retired_sessions_.push_back(it->second);
+        sessions_.erase(it);
+    }
+    // Clear watchers watching this peer and stamp last_seen_ms for offline roster
+    if (aid != 0) {
+        const int64_t now_ms = NowEpochMs();
+        for (uint64_t gid : session->member_guilds) {
+            auto git = guilds_.find(gid);
+            if (git == guilds_.end()) continue;
+            for (auto& m : git->second.info.members) {
+                if (m.account_id == aid) {
+                    m.last_seen_ms = now_ms;
+                    break;
+                }
+            }
+        }
+    }
+    for (auto& [id, s] : sessions_) {
+        if (s->watching_streamer_id == pid) {
+            s->watching_streamer_id = 0;
+        }
+    }
+    SyncSfuRoutesLocked();
+    if (prev_watching != 0) {
+        NotifyStreamerViewerCountLocked(prev_watching);
+    }
+    if (running_.load()) {
+        if (aid != 0) {
+            auto ait = accounts_.find(aid);
+            if (ait != accounts_.end()) {
+                for (uint64_t fid : ait->second.friends) {
+                    PushFriendsSyncForAccountLocked(fid);
+                }
+            }
+        }
+        BroadcastStateSyncLocked();
+    }
+    Log("[Server] Desconectado: " + uname + " (#" + std::to_string(pid) + ")");
+}
+
+void VeloxServer::HandleAuthRegister(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
+    const std::string email = NormalizeEmail(msg.value("email", std::string{}));
+    const std::string handle = NormalizeHandle(msg.value("handle", std::string{}));
+    const std::string display_name = SanitizeName(msg.value("display_name", std::string{}), 32, "");
+    const std::string password = msg.value("password", std::string{});
+
+    auto fail = [&](const std::string& m) {
+        SendToClient(session, nlohmann::json{
+            {"type", "auth_result"}, {"ok", false}, {"needs_verification", false}, {"message", m}
+        });
+    };
+
+    if (!IsValidEmailFormat(email)) { fail("Informe um endereço de e-mail válido."); return; }
+    if (!IsValidHandleFormat(handle)) { fail("Nome de usuário deve ter 3 a 24 caracteres (letras, números, . _ -)."); return; }
+    if (display_name.empty()) { fail("Informe um nome para a sua conta."); return; }
+    if (password.size() < 6) { fail("A senha precisa ter pelo menos 6 caracteres."); return; }
+
+    std::string pw_hash;
+    if (!HashPasswordPbkdf2(password, pw_hash)) {
+        fail("Falha ao proteger a senha (CNG PBKDF2).");
+        return;
+    }
+
+    AuthServerConfig cfg_copy;
+    std::string six_code = GenerateSixDigitCode();
+    if (six_code.size() != 6) { fail("Falha ao gerar código de verificação."); return; }
+
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        cfg_copy = auth_config_;
+        if (!cfg_copy.HasEmailProvider()) {
+            fail("Envio de e-mail não configurado no servidor (configure SMTP Gmail ou API Resend).");
+            return;
+        }
+        for (const auto& [id, acc] : accounts_) {
+            if (acc.email == email && acc.email_verified) {
+                fail("Já existe uma conta cadastrada com este e-mail.");
+                return;
+            }
+            if (acc.handle == handle && acc.email != email) {
+                fail("Este nome de usuário (@" + handle + ") já está em uso.");
+                return;
+            }
+        }
+    }
+
+    // Send real verification email OUTSIDE state_mtx_ so voice/chat never stall
+    EmailSendResult es = SendVerificationEmail(cfg_copy, email, display_name, six_code);
+    if (!es.ok) {
+        fail("Não foi possível enviar o código para o e-mail: " + es.error);
+        return;
+    }
+
+    const int64_t now_ms = NowEpochMs();
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        uint64_t existing_unverified_id = 0;
+        for (const auto& [id, acc] : accounts_) {
+            if (acc.email == email) {
+                if (acc.email_verified) {
+                    fail("Já existe uma conta cadastrada com este e-mail.");
+                    return;
+                }
+                existing_unverified_id = id;
+            } else if (acc.handle == handle) {
+                fail("Este nome de usuário (@" + handle + ") já está em uso.");
+                return;
+            }
+        }
+
+        StoredAccount& acc = (existing_unverified_id != 0)
+                                 ? accounts_[existing_unverified_id]
+                                 : accounts_[next_account_id_];
+        if (existing_unverified_id == 0) {
+            acc.id = next_account_id_++;
+        }
+        acc.email = email;
+        acc.handle = handle;
+        acc.display_name = display_name;
+        acc.password_hash = pw_hash;
+        acc.email_verified = false;
+        acc.pending_code_hash = Sha256Hex(six_code);
+        acc.pending_code_expires_ms = now_ms + 15LL * 60LL * 1000LL;
+        acc.last_code_sent_ms = now_ms;
+        acc.failed_code_attempts = 0;
+        SaveAccountsLocked();
+    }
+
+    SendToClient(session, nlohmann::json{
+        {"type", "auth_result"},
+        {"ok", true},
+        {"needs_verification", true},
+        {"email", email},
+        {"message", "Enviamos um código de 6 dígitos para " + email + "."}
+    });
+}
+
+void VeloxServer::HandleAuthResendCode(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
+    const std::string email = NormalizeEmail(msg.value("email", std::string{}));
+    auto fail = [&](const std::string& m) {
+        SendToClient(session, nlohmann::json{
+            {"type", "auth_result"}, {"ok", false}, {"needs_verification", true}, {"email", email}, {"message", m}
+        });
+    };
+
+    AuthServerConfig cfg_copy;
+    std::string disp_name;
+    const int64_t now_ms = NowEpochMs();
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        cfg_copy = auth_config_;
+        if (!cfg_copy.HasEmailProvider()) {
+            fail("Envio de e-mail não configurado no servidor.");
+            return;
+        }
+        StoredAccount* found = nullptr;
+        for (auto& [id, acc] : accounts_) {
+            if (acc.email == email) { found = &acc; break; }
+        }
+        if (!found) { fail("Conta não encontrada para este e-mail."); return; }
+        if (found->email_verified) { fail("Este e-mail já foi verificado. Faça login normalmente."); return; }
+        if (now_ms - found->last_code_sent_ms < 25000LL) {
+            fail("Aguarde alguns segundos antes de reenviar o código.");
+            return;
+        }
+        disp_name = found->display_name;
+    }
+
+    std::string six_code = GenerateSixDigitCode();
+    EmailSendResult es = SendVerificationEmail(cfg_copy, email, disp_name, six_code);
+    if (!es.ok) {
+        fail("Falha ao reenviar e-mail: " + es.error);
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        for (auto& [id, acc] : accounts_) {
+            if (acc.email == email && !acc.email_verified) {
+                acc.pending_code_hash = Sha256Hex(six_code);
+                acc.pending_code_expires_ms = NowEpochMs() + 15LL * 60LL * 1000LL;
+                acc.last_code_sent_ms = NowEpochMs();
+                acc.failed_code_attempts = 0;
+                SaveAccountsLocked();
+                break;
+            }
+        }
+    }
+
+    SendToClient(session, nlohmann::json{
+        {"type", "auth_result"},
+        {"ok", true},
+        {"needs_verification", true},
+        {"email", email},
+        {"message", "Novo código enviado para " + email + "."}
+    });
+}
+
+void VeloxServer::HandleAuthGoogle(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
+    const std::string access_token = msg.value("access_token", std::string{});
+    const std::string desired_handle = NormalizeHandle(msg.value("desired_handle", std::string{}));
+
+    auto fail = [&](const std::string& m) {
+        SendToClient(session, nlohmann::json{
+            {"type", "auth_result"}, {"ok", false}, {"needs_verification", false}, {"message", m}
+        });
+    };
+
+    // Server independently verifies Google OAuth access_token with Google's HTTPS userinfo endpoint!
+    GoogleOAuthResult g = VerifyGoogleAccessToken(access_token);
+    if (!g.ok || !g.email_verified || g.email.empty()) {
+        fail(g.error.empty() ? "Falha ao verificar conta Google." : g.error);
+        return;
+    }
+
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    StoredAccount* found = nullptr;
+    for (auto& [id, acc] : accounts_) {
+        if ((!acc.google_sub.empty() && acc.google_sub == g.google_sub) || acc.email == g.email) {
+            found = &acc;
+            break;
+        }
+    }
+
+    if (!found) {
+        uint64_t new_id = next_account_id_++;
+        StoredAccount acc;
+        acc.id = new_id;
+        acc.email = g.email;
+        acc.google_sub = g.google_sub;
+        acc.email_verified = true;
+        std::string email_prefix = g.email.substr(0, g.email.find('@'));
+        acc.handle = MakeUniqueHandleLocked(!desired_handle.empty() ? desired_handle : email_prefix);
+        acc.display_name = SanitizeName(g.display_name, 32, acc.handle);
+        accounts_[new_id] = std::move(acc);
+        found = &accounts_[new_id];
+    } else {
+        found->google_sub = g.google_sub;
+        found->email_verified = true;
+    }
+
+    std::string raw_tok = GenerateRandomHexToken(32);
+    found->session_token_hash = Sha256Hex(raw_tok);
+    SaveAccountsLocked();
+    CompleteAuthenticatedLoginLocked(session, *found, raw_tok);
+}
+
+void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
+    // If client presents a Supabase Cloud JWT, verify it cryptographically against Supabase HTTPS OUTSIDE state_mtx_!
+    const std::string sb_token = msg.value("supabase_access_token", std::string{});
+    SupabaseAuthResult sb_ver{};
+    if (!sb_token.empty()) {
+        AuthServerConfig cfg_copy;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            cfg_copy = auth_config_;
+        }
+        if (cfg_copy.HasSupabaseConfigured()) {
+            sb_ver = SupabaseVerifyAccessToken(cfg_copy, sb_token);
+            if (sb_ver.ok) {
+                SupabaseFetchOwnProfile(cfg_copy, sb_token, sb_ver);
+            }
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(state_mtx_);
+
+    // Optional local session_token upgrade if client already holds a valid local server session
+    std::string raw_tok = msg.value("session_token", std::string{});
+    if (!raw_tok.empty() && !sb_ver.ok) {
+        std::string tok_hash = Sha256Hex(raw_tok);
+        for (auto& [id, acc] : accounts_) {
+            if (acc.email_verified && !acc.session_token_hash.empty() &&
+                acc.session_token_hash.size() == tok_hash.size() &&
+                ConstantTimeEquals(reinterpret_cast<const uint8_t*>(acc.session_token_hash.data()),
+                                   reinterpret_cast<const uint8_t*>(tok_hash.data()),
+                                   tok_hash.size())) {
+                CompleteAuthenticatedLoginLocked(session, acc, raw_tok);
+                return;
+            }
+        }
+    }
+
+    if (sb_ver.ok && sb_ver.email_verified) {
+        uint64_t aid = UuidToAccountId(sb_ver.user_uuid);
+        bool is_owner = auth_config_.IsAppOwnerEmail(sb_ver.email);
+        session->authenticated = true;
+        session->account_id = aid;
+        session->info.account_id = aid;
+        session->info.handle = !sb_ver.handle.empty() ? sb_ver.handle : NormalizeHandle(msg.value("handle", std::string{}));
+        session->info.is_app_owner = is_owner;
+        if (is_owner) {
+            verified_cloud_owner_ids_.insert(aid);
+            session->info.server_muted = false;
+            session->info.server_deafened = false;
+            SyncSfuRoutesLocked();
+        }
+        // Evict any stale older session for the exact same account_id so reconnecting peers never appear duplicated
+        if (aid != 0) {
+            bool evicted = false;
+            for (auto& [pid, existing] : sessions_) {
+                if (pid != session->peer_id && existing && existing->account_id == aid && existing->alive.load()) {
+                    existing->alive.store(false);
+                    existing->tcp.Close();
+                    evicted = true;
+                }
+            }
+            if (evicted) SyncSfuRoutesLocked();
+        }
+        // Local host owner automatically claims ownership of any unowned local guilds
+        // created on this machine (skipped in 24/7 failover host mode so friends never steal ownership!)
+        if (session->is_loopback && !is_failover_host_ && aid != 0) {
+            bool claimed_any = false;
+            for (auto& [gid, sg] : guilds_) {
+                if (sg.info.owner_account_id == 0) {
+                    sg.info.owner_account_id = aid;
+                    MarkGuildCloudDirtyLocked(gid);
+                    claimed_any = true;
+                }
+            }
+            if (claimed_any) SaveStateLocked();
+        }
+    } else {
+        // Unverified P2P join: NEVER grants is_app_owner!
+        session->info.is_app_owner = false;
+        session->info.handle = NormalizeHandle(msg.value("handle", std::string{}));
+    }
+
+    session->info.username = SanitizeName(msg.value("username", session->info.username), 32, "Jogador");
+    session->info.accent_color = msg.value("accent_color", 0x5865F2u) & 0xFFFFFFu;
+    session->info.banner_color = msg.value("banner_color", session->info.accent_color) & 0xFFFFFFu;
+    session->info.custom_status = SanitizeName(msg.value("custom_status", std::string{}), 64, "");
+    session->info.bio = SanitizeMultiline(msg.value("bio", std::string{}), 240);
+    std::string req_av = SanitizeMediaHash(msg.value("avatar_hash", std::string{}));
+    std::string req_bn = SanitizeMediaHash(msg.value("banner_hash", std::string{}));
+    session->info.avatar_hash = media_blobs_.count(req_av) ? req_av : std::string{};
+    session->info.banner_hash = media_blobs_.count(req_bn) ? req_bn : std::string{};
+    session->info.online = true;
+    session->info.presence = static_cast<PresenceStatus>(std::clamp(msg.value("presence", 0), 0, 3));
+
+    // Auto-enroll in non-banned open guilds (App Owner has access to every guild;
+    // in single_guild_mode_ EVERY non-banned user is mandatorily enrolled in the single official guild!)
+    session->member_guilds.clear();
+    bool roster_changed = false;
+    for (auto& [gid, sg] : guilds_) {
+        if (session->info.is_app_owner) {
+            session->member_guilds.insert(gid);
+            if (session->account_id != 0) sg.allowed_accounts.insert(session->account_id);
+            sg.allowed_usernames.insert(session->info.username);
+            if (UpsertGuildMemberLocked(sg, session->info)) roster_changed = true;
+        } else if (!IsAccountBannedLocked(sg, session->account_id) &&
+                   (single_guild_mode_ || sg.open_to_all ||
+                    (session->account_id != 0 && sg.allowed_accounts.count(session->account_id) > 0) ||
+                    sg.allowed_usernames.count(session->info.username) > 0)) {
+            session->member_guilds.insert(gid);
+            if (single_guild_mode_) {
+                if (session->account_id != 0) sg.allowed_accounts.insert(session->account_id);
+                sg.allowed_usernames.insert(session->info.username);
+            }
+            if (UpsertGuildMemberLocked(sg, session->info)) roster_changed = true;
+        }
+    }
+    if (roster_changed) SaveStateLocked();
+
+    nlohmann::json welcome{
+        {"type", "welcome"},
+        {"peer_id", session->peer_id},
+        {"udp_token", session->udp_token},
+        {"udp_port", udp_port_},
+        {"server_name", server_name_},
+        {"guilds", VisibleGuildsForLocked(*session)},
+        {"peers", SnapshotPeersLocked()}
+    };
+    SendToClient(session, welcome);
+    BroadcastStateSyncLocked();
+    Log("[Server] Conectado: " + session->info.username + " (#" + std::to_string(session->peer_id) + ")" +
+        (session->info.is_app_owner ? " [DONO DO APP]" : ""));
+}
+
+void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
+    const std::string type = msg.value("type", std::string{});
+
+    // Lock-free lightweight TCP application heartbeat (prevents NAT/router idle TCP drops during long calls)
+    if (type == "keepalive") {
+        SendToClient(session, nlohmann::json{{"type", "keepalive_ack"}});
+        return;
+    }
+
+    // Outgoing network I/O auth handlers run without holding state_mtx_
+    if (type == "hello") { HandleHello(session, msg); return; }
+    if (type == "auth_register") { HandleAuthRegister(session, msg); return; }
+    if (type == "auth_resend_code") { HandleAuthResendCode(session, msg); return; }
+    if (type == "auth_google") { HandleAuthGoogle(session, msg); return; }
+
+    std::lock_guard<std::mutex> lk(state_mtx_);
+
+    if (type == "auth_verify_code") {
+        std::string email = NormalizeEmail(msg.value("email", std::string{}));
+        std::string code = SanitizeName(msg.value("code", std::string{}), 12, "");
+        auto fail = [&](const std::string& m) {
+            SendToClient(session, nlohmann::json{
+                {"type", "auth_result"}, {"ok", false}, {"needs_verification", true}, {"email", email}, {"message", m}
+            });
+        };
+
+        StoredAccount* found = nullptr;
+        for (auto& [id, acc] : accounts_) {
+            if (acc.email == email) { found = &acc; break; }
+        }
+        if (!found) { fail("Conta não encontrada."); return; }
+        if (found->email_verified) { fail("E-mail já verificado. Faça login com sua senha."); return; }
+        if (found->failed_code_attempts >= 5) {
+            fail("Muitas tentativas incorretas. Clique em Reenviar código.");
+            return;
+        }
+        if (NowEpochMs() > found->pending_code_expires_ms) {
+            fail("Código expirado. Clique em Reenviar código.");
+            return;
+        }
+        std::string got_hash = Sha256Hex(code);
+        if (got_hash.size() != found->pending_code_hash.size() ||
+            !ConstantTimeEquals(reinterpret_cast<const uint8_t*>(got_hash.data()),
+                                reinterpret_cast<const uint8_t*>(found->pending_code_hash.data()),
+                                got_hash.size())) {
+            found->failed_code_attempts++;
+            SaveAccountsLocked();
+            fail("Código incorreto. Verifique seu e-mail e tente novamente.");
+            return;
+        }
+
+        found->email_verified = true;
+        found->pending_code_hash.clear();
+        found->failed_code_attempts = 0;
+        std::string raw_tok = GenerateRandomHexToken(32);
+        found->session_token_hash = Sha256Hex(raw_tok);
+        SaveAccountsLocked();
+        CompleteAuthenticatedLoginLocked(session, *found, raw_tok);
+        return;
+    }
+
+    if (type == "auth_login") {
+        std::string email_or_handle = NormalizeEmail(msg.value("email", std::string{}));
+        std::string handle_key = NormalizeHandle(msg.value("email", std::string{}));
+        std::string password = msg.value("password", std::string{});
+
+        StoredAccount* found = nullptr;
+        for (auto& [id, acc] : accounts_) {
+            if (acc.email == email_or_handle || (!handle_key.empty() && acc.handle == handle_key)) {
+                found = &acc;
+                break;
+            }
+        }
+        if (!found || found->password_hash.empty() || !VerifyPasswordPbkdf2(password, found->password_hash)) {
+            SendToClient(session, nlohmann::json{
+                {"type", "auth_result"}, {"ok", false}, {"needs_verification", false},
+                {"message", "E-mail ou senha inválidos."}
+            });
+            return;
+        }
+        if (!found->email_verified) {
+            SendToClient(session, nlohmann::json{
+                {"type", "auth_result"}, {"ok", false}, {"needs_verification", true},
+                {"email", found->email},
+                {"message", "Confirme o código de 6 dígitos enviado para " + found->email + "."}
+            });
+            return;
+        }
+
+        std::string raw_tok = GenerateRandomHexToken(32);
+        found->session_token_hash = Sha256Hex(raw_tok);
+        SaveAccountsLocked();
+        CompleteAuthenticatedLoginLocked(session, *found, raw_tok);
+        return;
+    }
+
+    if (type == "auth_session") {
+        std::string raw_tok = msg.value("session_token", std::string{});
+        std::string tok_hash = raw_tok.empty() ? std::string{} : Sha256Hex(raw_tok);
+        StoredAccount* found = nullptr;
+        if (!tok_hash.empty()) {
+            for (auto& [id, acc] : accounts_) {
+                if (acc.email_verified && !acc.session_token_hash.empty() &&
+                    acc.session_token_hash.size() == tok_hash.size() &&
+                    ConstantTimeEquals(reinterpret_cast<const uint8_t*>(acc.session_token_hash.data()),
+                                       reinterpret_cast<const uint8_t*>(tok_hash.data()),
+                                       tok_hash.size())) {
+                    found = &acc;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            SendToClient(session, nlohmann::json{
+                {"type", "auth_result"}, {"ok", false}, {"needs_verification", false},
+                {"session_expired", true}, {"message", "Sessão expirada. Faça login novamente."}
+            });
+            return;
+        }
+        CompleteAuthenticatedLoginLocked(session, *found, raw_tok);
+        return;
+    }
+
+    if (type == "auth_logout") {
+        if (session->authenticated && session->account_id != 0) {
+            auto it = accounts_.find(session->account_id);
+            if (it != accounts_.end()) {
+                it->second.session_token_hash.clear();
+                SaveAccountsLocked();
+            }
+        }
+        session->authenticated = false;
+        session->account_id = 0;
+        session->info.account_id = 0;
+        session->info.is_app_owner = false;
+        session->info.voice_guild_id = 0;
+        session->info.voice_channel_id = 0;
+        session->info.streaming = false;
+        SyncSfuRoutesLocked();
+        BroadcastStateSyncLocked();
+        return;
+    }
+
+    if (type == "update_profile") {
+        session->info.username = SanitizeName(msg.value("username", session->info.username), 32, "Jogador");
+        session->info.accent_color = msg.value("accent_color", session->info.accent_color) & 0xFFFFFFu;
+        if (msg.contains("banner_color")) {
+            session->info.banner_color = msg.value("banner_color", session->info.banner_color) & 0xFFFFFFu;
+        }
+        if (msg.contains("custom_status")) {
+            session->info.custom_status = SanitizeName(msg.value("custom_status", std::string{}), 64, "");
+        }
+        if (msg.contains("bio")) {
+            session->info.bio = SanitizeMultiline(msg.value("bio", std::string{}), 240);
+        }
+        if (session->authenticated && session->account_id != 0) {
+            auto ait = accounts_.find(session->account_id);
+            if (ait != accounts_.end()) {
+                ait->second.display_name = session->info.username;
+                ait->second.accent_color = session->info.accent_color;
+                ait->second.banner_color = session->info.banner_color;
+                ait->second.custom_status = session->info.custom_status;
+                ait->second.bio = session->info.bio;
+                SaveAccountsLocked();
+                for (uint64_t fid : ait->second.friends) PushFriendsSyncForAccountLocked(fid);
+            }
+        }
+        if (SyncMemberProfileAcrossGuildsLocked(*session)) {
+            SaveStateLocked();
+        }
+        BroadcastPeerUpdateLocked(session->info);
+        return;
+    }
+
+    if (type == "set_presence") {
+        int pr = std::clamp(msg.value("presence", 0), 0, 3);
+        session->info.presence = static_cast<PresenceStatus>(pr);
+        BroadcastPeerUpdateLocked(session->info);
+        return;
+    }
+
+    if (type == "set_profile_media") {
+        std::string kind = msg.value("kind", std::string{});
+        std::string hash = SanitizeMediaHash(msg.value("hash", std::string{}));
+        std::string data_b64 = msg.value("data_b64", std::string{});
+        if (kind != "avatar" && kind != "banner") return;
+        if (data_b64.size() > 4u * 1024u * 1024u) return;
+
+        if (!hash.empty() && !data_b64.empty()) {
+            StoreMediaBlobLocked(hash, std::move(data_b64));
+        } else {
+            hash.clear();
+        }
+
+        if (kind == "avatar") session->info.avatar_hash = hash;
+        else session->info.banner_hash = hash;
+
+        if (session->authenticated && session->account_id != 0) {
+            auto ait = accounts_.find(session->account_id);
+            if (ait != accounts_.end()) {
+                if (kind == "avatar") ait->second.avatar_hash = hash;
+                else ait->second.banner_hash = hash;
+                SaveAccountsLocked();
+                for (uint64_t fid : ait->second.friends) PushFriendsSyncForAccountLocked(fid);
+            }
+        }
+        if (SyncMemberProfileAcrossGuildsLocked(*session)) {
+            SaveStateLocked();
+        }
+
+        BroadcastPeerUpdateLocked(session->info);
+        return;
+    }
+
+    if (type == "friend_request") {
+        if (!session->authenticated || session->account_id == 0) {
+            SendToClient(session, {{"type", "error"}, {"message", "Faça login para adicionar amigos."}});
+            return;
+        }
+        std::string raw_target = msg.value("target", std::string{});
+        std::string norm_email = NormalizeEmail(raw_target);
+        std::string norm_handle = NormalizeHandle(raw_target);
+
+        StoredAccount* target = nullptr;
+        for (auto& [id, acc] : accounts_) {
+            if (!acc.email_verified) continue;
+            if ((!norm_email.empty() && acc.email == norm_email) ||
+                (!norm_handle.empty() && acc.handle == norm_handle)) {
+                target = &acc;
+                break;
+            }
+        }
+        if (!target) {
+            SendToClient(session, {{"type", "error"}, {"message", "Usuário não encontrado: " + raw_target}});
+            return;
+        }
+        if (target->id == session->account_id) {
+            SendToClient(session, {{"type", "error"}, {"message", "Você não pode adicionar a si mesmo."}});
+            return;
+        }
+        StoredAccount& self = accounts_[session->account_id];
+        if (self.friends.count(target->id) > 0) {
+            SendToClient(session, {{"type", "error"}, {"message", "@" + target->handle + " já é seu amigo."}});
+            return;
+        }
+
+        if (self.incoming_requests.count(target->id) > 0) {
+            // Mutual request -> auto-accept!
+            self.incoming_requests.erase(target->id);
+            target->outgoing_requests.erase(self.id);
+            self.friends.insert(target->id);
+            target->friends.insert(self.id);
+        } else {
+            self.outgoing_requests.insert(target->id);
+            target->incoming_requests.insert(self.id);
+        }
+        SaveAccountsLocked();
+        SendFriendsSyncLocked(session);
+        PushFriendsSyncForAccountLocked(target->id);
+        return;
+    }
+
+    if (type == "friend_respond") {
+        if (!session->authenticated || session->account_id == 0) return;
+        uint64_t target_aid = msg.value("account_id", uint64_t{0});
+        bool accept = msg.value("accept", false);
+        auto tit = accounts_.find(target_aid);
+        if (tit == accounts_.end()) return;
+        StoredAccount& self = accounts_[session->account_id];
+        StoredAccount& other = tit->second;
+
+        if (accept && self.incoming_requests.count(target_aid) > 0) {
+            self.incoming_requests.erase(target_aid);
+            other.outgoing_requests.erase(self.id);
+            self.friends.insert(target_aid);
+            other.friends.insert(self.id);
+        } else {
+            self.incoming_requests.erase(target_aid);
+            self.outgoing_requests.erase(target_aid);
+            other.incoming_requests.erase(self.id);
+            other.outgoing_requests.erase(self.id);
+        }
+        SaveAccountsLocked();
+        SendFriendsSyncLocked(session);
+        PushFriendsSyncForAccountLocked(target_aid);
+        return;
+    }
+
+    if (type == "friend_remove") {
+        if (!session->authenticated || session->account_id == 0) return;
+        uint64_t target_aid = msg.value("account_id", uint64_t{0});
+        auto tit = accounts_.find(target_aid);
+        StoredAccount& self = accounts_[session->account_id];
+        self.friends.erase(target_aid);
+        self.incoming_requests.erase(target_aid);
+        self.outgoing_requests.erase(target_aid);
+        if (tit != accounts_.end()) {
+            tit->second.friends.erase(self.id);
+            tit->second.incoming_requests.erase(self.id);
+            tit->second.outgoing_requests.erase(self.id);
+        }
+        SaveAccountsLocked();
+        SendFriendsSyncLocked(session);
+        PushFriendsSyncForAccountLocked(target_aid);
+        return;
+    }
+
+    if (type == "get_peer_media") {
+        std::string hash = SanitizeMediaHash(msg.value("hash", std::string{}));
+        if (hash.empty()) return;
+        std::string blob;
+        auto it = media_blobs_.find(hash);
+        if (it != media_blobs_.end()) {
+            blob = it->second;
+        }
+        SendToClient(session, nlohmann::json{
+            {"type", "peer_media"},
+            {"hash", hash},
+            {"data_b64", blob}
+        });
+        return;
+    }
+
+    if (type == "create_guild") {
+        if (single_guild_mode_) {
+            SendToClient(session, {{"type", "error"}, {"message", "Este servidor opera em modo único oficial (GABCORD Squad)."}});
+            return;
+        }
+        std::string gname = SanitizeName(msg.value("name", std::string{}), 40, "Novo Servidor");
+        uint32_t color = msg.value("accent_color", 0x5865F2u) & 0xFFFFFFu;
+        bool open_all = msg.value("open_to_all", true);
+
+        StoredGuild sg;
+        sg.info.id = next_guild_id_++;
+        sg.info.name = gname;
+        sg.info.invite_code = GenerateInviteCodeLocked();
+        sg.info.accent_color = color;
+        sg.info.owner_id = session->peer_id;
+        sg.info.owner_account_id = session->account_id;
+        sg.open_to_all = open_all;
+        sg.allowed_usernames.insert(session->info.username);
+        if (session->account_id != 0) sg.allowed_accounts.insert(session->account_id);
+
+        ChannelInfo ch_text;
+        ch_text.id = next_channel_id_++;
+        ch_text.guild_id = sg.info.id;
+        ch_text.name = "geral";
+        ch_text.type = ChannelType::Text;
+        ch_text.topic = "Chat geral de " + gname;
+        sg.info.channels.push_back(ch_text);
+
+        ChannelInfo ch_voice;
+        ch_voice.id = next_channel_id_++;
+        ch_voice.guild_id = sg.info.id;
+        ch_voice.name = "Call 1";
+        ch_voice.type = ChannelType::Voice;
+        ch_voice.topic = "Canal de voz";
+        sg.info.channels.push_back(ch_voice);
+        EnsureDefaultRolesLocked(sg.info);
+        UpsertGuildMemberLocked(sg, session->info);
+
+        guilds_[sg.info.id] = std::move(sg);
+        session->member_guilds.insert(ch_text.guild_id);
+        if (open_all) {
+            auto& stored = guilds_[ch_text.guild_id];
+            for (auto& [id, s] : sessions_) {
+                s->member_guilds.insert(ch_text.guild_id);
+                UpsertGuildMemberLocked(stored, s->info);
+            }
+        }
+        MarkGuildCloudDirtyLocked(ch_text.guild_id);
+        SaveStateLocked();
+        BroadcastStateSyncLocked();
+        return;
+    }
+
+    if (type == "join_guild") {
+        std::string code = SanitizeName(msg.value("invite_code", std::string{}), 24, "");
+        for (char& c : code) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        for (auto& [gid, sg] : guilds_) {
+            if (sg.info.invite_code == code) {
+                if (!session->info.is_app_owner && IsAccountBannedLocked(sg, session->account_id)) {
+                    SendToClient(session, {{"type", "error"}, {"message", "Você está banido deste servidor."}});
+                    return;
+                }
+                sg.allowed_usernames.insert(session->info.username);
+                if (session->account_id != 0) sg.allowed_accounts.insert(session->account_id);
+                UpsertGuildMemberLocked(sg, session->info);
+                session->member_guilds.insert(gid);
+                MarkGuildCloudDirtyLocked(gid);
+                SaveStateLocked();
+                BroadcastStateSyncLocked();
+                return;
+            }
+        }
+        SendToClient(session, nlohmann::json{{"type", "error"}, {"message", "Código de convite não encontrado: " + code}});
+        return;
+    }
+
+    if (type == "delete_guild") {
+        if (single_guild_mode_) return;
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        auto it = guilds_.find(gid);
+        if (it != guilds_.end() && guilds_.size() > 1) {
+            bool can_del = session->info.is_app_owner ||
+                           (it->second.info.owner_account_id == 0) ||
+                           (session->account_id != 0 && it->second.info.owner_account_id == session->account_id);
+            if (!can_del) {
+                SendToClient(session, {{"type", "error"}, {"message", "Apenas o dono do servidor pode excluí-lo."}});
+                return;
+            }
+            for (const auto& ch : it->second.info.channels) {
+                channel_messages_.erase(ch.id);
+            }
+            DeleteStoredFilesForGuildLocked(gid);
+            for (auto& [id, s] : sessions_) {
+                if (s->info.voice_guild_id == gid) {
+                    s->info.voice_guild_id = 0;
+                    s->info.voice_channel_id = 0;
+                    s->info.streaming = false;
+                }
+                s->member_guilds.erase(gid);
+            }
+            SyncSfuRoutesLocked();
+            guilds_.erase(it);
+            SaveStateLocked();
+            BroadcastStateSyncLocked();
+        }
+        return;
+    }
+
+    if (type == "create_channel") {
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        auto it = guilds_.find(gid);
+        if (it == guilds_.end()) return;
+        if (session->authenticated &&
+            !GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageChannels)) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para criar canais."}});
+            return;
+        }
+
+        ChannelType ctype = (msg.value("channel_type", 0) == 1) ? ChannelType::Voice : ChannelType::Text;
+        std::string cname = SanitizeName(msg.value("name", std::string{}), 36,
+                                         ctype == ChannelType::Voice ? "Nova Call" : "novo-chat");
+        ChannelInfo ch;
+        ch.id = next_channel_id_++;
+        ch.guild_id = gid;
+        ch.name = cname;
+        ch.type = ctype;
+        ch.topic = SanitizeName(msg.value("topic", std::string{}), 80, "");
+        it->second.info.channels.push_back(ch);
+        MarkGuildCloudDirtyLocked(gid);
+        SaveStateLocked();
+        BroadcastStateSyncLocked();
+        return;
+    }
+
+    if (type == "update_channel") {
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        uint64_t cid = msg.value("channel_id", uint64_t{0});
+        auto it = guilds_.find(gid);
+        if (it == guilds_.end()) return;
+        if (session->authenticated &&
+            !GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageChannels)) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para editar canais."}});
+            return;
+        }
+        auto& chs = it->second.info.channels;
+        auto cit = std::find_if(chs.begin(), chs.end(), [&](const ChannelInfo& c) { return c.id == cid; });
+        if (cit != chs.end()) {
+            if (msg.contains("name") && msg["name"].is_string()) {
+                cit->name = SanitizeName(msg["name"].get<std::string>(), 36, cit->name);
+            }
+            if (msg.contains("topic") && msg["topic"].is_string()) {
+                cit->topic = SanitizeName(msg["topic"].get<std::string>(), 120, "");
+            }
+            MarkGuildCloudDirtyLocked(gid);
+            SaveStateLocked();
+            BroadcastStateSyncLocked();
+        }
+        return;
+    }
+
+    if (type == "delete_channel") {
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        uint64_t cid = msg.value("channel_id", uint64_t{0});
+        auto it = guilds_.find(gid);
+        if (it == guilds_.end()) return;
+        if (session->authenticated &&
+            !GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageChannels)) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para excluir canais."}});
+            return;
+        }
+
+        auto& chs = it->second.info.channels;
+        auto cit = std::find_if(chs.begin(), chs.end(), [&](const ChannelInfo& c) { return c.id == cid; });
+        if (cit != chs.end()) {
+            chs.erase(cit);
+            channel_messages_.erase(cid);
+            DeleteStoredFilesForChannelLocked(cid);
+            for (auto& [id, s] : sessions_) {
+                if (s->info.voice_channel_id == cid) {
+                    s->info.voice_guild_id = 0;
+                    s->info.voice_channel_id = 0;
+                    s->info.streaming = false;
+                }
+            }
+            SyncSfuRoutesLocked();
+            MarkGuildCloudDirtyLocked(gid);
+            SaveStateLocked();
+            BroadcastStateSyncLocked();
+        }
+        return;
+    }
+
+    if (type == "create_role") {
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        auto it = guilds_.find(gid);
+        if (it == guilds_.end()) return;
+        if (!GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageRoles)) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para gerenciar cargos."}});
+            return;
+        }
+        RoleInfo r{};
+        r.id = next_role_id_++;
+        r.name = SanitizeName(msg.value("name", std::string{}), 32, "Novo Cargo");
+        r.color = msg.value("color", 0x5865F2u) & 0xFFFFFFu;
+        r.permissions = msg.value("permissions", kDefaultEveryonePerms) & kAllRolePerms;
+        r.hoist = msg.value("hoist", false);
+        r.is_default = false;
+        int32_t max_pos = 1;
+        for (const auto& er : it->second.info.roles) {
+            if (!er.is_default && er.position >= max_pos) max_pos = er.position + 1;
+        }
+        int32_t actor_pos = GetHighestRolePosition(it->second.info, session->account_id, session->info.is_app_owner);
+        r.position = session->info.is_app_owner ? max_pos : std::min(max_pos, std::max<int32_t>(1, actor_pos - 1));
+        it->second.info.roles.push_back(r);
+        EnsureDefaultRolesLocked(it->second.info);
+        MarkGuildCloudDirtyLocked(gid);
+        SaveStateLocked();
+        BroadcastStateSyncLocked();
+        return;
+    }
+
+    if (type == "update_role") {
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        uint64_t rid = msg.value("role_id", uint64_t{0});
+        auto it = guilds_.find(gid);
+        if (it == guilds_.end()) return;
+        if (!GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageRoles)) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para editar cargos."}});
+            return;
+        }
+        int32_t actor_pos = GetHighestRolePosition(it->second.info, session->account_id, session->info.is_app_owner);
+        for (auto& r : it->second.info.roles) {
+            if (r.id != rid) continue;
+            if (!session->info.is_app_owner && !r.is_default && r.position >= actor_pos) {
+                SendToClient(session, {{"type", "error"}, {"message", "Você não pode editar um cargo igual ou superior ao seu."}});
+                return;
+            }
+            if (!r.is_default) {
+                r.name = SanitizeName(msg.value("name", r.name), 32, r.name);
+                r.color = msg.value("color", r.color) & 0xFFFFFFu;
+                r.hoist = msg.value("hoist", r.hoist);
+                if (msg.contains("position")) {
+                    int32_t req_pos = std::clamp(msg.value("position", r.position), 1, 999);
+                    r.position = session->info.is_app_owner ? req_pos : std::min(req_pos, std::max<int32_t>(1, actor_pos - 1));
+                }
+            }
+            r.permissions = msg.value("permissions", r.permissions) & kAllRolePerms;
+            EnsureDefaultRolesLocked(it->second.info);
+            MarkGuildCloudDirtyLocked(gid);
+            SaveStateLocked();
+            BroadcastStateSyncLocked();
+            return;
+        }
+        return;
+    }
+
+    if (type == "delete_role") {
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        uint64_t rid = msg.value("role_id", uint64_t{0});
+        auto it = guilds_.find(gid);
+        if (it == guilds_.end()) return;
+        if (!GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageRoles)) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para excluir cargos."}});
+            return;
+        }
+        auto& roles = it->second.info.roles;
+        int32_t actor_pos = GetHighestRolePosition(it->second.info, session->account_id, session->info.is_app_owner);
+        auto rit = std::find_if(roles.begin(), roles.end(), [&](const RoleInfo& r) { return r.id == rid; });
+        if (rit == roles.end() || rit->is_default) return;
+        if (!session->info.is_app_owner && rit->position >= actor_pos) {
+            SendToClient(session, {{"type", "error"}, {"message", "Você não pode excluir um cargo igual ou superior ao seu."}});
+            return;
+        }
+        roles.erase(rit);
+        for (auto& mr : it->second.info.member_roles) {
+            mr.role_ids.erase(std::remove(mr.role_ids.begin(), mr.role_ids.end(), rid), mr.role_ids.end());
+        }
+        MarkGuildCloudDirtyLocked(gid);
+        SaveStateLocked();
+        BroadcastStateSyncLocked();
+        return;
+    }
+
+    if (type == "assign_role") {
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        uint64_t target_aid = msg.value("target_account_id", uint64_t{0});
+        uint64_t rid = msg.value("role_id", uint64_t{0});
+        bool assign = msg.value("assign", true);
+        auto it = guilds_.find(gid);
+        if (it == guilds_.end() || target_aid == 0) return;
+
+        bool target_is_owner = IsAccountAppOwnerLocked(target_aid);
+        if (target_is_owner && !session->info.is_app_owner) {
+            SendToClient(session, {{"type", "error"}, {"message", "Ação negada: não é possível alterar cargos do Dono do GABCORD."}});
+            return;
+        }
+        if (!GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageRoles)) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para atribuir cargos."}});
+            return;
+        }
+
+        const RoleInfo* role_ptr = nullptr;
+        for (const auto& r : it->second.info.roles) {
+            if (r.id == rid && !r.is_default) { role_ptr = &r; break; }
+        }
+        if (!role_ptr) return;
+
+        int32_t actor_pos = GetHighestRolePosition(it->second.info, session->account_id, session->info.is_app_owner);
+        if (!session->info.is_app_owner && role_ptr->position >= actor_pos) {
+            SendToClient(session, {{"type", "error"}, {"message", "Você não pode atribuir um cargo igual ou superior ao seu."}});
+            return;
+        }
+
+        auto& mroles = it->second.info.member_roles;
+        auto mit = std::find_if(mroles.begin(), mroles.end(), [&](const MemberRoleEntry& e) { return e.account_id == target_aid; });
+        if (assign) {
+            if (mit == mroles.end()) {
+                mroles.push_back(MemberRoleEntry{target_aid, {rid}});
+            } else if (std::find(mit->role_ids.begin(), mit->role_ids.end(), rid) == mit->role_ids.end()) {
+                mit->role_ids.push_back(rid);
+            }
+        } else if (mit != mroles.end()) {
+            mit->role_ids.erase(std::remove(mit->role_ids.begin(), mit->role_ids.end(), rid), mit->role_ids.end());
+        }
+        MarkGuildCloudDirtyLocked(gid);
+        SaveStateLocked();
+        BroadcastStateSyncLocked();
+        return;
+    }
+
+    if (type == "moderate_member") {
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        uint32_t target_pid = msg.value("target_peer_id", 0u);
+        uint64_t target_aid = msg.value("target_account_id", uint64_t{0});
+        std::string action = msg.value("action", std::string{});
+        std::string reason = SanitizeName(msg.value("reason", std::string{}), 120, "");
+
+        auto git = guilds_.find(gid);
+        if (git == guilds_.end()) return;
+
+        std::shared_ptr<ClientSession> target_sess;
+        if (target_pid != 0) {
+            auto sit = sessions_.find(target_pid);
+            if (sit != sessions_.end() && sit->second->alive.load()) target_sess = sit->second;
+        }
+        if (!target_sess && target_aid != 0) {
+            for (auto& [pid, s] : sessions_) {
+                if (s->alive.load() && s->account_id == target_aid) { target_sess = s; break; }
+            }
+        }
+        if (target_aid == 0 && target_sess) target_aid = target_sess->account_id;
+
+        bool target_is_owner = (target_sess && target_sess->info.is_app_owner) || IsAccountAppOwnerLocked(target_aid);
+
+        // ABSOLUTE IMMUNITY: Nobody can EVER mute, deafen, disconnect, kick, or ban the App Owner!
+        if (target_is_owner && !session->info.is_app_owner) {
+            SendToClient(session, {{"type", "error"},
+                {"message", "Ação negada: o Dono do GABCORD é imune a mute, desconexão, expulsão e banimento."}});
+            return;
+        }
+
+        uint32_t req_perm = Perm_Administrator;
+        if (action == "server_mute" || action == "server_unmute") req_perm = Perm_MuteMembers;
+        else if (action == "server_deafen" || action == "server_undeafen") req_perm = Perm_DeafenMembers;
+        else if (action == "kick_voice") req_perm = Perm_MoveMembers;
+        else if (action == "kick_guild") req_perm = Perm_KickMembers;
+        else if (action == "ban_guild" || action == "unban_guild") req_perm = Perm_BanMembers;
+        else return;
+
+        if (action == "unban_guild") {
+            if (!GuildMemberHasPermission(git->second.info, session->account_id, session->info.is_app_owner, Perm_BanMembers)) {
+                SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para desbanir membros."}});
+                return;
+            }
+            auto& bans = git->second.info.bans;
+            bans.erase(std::remove_if(bans.begin(), bans.end(), [&](const BannedMemberInfo& b) {
+                return b.account_id == target_aid;
+            }), bans.end());
+            MarkGuildCloudDirtyLocked(gid);
+            SaveStateLocked();
+            BroadcastStateSyncLocked();
+            return;
+        }
+
+        if (!CanModerateTarget(git->second.info, session->account_id, session->info.is_app_owner,
+                               target_aid, target_is_owner, req_perm)) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sem permissão ou hierarquia insuficiente para esta ação."}});
+            return;
+        }
+
+        if (action == "server_mute" || action == "server_unmute") {
+            if (!target_sess) return;
+            target_sess->info.server_muted = (action == "server_mute");
+            if (target_sess->info.server_muted) target_sess->info.speaking = false;
+            SyncSfuRoutesLocked();
+            BroadcastPeerUpdateLocked(target_sess->info);
+            SendToClient(target_sess, {{"type", "error"},
+                {"message", target_sess->info.server_muted ? "Você foi silenciado pelo servidor." : "Seu microfone foi liberado pelo servidor."}});
+            return;
+        }
+
+        if (action == "server_deafen" || action == "server_undeafen") {
+            if (!target_sess) return;
+            target_sess->info.server_deafened = (action == "server_deafen");
+            SyncSfuRoutesLocked();
+            BroadcastPeerUpdateLocked(target_sess->info);
+            SendToClient(target_sess, {{"type", "error"},
+                {"message", target_sess->info.server_deafened ? "Você foi ensurdecido pelo servidor." : "Seu áudio foi liberado pelo servidor."}});
+            return;
+        }
+
+        if (action == "kick_voice") {
+            if (!target_sess) return;
+            target_sess->info.voice_guild_id = 0;
+            target_sess->info.voice_channel_id = 0;
+            target_sess->info.speaking = false;
+            target_sess->info.streaming = false;
+            target_sess->watching_streamer_id = 0;
+            SyncSfuRoutesLocked();
+            SendToClient(target_sess, {{"type", "force_voice_disconnect"},
+                {"message", "Você foi desconectado da call por um moderador."}});
+            BroadcastPeerUpdateLocked(target_sess->info);
+            return;
+        }
+
+        if (action == "kick_guild" || action == "ban_guild") {
+            if (action == "ban_guild" && target_aid != 0 && !IsAccountBannedLocked(git->second, target_aid)) {
+                BannedMemberInfo bi{};
+                bi.account_id = target_aid;
+                bi.reason = reason;
+                auto ait = accounts_.find(target_aid);
+                if (ait != accounts_.end()) {
+                    bi.handle = ait->second.handle;
+                    bi.display_name = ait->second.display_name;
+                } else if (target_sess) {
+                    bi.handle = target_sess->info.handle;
+                    bi.display_name = target_sess->info.username;
+                } else {
+                    for (const auto& m : git->second.info.members) {
+                        if (m.account_id == target_aid) {
+                            bi.handle = m.handle;
+                            bi.display_name = m.username;
+                            break;
+                        }
+                    }
+                }
+                git->second.info.bans.push_back(std::move(bi));
+            }
+            if (target_aid != 0) {
+                git->second.allowed_accounts.erase(target_aid);
+                auto& mems = git->second.info.members;
+                mems.erase(std::remove_if(mems.begin(), mems.end(),
+                                          [&](const GuildMemberRecord& m) { return m.account_id == target_aid; }),
+                           mems.end());
+            }
+            if (target_sess) {
+                git->second.allowed_usernames.erase(target_sess->info.username);
+                target_sess->member_guilds.erase(gid);
+                if (target_sess->info.voice_guild_id == gid) {
+                    target_sess->info.voice_guild_id = 0;
+                    target_sess->info.voice_channel_id = 0;
+                    target_sess->info.speaking = false;
+                    target_sess->info.streaming = false;
+                    target_sess->watching_streamer_id = 0;
+                    SyncSfuRoutesLocked();
+                    SendToClient(target_sess, {{"type", "force_voice_disconnect"},
+                        {"message", action == "ban_guild" ? "Você foi banido do servidor." : "Você foi expulso do servidor."}});
+                } else {
+                    SendToClient(target_sess, {{"type", "error"},
+                        {"message", action == "ban_guild" ? "Você foi banido de " + git->second.info.name + "."
+                                                          : "Você foi expulso de " + git->second.info.name + "."}});
+                }
+            }
+            MarkGuildCloudDirtyLocked(gid);
+            SaveStateLocked();
+            BroadcastStateSyncLocked();
+            return;
+        }
+        return;
+    }
+
+    if (type == "delete_message") {
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        uint64_t cid = msg.value("channel_id", uint64_t{0});
+        uint64_t mid = msg.value("message_id", uint64_t{0});
+        auto git = guilds_.find(gid);
+        auto cit = channel_messages_.find(cid);
+        if (git == guilds_.end() || cit == channel_messages_.end()) return;
+
+        auto& dq = cit->second;
+        for (auto it = dq.begin(); it != dq.end(); ++it) {
+            if (it->id != mid) continue;
+            bool is_author = (it->author_id == session->peer_id) ||
+                             (session->account_id != 0 && it->author_account_id == session->account_id);
+            bool can_del = is_author || session->info.is_app_owner ||
+                           GuildMemberHasPermission(git->second.info, session->account_id, session->info.is_app_owner, Perm_ManageMessages);
+            if (!can_del) {
+                SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para apagar esta mensagem."}});
+                return;
+            }
+            for (const auto& att : it->attachments) {
+                DeleteStoredFileLocked(att.file_id);
+            }
+            ChatMessage tombstone = *it;
+            dq.erase(it);
+            QueueCloudMessageDirtyLocked(gid, cid, tombstone, true);
+            MarkStateDirtyLocked();
+            BroadcastToGuildMembersLocked(gid, nlohmann::json{
+                {"type", "message_deleted"},
+                {"guild_id", gid},
+                {"channel_id", cid},
+                {"message_id", mid}
+            });
+            return;
+        }
+        return;
+    }
+
+    if (type == "file_upload_init") {
+        std::string req_id = msg.value("client_req_id", std::string{});
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        uint64_t cid = msg.value("channel_id", uint64_t{0});
+        uint64_t size_bytes = msg.value("size_bytes", uint64_t{0});
+        std::string filename = SanitizeAttachmentFilename(msg.value("filename", std::string{}));
+        std::string mime_type = SanitizeName(msg.value("mime_type", std::string{"application/octet-stream"}), 96, "application/octet-stream");
+        std::string caption = SanitizeMultiline(msg.value("caption", std::string{}), 2000);
+        bool is_image = msg.value("is_image", false);
+        bool is_gif = msg.value("is_gif", false);
+        std::string thumb_hash = SanitizeMediaHash(msg.value("thumb_hash", std::string{}));
+        std::string thumb_b64 = msg.value("thumb_b64", std::string{});
+
+        auto fail = [&](const std::string& err) {
+            SendToClient(session, nlohmann::json{
+                {"type", "file_upload_ready"}, {"ok", false}, {"client_req_id", req_id}, {"error", err}
+            });
+        };
+
+        auto git = guilds_.find(gid);
+        if (git == guilds_.end()) { fail("Servidor inválido."); return; }
+        if (session->authenticated &&
+            !GuildMemberHasPermission(git->second.info, session->account_id, session->info.is_app_owner, Perm_SendMessages)) {
+            fail("Sem permissão para enviar arquivos neste servidor.");
+            return;
+        }
+
+        // Verify disk free space safely (no arbitrary size cap — limited only by host disk space!)
+        std::filesystem::path fdir = PathFromUtf8(GetServerFilesDirUtf8());
+        std::error_code sp_ec;
+        auto si = std::filesystem::space(fdir, sp_ec);
+        if (!sp_ec) {
+            constexpr uint64_t kHeadroom = 32ULL * 1024ULL * 1024ULL;
+            if (size_bytes > si.available || (si.available - size_bytes) < kHeadroom) {
+                fail("Espaço em disco insuficiente no servidor para receber este arquivo.");
+                return;
+            }
+        }
+
+        // Cache optional inline image/GIF thumbnail (<= 3 MiB base64) in bounded 24 MiB media_blobs_
+        if (!thumb_hash.empty() && !thumb_b64.empty() && thumb_b64.size() <= 3u * 1024u * 1024u) {
+            StoreMediaBlobLocked(thumb_hash, std::move(thumb_b64));
+        } else {
+            thumb_hash.clear();
+        }
+
+        // Prune expired pending transfer tokens
+        const int64_t now_ms = NowEpochMs();
+        for (auto it = pending_transfers_.begin(); it != pending_transfers_.end(); ) {
+            if (now_ms > it->second.expires_ms) it = pending_transfers_.erase(it);
+            else ++it;
+        }
+
+        std::string token = GenerateRandomHexToken(32); // 64 hex chars
+        std::string file_id = GenerateRandomHexToken(16); // 32 hex chars
+        if (token.size() != 64 || file_id.empty()) {
+            fail("Falha ao gerar token seguro de transferência.");
+            return;
+        }
+
+        PendingFileTransfer pt{};
+        pt.token = token;
+        pt.is_upload = true;
+        pt.peer_id = session->peer_id;
+        pt.account_id = session->account_id;
+        pt.guild_id = gid;
+        pt.channel_id = cid;
+        pt.file_id = file_id;
+        pt.filename = filename;
+        pt.size_bytes = size_bytes;
+        pt.mime_type = mime_type;
+        pt.caption = caption;
+        pt.is_image = is_image;
+        pt.is_gif = is_gif;
+        pt.thumb_hash = thumb_hash;
+        pt.expires_ms = now_ms + 300000; // 5 minutes to start streaming
+        pending_transfers_[token] = std::move(pt);
+
+        SendToClient(session, nlohmann::json{
+            {"type", "file_upload_ready"},
+            {"ok", true},
+            {"client_req_id", req_id},
+            {"transfer_token", token},
+            {"file_id", file_id}
+        });
+        return;
+    }
+
+    if (type == "file_download_init") {
+        std::string req_id = msg.value("client_req_id", std::string{});
+        std::string file_id = SanitizeMediaHash(msg.value("file_id", std::string{}));
+
+        auto fail = [&](const std::string& err) {
+            SendToClient(session, nlohmann::json{
+                {"type", "file_download_ready"}, {"ok", false}, {"client_req_id", req_id}, {"error", err}
+            });
+        };
+
+        auto fit = stored_files_.find(file_id);
+        if (fit == stored_files_.end()) {
+            fail("Arquivo não encontrado ou já foi removido do servidor.");
+            return;
+        }
+        const StoredFileRecord& rec = fit->second;
+        auto git = guilds_.find(rec.guild_id);
+        if (git != guilds_.end() && !session->info.is_app_owner &&
+            session->account_id != 0 && IsAccountBannedLocked(git->second, session->account_id)) {
+            fail("Sem permissão para baixar este arquivo.");
+            return;
+        }
+
+        std::string token = GenerateRandomHexToken(32);
+        if (token.size() != 64) { fail("Falha ao gerar token de download."); return; }
+
+        PendingFileTransfer pt{};
+        pt.token = token;
+        pt.is_upload = false;
+        pt.peer_id = session->peer_id;
+        pt.account_id = session->account_id;
+        pt.guild_id = rec.guild_id;
+        pt.channel_id = rec.channel_id;
+        pt.file_id = rec.file_id;
+        pt.filename = rec.filename;
+        pt.size_bytes = rec.size_bytes;
+        pt.expires_ms = NowEpochMs() + 300000;
+        pending_transfers_[token] = std::move(pt);
+
+        SendToClient(session, nlohmann::json{
+            {"type", "file_download_ready"},
+            {"ok", true},
+            {"client_req_id", req_id},
+            {"transfer_token", token},
+            {"file_id", rec.file_id},
+            {"filename", rec.filename},
+            {"size_bytes", rec.size_bytes},
+            {"sha256", rec.sha256}
+        });
+        return;
+    }
+
+    if (type == "send_message") {
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        uint64_t cid = msg.value("channel_id", uint64_t{0});
+        std::string content = msg.value("content", std::string{});
+        if (content.empty() || content.size() > 2000) return;
+        auto git = guilds_.find(gid);
+        if (git == guilds_.end()) return;
+        if (session->authenticated &&
+            !GuildMemberHasPermission(git->second.info, session->account_id, session->info.is_app_owner, Perm_SendMessages)) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para enviar mensagens neste servidor."}});
+            return;
+        }
+
+        ChatMessage cm;
+        cm.id = next_message_id_++;
+        cm.channel_id = cid;
+        cm.author_id = session->peer_id;
+        cm.author_account_id = session->account_id;
+        cm.author_name = session->info.username;
+        cm.author_color = ResolveMemberDisplayColor(git->second.info, session->info);
+        cm.content = content;
+        cm.timestamp_ms = NowEpochMs();
+        cm.is_system = false;
+
+        auto& dq = channel_messages_[cid];
+        uint64_t reply_to_id = msg.value("reply_to_id", uint64_t{0});
+        if (reply_to_id != 0) {
+            for (const auto& existing : dq) {
+                if (existing.id == reply_to_id) {
+                    cm.reply_to_id = existing.id;
+                    cm.reply_author = existing.author_name;
+                    std::string prev = existing.content;
+                    if (prev.empty() && !existing.attachments.empty()) {
+                        prev = "[Anexo: " + existing.attachments[0].filename + "]";
+                    }
+                    for (char& ch : prev) {
+                        if (ch == '\r' || ch == '\n') ch = ' ';
+                    }
+                    if (prev.size() > 90) prev = prev.substr(0, 87) + "...";
+                    cm.reply_preview = std::move(prev);
+                    break;
+                }
+            }
+        }
+        dq.push_back(cm);
+        EvictOverflowMessagesLocked(cid);
+        QueueCloudMessageDirtyLocked(gid, cid, cm, false);
+        MarkStateDirtyLocked();
+
+        BroadcastToGuildMembersLocked(gid, nlohmann::json{
+            {"type", "chat_message"},
+            {"guild_id", gid},
+            {"message", cm}
+        });
+        return;
+    }
+
+    if (type == "edit_message") {
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        uint64_t cid = msg.value("channel_id", uint64_t{0});
+        uint64_t mid = msg.value("message_id", uint64_t{0});
+        std::string content = msg.value("content", std::string{});
+        if (content.empty() || content.size() > 2000) return;
+        auto git = guilds_.find(gid);
+        auto cit = channel_messages_.find(cid);
+        if (git == guilds_.end() || cit == channel_messages_.end()) return;
+
+        for (auto& m : cit->second) {
+            if (m.id != mid) continue;
+            bool is_author = (m.author_id == session->peer_id) ||
+                             (session->account_id != 0 && m.author_account_id == session->account_id);
+            if (!is_author && !session->info.is_app_owner) {
+                SendToClient(session, {{"type", "error"}, {"message", "Você só pode editar suas próprias mensagens."}});
+                return;
+            }
+            m.content = content;
+            m.edited = true;
+            QueueCloudMessageDirtyLocked(gid, cid, m, false);
+            MarkStateDirtyLocked();
+            BroadcastToGuildMembersLocked(gid, nlohmann::json{
+                {"type", "message_updated"},
+                {"guild_id", gid},
+                {"channel_id", cid},
+                {"message", m}
+            });
+            return;
+        }
+        return;
+    }
+
+    if (type == "pin_message") {
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        uint64_t cid = msg.value("channel_id", uint64_t{0});
+        uint64_t mid = msg.value("message_id", uint64_t{0});
+        auto git = guilds_.find(gid);
+        auto cit = channel_messages_.find(cid);
+        if (git == guilds_.end() || cit == channel_messages_.end()) return;
+
+        bool can_pin = session->info.is_app_owner ||
+                       !session->authenticated ||
+                       GuildMemberHasPermission(git->second.info, session->account_id, session->info.is_app_owner, Perm_ManageMessages);
+        if (!can_pin) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para fixar mensagens neste servidor."}});
+            return;
+        }
+        for (auto& m : cit->second) {
+            if (m.id != mid) continue;
+            if (msg.contains("pinned") && msg["pinned"].is_boolean()) {
+                m.pinned = msg["pinned"].get<bool>();
+            } else {
+                m.pinned = !m.pinned;
+            }
+            QueueCloudMessageDirtyLocked(gid, cid, m, false);
+            MarkStateDirtyLocked();
+            BroadcastToGuildMembersLocked(gid, nlohmann::json{
+                {"type", "message_updated"},
+                {"guild_id", gid},
+                {"channel_id", cid},
+                {"message", m}
+            });
+            return;
+        }
+        return;
+    }
+
+    if (type == "toggle_reaction") {
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        uint64_t cid = msg.value("channel_id", uint64_t{0});
+        uint64_t mid = msg.value("message_id", uint64_t{0});
+        std::string raw_emoji = msg.value("emoji", std::string{});
+        std::string emoji;
+        for (char ch : raw_emoji) {
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+                emoji.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+                if (emoji.size() >= 16) break;
+            }
+        }
+        if (emoji.empty() || mid == 0) return;
+
+        auto git = guilds_.find(gid);
+        auto cit = channel_messages_.find(cid);
+        if (git == guilds_.end() || cit == channel_messages_.end()) return;
+
+        const uint64_t actor_id = (session->account_id != 0)
+            ? session->account_id
+            : (0x8000000000000000ull | static_cast<uint64_t>(session->peer_id));
+
+        for (auto& m : cit->second) {
+            if (m.id != mid) continue;
+            auto rit = std::find_if(m.reactions.begin(), m.reactions.end(),
+                                    [&](const MessageReaction& r) { return r.emoji == emoji; });
+            if (rit == m.reactions.end()) {
+                if (m.reactions.size() >= 12) return;
+                MessageReaction nr;
+                nr.emoji = emoji;
+                nr.actor_ids.push_back(actor_id);
+                m.reactions.push_back(std::move(nr));
+            } else {
+                auto ait = std::find(rit->actor_ids.begin(), rit->actor_ids.end(), actor_id);
+                if (ait != rit->actor_ids.end()) {
+                    rit->actor_ids.erase(ait);
+                    if (rit->actor_ids.empty()) {
+                        m.reactions.erase(rit);
+                    }
+                } else {
+                    rit->actor_ids.push_back(actor_id);
+                }
+            }
+            QueueCloudMessageDirtyLocked(gid, cid, m, false);
+            MarkStateDirtyLocked();
+            BroadcastToGuildMembersLocked(gid, nlohmann::json{
+                {"type", "message_updated"},
+                {"guild_id", gid},
+                {"channel_id", cid},
+                {"message", m}
+            });
+            return;
+        }
+        return;
+    }
+
+    if (type == "typing_start") {
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        uint64_t cid = msg.value("channel_id", uint64_t{0});
+        if (gid == 0 || cid == 0) return;
+        BroadcastToGuildMembersLocked(gid, nlohmann::json{
+            {"type", "typing_indicator"},
+            {"guild_id", gid},
+            {"channel_id", cid},
+            {"peer_id", session->peer_id},
+            {"username", session->info.username}
+        }, session->peer_id);
+        return;
+    }
+
+    if (type == "fetch_history") {
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        uint64_t cid = msg.value("channel_id", uint64_t{0});
+        const bool fetch_all = msg.value("all", false) ||
+                               (msg.contains("limit") && msg["limit"].is_number() && msg["limit"].get<size_t>() == 0);
+        const size_t req_limit = fetch_all
+                                     ? kMaxMessagesPerChannel
+                                     : std::clamp<size_t>(msg.value("limit", kMaxMessagesPerChannel), 1u, kMaxMessagesPerChannel);
+
+        auto it = channel_messages_.find(cid);
+        if (it == channel_messages_.end() || it->second.empty()) {
+            SendToClient(session, nlohmann::json{
+                {"type", "chat_history"},
+                {"guild_id", gid},
+                {"channel_id", cid},
+                {"append", false},
+                {"chunk_index", 0},
+                {"total_count", 0},
+                {"done", true},
+                {"messages", nlohmann::json::array()}
+            });
+            return;
+        }
+
+        const auto& dq = it->second;
+        const size_t start = (!fetch_all && dq.size() > req_limit) ? (dq.size() - req_limit) : 0u;
+        const size_t total = dq.size() - start;
+
+        // Stream full history in bounded 250-message frames so even 10,000+ historical messages
+        // arrive reliably from day 1 without ever approaching kMaxTcpFrameBytes (6 MiB).
+        size_t chunk_idx = 0;
+        for (size_t off = start; off < dq.size(); off += kHistoryChunkSize, ++chunk_idx) {
+            const size_t end = std::min(dq.size(), off + kHistoryChunkSize);
+            std::vector<ChatMessage> batch;
+            batch.reserve(end - off);
+            batch.assign(dq.begin() + static_cast<ptrdiff_t>(off), dq.begin() + static_cast<ptrdiff_t>(end));
+            SendToClient(session, nlohmann::json{
+                {"type", "chat_history"},
+                {"guild_id", gid},
+                {"channel_id", cid},
+                {"append", chunk_idx > 0},
+                {"chunk_index", chunk_idx},
+                {"total_count", total},
+                {"done", end >= dq.size()},
+                {"messages", std::move(batch)}
+            });
+        }
+        return;
+    }
+
+    if (type == "join_voice") {
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        uint64_t cid = msg.value("channel_id", uint64_t{0});
+        auto git = guilds_.find(gid);
+        if (git == guilds_.end()) return;
+        if (session->authenticated &&
+            !GuildMemberHasPermission(git->second.info, session->account_id, session->info.is_app_owner, Perm_ConnectVoice)) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para entrar em canais de voz."}});
+            return;
+        }
+
+        session->info.voice_guild_id = gid;
+        session->info.voice_channel_id = cid;
+        SyncSfuRoutesLocked();
+        BroadcastPeerUpdateLocked(session->info);
+        return;
+    }
+
+    if (type == "leave_voice") {
+        uint32_t prev_watching = session->watching_streamer_id;
+        session->info.voice_guild_id = 0;
+        session->info.voice_channel_id = 0;
+        session->info.speaking = false;
+        session->info.streaming = false;
+        session->watching_streamer_id = 0;
+        SyncSfuRoutesLocked();
+        if (prev_watching != 0) {
+            NotifyStreamerViewerCountLocked(prev_watching);
+        }
+        BroadcastPeerUpdateLocked(session->info);
+        return;
+    }
+
+    if (type == "voice_state") {
+        const bool prev_deaf = session->info.deafened;
+        session->info.muted = msg.value("muted", session->info.muted);
+        session->info.deafened = msg.value("deafened", session->info.deafened);
+        session->info.speaking = session->info.server_muted ? false : msg.value("speaking", session->info.speaking);
+        if (session->info.deafened != prev_deaf) {
+            SyncSfuRoutesLocked();
+        }
+        BroadcastPeerUpdateLocked(session->info);
+        return;
+    }
+
+    if (type == "start_stream") {
+        if (session->info.voice_channel_id == 0) return;
+        auto git = guilds_.find(session->info.voice_guild_id);
+        if (git != guilds_.end() && session->authenticated &&
+            !GuildMemberHasPermission(git->second.info, session->account_id, session->info.is_app_owner, Perm_StreamVideo)) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para compartilhar tela."}});
+            return;
+        }
+        session->info.streaming = true;
+        if (msg.contains("stream_info") && msg["stream_info"].is_object()) {
+            session->info.stream_info = msg["stream_info"].get<StreamSettings>();
+        }
+        SyncSfuRoutesLocked();
+        BroadcastPeerUpdateLocked(session->info);
+        NotifyStreamerViewerCountLocked(session->peer_id);
+        return;
+    }
+
+    if (type == "stop_stream") {
+        session->info.streaming = false;
+        uint32_t sid = session->peer_id;
+        for (auto& [id, s] : sessions_) {
+            if (s->watching_streamer_id == sid) {
+                s->watching_streamer_id = 0;
+            }
+        }
+        SyncSfuRoutesLocked();
+        BroadcastPeerUpdateLocked(session->info);
+        return;
+    }
+
+    if (type == "watch_stream") {
+        uint32_t prev_target = session->watching_streamer_id;
+        uint32_t target_id = msg.value("streamer_id", 0u);
+        session->watching_streamer_id = target_id;
+        SyncSfuRoutesLocked();
+        if (prev_target != 0 && prev_target != target_id) {
+            NotifyStreamerViewerCountLocked(prev_target);
+        }
+        if (target_id != 0) {
+            auto sit = sessions_.find(target_id);
+            if (sit != sessions_.end() && sit->second->alive.load() && sit->second->info.streaming) {
+                NotifyStreamerViewerCountLocked(target_id);
+                SendToClient(sit->second, nlohmann::json{
+                    {"type", "keyframe_requested"},
+                    {"requester_id", session->peer_id}
+                });
+            }
+        }
+        return;
+    }
+
+    if (type == "request_keyframe") {
+        uint32_t target_id = msg.value("streamer_id", 0u);
+        auto sit = sessions_.find(target_id);
+        if (sit != sessions_.end() && sit->second->alive.load() && sit->second->info.streaming) {
+            SendToClient(sit->second, nlohmann::json{
+                {"type", "keyframe_requested"},
+                {"requester_id", session->peer_id}
+            });
+        }
+        return;
+    }
+
+    if (type == "stream_codec_fallback") {
+        uint32_t target_id = msg.value("streamer_id", 0u);
+        uint8_t codec = static_cast<uint8_t>(msg.value("codec", static_cast<int>(VideoCodec::H264)));
+        auto sit = sessions_.find(target_id);
+        if (sit != sessions_.end() && sit->second->alive.load() && sit->second->info.streaming) {
+            SendToClient(sit->second, nlohmann::json{
+                {"type", "stream_codec_fallback"},
+                {"requester_id", session->peer_id},
+                {"codec", codec}
+            });
+        }
+        return;
+    }
+}
+
+void VeloxServer::NotifyStreamerViewerCountLocked(uint32_t streamer_id) {
+    if (streamer_id == 0) return;
+    auto sit = sessions_.find(streamer_id);
+    if (sit == sessions_.end() || !sit->second->alive.load() || !sit->second->info.streaming) return;
+    uint32_t count = 0;
+    for (const auto& [pid, peer] : sessions_) {
+        if (pid != streamer_id && peer->alive.load() && peer->watching_streamer_id == streamer_id) {
+            ++count;
+        }
+    }
+    SendToClient(sit->second, nlohmann::json{
+        {"type", "stream_viewers"},
+        {"count", count}
+    });
+}
+
+void VeloxServer::HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoint& from) {
+    if (!buf || n == 0) return;
+
+    // 0. Intercept RFC 5389 STUN Binding Response (IPv4 & IPv6) to keep exact live mapped IP:port!
+    if (IsStunBindingResponse(buf, n)) {
+        std::string sip;
+        uint16_t sport = 0;
+        if (ParseStunBindingResponse(buf, n, sip, sport) && !sip.empty() && sport != 0) {
+            std::lock_guard<std::mutex> nlk(nat_mtx_);
+            if (sip.find(':') != std::string::npos) {
+                stun_public_ipv6_ = sip;
+                stun_public_v6_port_ = sport;
+            } else {
+                stun_public_ipv4_ = sip;
+                stun_public_port_ = sport;
+            }
+        }
+        return;
+    }
+
+    const auto ptype = static_cast<UdpPacketType>(buf[0]);
+
+    // 1. NAT Hole Punching handshake + host RUDP bridge creation
+    if (ptype == UdpPacketType::NatPunch || ptype == UdpPacketType::NatPunchAck) {
+        UdpNatPunchPacket punch{};
+        if (!DeserializeUdpNatPunch(buf, n, punch)) return;
+
+        bool authorized = false;
+        bool need_create = false;
+        {
+            std::lock_guard<std::mutex> nlk(nat_mtx_);
+            auto pit = pending_punches_.find(punch.session_id);
+            if (pit != pending_punches_.end() &&
+                pit->second.nonce_lo == punch.nonce_lo &&
+                pit->second.nonce_hi == punch.nonce_hi) {
+                authorized = true;
+                pit->second.punched = true;
+                need_create = (rudp_peers_.find(punch.session_id) == rudp_peers_.end());
+            } else if (rudp_peers_.find(punch.session_id) != rudp_peers_.end()) {
+                authorized = true;
+            }
+        }
+        if (!authorized) return;
+
+        if (need_create) {
+            auto bridge = std::make_shared<RudpPeer>();
+            bool ok = bridge->StartHostBridge(
+                punch.session_id, from, tcp_port_,
+                [this](const uint8_t* data, size_t len, const Endpoint& dst) {
+                    SendUdpRouted(data, len, dst);
+                },
+                [this](uint16_t local_src_port) {
+                    std::lock_guard<std::mutex> nlk(nat_mtx_);
+                    bridged_loopback_ports_[local_src_port] = NowSteadyMs();
+                },
+                [this](uint16_t failed_src_port) {
+                    std::lock_guard<std::mutex> nlk(nat_mtx_);
+                    bridged_loopback_ports_.erase(failed_src_port);
+                });
+            if (ok) {
+                std::lock_guard<std::mutex> nlk(nat_mtx_);
+                if (rudp_peers_.find(punch.session_id) == rudp_peers_.end()) {
+                    rudp_peers_[punch.session_id] = std::move(bridge);
+                } else {
+                    bridge->Stop();
+                }
+            }
+        }
+
+        UdpNatPunchPacket ack = punch;
+        ack.type = UdpPacketType::NatPunchAck;
+        ack.role = 2;
+        uint8_t wire[kUdpNatPunchPacketSize]{};
+        SerializeUdpNatPunch(ack, wire);
+        for (int i = 0; i < 3; ++i) SendUdpRouted(wire, sizeof(wire), from);
+        return;
+    }
+
+    // 2. Reliable Ordered Multi-Stream RUDP tunnel packet
+    if (ptype == UdpPacketType::RudpPacket) {
+        RudpHeader rhdr{};
+        if (!DeserializeRudpHeader(buf, n, rhdr)) return;
+        std::shared_ptr<RudpPeer> peer;
+        {
+            std::lock_guard<std::mutex> nlk(nat_mtx_);
+            auto rit = rudp_peers_.find(rhdr.session_id);
+            if (rit != rudp_peers_.end()) peer = rit->second;
+        }
+        if (peer) {
+            peer->OnUdpPacket(buf, n, from);
+        }
+        return;
+    }
+
+    // 3. Real-time SFU Control / Voice / StreamAudio / Video — locks ONLY sfu_mtx_ (NEVER state_mtx_ or disk I/O!)
+    if (ptype == UdpPacketType::Hello || ptype == UdpPacketType::Ping || ptype == UdpPacketType::VideoPli) {
+        UdpControlPacket ctrl;
+        if (!DeserializeUdpControl(buf, n, ctrl)) return;
+
+        Endpoint pli_target{};
+        bool should_reply = false;
+        UdpControlPacket reply = ctrl;
+
+        {
+            std::lock_guard<std::mutex> slk(sfu_mtx_);
+            SfuPeerRoute* sender = nullptr;
+            for (auto& r : sfu_routes_) {
+                if (r.peer_id == ctrl.peer_id) { sender = &r; break; }
+            }
+            if (!sender || sender->udp_token != ctrl.udp_token) return;
+            sender->udp_ep = from;
+
+            if (ptype == UdpPacketType::Hello) {
+                should_reply = true;
+            } else if (ptype == UdpPacketType::Ping) {
+                reply.type = UdpPacketType::Pong;
+                should_reply = true;
+            } else if (ptype == UdpPacketType::VideoPli) {
+                for (const auto& r : sfu_routes_) {
+                    if (r.peer_id == ctrl.target_id && r.udp_ep.valid) {
+                        pli_target = r.udp_ep;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (should_reply) {
+            uint8_t out[kUdpControlPacketSize];
+            SerializeUdpControl(reply, out);
+            SendUdpRouted(out, sizeof(out), from);
+        } else if (pli_target.valid) {
+            ctrl.udp_token = 0;
+            uint8_t out[kUdpControlPacketSize];
+            SerializeUdpControl(ctrl, out);
+            SendUdpRouted(out, sizeof(out), pli_target);
+        }
+        return;
+    }
+
+    if (ptype == UdpPacketType::VoiceAudio || ptype == UdpPacketType::StreamAudio) {
+        UdpAudioPacketHeader hdr;
+        if (!DeserializeUdpAudioHeader(buf, n, hdr)) return;
+
+        // Zero-allocation stack fan-out array for up to 64 simultaneous call listeners
+        constexpr size_t kStackCap = 64;
+        Endpoint stack_targets[kStackCap];
+        size_t stack_count = 0;
+        std::vector<Endpoint> overflow_targets;
+        {
+            std::lock_guard<std::mutex> slk(sfu_mtx_);
+            SfuPeerRoute* sender = nullptr;
+            for (auto& r : sfu_routes_) {
+                if (r.peer_id == hdr.sender_id) { sender = &r; break; }
+            }
+            if (!sender || sender->udp_token != hdr.udp_token) return;
+            sender->udp_ep = from;
+
+            const uint64_t ch_id = sender->voice_channel_id;
+            if (ch_id == 0) return;
+            if (ptype == UdpPacketType::VoiceAudio && sender->server_muted) return;
+
+            for (const auto& peer : sfu_routes_) {
+                if (peer.peer_id == hdr.sender_id || !peer.alive || !peer.udp_ep.valid || peer.deafened) continue;
+                bool match = (ptype == UdpPacketType::VoiceAudio)
+                                 ? (peer.voice_channel_id == ch_id)
+                                 : (peer.watching_streamer_id == hdr.sender_id);
+                if (match) {
+                    if (stack_count < kStackCap) stack_targets[stack_count++] = peer.udp_ep;
+                    else overflow_targets.push_back(peer.udp_ep);
+                }
+            }
+        }
+
+        const size_t total_targets = stack_count + overflow_targets.size();
+        if (total_targets > 0) {
+            // Strip sender's private UDP token before forwarding
+            std::memset(buf + 8, 0, 4);
+            if (stack_count > 0) {
+                SendUdpFanout(buf, n, stack_targets, stack_count);
+            }
+            if (!overflow_targets.empty()) {
+                SendUdpFanout(buf, n, overflow_targets.data(), overflow_targets.size());
+            }
+            stat_voice_pkts_.fetch_add(total_targets, std::memory_order_relaxed);
+            stat_udp_bytes_.fetch_add(total_targets * static_cast<uint64_t>(n), std::memory_order_relaxed);
+        }
+        return;
+    }
+
+    if (ptype == UdpPacketType::VideoFragment) {
+        UdpVideoFragmentHeader hdr;
+        if (!DeserializeUdpVideoFragmentHeader(buf, n, hdr)) return;
+
+        constexpr size_t kStackCap = 64;
+        Endpoint stack_targets[kStackCap];
+        size_t stack_count = 0;
+        std::vector<Endpoint> overflow_targets;
+        {
+            std::lock_guard<std::mutex> slk(sfu_mtx_);
+            SfuPeerRoute* sender = nullptr;
+            for (auto& r : sfu_routes_) {
+                if (r.peer_id == hdr.sender_id) { sender = &r; break; }
+            }
+            if (!sender || sender->udp_token != hdr.udp_token) return;
+            sender->udp_ep = from;
+            if (!sender->streaming) return;
+
+            for (const auto& peer : sfu_routes_) {
+                if (peer.peer_id == hdr.sender_id || !peer.alive || !peer.udp_ep.valid) continue;
+                if (peer.watching_streamer_id == hdr.sender_id) {
+                    if (stack_count < kStackCap) stack_targets[stack_count++] = peer.udp_ep;
+                    else overflow_targets.push_back(peer.udp_ep);
+                }
+            }
+        }
+
+        const size_t total_targets = stack_count + overflow_targets.size();
+        if (total_targets > 0) {
+            // Strip sender's private UDP token before forwarding
+            std::memset(buf + 8, 0, 4);
+            if (stack_count > 0) {
+                SendUdpFanout(buf, n, stack_targets, stack_count);
+            }
+            if (!overflow_targets.empty()) {
+                SendUdpFanout(buf, n, overflow_targets.data(), overflow_targets.size());
+            }
+            stat_video_pkts_.fetch_add(total_targets, std::memory_order_relaxed);
+            stat_udp_bytes_.fetch_add(total_targets * static_cast<uint64_t>(n), std::memory_order_relaxed);
+        }
+        return;
+    }
+}
+
+void VeloxServer::UdpLoop() {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
+    // Single flat slab for 32 batched recvmmsg() slots (zero per-packet heap allocation!)
+    constexpr int kBatch = 32;
+    constexpr size_t kSlotCap = kMaxUdpDatagramBytes + 64;
+    std::vector<uint8_t> slab(static_cast<size_t>(kBatch) * kSlotCap);
+    UdpSocket::BatchRecvSlot slots[kBatch]{};
+    for (int i = 0; i < kBatch; ++i) {
+        slots[i].data = slab.data() + static_cast<size_t>(i) * kSlotCap;
+        slots[i].cap = kSlotCap;
+    }
+    uint32_t last_maint_ms = NowSteadyMs();
+
+    while (running_.load()) {
+        int got = udp_socket_.RecvBatch(slots, kBatch, 20);
+
+        const uint32_t now_ms = NowSteadyMs();
+        if (now_ms - last_maint_ms >= 150u) {
+            last_maint_ms = now_ms;
+            std::vector<std::pair<UdpNatPunchPacket, std::vector<Endpoint>>> bursts;
+            std::vector<std::shared_ptr<RudpPeer>> dead_bridges;
+            std::vector<std::shared_ptr<SupabaseRelaySession>> dead_relays;
+            {
+                std::lock_guard<std::mutex> nlk(nat_mtx_);
+                for (auto it = pending_punches_.begin(); it != pending_punches_.end(); ) {
+                    if (now_ms >= it->second.expires_ms) {
+                        it = pending_punches_.erase(it);
+                    } else {
+                        if (!it->second.punched && (now_ms - it->second.last_burst_ms) >= 150u) {
+                            it->second.last_burst_ms = now_ms;
+                            UdpNatPunchPacket pkt{};
+                            pkt.type = UdpPacketType::NatPunch;
+                            pkt.role = 2;
+                            pkt.session_id = it->second.session_id;
+                            pkt.nonce_lo = it->second.nonce_lo;
+                            pkt.nonce_hi = it->second.nonce_hi;
+                            bursts.push_back({pkt, it->second.targets});
+                        }
+                        ++it;
+                    }
+                }
+                for (auto it = rudp_peers_.begin(); it != rudp_peers_.end(); ) {
+                    if (!it->second->IsAlive(60000u)) {
+                        dead_bridges.push_back(it->second);
+                        auto rit = relay_sessions_.find(it->first);
+                        if (rit != relay_sessions_.end()) {
+                            dead_relays.push_back(rit->second);
+                            relay_sessions_.erase(rit);
+                        }
+                        it = rudp_peers_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                for (auto it = relay_sessions_.begin(); it != relay_sessions_.end(); ) {
+                    if (!it->second || it->second->IsPermanentlyDead() || !it->second->IsAlive(75000u)) {
+                        if (it->second) dead_relays.push_back(it->second);
+                        auto bit = rudp_peers_.find(it->first);
+                        if (bit != rudp_peers_.end()) {
+                            dead_bridges.push_back(bit->second);
+                            rudp_peers_.erase(bit);
+                        }
+                        it = relay_sessions_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                for (auto it = bridged_loopback_ports_.begin(); it != bridged_loopback_ports_.end(); ) {
+                    if ((now_ms - it->second) >= 10000u) it = bridged_loopback_ports_.erase(it);
+                    else ++it;
+                }
+            }
+            for (const auto& [pkt, eps] : bursts) {
+                uint8_t wire[kUdpNatPunchPacketSize]{};
+                SerializeUdpNatPunch(pkt, wire);
+                if (!eps.empty()) SendUdpFanout(wire, sizeof(wire), eps.data(), eps.size());
+            }
+            for (auto& dr : dead_relays) if (dr) dr->Stop();
+            for (auto& db : dead_bridges) if (db) db->Stop();
+        }
+
+        if (got <= 0) continue;
+        for (int i = 0; i < got; ++i) {
+            if (slots[i].len > 0) {
+                HandleIncomingUdpDatagram(slots[i].data, slots[i].len, slots[i].from);
+            }
+        }
+    }
+}
+
+} // namespace velox

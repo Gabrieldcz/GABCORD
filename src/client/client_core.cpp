@@ -1,0 +1,5797 @@
+#include "client/client_core.hpp"
+#include "client/media_cache.hpp"
+#include "common/app_paths.hpp"
+
+#include <windows.h>
+#include <mmsystem.h>
+#include <psapi.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+
+namespace velox {
+
+namespace {
+
+bool ReadBinaryFile(const std::string& path, size_t max_bytes, std::vector<uint8_t>& out) {
+    out.clear();
+    std::ifstream f(PathFromUtf8(path), std::ios::binary | std::ios::ate);
+    if (!f.is_open()) return false;
+    auto sz = f.tellg();
+    if (sz <= 0 || static_cast<size_t>(sz) > max_bytes) return false;
+    out.resize(static_cast<size_t>(sz));
+    f.seekg(0, std::ios::beg);
+    return static_cast<bool>(f.read(reinterpret_cast<char*>(out.data()), sz));
+}
+
+void WriteOrDeleteBinaryFile(const std::string& path, const std::vector<uint8_t>& bytes) {
+    if (bytes.empty()) {
+        DeleteFileUtf8(path);
+        return;
+    }
+    WriteFileAtomicUtf8(path, bytes.data(), bytes.size());
+}
+
+} // namespace
+
+ClientCore::ClientCore() = default;
+
+ClientCore::~ClientCore() {
+    Shutdown();
+}
+
+void ClientCore::Initialize() {
+    config_.Load();
+    auth_config_.Load();
+    config_loaded_ = true;
+    protocol_registered_ = RegisterGabcordUrlProtocol();
+
+    // Load persisted local avatar & banner (PNG/JPG/GIF) from %LOCALAPPDATA%\GABCORD\media
+    {
+        std::vector<uint8_t> av, bn;
+        bool has_av = ReadBinaryFile(GetAvatarCachePath(), kMaxProfileGifBytes, av);
+        bool has_bn = ReadBinaryFile(GetBannerCachePath(), kMaxProfileGifBytes, bn);
+        std::lock_guard<std::mutex> lk(media_mtx_);
+        if (has_av && !av.empty()) {
+            self_avatar_hash_ = ComputeMediaHashHex(av.data(), av.size());
+            self_avatar_bytes_ = av;
+            media_bytes_[self_avatar_hash_] = std::move(av);
+        }
+        if (has_bn && !bn.empty()) {
+            self_banner_hash_ = ComputeMediaHashHex(bn.data(), bn.size());
+            self_banner_bytes_ = bn;
+            media_bytes_[self_banner_hash_] = std::move(bn);
+        }
+    }
+
+    // Media Foundation HW codec probing is deferred lazily via EnsureVideoCodecCapsProbed()
+    // so startup never pulls in MFPlat.DLL / Windows.Media.dll / D3D10Warp.dll or MF worker threads!
+
+    audio_.Start(config_.audio, [this](const uint8_t* opus, size_t len, uint32_t seq, bool speaking) {
+        if (!net_running_.load()) return;
+        uint32_t pid = 0, tok = 0;
+        uint64_t vch = 0;
+        Endpoint ep;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            if (conn_state_ != ConnectionState::Connected) return;
+            pid = self_peer_id_;
+            tok = udp_token_;
+            vch = active_voice_channel_id_;
+            ep = server_udp_ep_;
+        }
+        if (vch == 0 || !ep.valid) return;
+
+        UdpAudioPacketHeader hdr{};
+        hdr.type = UdpPacketType::VoiceAudio;
+        hdr.flags = speaking ? 1 : 0;
+        hdr.payload_len = static_cast<uint16_t>(len);
+        hdr.sender_id = pid;
+        hdr.udp_token = tok;
+        hdr.seq = seq;
+        hdr.timestamp_ms = NowSteadyMs();
+
+        uint8_t pkt[kMaxUdpDatagramBytes];
+        const size_t pkt_len = SerializeUdpAudioInto(hdr, opus, len, pkt, sizeof(pkt));
+        if (pkt_len > 0) {
+            SendUdpSafe(pkt, pkt_len, ep);
+        }
+    });
+
+    decode_running_.store(true);
+    decode_thread_ = std::thread(&ClientCore::VideoDecodeLoop, this);
+
+    // Single Official 24/7 Server Mode: migrate any legacy local-host or stale server bookmarks
+    // strictly to GABCORD Squad on Vinhedo so every user ALWAYS lands in the exact same room!
+    if (kSingleOfficialServerMode && kCompiledDedicatedServerHost[0] != '\0') {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        has_saved_local_server_ = false;
+        bool migrated = false;
+        if (config_.auto_host_local) { config_.auto_host_local = false; migrated = true; }
+        if (config_.active_server_mode != "remote") { config_.active_server_mode = "remote"; migrated = true; }
+        if (config_.last_host != kCompiledDedicatedServerHost) { config_.last_host = kCompiledDedicatedServerHost; migrated = true; }
+        if (config_.last_port != kCompiledDedicatedServerPort) { config_.last_port = kCompiledDedicatedServerPort; migrated = true; }
+        if (config_.last_invite_link != kCompiledDedicatedInviteLink) { config_.last_invite_link = kCompiledDedicatedInviteLink; migrated = true; }
+        if (config_.recent_servers.size() != 1 || config_.recent_servers[0].link != kCompiledDedicatedInviteLink) {
+            config_.recent_servers.clear();
+            config_.RememberServer(kCompiledDedicatedServerName, kCompiledDedicatedInviteLink, 0x5865F2u);
+            if (!config_.recent_servers.empty()) {
+                config_.recent_servers[0].pinned = true;
+                config_.recent_servers[0].last_transport = "direct";
+            }
+            migrated = true;
+        }
+        if (migrated) SaveConfigIfLoaded();
+    } else {
+        // Check whether this machine already has saved local server guilds (never starts anything until authenticated!)
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        has_saved_local_server_ = HasSavedLocalServerFile();
+    }
+
+    // Instant Direct Startup: if a saved Supabase refresh token exists, restore authenticated state
+    // synchronously BEFORE frame 1 so the user opens straight into the main app (zero login screen flash!),
+    // while refreshing the cloud access token silently in the background.
+    AuthServerConfig cfg_copy = GetAuthConfig();
+    std::string saved_ref;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        saved_ref = config_.supabase_refresh_token;
+    }
+    if (cfg_copy.HasSupabaseConfigured() && !saved_ref.empty()) {
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            authenticated_ = true;
+            auth_busy_ = false;
+            auth_needs_verification_ = false;
+            auth_feedback_msg_.clear();
+            auth_feedback_is_error_ = false;
+            self_account_.account_id = config_.cached_account_id != 0
+                ? config_.cached_account_id
+                : (!config_.cached_cloud_uuid.empty() ? UuidToAccountId(config_.cached_cloud_uuid) : 0);
+            self_account_.cloud_uuid = config_.cached_cloud_uuid;
+            self_account_.email = config_.saved_email;
+            self_account_.handle = config_.cached_handle;
+            self_account_.display_name = config_.username.empty() ? "Player" : config_.username;
+            self_account_.email_verified = true;
+            self_account_.is_app_owner = config_.cached_is_app_owner || cfg_copy.IsAppOwnerEmail(config_.saved_email);
+            if (config_.auto_host_local || !config_.last_invite_link.empty()) {
+                status_message_ = "Restaurando conexão...";
+            }
+            BumpStateVersion();
+        }
+        JoinCloudAuthThread();
+        cloud_auth_thread_ = std::thread([this, cfg_copy, saved_ref]() {
+            SupabaseAuthResult r = SupabaseRefreshSession(cfg_copy, saved_ref);
+            ApplySupabaseAuthResult(r, true);
+        });
+    } else if (!cfg_copy.HasSupabaseConfigured() &&
+               (!cfg_copy.auth_server_host.empty() || cfg_copy.HasEmailProvider() || cfg_copy.HasGoogleOAuth())) {
+        EnsureAuthBackendConnected();
+    }
+}
+
+void ClientCore::EnsureVideoCodecCapsProbed() const {
+    std::call_once(codec_caps_once_, [this]() {
+        has_hw_h264_enc_ = MfVideoEncoder::IsHardwareEncoderAvailable(VideoCodec::H264);
+        has_hw_hevc_enc_ = MfVideoEncoder::IsHardwareEncoderAvailable(VideoCodec::HEVC);
+        has_hevc_dec_ = MfVideoDecoder::IsCodecSupported(VideoCodec::HEVC);
+    });
+}
+
+bool ClientCore::HasHwH264Encoder() const {
+    EnsureVideoCodecCapsProbed();
+    return has_hw_h264_enc_;
+}
+
+bool ClientCore::HasHwHevcEncoder() const {
+    EnsureVideoCodecCapsProbed();
+    return has_hw_hevc_enc_;
+}
+
+bool ClientCore::HasHevcDecoder() const {
+    EnsureVideoCodecCapsProbed();
+    return has_hevc_dec_;
+}
+
+void ClientCore::Shutdown() {
+    AuthCancelGoogleLogin();
+    StopEmailConfirmListener();
+    StopAllFileTransfers();
+    StopCloudHostRendezvousLoop();
+    StopCloudFriendsLoop();
+    JoinGoogleThread();
+    JoinCloudAuthThread();
+    StopScreenShare();
+    Disconnect();
+    StopLocalHost();
+    JoinConnectThread();
+    JoinNatThread();
+
+    if (decode_running_.exchange(false)) {
+        decode_q_cv_.notify_all();
+        if (decode_thread_.joinable()) decode_thread_.join();
+    }
+    audio_.Stop();
+    SaveConfigIfLoaded();
+}
+
+void ClientCore::SaveConfigIfLoaded() const {
+    if (config_loaded_) {
+        config_.Save();
+    }
+}
+
+void ClientCore::JoinGoogleThread() {
+    if (google_oauth_thread_.joinable()) {
+        google_oauth_thread_.join();
+    }
+}
+
+void ClientCore::JoinCloudAuthThread() {
+    if (cloud_auth_thread_.joinable()) {
+        cloud_auth_thread_.join();
+    }
+}
+
+void ClientCore::StopEmailConfirmListener() {
+    email_confirm_cancel_.store(true);
+    if (email_confirm_thread_.joinable() &&
+        email_confirm_thread_.get_id() != std::this_thread::get_id()) {
+        email_confirm_thread_.join();
+    }
+}
+
+void ClientCore::StartEmailConfirmListener() {
+    StopEmailConfirmListener();
+    AuthServerConfig cfg_copy = GetAuthConfig();
+    if (!cfg_copy.HasSupabaseConfigured()) return;
+    email_confirm_cancel_.store(false);
+    email_confirm_thread_ = std::thread([this, cfg_copy]() {
+        SupabaseAuthResult r = SupabaseWaitEmailConfirmCallback(cfg_copy, email_confirm_cancel_, 600);
+        if (r.ok && !email_confirm_cancel_.load()) {
+            ApplySupabaseAuthResult(r, false);
+        }
+    });
+}
+
+void ClientCore::StopCloudFriendsLoop() {
+    cloud_friends_running_.store(false);
+    if (cloud_friends_thread_.joinable()) {
+        cloud_friends_thread_.join();
+    }
+}
+
+void ClientCore::StartCloudFriendsLoop() {
+    StopCloudFriendsLoop();
+    cloud_friends_running_.store(true);
+    cloud_friends_poll_now_.store(true);
+    cloud_friends_thread_ = std::thread([this]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        uint32_t last_poll_ms = 0;
+        uint32_t last_hb_ms = 0;
+        uint32_t last_srv_poll_ms = 0;
+        while (cloud_friends_running_.load()) {
+            const uint32_t now_ms = NowSteadyMs();
+            const int64_t now_epoch_ms = NowEpochMs();
+
+            // 0. Proactive JWT auto-refresh (~45 min / 75% of expires_in, and instant after PC sleep!)
+            //    Ensures multi-hour/multi-day hosting keeps server_hosts, nat_signals & friends alive.
+            {
+                AuthServerConfig ref_cfg;
+                std::string ref_tok;
+                bool need_refresh = false;
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    if (authenticated_ && auth_config_.HasSupabaseConfigured() &&
+                        !config_.supabase_refresh_token.empty() &&
+                        cloud_token_refresh_at_ms_ > 0 && now_epoch_ms >= cloud_token_refresh_at_ms_) {
+                        ref_cfg = auth_config_;
+                        ref_tok = config_.supabase_refresh_token;
+                        need_refresh = true;
+                    }
+                }
+                if (need_refresh) {
+                    SupabaseAuthResult rr = SupabaseRefreshSession(ref_cfg, ref_tok);
+                    bool refreshed_ok = false;
+                    {
+                        std::lock_guard<std::mutex> lk(state_mtx_);
+                        if (rr.ok && !rr.access_token.empty()) {
+                            cloud_access_token_ = rr.access_token;
+                            if (!rr.refresh_token.empty()) {
+                                config_.supabase_refresh_token = rr.refresh_token;
+                                SaveConfigIfLoaded();
+                            }
+                            const int delay_sec = std::clamp((rr.expires_in * 3) / 4, 240, 2700);
+                            cloud_token_refresh_at_ms_ = NowEpochMs() + static_cast<int64_t>(delay_sec) * 1000LL;
+                            refreshed_ok = true;
+                        } else if (rr.http_status == 400 || rr.http_status == 401 || rr.http_status == 403) {
+                            // Rejected by server — back off 5 minutes without dropping any active call
+                            cloud_token_refresh_at_ms_ = NowEpochMs() + 300000LL;
+                        } else {
+                            // Transient network outage — retry automatically in 60 seconds
+                            cloud_token_refresh_at_ms_ = NowEpochMs() + 60000LL;
+                        }
+                    }
+                    if (refreshed_ok && local_server_.IsRunning()) {
+                        TriggerCloudHostPublishNow();
+                    }
+                }
+            }
+
+            bool poll_now = cloud_friends_poll_now_.exchange(false);
+            if (poll_now || last_poll_ms == 0 || (now_ms - last_poll_ms) >= 20000u) {
+                AuthServerConfig cfg_copy;
+                std::string tok, uuid;
+                std::vector<std::string> saved_codes;
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    if (!authenticated_ || cloud_access_token_.empty() || self_account_.cloud_uuid.empty()) {
+                        break;
+                    }
+                    cfg_copy = auth_config_;
+                    tok = cloud_access_token_;
+                    uuid = self_account_.cloud_uuid;
+                    for (const auto& bm : config_.recent_servers) {
+                        InviteLinkData d{};
+                        if (DecodeInviteLink(bm.link, d) && !d.invite_code.empty()) {
+                            if (std::find(saved_codes.begin(), saved_codes.end(), d.invite_code) == saved_codes.end()) {
+                                saved_codes.push_back(d.invite_code);
+                            }
+                        }
+                    }
+                }
+                if (last_hb_ms == 0 || (now_ms - last_hb_ms) >= 40000u) {
+                    SupabaseSendPresenceHeartbeat(cfg_copy, tok, uuid);
+                    last_hb_ms = now_ms;
+                }
+                SupabaseFriendsResult fr = SupabaseFetchFriends(cfg_copy, tok, uuid);
+                if (fr.ok) {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    bool new_req = fr.requests.size() > friend_requests_.size();
+                    friends_ = std::move(fr.friends);
+                    friend_requests_ = std::move(fr.requests);
+                    if (new_req && config_.presence_status != PresenceStatus::Dnd) {
+                        pending_flash_title_ = "GABCORD — Novo pedido de amizade";
+                        pending_flash_body_ = "Você recebeu uma nova solicitação de amizade.";
+                        has_pending_flash_ = true;
+                    }
+                    BumpStateVersion();
+                }
+                if (!saved_codes.empty() && (poll_now || last_srv_poll_ms == 0 || (now_ms - last_srv_poll_ms) >= 25000u)) {
+                    std::unordered_set<std::string> online_set;
+                    std::unordered_set<std::string> cloud_set;
+                    bool got_hosts = SupabaseCheckServersOnline(cfg_copy, tok, saved_codes, online_set);
+                    bool got_cloud = SupabaseCheckCloudGuildsExist(cfg_copy, tok, saved_codes, cloud_set);
+                    if (got_hosts || got_cloud) {
+                        for (const auto& cc : cloud_set) online_set.insert(cc);
+                        std::lock_guard<std::mutex> lk(state_mtx_);
+                        online_saved_codes_ = std::move(online_set);
+                        BumpStateVersion();
+                    }
+                    last_srv_poll_ms = now_ms;
+                }
+                last_poll_ms = now_ms;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+    });
+}
+
+void ClientCore::RefreshCloudFriendsAsync() {
+    cloud_friends_poll_now_.store(true);
+}
+
+bool ClientCore::SendUdpSafe(const void* data, size_t len, const Endpoint& ep) {
+    if (!data || len == 0 || !ep.valid) return false;
+    uint32_t rsid = 0;
+    if (IsRelayEndpoint(ep, rsid)) {
+        std::shared_ptr<SupabaseRelaySession> relay;
+        {
+            std::lock_guard<std::mutex> rlk(rudp_mtx_);
+            relay = relay_client_;
+        }
+        return relay ? relay->SendPacket(static_cast<const uint8_t*>(data), len) : false;
+    }
+    std::lock_guard<std::mutex> lk(udp_send_mtx_);
+    return udp_.SendTo(data, len, ep);
+}
+
+void ClientCore::TriggerCloudHostPublishNow() {
+    cloud_host_publish_now_.store(true);
+}
+
+bool ClientCore::FlushDirtyCloudWorkOnce(const AuthServerConfig& cfg,
+                                         const std::string& tok,
+                                         const std::string& uuid) {
+    if (!cfg.HasSupabaseConfigured() || tok.empty() || uuid.empty() || !local_server_.IsRunning()) {
+        return true;
+    }
+    std::vector<std::string> dirty_guilds;
+    std::vector<VeloxServer::DirtyCloudMessage> dirty_msgs;
+    if (!local_server_.PopDirtyCloudWork(dirty_guilds, dirty_msgs)) {
+        return true;
+    }
+
+    std::vector<std::string> failed_guilds;
+    std::vector<VeloxServer::DirtyCloudMessage> failed_msgs;
+
+    // 1. Upsert dirty guild snapshots FIRST so cloud_messages FK always exists
+    for (const auto& code : dirty_guilds) {
+        std::string st_json, sname;
+        uint32_t acc = 0x5865F2;
+        int64_t rev = 1;
+        std::vector<ChatMessage> unused_all;
+        if (!local_server_.ExportGuildCloudSnapshot(code, st_json, sname, acc, rev, unused_all)) continue;
+        CloudGuildRecord cg{};
+        cg.invite_code = code;
+        cg.owner_user_id = uuid;
+        cg.server_name = sname;
+        cg.accent_color = acc;
+        cg.state_json = std::move(st_json);
+        cg.state_rev = rev;
+        if (!SupabaseUpsertCloudGuild(cfg, tok, cg)) {
+            failed_guilds.push_back(code);
+        }
+    }
+
+    // 2. Upsert dirty chat messages (new, edited, pinned, reacted, or soft-deleted)
+    if (!dirty_msgs.empty()) {
+        std::vector<CloudMessageRow> rows;
+        rows.reserve(dirty_msgs.size());
+        for (const auto& dm : dirty_msgs) {
+            CloudMessageRow r{};
+            r.invite_code = dm.invite_code;
+            r.channel_id = dm.channel_id;
+            r.message_id = dm.msg.id;
+            r.message = dm.msg;
+            r.deleted = dm.deleted;
+            rows.push_back(std::move(r));
+        }
+        if (!SupabaseUpsertCloudMessages(cfg, tok, rows)) {
+            failed_msgs = std::move(dirty_msgs);
+        }
+    }
+
+    if (!failed_guilds.empty() || !failed_msgs.empty()) {
+        local_server_.RequeueDirtyCloudWork(failed_guilds, failed_msgs);
+        return false;
+    }
+    return true;
+}
+
+void ClientCore::StopCloudHostRendezvousLoop() {
+    cloud_host_running_.store(false);
+    if (cloud_host_thread_.joinable() && cloud_host_thread_.get_id() != std::this_thread::get_id()) {
+        cloud_host_thread_.join();
+    }
+    std::vector<std::string> codes;
+    {
+        std::lock_guard<std::mutex> lk(published_codes_mtx_);
+        codes.swap(published_host_codes_);
+    }
+
+    AuthServerConfig cfg_copy;
+    std::string tok, uuid;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        cfg_copy = auth_config_;
+        tok = cloud_access_token_;
+        uuid = self_account_.cloud_uuid;
+    }
+    if (cfg_copy.HasSupabaseConfigured() && !tok.empty()) {
+        // Final synchronous flush WHILE we still hold the active server_hosts lease (RLS permits writes!)
+        if (!uuid.empty() && local_server_.IsRunning()) {
+            FlushDirtyCloudWorkOnce(cfg_copy, tok, uuid);
+        }
+        if (!codes.empty()) {
+            SupabaseDeleteServerHosts(cfg_copy, tok, codes);
+        }
+    }
+}
+
+void ClientCore::StartCloudHostRendezvousLoop() {
+    StopCloudHostRendezvousLoop();
+    if (!local_server_.IsRunning()) return;
+    cloud_host_running_.store(true);
+    cloud_host_publish_now_.store(true);
+    cloud_host_thread_ = std::thread([this]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        uint32_t last_pub_ms = 0;
+        uint32_t last_poll_ms = 0;
+        uint32_t last_dirty_ms = 0;
+        uint32_t dirty_backoff_until_ms = 0;
+        bool waited_initial_stun = false;
+        std::unordered_set<int64_t> handled_signals;
+        std::unordered_set<std::string> cloud_bootstrapped_codes;
+
+        while (cloud_host_running_.load() && local_server_.IsRunning()) {
+            const uint32_t now_ms = NowSteadyMs();
+            AuthServerConfig cfg_copy;
+            std::string tok, uuid;
+            bool upnp_ok = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                if (authenticated_ && !cloud_access_token_.empty() && !self_account_.cloud_uuid.empty()) {
+                    cfg_copy = auth_config_;
+                    tok = cloud_access_token_;
+                    uuid = self_account_.cloud_uuid;
+                }
+                upnp_ok = (nat_result_.upnp_tcp_mapped && nat_result_.upnp_udp_mapped && !nat_result_.cgnat_detected);
+            }
+
+            if (!cfg_copy.HasSupabaseConfigured() || tok.empty() || uuid.empty()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(400));
+                continue;
+            }
+
+            // 1. Periodically refresh STUN mapping on live VeloxServer UDP socket & atomically claim/renew 24/7 host lease
+            const bool pub_due = cloud_host_publish_now_.exchange(false) ||
+                                 last_pub_ms == 0 || (now_ms - last_pub_ms) >= 12000u;
+            if (pub_due) {
+                local_server_.SendStunRefreshProbe();
+                if (!waited_initial_stun) {
+                    waited_initial_stun = true;
+                    for (int w = 0; w < 10 && cloud_host_running_.load(); ++w) {
+                        std::string sip; uint16_t sp = 0;
+                        if (local_server_.GetStunPublicEndpoint(sip, sp)) break;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                }
+
+                std::string stun_ip;
+                uint16_t stun_port = 0;
+                local_server_.GetStunPublicEndpoint(stun_ip, stun_port);
+                std::string lan4 = GetPreferredLanIPv4();
+                std::string pub6;
+                uint16_t pub6_port = 0;
+                if (!local_server_.GetStunPublicIPv6(pub6, pub6_port) || pub6.empty()) {
+                    pub6 = GetPreferredOutboundIPv6();
+                    if (pub6.empty()) {
+                        auto v6s = GetGlobalIPv6Addresses();
+                        if (!v6s.empty()) pub6 = v6s[0];
+                    }
+                }
+                auto guilds = local_server_.GetHostedGuildSummaries();
+
+                std::vector<std::string> claimed_codes;
+                claimed_codes.reserve(guilds.size());
+                std::string handoff_link;
+
+                for (const auto& g : guilds) {
+                    if (g.invite_code.empty()) continue;
+                    CloudServerHostRecord r{};
+                    r.invite_code = g.invite_code;
+                    r.host_user_id = uuid;
+                    r.server_name = g.name;
+                    r.accent_color = g.accent_color;
+                    r.tcp_port = local_server_.TcpPort();
+                    r.lan_ipv4 = lan4;
+                    r.public_ipv6 = pub6;
+                    r.stun_ipv4 = stun_ip;
+                    r.stun_port = stun_port;
+                    r.upnp_ready = upnp_ok;
+
+                    CloudHostLeaseResult lease = SupabaseClaimServerHostLease(cfg_copy, tok, r, 35);
+                    if (lease.ok) {
+                        if (lease.claimed) {
+                            claimed_codes.push_back(g.invite_code);
+                        } else if (lease.host.online && !lease.host.host_user_id.empty() &&
+                                   lease.host.host_user_id != uuid && handoff_link.empty()) {
+                            // Another member is ALREADY actively hosting this 24/7 server right now (e.g. friends in call
+                            // while our PC was off!). Join their live session seamlessly instead of creating a split room!
+                            InviteLinkData inv{};
+                            inv.server_name = lease.host.server_name.empty() ? g.name : lease.host.server_name;
+                            inv.invite_code = g.invite_code;
+                            inv.port = lease.host.tcp_port ? lease.host.tcp_port : kDefaultPort;
+                            inv.lan_ipv4 = lease.host.lan_ipv4;
+                            inv.public_ipv4 = lease.host.upnp_ready ? lease.host.stun_ipv4 : std::string{};
+                            inv.public_ipv6 = lease.host.public_ipv6;
+                            handoff_link = EncodeInviteLink(inv);
+                        }
+                    } else {
+                        // Fallback if RPC temporarily unreachable
+                        if (SupabaseUpsertServerHosts(cfg_copy, tok, {r})) {
+                            claimed_codes.push_back(g.invite_code);
+                        }
+                    }
+                }
+
+                if (!handoff_link.empty() && claimed_codes.empty()) {
+                    {
+                        std::lock_guard<std::mutex> lk(state_mtx_);
+                        if (pending_handoff_link_.empty()) {
+                            pending_handoff_link_ = handoff_link;
+                        }
+                    }
+                    break;
+                }
+
+                if (!claimed_codes.empty()) {
+                    {
+                        std::lock_guard<std::mutex> lk(published_codes_mtx_);
+                        published_host_codes_ = claimed_codes;
+                    }
+
+                    // 1b. Bootstrap 24/7 Cloud Sync once per hosted guild:
+                    //     Pull any overnight messages/edits made while our PC was off, AND upload any local-only state!
+                    for (const auto& code : claimed_codes) {
+                        if (cloud_bootstrapped_codes.count(code) > 0) continue;
+                        if (host_is_failover_.load()) {
+                            cloud_bootstrapped_codes.insert(code);
+                            continue;
+                        }
+
+                        CloudGuildRecord remote_cg{};
+                        if (SupabaseFetchCloudGuild(cfg_copy, tok, code, remote_cg)) {
+                            std::vector<CloudMessageRow> remote_rows;
+                            if (SupabaseFetchCloudMessages(cfg_copy, tok, code, remote_rows)) {
+                                std::vector<std::pair<ChatMessage, bool>> pairs;
+                                pairs.reserve(remote_rows.size());
+                                for (auto& rr : remote_rows) pairs.push_back({std::move(rr.message), rr.deleted});
+                                std::vector<ChatMessage> local_only;
+                                bool local_newer = false;
+                                if (local_server_.ImportGuildCloudSnapshot(code, remote_cg.state_json, remote_cg.state_rev,
+                                                                           pairs, local_only, local_newer)) {
+                                    if (local_newer) {
+                                        std::string sj, sn; uint32_t ac = 0x5865F2; int64_t rv = 1;
+                                        std::vector<ChatMessage> unused_m;
+                                        if (local_server_.ExportGuildCloudSnapshot(code, sj, sn, ac, rv, unused_m)) {
+                                            CloudGuildRecord upd{};
+                                            upd.invite_code = code;
+                                            upd.owner_user_id = uuid;
+                                            upd.server_name = sn;
+                                            upd.accent_color = ac;
+                                            upd.state_json = std::move(sj);
+                                            upd.state_rev = rv;
+                                            SupabaseUpsertCloudGuild(cfg_copy, tok, upd);
+                                        }
+                                    }
+                                    if (!local_only.empty()) {
+                                        std::vector<CloudMessageRow> up_rows;
+                                        up_rows.reserve(local_only.size());
+                                        for (auto& lm : local_only) {
+                                            CloudMessageRow r{};
+                                            r.invite_code = code;
+                                            r.channel_id = lm.channel_id;
+                                            r.message_id = lm.id;
+                                            r.message = std::move(lm);
+                                            r.deleted = false;
+                                            up_rows.push_back(std::move(r));
+                                        }
+                                        SupabaseUpsertCloudMessages(cfg_copy, tok, up_rows);
+                                    }
+                                    cloud_bootstrapped_codes.insert(code);
+                                }
+                            }
+                        } else {
+                            // Brand-new or pre-v2.4 local guild -> seed 24/7 cloud_guilds + all existing messages now!
+                            std::string sj, sn; uint32_t ac = 0x5865F2; int64_t rv = 1;
+                            std::vector<ChatMessage> all_msgs;
+                            if (local_server_.ExportGuildCloudSnapshot(code, sj, sn, ac, rv, all_msgs)) {
+                                CloudGuildRecord seed{};
+                                seed.invite_code = code;
+                                seed.owner_user_id = uuid;
+                                seed.server_name = sn;
+                                seed.accent_color = ac;
+                                seed.state_json = std::move(sj);
+                                seed.state_rev = rv;
+                                if (SupabaseUpsertCloudGuild(cfg_copy, tok, seed)) {
+                                    if (!all_msgs.empty()) {
+                                        std::vector<CloudMessageRow> up_rows;
+                                        up_rows.reserve(all_msgs.size());
+                                        for (auto& m : all_msgs) {
+                                            CloudMessageRow r{};
+                                            r.invite_code = code;
+                                            r.channel_id = m.channel_id;
+                                            r.message_id = m.id;
+                                            r.message = std::move(m);
+                                            r.deleted = false;
+                                            up_rows.push_back(std::move(r));
+                                        }
+                                        SupabaseUpsertCloudMessages(cfg_copy, tok, up_rows);
+                                    }
+                                    cloud_bootstrapped_codes.insert(code);
+                                }
+                            }
+                        }
+                    }
+                }
+                last_pub_ms = NowSteadyMs();
+            }
+
+            // 1c. Incremental 24/7 Cloud Durability Flush (~250ms latency, zero impact on audio/video/UI!)
+            if (now_ms >= dirty_backoff_until_ms && (now_ms - last_dirty_ms) >= 250u && local_server_.HasDirtyCloudWork()) {
+                if (!FlushDirtyCloudWorkOnce(cfg_copy, tok, uuid)) {
+                    dirty_backoff_until_ms = NowSteadyMs() + 2000u;
+                }
+                last_dirty_ms = NowSteadyMs();
+            }
+
+            // 2. Poll incoming NAT Hole Punch requests every 600ms
+            if (last_poll_ms == 0 || (now_ms - last_poll_ms) >= 600u) {
+                std::vector<std::string> codes;
+                {
+                    std::lock_guard<std::mutex> lk(published_codes_mtx_);
+                    codes = published_host_codes_;
+                }
+                if (!codes.empty()) {
+                    std::vector<CloudNatSignalRecord> sigs;
+                    if (SupabasePollNatSignalsForHost(cfg_copy, tok, codes, sigs)) {
+                        std::string h_stun_ip;
+                        uint16_t h_stun_port = 0;
+                        local_server_.GetStunPublicEndpoint(h_stun_ip, h_stun_port);
+                        std::string h_v6;
+                        uint16_t h_v6_port = 0;
+                        if (!local_server_.GetStunPublicIPv6(h_v6, h_v6_port) || h_v6.empty()) {
+                            h_v6 = GetPreferredOutboundIPv6();
+                            if (h_v6.empty()) {
+                                auto v6s = GetGlobalIPv6Addresses();
+                                if (!v6s.empty()) h_v6 = v6s[0];
+                            }
+                            h_v6_port = local_server_.UdpPort();
+                        }
+
+                        for (const auto& sig : sigs) {
+                            if (handled_signals.count(sig.id) > 0) continue;
+                            handled_signals.insert(sig.id);
+                            if (handled_signals.size() > 256) handled_signals.clear();
+
+                            // Stage 3 Cloud Relay handshake over TLS 443 (when direct TCP + UDP P2P are blocked)
+                            if (sig.client_stun_ipv4 == "RELAY") {
+                                if (local_server_.StartCloudRelayHostSession(cfg_copy, tok, sig.session_nonce)) {
+                                    SupabaseAckNatSignal(cfg_copy, tok, sig.id, "RELAY_READY", 443, "", 0);
+                                }
+                                continue;
+                            }
+
+                            std::vector<std::pair<std::string, uint16_t>> eps;
+                            if (!sig.client_ipv6.empty() && sig.client_ipv6_port != 0) {
+                                eps.push_back({sig.client_ipv6, sig.client_ipv6_port});
+                            }
+                            if (!sig.client_lan_ipv4.empty() && sig.client_ipv6_port != 0) {
+                                eps.push_back({sig.client_lan_ipv4, sig.client_ipv6_port});
+                            }
+                            if (!sig.client_stun_ipv4.empty() && sig.client_stun_port != 0) {
+                                eps.push_back({sig.client_stun_ipv4, sig.client_stun_port});
+                            }
+
+                            local_server_.InitiateNatPunch(sig.session_nonce, eps);
+                            SupabaseAckNatSignal(cfg_copy, tok, sig.id, h_stun_ip, h_stun_port,
+                                                 h_v6, h_v6_port != 0 ? h_v6_port : local_server_.UdpPort());
+                        }
+                    }
+                }
+                last_poll_ms = NowSteadyMs();
+            }
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
+    });
+}
+
+void ClientCore::ApplySupabaseAuthResult(const SupabaseAuthResult& r, bool silent_refresh) {
+    bool start_friends = false;
+    bool start_email_listener = false;
+    bool stop_email_listener = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auth_busy_ = false;
+        if (!r.ok) {
+            if (silent_refresh) {
+                // Only log the user out if Supabase explicitly rejected the refresh token (400/401/403).
+                // On transient Wi-Fi / DNS outages during startup, stay directly on the main app and retry!
+                if (r.http_status == 400 || r.http_status == 401 || r.http_status == 403) {
+                    authenticated_ = false;
+                    cloud_access_token_.clear();
+                    cloud_token_refresh_at_ms_ = 0;
+                    self_account_ = AccountProfile{};
+                    config_.supabase_refresh_token.clear();
+                    config_.cached_account_id = 0;
+                    config_.cached_cloud_uuid.clear();
+                    config_.cached_handle.clear();
+                    config_.cached_is_app_owner = false;
+                    SaveConfigIfLoaded();
+                    auth_feedback_msg_ = "Sua sessão expirou. Faça login novamente.";
+                    auth_feedback_is_error_ = true;
+                    BumpStateVersion();
+                } else {
+                    // Transient outage: keep user in main app, schedule background retry in 12s, and still resume local server!
+                    cloud_token_refresh_at_ms_ = NowEpochMs() + 12000LL;
+                    start_friends = true;
+                    if (conn_state_ == ConnectionState::Disconnected) {
+                        auto_resume_pending_.store(true);
+                    }
+                    BumpStateVersion();
+                }
+                goto post_lock;
+            }
+            auth_needs_verification_ = r.needs_verification;
+            if (!r.email.empty()) auth_pending_email_ = r.email;
+            auth_feedback_msg_ = r.error.empty() ? "Falha na autenticação." : r.error;
+            auth_feedback_is_error_ = true;
+            start_email_listener = r.needs_verification;
+            goto post_lock;
+        }
+
+        if (r.needs_verification) {
+            auth_needs_verification_ = true;
+            if (!r.email.empty()) auth_pending_email_ = r.email;
+            auth_feedback_msg_ = r.message;
+            auth_feedback_is_error_ = false;
+            start_email_listener = true;
+            goto post_lock;
+        }
+
+        authenticated_ = true;
+        auth_needs_verification_ = false;
+        auth_feedback_msg_.clear();
+        auth_feedback_is_error_ = false;
+        cloud_access_token_ = r.access_token;
+        {
+            const int delay_sec = std::clamp((r.expires_in * 3) / 4, 240, 2700);
+            cloud_token_refresh_at_ms_ = NowEpochMs() + static_cast<int64_t>(delay_sec) * 1000LL;
+        }
+
+        self_account_.account_id = UuidToAccountId(r.user_uuid);
+        self_account_.cloud_uuid = r.user_uuid;
+        self_account_.email = r.email;
+        self_account_.handle = r.handle;
+        self_account_.display_name = r.display_name.empty() ? r.handle : r.display_name;
+        self_account_.email_verified = r.email_verified;
+        self_account_.is_app_owner = auth_config_.IsAppOwnerEmail(r.email);
+        self_account_.has_google = r.has_google;
+
+        if (!self_account_.display_name.empty()) config_.username = self_account_.display_name;
+        if (r.accent_color != 0) config_.accent_color = r.accent_color & 0xFFFFFFu;
+        if (r.banner_color != 0) config_.banner_color = r.banner_color & 0xFFFFFFu;
+        if (!r.custom_status.empty()) config_.custom_status = r.custom_status;
+        if (!r.bio.empty()) config_.bio = r.bio;
+        config_.saved_email = r.email;
+        if (!r.refresh_token.empty()) config_.supabase_refresh_token = r.refresh_token;
+        config_.cached_account_id = self_account_.account_id;
+        config_.cached_cloud_uuid = self_account_.cloud_uuid;
+        config_.cached_handle = self_account_.handle;
+        config_.cached_is_app_owner = self_account_.is_app_owner;
+        SaveConfigIfLoaded();
+
+        if (!silent_refresh && !r.message.empty()) {
+            pending_notifications_.push_back(r.message);
+        }
+        start_friends = true;
+        stop_email_listener = true;
+        if (conn_state_ == ConnectionState::Disconnected && !local_server_.IsRunning()) {
+            auto_resume_pending_.store(true);
+        }
+        BumpStateVersion();
+    }
+post_lock:
+    BumpStateVersion();
+    if (stop_email_listener) {
+        StopEmailConfirmListener();
+    } else if (start_email_listener) {
+        StartEmailConfirmListener();
+    }
+    if (start_friends) {
+        StartCloudFriendsLoop();
+    }
+    if (local_server_.IsRunning() && r.ok) {
+        TriggerCloudHostPublishNow();
+    }
+}
+
+void ClientCore::JoinConnectThread() {
+    if (connect_thread_.joinable()) {
+        connect_thread_.join();
+    }
+}
+
+void ClientCore::JoinNatThread() {
+    if (nat_thread_.joinable()) {
+        nat_thread_.join();
+    }
+}
+
+void ClientCore::ApplyAudioConfig() {
+    audio_.UpdateSettings(config_.audio);
+}
+
+void ClientCore::SaveConfig() {
+    SaveConfigIfLoaded();
+}
+
+void ClientCore::UpdateProfile(const std::string& username, uint32_t accent_color,
+                               uint32_t banner_color, const std::string& custom_status,
+                               const std::string& bio) {
+    config_.username = username.empty() ? "Player" : username;
+    config_.accent_color = accent_color & 0xFFFFFFu;
+    config_.banner_color = banner_color & 0xFFFFFFu;
+    config_.custom_status = custom_status;
+    config_.bio = bio;
+    SaveConfigIfLoaded();
+
+    std::string sb_tok, sb_uuid;
+    AuthServerConfig sb_cfg;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        self_account_.display_name = config_.username;
+        sb_tok = cloud_access_token_;
+        sb_uuid = self_account_.cloud_uuid;
+        sb_cfg = auth_config_;
+        for (auto& p : peers_) {
+            if (p.id == self_peer_id_) {
+                p.username = config_.username;
+                p.accent_color = config_.accent_color;
+                p.banner_color = config_.banner_color;
+                p.custom_status = config_.custom_status;
+                p.bio = config_.bio;
+                break;
+            }
+        }
+        BumpStateVersion();
+    }
+
+    if (sb_cfg.HasSupabaseConfigured() && !sb_tok.empty() && !sb_uuid.empty()) {
+        std::string u_copy = config_.username;
+        uint32_t ac_copy = config_.accent_color;
+        uint32_t bc_copy = config_.banner_color;
+        std::string cs_copy = config_.custom_status;
+        std::string bio_copy = config_.bio;
+        std::thread([sb_cfg, sb_tok, sb_uuid, u_copy, ac_copy, bc_copy, cs_copy, bio_copy]() {
+            SupabaseUpdateCloudProfile(sb_cfg, sb_tok, sb_uuid, u_copy, ac_copy, bc_copy, cs_copy, bio_copy);
+        }).detach();
+    }
+
+    if (net_running_.load()) {
+        SendControl({
+            {"type", "update_profile"},
+            {"username", config_.username},
+            {"accent_color", config_.accent_color},
+            {"banner_color", config_.banner_color},
+            {"custom_status", config_.custom_status},
+            {"bio", config_.bio}
+        });
+    }
+}
+
+bool ClientCore::SetLocalAvatar(const std::vector<uint8_t>& bytes) {
+    if (bytes.size() > kMaxProfileGifBytes) return false;
+    std::string hash = bytes.empty() ? std::string{} : ComputeMediaHashHex(bytes.data(), bytes.size());
+    WriteOrDeleteBinaryFile(GetAvatarCachePath(), bytes);
+
+    {
+        std::lock_guard<std::mutex> lk(media_mtx_);
+        self_avatar_hash_ = hash;
+        self_avatar_bytes_ = bytes;
+        if (!hash.empty()) {
+            media_bytes_[hash] = bytes;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        for (auto& p : peers_) {
+            if (p.id == self_peer_id_) {
+                p.avatar_hash = hash;
+                break;
+            }
+        }
+        BumpStateVersion();
+    }
+    if (net_running_.load()) {
+        SendControl({
+            {"type", "set_profile_media"},
+            {"kind", "avatar"},
+            {"hash", hash},
+            {"data_b64", bytes.empty() ? std::string{} : MediaBase64Encode(bytes.data(), bytes.size())}
+        });
+    }
+    return true;
+}
+
+bool ClientCore::SetLocalBanner(const std::vector<uint8_t>& bytes) {
+    if (bytes.size() > kMaxProfileGifBytes) return false;
+    std::string hash = bytes.empty() ? std::string{} : ComputeMediaHashHex(bytes.data(), bytes.size());
+    WriteOrDeleteBinaryFile(GetBannerCachePath(), bytes);
+
+    {
+        std::lock_guard<std::mutex> lk(media_mtx_);
+        self_banner_hash_ = hash;
+        self_banner_bytes_ = bytes;
+        if (!hash.empty()) {
+            media_bytes_[hash] = bytes;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        for (auto& p : peers_) {
+            if (p.id == self_peer_id_) {
+                p.banner_hash = hash;
+                break;
+            }
+        }
+        BumpStateVersion();
+    }
+    if (net_running_.load()) {
+        SendControl({
+            {"type", "set_profile_media"},
+            {"kind", "banner"},
+            {"hash", hash},
+            {"data_b64", bytes.empty() ? std::string{} : MediaBase64Encode(bytes.data(), bytes.size())}
+        });
+    }
+    return true;
+}
+
+std::string ClientCore::GetSelfAvatarHash() const {
+    std::lock_guard<std::mutex> lk(media_mtx_);
+    return self_avatar_hash_;
+}
+
+std::string ClientCore::GetSelfBannerHash() const {
+    std::lock_guard<std::mutex> lk(media_mtx_);
+    return self_banner_hash_;
+}
+
+bool ClientCore::TryGetMediaBytes(const std::string& hash, std::vector<uint8_t>& out_bytes) {
+    out_bytes.clear();
+    if (hash.empty()) return false;
+
+    bool should_fetch = false;
+    {
+        std::lock_guard<std::mutex> lk(media_mtx_);
+        auto it = media_bytes_.find(hash);
+        if (it != media_bytes_.end()) {
+            if (it->second.empty()) return false;
+            out_bytes = it->second;
+            return true;
+        }
+        if (net_running_.load() && media_requested_.insert(hash).second) {
+            should_fetch = true;
+        }
+    }
+    if (should_fetch) {
+        SendControl({
+            {"type", "get_peer_media"},
+            {"hash", hash}
+        });
+    }
+    return false;
+}
+
+bool ClientCore::PopNotification(std::string& out_msg) {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    if (pending_notifications_.empty()) return false;
+    out_msg = std::move(pending_notifications_.front());
+    pending_notifications_.pop_front();
+    return true;
+}
+
+bool ClientCore::ConsumeFlashRequest(std::string& out_title, std::string& out_body) {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    if (!has_pending_flash_) return false;
+    has_pending_flash_ = false;
+    out_title = std::move(pending_flash_title_);
+    out_body = std::move(pending_flash_body_);
+    return true;
+}
+
+void ClientCore::OnSystemResume() {
+    AppendAppLog("[Client] Sistema retomado da suspensão — revalidando sessão, nuvem e conexão.");
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (cloud_token_refresh_at_ms_ > 0) {
+            cloud_token_refresh_at_ms_ = 1; // Force immediate token health check
+        }
+        if (reconnect_waiting_) {
+            next_reconnect_ms_ = 0;
+        }
+        BumpStateVersion();
+    }
+    RefreshCloudFriendsAsync();
+    if (local_server_.IsRunning()) {
+        TriggerCloudHostPublishNow();
+    }
+}
+
+void ClientCore::SetPresenceStatus(PresenceStatus status) {
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        config_.presence_status = status;
+        SaveConfigIfLoaded();
+        for (auto& p : peers_) {
+            if (p.id == self_peer_id_) {
+                p.presence = status;
+                break;
+            }
+        }
+        BumpStateVersion();
+    }
+    if (net_running_.load()) {
+        SendControl({
+            {"type", "set_presence"},
+            {"presence", static_cast<int>(status)}
+        });
+    }
+}
+
+void ClientCore::SetPeerVolumePersistent(uint32_t peer_id, uint64_t account_id, float volume) {
+    float clamped = std::clamp(volume, 0.0f, 2.0f);
+    audio_.SetPeerVolume(peer_id, clamped);
+    if (account_id != 0) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (std::fabs(clamped - 1.0f) < 0.01f) {
+            config_.peer_volumes.erase(account_id);
+        } else {
+            config_.peer_volumes[account_id] = clamped;
+        }
+        SaveConfigIfLoaded();
+    }
+}
+
+void ClientCore::SetPeerMutePersistent(uint32_t peer_id, uint64_t account_id, bool muted) {
+    audio_.SetPeerLocalMute(peer_id, muted);
+    if (account_id != 0) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (muted) config_.peer_mutes[account_id] = true;
+        else config_.peer_mutes.erase(account_id);
+        SaveConfigIfLoaded();
+    }
+}
+
+void ClientCore::ApplySavedPeerAudioPrefsLocked() {
+    for (const auto& p : peers_) {
+        if (p.id == 0 || p.id == self_peer_id_ || p.account_id == 0) continue;
+        auto vit = config_.peer_volumes.find(p.account_id);
+        if (vit != config_.peer_volumes.end()) {
+            audio_.SetPeerVolume(p.id, vit->second);
+        }
+        auto mit = config_.peer_mutes.find(p.account_id);
+        if (mit != config_.peer_mutes.end()) {
+            audio_.SetPeerLocalMute(p.id, mit->second);
+        }
+    }
+}
+
+void ClientCore::RunNatDiscoveryWorker(uint16_t tcp_port, uint16_t udp_port) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    NatDiscoveryResult res = SetupHostConnectivity(tcp_port, udp_port);
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        nat_result_ = std::move(res);
+        nat_discovering_ = false;
+        BumpStateVersion();
+    }
+    TriggerCloudHostPublishNow();
+}
+
+void ClientCore::StopFailoverHostIfRunning() {
+    if (!host_is_failover_.load()) return;
+    StopLocalHost(false);
+    host_is_failover_.store(false);
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    failover_invite_code_.clear();
+}
+
+bool ClientCore::StartLocalHost(uint16_t port, const std::string& server_name, uint32_t accent_color) {
+    if (kSingleOfficialServerMode && config_loaded_ && kCompiledDedicatedInviteLink[0] != '\0') {
+        return JoinByInviteLink(kCompiledDedicatedInviteLink, false);
+    }
+    StopFailoverHostIfRunning();
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        reconnect_waiting_ = false;
+        reconnect_target_link_.clear();
+        reconnect_target_name_.clear();
+        active_remote_link_.clear();
+    }
+
+    // If our embedded hub server is already running and connected locally, create the new guild seamlessly
+    // without dropping the user's authenticated login session!
+    if (local_server_.IsRunning() && net_running_.load()) {
+        bool already_on_local = false;
+        bool need_nat = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            already_on_local = (connected_host_ == "127.0.0.1" || connected_host_ == "::1");
+            need_nat = (!nat_discovering_ && nat_result_.lan_ipv4.empty());
+        }
+        if (already_on_local) {
+            if (need_nat) {
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    nat_discovering_ = true;
+                    nat_result_ = NatDiscoveryResult{};
+                }
+                JoinNatThread();
+                nat_thread_ = std::thread(&ClientCore::RunNatDiscoveryWorker, this,
+                                          local_server_.TcpPort(), local_server_.UdpPort());
+            }
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                config_.auto_host_local = true;
+                config_.active_server_mode = "local";
+                config_.host_server_name = server_name;
+                has_saved_local_server_ = true;
+                SaveConfigIfLoaded();
+            }
+            CreateGuild(server_name, accent_color, true);
+            if (!cloud_host_running_.load()) StartCloudHostRendezvousLoop();
+            else TriggerCloudHostPublishNow();
+            return true;
+        }
+    }
+
+    StopLocalHost(false);
+    local_server_.SetAuthConfig(auth_config_);
+    if (!local_server_.Start(port, GetServerStatePath(), server_name, accent_color, true)) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        status_message_ = "Porta " + std::to_string(port) + " ocupada.";
+        pending_notifications_.push_back("Não foi possível iniciar o servidor (porta ocupada).");
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        config_.host_port = local_server_.TcpPort();
+        config_.host_server_name = server_name;
+        config_.auto_host_local = true;
+        config_.active_server_mode = "local";
+        has_saved_local_server_ = true;
+        SaveConfigIfLoaded();
+
+        nat_discovering_ = true;
+        nat_result_ = NatDiscoveryResult{};
+        nat_result_.summary = "Configurando UPnP no roteador e registrando rota global na nuvem...";
+    }
+    JoinNatThread();
+    nat_thread_ = std::thread(&ClientCore::RunNatDiscoveryWorker, this, local_server_.TcpPort(), local_server_.UdpPort());
+    StartCloudHostRendezvousLoop();
+
+    ConnectAsync("127.0.0.1", local_server_.TcpPort(), "");
+    return true;
+}
+
+bool ClientCore::ResumeSavedLocalHost(bool connect_client) {
+    if (kSingleOfficialServerMode && config_loaded_ && kCompiledDedicatedInviteLink[0] != '\0') {
+        return connect_client ? JoinByInviteLink(kCompiledDedicatedInviteLink, false) : true;
+    }
+    StopFailoverHostIfRunning();
+    if (!HasSavedLocalServerFile()) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        has_saved_local_server_ = false;
+        return false;
+    }
+
+    if (connect_client) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        reconnect_waiting_ = false;
+        reconnect_target_link_.clear();
+        reconnect_target_name_.clear();
+        active_remote_link_.clear();
+    }
+
+    if (!local_server_.IsRunning()) {
+        local_server_.SetAuthConfig(auth_config_);
+        uint16_t want_port = config_.host_port ? config_.host_port : kDefaultPort;
+        std::string sname = config_.host_server_name.empty() ? "GABCORD" : config_.host_server_name;
+        // ensure_named_guild = false -> loads existing saved guilds WITHOUT creating duplicates!
+        if (!local_server_.Start(want_port, GetServerStatePath(), sname, config_.accent_color, false)) {
+            if (!local_server_.Start(0, GetServerStatePath(), sname, config_.accent_color, false)) {
+                return false;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            config_.host_port = local_server_.TcpPort();
+            has_saved_local_server_ = true;
+            nat_discovering_ = true;
+            nat_result_ = NatDiscoveryResult{};
+            nat_result_.summary = "Abrindo servidor salvo (Nuvem + UPnP / IPv6 / LAN)...";
+        }
+        JoinNatThread();
+        nat_thread_ = std::thread(&ClientCore::RunNatDiscoveryWorker, this, local_server_.TcpPort(), local_server_.UdpPort());
+        StartCloudHostRendezvousLoop();
+    } else if (!cloud_host_running_.load()) {
+        StartCloudHostRendezvousLoop();
+    }
+
+    if (connect_client) {
+        bool already_local = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            config_.auto_host_local = true;
+            config_.active_server_mode = "local";
+            has_saved_local_server_ = true;
+            SaveConfigIfLoaded();
+            already_local = (conn_state_ == ConnectionState::Connected &&
+                             !using_rudp_tunnel_ &&
+                             (connected_host_ == "127.0.0.1" || connected_host_ == "::1"));
+        }
+        if (!already_local) {
+            ConnectAsync("127.0.0.1", local_server_.TcpPort(), "");
+        }
+    }
+    return true;
+}
+
+void ClientCore::StopLocalHost(bool disable_auto_host) {
+    StopCloudHostRendezvousLoop();
+    JoinNatThread();
+    if (disable_auto_host) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        config_.auto_host_local = false;
+        if (config_.active_server_mode == "local") {
+            config_.active_server_mode.clear();
+        }
+        SaveConfigIfLoaded();
+    }
+    if (local_server_.IsRunning()) {
+        NatDiscoveryResult nat_copy;
+        uint16_t tp = local_server_.TcpPort();
+        uint16_t up = local_server_.UdpPort();
+        bool was_local = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            nat_copy = nat_result_;
+            was_local = !using_rudp_tunnel_ && (connected_host_ == "127.0.0.1" || connected_host_ == "::1");
+            nat_result_ = NatDiscoveryResult{};
+            nat_discovering_ = false;
+        }
+        if (was_local) {
+            Disconnect();
+        }
+        TeardownUpnpMappings(nat_copy, tp, up);
+        local_server_.Stop();
+    }
+    host_is_failover_.store(false);
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        failover_invite_code_.clear();
+        BumpStateVersion();
+    }
+}
+
+void ClientCore::LeaveCurrentServer() {
+    if (kSingleOfficialServerMode && config_loaded_) {
+        return;
+    }
+    StopFailoverHostIfRunning();
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        reconnect_waiting_ = false;
+        reconnect_target_link_.clear();
+        reconnect_target_name_.clear();
+        active_remote_link_.clear();
+        if (config_.active_server_mode == "remote") {
+            config_.active_server_mode.clear();
+            config_.last_invite_link.clear();
+            SaveConfigIfLoaded();
+        }
+    }
+    Disconnect();
+}
+
+void ClientCore::CancelAutoReconnect() {
+    connect_gen_.fetch_add(1);
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    reconnect_waiting_ = false;
+    reconnect_target_link_.clear();
+    reconnect_target_name_.clear();
+    if (conn_state_ == ConnectionState::Connecting) {
+        conn_state_ = ConnectionState::Disconnected;
+    }
+    status_message_ = "Pronto — crie um servidor ou cole um link de convite";
+    BumpStateVersion();
+}
+
+void ClientCore::RetryAutoReconnectNow() {
+    std::string target;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        target = reconnect_target_link_;
+        next_reconnect_ms_ = 0;
+    }
+    if (!target.empty()) {
+        JoinByInviteLink(target, true);
+    }
+}
+
+void ClientCore::SetLastSelectedGuild(uint64_t guild_id) {
+    if (guild_id == 0) return;
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    if (config_.last_selected_guild_id != guild_id) {
+        config_.last_selected_guild_id = guild_id;
+        SaveConfigIfLoaded();
+    }
+}
+
+void ClientCore::ConnectAsync(const std::string& host, uint16_t port, const std::string& auto_join_code) {
+    Disconnect(false);
+    JoinConnectThread();
+
+    uint64_t gen = connect_gen_.fetch_add(1) + 1;
+    std::vector<std::pair<std::string, uint16_t>> cands = {{host, port}};
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        conn_state_ = ConnectionState::Connecting;
+        status_message_ = "Conectando em " + host + ":" + std::to_string(port) + "...";
+        BumpStateVersion();
+    }
+    connect_thread_ = std::thread(&ClientCore::ConnectCandidatesWorker, this, gen,
+                                  std::move(cands), auto_join_code, host, std::string{}, false, false);
+}
+
+bool ClientCore::JoinByInviteLink(const std::string& link_or_addr, bool is_auto_reconnect) {
+    std::string effective_link = link_or_addr;
+    if (kSingleOfficialServerMode && config_loaded_ && kCompiledDedicatedServerHost[0] != '\0') {
+        effective_link = kCompiledDedicatedInviteLink;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            const bool already_connected = (conn_state_ == ConnectionState::Connected &&
+                                            connected_host_ == kCompiledDedicatedServerHost &&
+                                            connected_port_ == kCompiledDedicatedServerPort);
+            const bool already_connecting = (conn_state_ == ConnectionState::Connecting &&
+                                             active_remote_link_ == kCompiledDedicatedInviteLink);
+            if (already_connected || already_connecting) {
+                return true;
+            }
+        }
+    }
+
+    InviteLinkData data;
+    if (!DecodeInviteLink(effective_link, data)) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        status_message_ = "Link de convite invalido. Cole um link gabcord://join/... ou IP:porta.";
+        return false;
+    }
+
+    auto candidates = data.BuildCandidates();
+    // Automatically lock to the dedicated 24/7 Vinhedo server whenever joining GABCORD Squad (upgrades legacy home-IP links!)
+    bool upgraded_to_dedicated = false;
+    if ((data.invite_code == kCompiledDedicatedInviteCode || (kSingleOfficialServerMode && config_loaded_)) &&
+        kCompiledDedicatedServerHost[0] != '\0') {
+        candidates.clear();
+        candidates.push_back({kCompiledDedicatedServerHost, kCompiledDedicatedServerPort});
+        upgraded_to_dedicated = true;
+    }
+    if (candidates.empty()) {
+        // Pure guild code like GAB-XXXXXX: if already connected locally/same server, join guild;
+        // otherwise if Supabase cloud auth is active, resolve host dynamically from server_hosts!
+        if (!data.invite_code.empty()) {
+            if (net_running_.load()) {
+                JoinGuild(data.invite_code);
+                return true;
+            }
+            bool has_cloud = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                has_cloud = auth_config_.HasSupabaseConfigured() &&
+                            (!cloud_access_token_.empty() || !config_.supabase_refresh_token.empty());
+            }
+            if (!has_cloud) {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                status_message_ = "Conecte a um servidor ou cole o link completo gabcord://join/...";
+                return false;
+            }
+        } else {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            status_message_ = "Conecte a um servidor ou cole o link completo gabcord://join/...";
+            return false;
+        }
+    }
+
+    StopFailoverHostIfRunning();
+    Disconnect(is_auto_reconnect);
+    JoinConnectThread();
+
+    std::string raw_link = upgraded_to_dedicated ? std::string(kCompiledDedicatedInviteLink)
+                         : ((link_or_addr.rfind("gabcord://", 0) == 0) ? link_or_addr
+                            : (candidates.empty() ? data.invite_code : EncodeInviteLink(data)));
+    std::string disp_name = data.server_name.empty() ? (data.invite_code.empty() ? "servidor GABCORD" : data.invite_code)
+                                                     : data.server_name;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        last_joined_link_ = data;
+        reconnect_target_link_ = raw_link;
+        reconnect_target_name_ = disp_name;
+        active_remote_link_ = raw_link;
+        conn_state_ = ConnectionState::Connecting;
+        status_message_ = (is_auto_reconnect ? "Reconectando em " : "Conectando em ") + disp_name + "...";
+        if (!raw_link.empty()) {
+            config_.RememberServer(disp_name, raw_link);
+            config_.active_server_mode = "remote";
+            config_.last_invite_link = raw_link;
+            SaveConfigIfLoaded();
+        }
+        BumpStateVersion();
+    }
+
+    uint64_t gen = connect_gen_.fetch_add(1) + 1;
+    connect_thread_ = std::thread(&ClientCore::ConnectCandidatesWorker, this, gen,
+                                  std::move(candidates), data.invite_code,
+                                  disp_name, raw_link, false, is_auto_reconnect);
+    return true;
+}
+
+bool ClientCore::TryNatPunchConnect(uint64_t gen,
+                                    const AuthServerConfig& sb_cfg,
+                                    const std::string& sb_tok,
+                                    const std::string& self_uuid,
+                                    const CloudServerHostRecord& cloud_host,
+                                    const std::string& invite_code,
+                                    UdpSocket& out_udp,
+                                    Endpoint& out_host_ep,
+                                    uint32_t& out_session_id,
+                                    std::atomic<bool>* cancel_early) {
+    auto cancelled = [&]() -> bool {
+        return gen != connect_gen_.load() || (cancel_early && cancel_early->load());
+    };
+    out_host_ep = Endpoint{};
+    out_session_id = 0;
+    if (!sb_cfg.HasSupabaseConfigured() || sb_tok.empty() || self_uuid.empty() || invite_code.empty() || cancelled()) {
+        return false;
+    }
+
+    UdpSocket u;
+    if (!u.Bind(0, "", 2 * 1024 * 1024)) return false;
+    const uint16_t local_udp_port = u.BoundPort();
+
+    // 1. Discover OUR exact external STUN IPv4 + IPv6 endpoints using THIS exact UdpSocket so NAT/firewall 4-tuples match!
+    uint8_t stun_req[20]{};
+    BuildStunBindingRequest(stun_req);
+    const std::pair<const char*, uint16_t> stun_srvs[] = {
+        {"stun.l.google.com", 19302},
+        {"stun.cloudflare.com", 3478}
+    };
+    const std::string local_out_v6 = GetPreferredOutboundIPv6();
+    for (const auto& [sh, sp] : stun_srvs) {
+        Endpoint sep4;
+        if (ResolveEndpoint(sh, sp, sep4, AF_INET)) {
+            u.SendTo(stun_req, sizeof(stun_req), sep4);
+        }
+        if (!local_out_v6.empty()) {
+            Endpoint sep6;
+            if (ResolveEndpoint(sh, sp, sep6, AF_INET6)) {
+                u.SendTo(stun_req, sizeof(stun_req), sep6);
+            }
+        }
+    }
+
+    std::string cli_stun_ip;
+    uint16_t cli_stun_port = 0;
+    std::string cli_stun_v6;
+    uint16_t cli_stun_v6_port = 0;
+    uint8_t rxbuf[512]{};
+    const uint32_t stun_deadline = NowSteadyMs() + 550u;
+    while (NowSteadyMs() < stun_deadline && !cancelled()) {
+        Endpoint from;
+        int n = u.RecvFrom(rxbuf, sizeof(rxbuf), from, 50);
+        if (n > 0 && IsStunBindingResponse(rxbuf, static_cast<size_t>(n))) {
+            std::string sip;
+            uint16_t sport = 0;
+            if (ParseStunBindingResponse(rxbuf, static_cast<size_t>(n), sip, sport) && !sip.empty() && sport != 0) {
+                if (sip.find(':') != std::string::npos) {
+                    if (cli_stun_v6.empty()) {
+                        cli_stun_v6 = sip;
+                        cli_stun_v6_port = sport;
+                    }
+                } else {
+                    if (cli_stun_ip.empty()) {
+                        cli_stun_ip = sip;
+                        cli_stun_port = sport;
+                    }
+                }
+                const bool v6_done = local_out_v6.empty() || !cli_stun_v6.empty();
+                if (!cli_stun_ip.empty() && v6_done) break;
+            }
+        }
+    }
+    if (cancelled()) return false;
+
+    const std::string cli_lan4 = GetPreferredLanIPv4();
+    std::string cli_v6 = !cli_stun_v6.empty() ? cli_stun_v6 : local_out_v6;
+    if (cli_v6.empty()) {
+        auto cli_v6s = GetGlobalIPv6Addresses();
+        if (!cli_v6s.empty()) cli_v6 = cli_v6s[0];
+    }
+    const uint16_t cli_v6_port = (cli_stun_v6_port != 0) ? cli_stun_v6_port : local_udp_port;
+
+    // 2. Generate 128-bit cryptographic session nonce & post nat_signals row to Supabase
+    const std::string nonce_hex = GenerateRandomHexToken(16); // 32 hex chars
+    uint64_t nonce_lo = 0, nonce_hi = 0;
+    uint32_t session_id = 0;
+    if (!ParseHexNonce128(nonce_hex, nonce_lo, nonce_hi, session_id)) return false;
+
+    CloudNatSignalRecord sig{};
+    sig.invite_code = invite_code;
+    sig.from_user_id = self_uuid;
+    sig.session_nonce = nonce_hex;
+    sig.client_lan_ipv4 = cli_lan4;
+    sig.client_ipv6 = cli_v6;
+    sig.client_ipv6_port = cli_v6_port;
+    sig.client_stun_ipv4 = cli_stun_ip;
+    sig.client_stun_port = cli_stun_port;
+
+    int64_t sig_id = 0;
+    if (!SupabasePostNatSignal(sb_cfg, sb_tok, sig, sig_id) || sig_id <= 0) {
+        return false;
+    }
+
+    // 3. Build host UDP punch targets from cloud_host (and refresh when host ACKs the signal!)
+    std::vector<Endpoint> host_targets;
+    auto add_target = [&](const std::string& ip, uint16_t port) {
+        if (ip.empty() || port == 0) return;
+        Endpoint ep;
+        if (!ResolveEndpoint(ip, port, ep, AF_UNSPEC)) return;
+        for (const auto& ex : host_targets) if (ex.Equals(ep)) return;
+        host_targets.push_back(ep);
+    };
+    add_target(cloud_host.lan_ipv4, cloud_host.tcp_port);
+    add_target(cloud_host.public_ipv6, cloud_host.tcp_port);
+    add_target(cloud_host.stun_ipv4, cloud_host.stun_port);
+
+    UdpNatPunchPacket punch_pkt{};
+    punch_pkt.type = UdpPacketType::NatPunch;
+    punch_pkt.role = 1; // client -> host
+    punch_pkt.session_id = session_id;
+    punch_pkt.nonce_lo = nonce_lo;
+    punch_pkt.nonce_hi = nonce_hi;
+    uint8_t punch_wire[kUdpNatPunchPacketSize]{};
+    SerializeUdpNatPunch(punch_pkt, punch_wire);
+
+    const uint32_t punch_deadline = NowSteadyMs() + 3000u;
+    uint32_t last_burst_ms = 0;
+    uint32_t last_sig_poll_ms = 0;
+    bool host_acked = false;
+    bool bridge_ready = false;
+    Endpoint winner_ep{};
+
+    while (NowSteadyMs() < punch_deadline && !cancelled()) {
+        const uint32_t now_ms = NowSteadyMs();
+
+        if (!host_acked && (last_sig_poll_ms == 0 || (now_ms - last_sig_poll_ms) >= 280u)) {
+            last_sig_poll_ms = now_ms;
+            CloudNatSignalRecord updated{};
+            if (SupabaseGetNatSignal(sb_cfg, sb_tok, sig_id, updated) && updated.host_acked) {
+                host_acked = true;
+                add_target(updated.host_ipv6, updated.host_port);
+                add_target(updated.host_stun_ipv4, updated.host_stun_port);
+                last_burst_ms = 0; // Fire immediately using host's freshly ACKed endpoints!
+            }
+        }
+
+        if (!host_targets.empty() && (last_burst_ms == 0 || (now_ms - last_burst_ms) >= 100u)) {
+            last_burst_ms = now_ms;
+            for (const auto& ep : host_targets) {
+                u.SendTo(punch_wire, sizeof(punch_wire), ep);
+            }
+        }
+
+        Endpoint from;
+        int n = u.RecvFrom(rxbuf, sizeof(rxbuf), from, 50);
+        if (n <= 0) continue;
+        if (IsStunBindingResponse(rxbuf, static_cast<size_t>(n))) continue;
+
+        UdpNatPunchPacket rxp{};
+        if (DeserializeUdpNatPunch(rxbuf, static_cast<size_t>(n), rxp) &&
+            rxp.session_id == session_id && rxp.nonce_lo == nonce_lo && rxp.nonce_hi == nonce_hi) {
+            winner_ep = from;
+            bool known = false;
+            for (const auto& ex : host_targets) if (ex.Equals(from)) { known = true; break; }
+            if (!known) host_targets.push_back(from);
+
+            UdpNatPunchPacket ack = punch_pkt;
+            ack.type = UdpPacketType::NatPunchAck;
+            uint8_t ack_wire[kUdpNatPunchPacketSize]{};
+            SerializeUdpNatPunch(ack, ack_wire);
+            for (int i = 0; i < 3; ++i) u.SendTo(ack_wire, sizeof(ack_wire), winner_ep);
+
+            // Host sends NatPunchAck ONLY after creating its RudpPeer host bridge for this session!
+            if (rxp.type == UdpPacketType::NatPunchAck) {
+                bridge_ready = true;
+                break;
+            }
+        }
+    }
+
+    SupabaseDeleteNatSignal(sb_cfg, sb_tok, sig_id);
+
+    if (!bridge_ready || !winner_ep.valid || cancelled()) {
+        return false;
+    }
+
+    out_udp = std::move(u);
+    out_host_ep = winner_ep;
+    out_session_id = session_id;
+    return true;
+}
+
+bool ClientCore::TryCloudRelayConnect(uint64_t gen,
+                                      const AuthServerConfig& sb_cfg,
+                                      const std::string& sb_tok,
+                                      const std::string& self_uuid,
+                                      const std::string& invite_code,
+                                      std::shared_ptr<SupabaseRelaySession>& out_relay,
+                                      Endpoint& out_host_ep,
+                                      uint32_t& out_session_id,
+                                      std::atomic<bool>* cancel_early) {
+    auto cancelled = [&]() -> bool {
+        return gen != connect_gen_.load() || (cancel_early && cancel_early->load());
+    };
+    out_relay.reset();
+    out_host_ep = Endpoint{};
+    out_session_id = 0;
+    if (!sb_cfg.HasSupabaseConfigured() || sb_tok.empty() || self_uuid.empty() || invite_code.empty() || cancelled()) {
+        return false;
+    }
+
+    const std::string nonce_hex = GenerateRandomHexToken(16); // 32 hex chars (128-bit room secret)
+    uint64_t nonce_lo = 0, nonce_hi = 0;
+    uint32_t session_id = 0;
+    if (!ParseHexNonce128(nonce_hex, nonce_lo, nonce_hi, session_id) || session_id == 0) return false;
+    const Endpoint virt_ep = MakeRelayEndpoint(session_id);
+
+    auto relay = std::make_shared<SupabaseRelaySession>();
+    bool joined = relay->Start(
+        sb_cfg, sb_tok, nonce_hex, session_id,
+        [this, virt_ep](const uint8_t* data, size_t len) {
+            if (!data || len == 0 || !net_running_.load()) return;
+            // Deliver RUDP frames directly into RudpPeer for minimal TCP/chat/file latency;
+            // queue real-time Voice/Video/Pong/PLI frames to single-threaded UdpRecvLoop.
+            if (static_cast<UdpPacketType>(data[0]) == UdpPacketType::RudpPacket) {
+                std::shared_ptr<RudpPeer> bridge;
+                {
+                    std::lock_guard<std::mutex> rlk(rudp_mtx_);
+                    bridge = rudp_client_;
+                }
+                if (bridge) bridge->OnUdpPacket(data, len, virt_ep);
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(relay_rx_mtx_);
+                if (relay_rx_queue_.size() >= 512) relay_rx_queue_.pop_front();
+                relay_rx_queue_.emplace_back(virt_ep, std::vector<uint8_t>(data, data + len));
+            }
+            relay_rx_cv_.notify_one();
+        },
+        4500);
+    if (!joined || cancelled()) {
+        relay->Stop();
+        return false;
+    }
+
+    CloudNatSignalRecord sig{};
+    sig.invite_code = invite_code;
+    sig.from_user_id = self_uuid;
+    sig.session_nonce = nonce_hex;
+    sig.client_stun_ipv4 = "RELAY";
+    sig.client_stun_port = 443;
+
+    int64_t sig_id = 0;
+    if (!SupabasePostNatSignal(sb_cfg, sb_tok, sig, sig_id) || sig_id <= 0) {
+        relay->Stop();
+        return false;
+    }
+
+    const uint32_t deadline = NowSteadyMs() + 5000u;
+    bool host_ready = false;
+    while (NowSteadyMs() < deadline && !cancelled() && relay->IsConnected()) {
+        CloudNatSignalRecord updated{};
+        if (SupabaseGetNatSignal(sb_cfg, sb_tok, sig_id, updated) &&
+            updated.host_acked && updated.host_stun_ipv4 == "RELAY_READY") {
+            host_ready = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(160));
+    }
+
+    SupabaseDeleteNatSignal(sb_cfg, sb_tok, sig_id);
+
+    if (!host_ready || !relay->IsConnected() || cancelled()) {
+        relay->Stop();
+        return false;
+    }
+
+    out_relay = std::move(relay);
+    out_host_ep = virt_ep;
+    out_session_id = session_id;
+    return true;
+}
+
+void ClientCore::ConnectCandidatesWorker(uint64_t gen,
+                                         std::vector<std::pair<std::string, uint16_t>> candidates,
+                                         std::string auto_join_code,
+                                         std::string display_name,
+                                         std::string raw_link,
+                                         bool auth_handshake_only,
+                                         bool is_auto_reconnect) {
+    // 0. Check Supabase Cloud Server Directory for fresh host endpoints (survives ISP IP rotation!)
+    // If the app opened instantaneously on a cached session while silent refresh is still finishing (~300ms),
+    // wait briefly so Cloud Directory / P2P / Relay and JWT hello have the fresh access token immediately.
+    AuthServerConfig sb_cfg;
+    std::string sb_tok, self_uuid;
+    for (int wait_i = 0; wait_i < 60; ++wait_i) {
+        bool has_ref = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            sb_cfg = auth_config_;
+            sb_tok = cloud_access_token_;
+            self_uuid = self_account_.cloud_uuid;
+            has_ref = !config_.supabase_refresh_token.empty();
+        }
+        if (!sb_cfg.HasSupabaseConfigured() || !sb_tok.empty() || !has_ref || gen != connect_gen_.load()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+
+    // Official 24/7 dedicated Vinhedo server: connect strictly directly (NEVER let stale Supabase server_hosts
+    // P2P/Relay leases or local failover rooms split users away from 144.33.12.173:47890!).
+    const bool is_official_dedicated =
+        (kCompiledDedicatedServerHost[0] != '\0') &&
+        ((auto_join_code == kCompiledDedicatedInviteCode) ||
+         (!candidates.empty() && candidates[0].first == kCompiledDedicatedServerHost &&
+          candidates[0].second == kCompiledDedicatedServerPort));
+    if (is_official_dedicated) {
+        candidates.clear();
+        candidates.push_back({kCompiledDedicatedServerHost, kCompiledDedicatedServerPort});
+        if (display_name.empty()) display_name = kCompiledDedicatedServerName;
+    }
+
+    CloudServerHostRecord cloud_host{};
+    bool has_cloud_host = false;
+    if (!is_official_dedicated && !auth_handshake_only && !auto_join_code.empty() && sb_cfg.HasSupabaseConfigured() && !sb_tok.empty()) {
+        has_cloud_host = SupabaseLookupServerHost(sb_cfg, sb_tok, auto_join_code, cloud_host);
+        if (has_cloud_host) {
+            if (!cloud_host.server_name.empty()) display_name = cloud_host.server_name;
+            auto add_cand = [&](const std::string& h, uint16_t p) {
+                if (h.empty() || p == 0) return;
+                for (const auto& [eh, ep] : candidates) if (eh == h && ep == p) return;
+                candidates.push_back({h, p});
+            };
+            // Prepend freshest endpoints from cloud!
+            std::vector<std::pair<std::string, uint16_t>> fresh;
+            if (!cloud_host.lan_ipv4.empty() && cloud_host.tcp_port != 0) fresh.push_back({cloud_host.lan_ipv4, cloud_host.tcp_port});
+            if (!cloud_host.public_ipv6.empty() && cloud_host.tcp_port != 0) fresh.push_back({cloud_host.public_ipv6, cloud_host.tcp_port});
+            if (cloud_host.upnp_ready && !cloud_host.stun_ipv4.empty() && cloud_host.tcp_port != 0) {
+                fresh.push_back({cloud_host.stun_ipv4, cloud_host.tcp_port});
+            }
+            for (const auto& c : candidates) {
+                // Skip non-routable CGNAT IPs (100.64.0.0/10) accidentally saved in older invite links
+                if (c.first.rfind("100.", 0) == 0 && IsPrivateOrCgnatIPv4Addr(c.first)) continue;
+                bool dup = false;
+                for (const auto& f : fresh) if (f.first == c.first && f.second == c.second) { dup = true; break; }
+                if (!dup) fresh.push_back(c);
+            }
+            candidates.swap(fresh);
+            (void)add_cand;
+        }
+    }
+    if (gen != connect_gen_.load()) return;
+
+    // 1. Sub-1.5s Parallel Happy-Eyeballs Transport Race (Direct TCP + P2P UDP Punch + TLS 443 Cloud Relay)
+    //    Caches last winning transport per invite_code so repeat joins connect almost instantly!
+    std::string cached_transport;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        cached_transport = config_.GetServerTransport(!auto_join_code.empty() ? auto_join_code : raw_link);
+    }
+
+    TcpSocket sock;
+    std::string winner_host;
+    uint16_t winner_port = 0;
+    UdpSocket udp_sock;
+    std::shared_ptr<SupabaseRelaySession> relay_sess;
+    Endpoint punched_ep{};
+    uint32_t punched_session_id = 0;
+    bool via_rudp = false;
+    bool via_relay = false;
+    bool ok = false;
+
+    const bool can_parallel_cloud = (!is_official_dedicated && !auth_handshake_only && has_cloud_host && cloud_host.online);
+    if (!can_parallel_cloud) {
+        const int direct_timeout_ms = is_official_dedicated ? 4500 : (is_auto_reconnect ? 2200 : 3200);
+        ok = !candidates.empty() && sock.ConnectBestCandidate(candidates, winner_host, direct_timeout_ms);
+        if (gen != connect_gen_.load()) {
+            sock.Close();
+            return;
+        }
+        if (ok) {
+            winner_port = candidates[0].second;
+            for (const auto& [h, p] : candidates) {
+                if (h == winner_host) { winner_port = p; break; }
+            }
+            if (!udp_sock.Bind(0, "", 2 * 1024 * 1024)) {
+                sock.Close();
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                conn_state_ = ConnectionState::Disconnected;
+                status_message_ = "Falha ao criar socket UDP dual-stack.";
+                BumpStateVersion();
+                return;
+            }
+        }
+    } else {
+        // Ultra-fast 180ms LAN / open-port head-start before firing cloud signals (unless relay was last winner)
+        if (cached_transport != "relay" && cached_transport != "p2p" && !candidates.empty()) {
+            if (sock.ConnectBestCandidate(candidates, winner_host, 180)) {
+                ok = true;
+            }
+        }
+        if (gen != connect_gen_.load()) {
+            sock.Close();
+            return;
+        }
+
+        if (ok) {
+            winner_port = candidates[0].second;
+            for (const auto& [h, p] : candidates) {
+                if (h == winner_host) { winner_port = p; break; }
+            }
+            if (!udp_sock.Bind(0, "", 2 * 1024 * 1024)) {
+                sock.Close();
+                ok = false;
+            }
+        } else {
+            // Parallel race: Direct TCP + P2P NAT Punch + Cloud Relay TLS 443 (starts at t=0 if cached_transport=="relay", else t=850ms)
+            std::atomic<bool> race_won{false};
+            std::mutex race_mtx;
+
+            auto claim_direct = [&](TcpSocket&& s, const std::string& h) {
+                UdpSocket u;
+                if (!u.Bind(0, "", 2 * 1024 * 1024)) { s.Close(); return; }
+                std::lock_guard<std::mutex> rlk(race_mtx);
+                if (race_won.exchange(true)) { s.Close(); u.Close(); return; }
+                sock = std::move(s);
+                udp_sock = std::move(u);
+                winner_host = h;
+                winner_port = candidates.empty() ? kDefaultPort : candidates[0].second;
+                for (const auto& [ch, cp] : candidates) {
+                    if (ch == h) { winner_port = cp; break; }
+                }
+                via_rudp = false;
+                via_relay = false;
+                ok = true;
+            };
+
+            auto claim_p2p = [&](UdpSocket&& u, const Endpoint& ep, uint32_t sid) {
+                std::lock_guard<std::mutex> rlk(race_mtx);
+                if (race_won.exchange(true)) { u.Close(); return; }
+                udp_sock = std::move(u);
+                punched_ep = ep;
+                punched_session_id = sid;
+                via_rudp = true;
+                via_relay = false;
+                ok = true;
+            };
+
+            auto claim_relay = [&](std::shared_ptr<SupabaseRelaySession> rel, const Endpoint& ep, uint32_t sid) {
+                std::lock_guard<std::mutex> rlk(race_mtx);
+                if (race_won.exchange(true)) { if (rel) rel->Stop(); return; }
+                relay_sess = std::move(rel);
+                punched_ep = ep;
+                punched_session_id = sid;
+                via_rudp = true;
+                via_relay = true;
+                ok = true;
+            };
+
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                status_message_ = "Conectando rapidamente em " +
+                                  (display_name.empty() ? "servidor" : display_name) + "...";
+                BumpStateVersion();
+            }
+
+            std::thread t_direct;
+            if (!candidates.empty()) {
+                t_direct = std::thread([&]() {
+                    TcpSocket ds;
+                    std::string dh;
+                    if (!race_won.load() && gen == connect_gen_.load() &&
+                        ds.ConnectBestCandidate(candidates, dh, 850)) {
+                        claim_direct(std::move(ds), dh);
+                    }
+                });
+            }
+
+            std::thread t_p2p([&]() {
+                UdpSocket pu;
+                Endpoint pep{};
+                uint32_t psid = 0;
+                if (TryNatPunchConnect(gen, sb_cfg, sb_tok, self_uuid, cloud_host, auto_join_code,
+                                       pu, pep, psid, &race_won)) {
+                    claim_p2p(std::move(pu), pep, psid);
+                }
+            });
+
+            std::thread t_relay([&]() {
+                if (cached_transport != "relay") {
+                    const uint32_t wait_until = NowSteadyMs() + 850u;
+                    while (NowSteadyMs() < wait_until && !race_won.load() && gen == connect_gen_.load()) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                    }
+                }
+                if (race_won.load() || gen != connect_gen_.load()) return;
+                std::shared_ptr<SupabaseRelaySession> rel;
+                Endpoint rep{};
+                uint32_t rsid = 0;
+                if (TryCloudRelayConnect(gen, sb_cfg, sb_tok, self_uuid, auto_join_code,
+                                         rel, rep, rsid, &race_won)) {
+                    claim_relay(std::move(rel), rep, rsid);
+                }
+            });
+
+            if (t_direct.joinable()) t_direct.join();
+            if (t_p2p.joinable()) t_p2p.join();
+            if (t_relay.joinable()) t_relay.join();
+        }
+    }
+
+    if (gen != connect_gen_.load()) {
+        if (relay_sess) relay_sess->Stop();
+        sock.Close();
+        udp_sock.Close();
+        return;
+    }
+
+    if (!ok && !is_official_dedicated && !auth_handshake_only && !auto_join_code.empty() &&
+        sb_cfg.HasSupabaseConfigured() && !sb_tok.empty() && !self_uuid.empty() && gen == connect_gen_.load()) {
+        // 24/7 Always-On Cloud Failover:
+        // Original host PC is offline -> wake the guild directly from Supabase Cloud (cloud_guilds + ALL cloud_messages),
+        // atomically elect this client as active host via claim_server_host_lease, and let all other friends connect seamlessly!
+        CloudGuildRecord cloud_guild{};
+        if (SupabaseFetchCloudGuild(sb_cfg, sb_tok, auto_join_code, cloud_guild)) {
+            if (!cloud_guild.server_name.empty()) display_name = cloud_guild.server_name;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                status_message_ = "Ativando servidor 24/7 (" +
+                                  (display_name.empty() ? auto_join_code : display_name) + ")...";
+                BumpStateVersion();
+            }
+            std::vector<CloudMessageRow> cloud_msgs;
+            SupabaseFetchCloudMessages(sb_cfg, sb_tok, auto_join_code, cloud_msgs);
+
+            if (gen == connect_gen_.load()) {
+                // Sanitize invite_code for isolated failover cache path (never touches user's personal server_state.json!)
+                std::string safe_code;
+                for (char ch : auto_join_code) {
+                    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
+                        safe_code.push_back(ch);
+                    }
+                }
+                if (safe_code.empty()) safe_code = "guild";
+                std::string failover_state = GetAppDataDirUtf8() + "\\failover_" + safe_code + ".json";
+
+                StopLocalHost(false);
+                local_server_.SetAuthConfig(sb_cfg);
+                if (local_server_.Start(0, failover_state,
+                                        display_name.empty() ? "GABCORD" : display_name,
+                                        cloud_guild.accent_color, false, true)) {
+                    std::vector<std::pair<ChatMessage, bool>> pairs;
+                    pairs.reserve(cloud_msgs.size());
+                    for (auto& cm : cloud_msgs) pairs.push_back({std::move(cm.message), cm.deleted});
+                    std::vector<ChatMessage> unused_local;
+                    bool unused_newer = false;
+                    local_server_.ImportGuildCloudSnapshot(auto_join_code, cloud_guild.state_json,
+                                                           cloud_guild.state_rev, pairs,
+                                                           unused_local, unused_newer);
+
+                    // Quick STUN probe (<= 350ms) so our lease advertises freshest public P2P endpoints immediately
+                    local_server_.SendStunRefreshProbe();
+                    for (int w = 0; w < 7 && gen == connect_gen_.load(); ++w) {
+                        std::string sip; uint16_t sp = 0;
+                        if (local_server_.GetStunPublicEndpoint(sip, sp)) break;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                    std::string stun_ip; uint16_t stun_port = 0;
+                    local_server_.GetStunPublicEndpoint(stun_ip, stun_port);
+                    std::string pub6; uint16_t pub6_port = 0;
+                    if (!local_server_.GetStunPublicIPv6(pub6, pub6_port) || pub6.empty()) {
+                        pub6 = GetPreferredOutboundIPv6();
+                    }
+
+                    CloudServerHostRecord desired{};
+                    desired.invite_code = auto_join_code;
+                    desired.host_user_id = self_uuid;
+                    desired.server_name = display_name.empty() ? "GABCORD" : display_name;
+                    desired.accent_color = cloud_guild.accent_color;
+                    desired.tcp_port = local_server_.TcpPort();
+                    desired.lan_ipv4 = GetPreferredLanIPv4();
+                    desired.public_ipv6 = pub6;
+                    desired.stun_ipv4 = stun_ip;
+                    desired.stun_port = stun_port;
+                    desired.upnp_ready = false;
+
+                    CloudHostLeaseResult lease = SupabaseClaimServerHostLease(sb_cfg, sb_tok, desired, 35);
+                    if (lease.ok && lease.claimed && gen == connect_gen_.load()) {
+                        host_is_failover_.store(true);
+                        {
+                            std::lock_guard<std::mutex> lk(state_mtx_);
+                            failover_invite_code_ = auto_join_code;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(published_codes_mtx_);
+                            published_host_codes_ = { auto_join_code };
+                        }
+                        StartCloudHostRendezvousLoop();
+
+                        if (sock.Connect("127.0.0.1", local_server_.TcpPort(), 3000) &&
+                            udp_sock.Bind(0, "", 2 * 1024 * 1024)) {
+                            winner_host = "127.0.0.1";
+                            winner_port = local_server_.TcpPort();
+                            via_rudp = false;
+                            via_relay = false;
+                            ok = true;
+                        } else {
+                            sock.Close();
+                            udp_sock.Close();
+                            StopFailoverHostIfRunning();
+                        }
+                    } else {
+                        // Another friend claimed the 24/7 lease moments before us -> tear down local failover & connect to THEM!
+                        local_server_.Stop();
+                        if (lease.ok && lease.host.online && gen == connect_gen_.load()) {
+                            std::shared_ptr<SupabaseRelaySession> rel;
+                            Endpoint rep{};
+                            uint32_t rsid = 0;
+                            UdpSocket pu;
+                            if (TryNatPunchConnect(gen, sb_cfg, sb_tok, self_uuid, lease.host, auto_join_code,
+                                                   pu, rep, rsid, nullptr)) {
+                                udp_sock = std::move(pu);
+                                punched_ep = rep;
+                                punched_session_id = rsid;
+                                via_rudp = true;
+                                via_relay = false;
+                                ok = true;
+                            } else if (TryCloudRelayConnect(gen, sb_cfg, sb_tok, self_uuid, auto_join_code,
+                                                            rel, rep, rsid, nullptr)) {
+                                relay_sess = std::move(rel);
+                                punched_ep = rep;
+                                punched_session_id = rsid;
+                                via_rudp = true;
+                                via_relay = true;
+                                ok = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!ok) {
+        if (relay_sess) relay_sess->Stop();
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        conn_state_ = ConnectionState::Disconnected;
+        if (!raw_link.empty() && !auth_handshake_only) {
+            std::string target_nm = display_name.empty() ? "servidor" : display_name;
+            reconnect_waiting_ = true;
+            reconnect_target_link_ = raw_link;
+            reconnect_target_name_ = target_nm;
+            next_reconnect_ms_ = NowSteadyMs() + 3000;
+            status_message_ = "Reconectando em " + target_nm + "...";
+            if (!is_auto_reconnect) {
+                pending_notifications_.push_back(target_nm + " ainda não está sincronizado na nuvem — tentando novamente automaticamente.");
+            }
+        } else {
+            status_message_ = "Não foi possível conectar ao servidor.";
+            if (!is_auto_reconnect) {
+                pending_notifications_.push_back("Não foi possível conectar ao servidor.");
+            }
+        }
+        BumpStateVersion();
+        return;
+    }
+
+    if (via_rudp) {
+        // Install punched UDP socket OR Cloud Relay session, start RUDP bridge + UdpRecvLoop BEFORE local TCP connect!
+        if (via_relay) {
+            {
+                std::lock_guard<std::mutex> qlk(relay_rx_mtx_);
+                relay_rx_queue_.clear();
+            }
+            {
+                std::lock_guard<std::mutex> rlk(rudp_mtx_);
+                relay_client_ = relay_sess;
+            }
+            relay_mode_.store(true);
+        } else {
+            udp_ = std::move(udp_sock);
+            relay_mode_.store(false);
+        }
+
+        auto bridge = std::make_shared<RudpPeer>();
+        uint16_t bridge_port = 0;
+        if (!bridge->StartClientBridge(
+                punched_session_id, punched_ep,
+                [this](const uint8_t* data, size_t len, const Endpoint& dst) {
+                    SendUdpSafe(data, len, dst);
+                },
+                bridge_port)) {
+            if (via_relay) {
+                std::shared_ptr<SupabaseRelaySession> rel;
+                {
+                    std::lock_guard<std::mutex> rlk(rudp_mtx_);
+                    rel.swap(relay_client_);
+                }
+                if (rel) rel->Stop();
+                relay_mode_.store(false);
+            } else {
+                udp_.Close();
+            }
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            conn_state_ = ConnectionState::Disconnected;
+            status_message_ = via_relay ? "Falha ao iniciar túnel Relay local." : "Falha ao iniciar túnel P2P local.";
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> rlk(rudp_mtx_);
+            rudp_client_ = bridge;
+        }
+        net_running_.store(true);
+        udp_thread_ = std::thread(&ClientCore::UdpRecvLoop, this);
+
+        if (!sock.Connect("127.0.0.1", bridge_port, 5000)) {
+            net_running_.store(false);
+            relay_rx_cv_.notify_all();
+            if (via_relay) {
+                std::shared_ptr<SupabaseRelaySession> rel;
+                {
+                    std::lock_guard<std::mutex> rlk(rudp_mtx_);
+                    rel.swap(relay_client_);
+                }
+                if (rel) rel->Stop();
+                relay_mode_.store(false);
+            }
+            udp_.Close();
+            if (udp_thread_.joinable()) udp_thread_.join();
+            bridge->Stop();
+            {
+                std::lock_guard<std::mutex> rlk(rudp_mtx_);
+                rudp_client_.reset();
+            }
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            conn_state_ = ConnectionState::Disconnected;
+            status_message_ = via_relay ? "Falha ao conectar ao túnel Relay." : "Falha ao conectar ao túnel P2P.";
+            return;
+        }
+        winner_host = "127.0.0.1";
+        winner_port = bridge_port;
+        tcp_ = std::move(sock);
+    } else {
+        relay_mode_.store(false);
+        tcp_ = std::move(sock);
+        udp_ = std::move(udp_sock);
+    }
+
+    std::string sess_tok;
+    std::string cur_handle;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        connected_host_ = winner_host;
+        connected_port_ = winner_port;
+        using_rudp_tunnel_ = via_rudp;
+        using_cloud_relay_ = via_relay;
+        if (via_rudp) {
+            server_udp_ep_ = punched_ep;
+        }
+        pending_auto_join_code_ = auto_join_code;
+        reconnect_waiting_ = false;
+        config_.last_host = winner_host;
+        config_.last_port = winner_port;
+        sess_tok = config_.session_token;
+        sb_tok = cloud_access_token_;
+        cur_handle = self_account_.handle;
+        if (!raw_link.empty()) {
+            active_remote_link_ = raw_link;
+            reconnect_target_link_ = raw_link;
+            reconnect_target_name_ = display_name.empty() ? winner_host : display_name;
+            config_.RememberServer(display_name.empty() ? winner_host : display_name, raw_link,
+                                   has_cloud_host ? cloud_host.accent_color : 0x5865F2u);
+            config_.SetServerTransport(!auto_join_code.empty() ? auto_join_code : raw_link,
+                                       via_relay ? "relay" : (via_rudp ? "p2p" : "direct"));
+            config_.active_server_mode = "remote";
+            config_.last_invite_link = raw_link;
+        } else if (!via_rudp && (winner_host == "127.0.0.1" || winner_host == "::1")) {
+            active_remote_link_.clear();
+        }
+        SaveConfigIfLoaded();
+        BumpStateVersion();
+    }
+    last_tcp_rx_ms_.store(NowSteadyMs());
+
+    if (!via_rudp) {
+        net_running_.store(true);
+        udp_thread_ = std::thread(&ClientCore::UdpRecvLoop, this);
+    }
+    tcp_thread_ = std::thread(&ClientCore::TcpRecvLoop, this);
+
+    if (auth_handshake_only) {
+        if (!sess_tok.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                auth_busy_ = true;
+            }
+            SendControl({
+                {"type", "auth_session"},
+                {"session_token", sess_tok}
+            });
+        }
+        return;
+    }
+
+    std::string av_hash, bn_hash;
+    {
+        std::lock_guard<std::mutex> lk(media_mtx_);
+        av_hash = self_avatar_hash_;
+        bn_hash = self_banner_hash_;
+    }
+
+    SendControl({
+        {"type", "hello"},
+        {"session_token", sess_tok},
+        {"supabase_access_token", sb_tok},
+        {"handle", cur_handle},
+        {"username", config_.username},
+        {"accent_color", config_.accent_color},
+        {"banner_color", config_.banner_color},
+        {"custom_status", config_.custom_status},
+        {"bio", config_.bio},
+        {"avatar_hash", av_hash},
+        {"banner_hash", bn_hash},
+        {"presence", static_cast<int>(config_.presence_status)},
+        {"protocol_version", kProtocolVersion}
+    });
+}
+
+void ClientCore::Disconnect(bool preserve_voice_resume) {
+    connect_gen_.fetch_add(1);
+    StopAllFileTransfers();
+    StopScreenShare();
+    net_running_.store(false);
+    relay_mode_.store(false);
+    relay_rx_cv_.notify_all();
+    tcp_.Close();
+    udp_.Close();
+
+    std::shared_ptr<SupabaseRelaySession> relay;
+    {
+        std::lock_guard<std::mutex> rlk(rudp_mtx_);
+        relay.swap(relay_client_);
+    }
+    if (relay) relay->Stop();
+
+    if (tcp_thread_.joinable()) tcp_thread_.join();
+    if (udp_thread_.joinable()) udp_thread_.join();
+
+    std::shared_ptr<RudpPeer> bridge;
+    {
+        std::lock_guard<std::mutex> rlk(rudp_mtx_);
+        bridge.swap(rudp_client_);
+    }
+    if (bridge) bridge->Stop();
+    {
+        std::lock_guard<std::mutex> qlk(relay_rx_mtx_);
+        relay_rx_queue_.clear();
+    }
+
+    audio_.SetCallActive(false);
+    audio_.ClearRemoteStreamAudio();
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        conn_state_ = ConnectionState::Disconnected;
+        using_rudp_tunnel_ = false;
+        using_cloud_relay_ = false;
+        self_peer_id_ = 0;
+        udp_token_ = 0;
+        server_udp_port_ = 0;
+        server_udp_ep_ = Endpoint{};
+        active_voice_guild_id_ = 0;
+        active_voice_channel_id_ = 0;
+        voice_joined_at_ms_ = 0;
+        if (!preserve_voice_resume) {
+            resume_voice_guild_id_ = 0;
+            resume_voice_channel_id_ = 0;
+        }
+        watching_streamer_id_ = 0;
+        dismissed_streamer_id_ = 0;
+        guilds_.clear();
+        peers_.clear();
+        messages_.clear();
+        cached_channel_msgs_.clear();
+        unread_channels_.clear();
+        typing_state_.clear();
+        status_message_ = "Desconectado";
+        BumpStateVersion();
+    }
+    {
+        std::lock_guard<std::mutex> lk(media_mtx_);
+        media_requested_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(telem_mtx_);
+        telem_ = VideoTelemetry{};
+    }
+    rtt_ms_.store(0);
+    jitter_ms_.store(0);
+    packet_loss_pct_.store(0);
+    last_tcp_rx_ms_.store(0);
+}
+
+std::string ClientCore::BuildShareableInviteLink(uint64_t guild_id) const {
+    if (kSingleOfficialServerMode && config_loaded_ && kCompiledDedicatedInviteLink[0] != '\0') {
+        return std::string(kCompiledDedicatedInviteLink);
+    }
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    InviteLinkData data;
+
+    for (const auto& g : guilds_) {
+        if (g.id == guild_id) {
+            data.server_name = g.name;
+            data.invite_code = g.invite_code;
+            break;
+        }
+    }
+    if (data.server_name.empty()) {
+        data.server_name = server_name_.empty() ? "GABCORD" : server_name_;
+    }
+
+    const bool on_local_host = local_server_.IsRunning() && !using_rudp_tunnel_ &&
+                               (connected_host_.empty() || connected_host_ == "127.0.0.1" || connected_host_ == "::1");
+    if (on_local_host) {
+        data.port = local_server_.TcpPort();
+        // NEVER leak private/CGNAT router WAN IP (e.g. 100.64.0.0/10) into public_ipv4!
+        if (!nat_result_.upnp_external_ipv4.empty() && !IsPrivateOrCgnatIPv4Addr(nat_result_.upnp_external_ipv4)) {
+            data.public_ipv4 = nat_result_.upnp_external_ipv4;
+        } else if (!nat_result_.stun_public_ipv4.empty()) {
+            data.public_ipv4 = nat_result_.stun_public_ipv4;
+        }
+        data.public_ipv6 = nat_result_.public_ipv6;
+        data.lan_ipv4 = nat_result_.lan_ipv4;
+        data.custom_host = config_.custom_public_host;
+    } else if (conn_state_ == ConnectionState::Connected) {
+        data.port = (using_rudp_tunnel_ && last_joined_link_.port) ? last_joined_link_.port
+                                                                    : (connected_port_ ? connected_port_ : kDefaultPort);
+        if (!last_joined_link_.BuildCandidates().empty()) {
+            data.public_ipv4 = last_joined_link_.public_ipv4;
+            data.public_ipv6 = last_joined_link_.public_ipv6;
+            data.lan_ipv4 = last_joined_link_.lan_ipv4;
+            data.custom_host = last_joined_link_.custom_host;
+        }
+        if (!using_rudp_tunnel_) {
+            if (connected_host_.find(':') != std::string::npos) {
+                if (data.public_ipv6.empty()) data.public_ipv6 = connected_host_;
+            } else if (connected_host_ != "127.0.0.1") {
+                if (data.custom_host.empty() && data.public_ipv4.empty()) {
+                    struct in_addr v4chk{};
+                    if (inet_pton(AF_INET, connected_host_.c_str(), &v4chk) == 1) {
+                        data.public_ipv4 = connected_host_;
+                    } else {
+                        data.custom_host = connected_host_;
+                    }
+                }
+            }
+        }
+    }
+
+    if (data.port == 0 && !data.invite_code.empty()) data.port = kDefaultPort;
+    if (data.port == 0 || (data.BuildCandidates().empty() && data.invite_code.empty())) return {};
+    return EncodeInviteLink(data);
+}
+
+bool ClientCore::SendControl(const nlohmann::json& j) {
+    if (!tcp_.IsValid()) return false;
+    std::lock_guard<std::mutex> lk(tcp_send_mtx_);
+    return tcp_.SendJsonFrame(j);
+}
+
+void ClientCore::EnsureAuthBackendConnected() {
+    if (net_running_.load()) return;
+
+    std::string target_host;
+    uint16_t target_port = kDefaultPort;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (!auth_config_.auth_server_host.empty()) {
+            target_host = auth_config_.auth_server_host;
+            target_port = auth_config_.auth_server_port ? auth_config_.auth_server_port : kDefaultPort;
+        }
+    }
+
+    if (target_host.empty()) {
+        if (!local_server_.IsRunning()) {
+            local_server_.SetAuthConfig(auth_config_);
+            if (!local_server_.Start(config_.host_port, GetServerStatePath(),
+                                     config_.host_server_name.empty() ? "GABCORD" : config_.host_server_name,
+                                     config_.accent_color, false)) {
+                local_server_.Start(0, GetServerStatePath(), "GABCORD", config_.accent_color, false);
+            }
+            if (local_server_.IsRunning()) {
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    nat_discovering_ = true;
+                    nat_result_ = NatDiscoveryResult{};
+                }
+                JoinNatThread();
+                nat_thread_ = std::thread(&ClientCore::RunNatDiscoveryWorker, this,
+                                          local_server_.TcpPort(), local_server_.UdpPort());
+            }
+        }
+        target_host = "127.0.0.1";
+        target_port = local_server_.TcpPort();
+    }
+
+    if (target_port == 0) return;
+
+    JoinConnectThread();
+    uint64_t gen = connect_gen_.fetch_add(1) + 1;
+    std::vector<std::pair<std::string, uint16_t>> cands = {{target_host, target_port}};
+    connect_thread_ = std::thread(&ClientCore::ConnectCandidatesWorker, this, gen,
+                                  std::move(cands), std::string{}, target_host, std::string{}, true, false);
+}
+
+void ClientCore::AuthRegister(const std::string& email, const std::string& handle,
+                              const std::string& display_name, const std::string& password) {
+    AuthServerConfig cfg_copy = GetAuthConfig();
+    if (cfg_copy.HasSupabaseConfigured()) {
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            auth_busy_ = true;
+            auth_feedback_msg_.clear();
+            auth_feedback_is_error_ = false;
+        }
+        JoinCloudAuthThread();
+        cloud_auth_thread_ = std::thread([this, cfg_copy, email, handle, display_name, password]() {
+            SupabaseAuthResult r = SupabaseSignUp(cfg_copy, email, handle, display_name, password);
+            ApplySupabaseAuthResult(r, false);
+        });
+        return;
+    }
+
+    if (!cfg_copy.HasEmailProvider() && cfg_copy.auth_server_host.empty()) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auth_feedback_msg_ = "Conecte a nuvem Supabase em 'Conectar nuvem' para ativar cadastro e código por e-mail.";
+        auth_feedback_is_error_ = true;
+        return;
+    }
+
+    EnsureAuthBackendConnected();
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auth_busy_ = true;
+        auth_feedback_msg_.clear();
+        auth_feedback_is_error_ = false;
+    }
+    if (!SendControl({
+            {"type", "auth_register"},
+            {"email", email},
+            {"handle", handle},
+            {"display_name", display_name},
+            {"password", password}
+        })) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auth_busy_ = false;
+        auth_feedback_msg_ = "Conectando ao serviço de contas... tente novamente em 1 segundo.";
+        auth_feedback_is_error_ = true;
+    }
+}
+
+void ClientCore::AuthVerifyCode(const std::string& email, const std::string& code) {
+    AuthServerConfig cfg_copy = GetAuthConfig();
+    if (cfg_copy.HasSupabaseConfigured()) {
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            auth_busy_ = true;
+            auth_feedback_msg_.clear();
+            auth_feedback_is_error_ = false;
+        }
+        JoinCloudAuthThread();
+        cloud_auth_thread_ = std::thread([this, cfg_copy, email, code]() {
+            SupabaseAuthResult r = SupabaseVerifyEmailOtp(cfg_copy, email, code);
+            ApplySupabaseAuthResult(r, false);
+        });
+        return;
+    }
+
+    EnsureAuthBackendConnected();
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auth_busy_ = true;
+        auth_feedback_msg_.clear();
+        auth_feedback_is_error_ = false;
+    }
+    if (!SendControl({
+            {"type", "auth_verify_code"},
+            {"email", email},
+            {"code", code}
+        })) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auth_busy_ = false;
+        auth_feedback_msg_ = "Sem conexão com o servidor de autenticação.";
+        auth_feedback_is_error_ = true;
+    }
+}
+
+void ClientCore::AuthResendCode(const std::string& email) {
+    AuthServerConfig cfg_copy = GetAuthConfig();
+    if (cfg_copy.HasSupabaseConfigured()) {
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            auth_busy_ = true;
+            auth_feedback_msg_.clear();
+            auth_feedback_is_error_ = false;
+        }
+        JoinCloudAuthThread();
+        cloud_auth_thread_ = std::thread([this, cfg_copy, email]() {
+            SupabaseAuthResult r = SupabaseResendOtp(cfg_copy, email);
+            ApplySupabaseAuthResult(r, false);
+        });
+        return;
+    }
+
+    EnsureAuthBackendConnected();
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auth_busy_ = true;
+        auth_feedback_msg_.clear();
+        auth_feedback_is_error_ = false;
+    }
+    SendControl({{"type", "auth_resend_code"}, {"email", email}});
+}
+
+void ClientCore::AuthLogin(const std::string& email, const std::string& password) {
+    AuthServerConfig cfg_copy = GetAuthConfig();
+    if (cfg_copy.HasSupabaseConfigured()) {
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            auth_busy_ = true;
+            auth_feedback_msg_.clear();
+            auth_feedback_is_error_ = false;
+        }
+        JoinCloudAuthThread();
+        cloud_auth_thread_ = std::thread([this, cfg_copy, email, password]() {
+            SupabaseAuthResult r = SupabaseSignInPassword(cfg_copy, email, password);
+            ApplySupabaseAuthResult(r, false);
+        });
+        return;
+    }
+
+    if (!cfg_copy.HasEmailProvider() && cfg_copy.auth_server_host.empty()) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auth_feedback_msg_ = "Conecte a nuvem Supabase em 'Conectar nuvem' para entrar na sua conta.";
+        auth_feedback_is_error_ = true;
+        return;
+    }
+
+    EnsureAuthBackendConnected();
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auth_busy_ = true;
+        auth_feedback_msg_.clear();
+        auth_feedback_is_error_ = false;
+    }
+    if (!SendControl({
+            {"type", "auth_login"},
+            {"email", email},
+            {"password", password}
+        })) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auth_busy_ = false;
+        auth_feedback_msg_ = "Conectando ao serviço de contas... tente novamente em 1 segundo.";
+        auth_feedback_is_error_ = true;
+    }
+}
+
+void ClientCore::AuthStartGoogleLogin(const std::string& desired_handle) {
+    if (google_oauth_active_.load()) return;
+    AuthServerConfig cfg_copy = GetAuthConfig();
+
+    if (cfg_copy.HasSupabaseConfigured()) {
+        StopEmailConfirmListener();
+        JoinGoogleThread();
+        google_oauth_cancel_.store(false);
+        google_oauth_active_.store(true);
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            auth_busy_ = true;
+            auth_feedback_msg_ = "Escolha sua conta Google na aba aberta no navegador...";
+            auth_feedback_is_error_ = false;
+        }
+        google_oauth_thread_ = std::thread([this, cfg_copy]() {
+            SupabaseAuthResult sr = SupabaseSignInWithGoogle(cfg_copy, google_oauth_cancel_, 180);
+            google_oauth_active_.store(false);
+            ApplySupabaseAuthResult(sr, false);
+        });
+        return;
+    }
+
+    if (!cfg_copy.HasGoogleOAuth()) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auth_feedback_msg_ = "Conecte a nuvem Supabase em 'Conectar nuvem' para ativar o login 1-clique com Google.";
+        auth_feedback_is_error_ = true;
+        return;
+    }
+
+    EnsureAuthBackendConnected();
+    JoinGoogleThread();
+    google_oauth_cancel_.store(false);
+    google_oauth_active_.store(true);
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auth_busy_ = true;
+        auth_feedback_msg_ = "Escolha sua conta Google na aba aberta no navegador...";
+        auth_feedback_is_error_ = false;
+    }
+
+    google_oauth_thread_ = std::thread([this, cfg_copy, desired_handle]() {
+        GoogleOAuthResult gr = RunGoogleOAuthDesktopFlow(cfg_copy, google_oauth_cancel_, 180);
+        google_oauth_active_.store(false);
+        if (!gr.ok) {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            auth_busy_ = false;
+            auth_feedback_msg_ = gr.error;
+            auth_feedback_is_error_ = true;
+            return;
+        }
+        if (!SendControl({
+                {"type", "auth_google"},
+                {"access_token", gr.access_token},
+                {"desired_handle", desired_handle}
+            })) {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            auth_busy_ = false;
+            auth_feedback_msg_ = "Conexão perdida durante autenticação Google.";
+            auth_feedback_is_error_ = true;
+        }
+    });
+}
+
+void ClientCore::AuthCancelGoogleLogin() {
+    google_oauth_cancel_.store(true);
+}
+
+void ClientCore::AuthLogout() {
+    AuthCancelGoogleLogin();
+    StopEmailConfirmListener();
+    StopCloudFriendsLoop();
+    LeaveVoiceChannel();
+    if (net_running_.load()) {
+        SendControl({{"type", "auth_logout"}});
+    }
+    Disconnect();
+    StopLocalHost(false);
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auto_resume_pending_.store(false);
+        reconnect_waiting_ = false;
+        reconnect_target_link_.clear();
+        reconnect_target_name_.clear();
+        active_remote_link_.clear();
+        authenticated_ = false;
+        auth_busy_ = false;
+        auth_needs_verification_ = false;
+        auth_pending_email_.clear();
+        auth_feedback_msg_.clear();
+        auth_feedback_is_error_ = false;
+        cloud_access_token_.clear();
+        cloud_token_refresh_at_ms_ = 0;
+        self_account_ = AccountProfile{};
+        friends_.clear();
+        friend_requests_.clear();
+        config_.session_token.clear();
+        config_.supabase_refresh_token.clear();
+        config_.cached_account_id = 0;
+        config_.cached_cloud_uuid.clear();
+        config_.cached_handle.clear();
+        config_.cached_is_app_owner = false;
+        SaveConfigIfLoaded();
+        BumpStateVersion();
+    }
+}
+
+void ClientCore::ClearAuthFeedback() {
+    StopEmailConfirmListener();
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    auth_feedback_msg_.clear();
+    auth_feedback_is_error_ = false;
+    auth_needs_verification_ = false;
+    BumpStateVersion();
+}
+
+AuthServerConfig ClientCore::GetAuthConfig() const {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    return auth_config_;
+}
+
+void ClientCore::UpdateAuthConfig(const AuthServerConfig& cfg) {
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auth_config_ = cfg;
+        if (config_loaded_) auth_config_.Save();
+    }
+    local_server_.SetAuthConfig(cfg);
+}
+
+void ClientCore::SendFriendRequest(const std::string& handle_or_email) {
+    if (handle_or_email.empty()) return;
+    AuthServerConfig sb_cfg;
+    std::string sb_tok, sb_uuid;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        sb_cfg = auth_config_;
+        sb_tok = cloud_access_token_;
+        sb_uuid = self_account_.cloud_uuid;
+    }
+    if (sb_cfg.HasSupabaseConfigured() && !sb_tok.empty() && !sb_uuid.empty()) {
+        std::thread([this, sb_cfg, sb_tok, sb_uuid, handle_or_email]() {
+            std::string msg;
+            bool ok = SupabaseSendFriendRequest(sb_cfg, sb_tok, sb_uuid, handle_or_email, msg);
+            if (!msg.empty()) {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                pending_notifications_.push_back(msg);
+            }
+            if (ok) RefreshCloudFriendsAsync();
+        }).detach();
+        return;
+    }
+    SendControl({{"type", "friend_request"}, {"target", handle_or_email}});
+}
+
+void ClientCore::RespondFriendRequest(uint64_t account_id, bool accept) {
+    AuthServerConfig sb_cfg;
+    std::string sb_tok, sb_uuid, other_uuid;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        sb_cfg = auth_config_;
+        sb_tok = cloud_access_token_;
+        sb_uuid = self_account_.cloud_uuid;
+        for (const auto& r : friend_requests_) {
+            if (r.account_id == account_id) { other_uuid = r.cloud_uuid; break; }
+        }
+    }
+    if (sb_cfg.HasSupabaseConfigured() && !sb_tok.empty() && !sb_uuid.empty() && !other_uuid.empty()) {
+        std::thread([this, sb_cfg, sb_tok, sb_uuid, other_uuid, accept]() {
+            std::string err;
+            if (!SupabaseRespondFriendRequest(sb_cfg, sb_tok, sb_uuid, other_uuid, accept, err) && !err.empty()) {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                pending_notifications_.push_back(err);
+            }
+            RefreshCloudFriendsAsync();
+        }).detach();
+        return;
+    }
+    SendControl({{"type", "friend_respond"}, {"account_id", account_id}, {"accept", accept}});
+}
+
+void ClientCore::RemoveFriend(uint64_t account_id) {
+    AuthServerConfig sb_cfg;
+    std::string sb_tok, sb_uuid, other_uuid;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        sb_cfg = auth_config_;
+        sb_tok = cloud_access_token_;
+        sb_uuid = self_account_.cloud_uuid;
+        for (const auto& f : friends_) {
+            if (f.account_id == account_id) { other_uuid = f.cloud_uuid; break; }
+        }
+    }
+    if (sb_cfg.HasSupabaseConfigured() && !sb_tok.empty() && !sb_uuid.empty() && !other_uuid.empty()) {
+        std::thread([this, sb_cfg, sb_tok, sb_uuid, other_uuid]() {
+            std::string err;
+            if (!SupabaseRemoveFriend(sb_cfg, sb_tok, sb_uuid, other_uuid, err) && !err.empty()) {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                pending_notifications_.push_back(err);
+            }
+            RefreshCloudFriendsAsync();
+        }).detach();
+        return;
+    }
+    SendControl({{"type", "friend_remove"}, {"account_id", account_id}});
+}
+
+void ClientCore::CreateRole(uint64_t guild_id, const std::string& name, uint32_t color, uint32_t permissions, bool hoist) {
+    SendControl({
+        {"type", "create_role"},
+        {"guild_id", guild_id},
+        {"name", name},
+        {"color", color & 0xFFFFFFu},
+        {"permissions", permissions},
+        {"hoist", hoist}
+    });
+}
+
+void ClientCore::UpdateRole(uint64_t guild_id, const RoleInfo& role) {
+    SendControl({
+        {"type", "update_role"},
+        {"guild_id", guild_id},
+        {"role_id", role.id},
+        {"name", role.name},
+        {"color", role.color & 0xFFFFFFu},
+        {"permissions", role.permissions},
+        {"position", role.position},
+        {"hoist", role.hoist}
+    });
+}
+
+void ClientCore::DeleteRole(uint64_t guild_id, uint64_t role_id) {
+    SendControl({
+        {"type", "delete_role"},
+        {"guild_id", guild_id},
+        {"role_id", role_id}
+    });
+}
+
+void ClientCore::AssignRole(uint64_t guild_id, uint64_t target_account_id, uint64_t role_id, bool assign) {
+    SendControl({
+        {"type", "assign_role"},
+        {"guild_id", guild_id},
+        {"target_account_id", target_account_id},
+        {"role_id", role_id},
+        {"assign", assign}
+    });
+}
+
+void ClientCore::ModerateMember(uint64_t guild_id, uint32_t target_peer_id, uint64_t target_account_id,
+                                const std::string& action, const std::string& reason) {
+    SendControl({
+        {"type", "moderate_member"},
+        {"guild_id", guild_id},
+        {"target_peer_id", target_peer_id},
+        {"target_account_id", target_account_id},
+        {"action", action},
+        {"reason", reason}
+    });
+}
+
+void ClientCore::DeleteChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id) {
+    SendControl({
+        {"type", "delete_message"},
+        {"guild_id", guild_id},
+        {"channel_id", channel_id},
+        {"message_id", message_id}
+    });
+}
+
+void ClientCore::CreateGuild(const std::string& name, uint32_t accent_color, bool open_to_all) {
+    if (kSingleOfficialServerMode && config_loaded_) return;
+    SendControl({
+        {"type", "create_guild"},
+        {"name", name},
+        {"accent_color", accent_color & 0xFFFFFFu},
+        {"open_to_all", open_to_all}
+    });
+}
+
+void ClientCore::JoinGuild(const std::string& invite_code) {
+    SendControl({{"type", "join_guild"}, {"invite_code", invite_code}});
+}
+
+void ClientCore::DeleteGuild(uint64_t guild_id) {
+    if (kSingleOfficialServerMode && config_loaded_) return;
+    SendControl({{"type", "delete_guild"}, {"guild_id", guild_id}});
+}
+
+void ClientCore::CreateChannel(uint64_t guild_id, const std::string& name, ChannelType type, const std::string& topic) {
+    SendControl({
+        {"type", "create_channel"},
+        {"guild_id", guild_id},
+        {"name", name},
+        {"channel_type", static_cast<int>(type)},
+        {"topic", topic}
+    });
+}
+
+void ClientCore::UpdateChannel(uint64_t guild_id, uint64_t channel_id, const std::string& name, const std::string& topic) {
+    if (guild_id == 0 || channel_id == 0 || name.empty()) return;
+    SendControl({
+        {"type", "update_channel"},
+        {"guild_id", guild_id},
+        {"channel_id", channel_id},
+        {"name", name},
+        {"topic", topic}
+    });
+}
+
+void ClientCore::DeleteChannel(uint64_t guild_id, uint64_t channel_id) {
+    SendControl({
+        {"type", "delete_channel"},
+        {"guild_id", guild_id},
+        {"channel_id", channel_id}
+    });
+}
+
+void ClientCore::SendChatMessage(uint64_t guild_id, uint64_t channel_id, const std::string& content, uint64_t reply_to_id) {
+    if (content.empty()) return;
+    nlohmann::json payload{
+        {"type", "send_message"},
+        {"guild_id", guild_id},
+        {"channel_id", channel_id},
+        {"content", content}
+    };
+    if (reply_to_id != 0) {
+        payload["reply_to_id"] = reply_to_id;
+    }
+    SendControl(payload);
+}
+
+void ClientCore::EditChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& new_content) {
+    if (new_content.empty() || message_id == 0) return;
+    SendControl({
+        {"type", "edit_message"},
+        {"guild_id", guild_id},
+        {"channel_id", channel_id},
+        {"message_id", message_id},
+        {"content", new_content}
+    });
+}
+
+void ClientCore::PinChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id) {
+    if (message_id == 0) return;
+    SendControl({
+        {"type", "pin_message"},
+        {"guild_id", guild_id},
+        {"channel_id", channel_id},
+        {"message_id", message_id}
+    });
+}
+
+void ClientCore::ToggleMessageReaction(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& emoji) {
+    if (message_id == 0 || emoji.empty()) return;
+    SendControl({
+        {"type", "toggle_reaction"},
+        {"guild_id", guild_id},
+        {"channel_id", channel_id},
+        {"message_id", message_id},
+        {"emoji", emoji}
+    });
+}
+
+void ClientCore::SendTypingIndicator(uint64_t guild_id, uint64_t channel_id) {
+    if (!net_running_.load() || guild_id == 0 || channel_id == 0) return;
+    const uint32_t now_ms = NowSteadyMs();
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (last_typing_sent_ms_ != 0 && (now_ms - last_typing_sent_ms_) < 2800u) return;
+        last_typing_sent_ms_ = now_ms;
+    }
+    SendControl({
+        {"type", "typing_start"},
+        {"guild_id", guild_id},
+        {"channel_id", channel_id}
+    });
+}
+
+void ClientCore::RequestHistory(uint64_t guild_id, uint64_t channel_id) {
+    SendControl({
+        {"type", "fetch_history"},
+        {"guild_id", guild_id},
+        {"channel_id", channel_id},
+        {"all", true},
+        {"limit", 0}
+    });
+}
+
+void ClientCore::StopAllFileTransfers() {
+    std::vector<std::shared_ptr<ActiveTransfer>> list;
+    {
+        std::lock_guard<std::mutex> lk(transfer_mtx_);
+        for (auto& t : file_transfers_) {
+            t->cancel.store(true);
+            list.push_back(t);
+        }
+        file_transfers_.clear();
+        has_file_transfers_.store(false, std::memory_order_release);
+    }
+    for (auto& t : list) {
+        if (t->worker.joinable()) {
+            t->worker.join();
+        }
+    }
+}
+
+std::string ClientCore::UploadChatFile(uint64_t guild_id, uint64_t channel_id,
+                                       const std::string& local_path, const std::string& caption) {
+    if (!net_running_.load() || guild_id == 0 || channel_id == 0 || local_path.empty()) return {};
+
+    std::filesystem::path fpath = PathFromUtf8(local_path);
+    HANDLE hf = CreateFileW(fpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        pending_notifications_.push_back("Não foi possível abrir o arquivo selecionado.");
+        return {};
+    }
+    LARGE_INTEGER li{};
+    bool got_sz = GetFileSizeEx(hf, &li) != FALSE && li.QuadPart >= 0;
+    CloseHandle(hf);
+    if (!got_sz) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        pending_notifications_.push_back("Não foi possível ler o tamanho do arquivo.");
+        return {};
+    }
+    const uint64_t size_bytes = static_cast<uint64_t>(li.QuadPart);
+    const std::string filename = SanitizeAttachmentFilename(local_path);
+
+    std::string ext;
+    size_t dot = filename.rfind('.');
+    if (dot != std::string::npos) {
+        ext = filename.substr(dot);
+        for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    const bool is_gif = (ext == ".gif");
+    const bool is_image = is_gif || ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".webp";
+    std::string mime = "application/octet-stream";
+    if (is_gif) mime = "image/gif";
+    else if (ext == ".png") mime = "image/png";
+    else if (ext == ".jpg" || ext == ".jpeg") mime = "image/jpeg";
+    else if (ext == ".bmp") mime = "image/bmp";
+    else if (ext == ".webp") mime = "image/webp";
+    else if (ext == ".mp4") mime = "video/mp4";
+    else if (ext == ".mkv") mime = "video/x-matroska";
+    else if (ext == ".webm") mime = "video/webm";
+    else if (ext == ".mp3") mime = "audio/mpeg";
+    else if (ext == ".wav") mime = "audio/wav";
+    else if (ext == ".pdf") mime = "application/pdf";
+    else if (ext == ".zip") mime = "application/zip";
+
+    std::string thumb_hash;
+    std::string thumb_b64;
+    if (is_image && size_bytes <= 16ULL * 1024ULL * 1024ULL) {
+        std::vector<uint8_t> preview_bytes;
+        if (PrepareChatPreviewForUpload(local_path, preview_bytes) && !preview_bytes.empty()) {
+            thumb_hash = ComputeMediaHashHex(preview_bytes.data(), preview_bytes.size());
+            thumb_b64 = MediaBase64Encode(preview_bytes.data(), preview_bytes.size());
+            std::lock_guard<std::mutex> mlk(media_mtx_);
+            media_bytes_[thumb_hash] = std::move(preview_bytes);
+        }
+    }
+
+    const std::string req_id = GenerateRandomHexToken(16);
+    auto tr = std::make_shared<ActiveTransfer>();
+    tr->info.transfer_id = req_id;
+    tr->info.guild_id = guild_id;
+    tr->info.channel_id = channel_id;
+    tr->info.filename = filename;
+    tr->info.local_path = local_path;
+    tr->info.is_upload = true;
+    tr->info.bytes_done = 0;
+    tr->info.total_bytes = size_bytes;
+    tr->info.active = true;
+
+    {
+        std::lock_guard<std::mutex> lk(transfer_mtx_);
+        file_transfers_.push_back(tr);
+        has_file_transfers_.store(true, std::memory_order_release);
+    }
+
+    SendControl({
+        {"type", "file_upload_init"},
+        {"client_req_id", req_id},
+        {"guild_id", guild_id},
+        {"channel_id", channel_id},
+        {"filename", filename},
+        {"size_bytes", size_bytes},
+        {"mime_type", mime},
+        {"caption", caption},
+        {"is_image", is_image},
+        {"is_gif", is_gif},
+        {"thumb_hash", thumb_hash},
+        {"thumb_b64", thumb_b64}
+    });
+    return req_id;
+}
+
+std::string ClientCore::DownloadChatFile(const ChatAttachment& att, const std::string& custom_dest_path) {
+    if (!net_running_.load() || att.file_id.empty()) return {};
+
+    std::string dest = custom_dest_path;
+    if (dest.empty()) {
+        std::string safe = SanitizeAttachmentFilename(att.filename);
+        std::filesystem::path base_dir = PathFromUtf8(GetDownloadsDirUtf8());
+        std::filesystem::path cand = base_dir / PathFromUtf8(safe);
+        if (std::filesystem::exists(cand)) {
+            std::string stem = safe;
+            std::string ext;
+            size_t dot = safe.rfind('.');
+            if (dot != std::string::npos && dot > 0) {
+                stem = safe.substr(0, dot);
+                ext = safe.substr(dot);
+            }
+            for (int n = 1; n < 1000; ++n) {
+                cand = base_dir / PathFromUtf8(stem + " (" + std::to_string(n) + ")" + ext);
+                if (!std::filesystem::exists(cand)) break;
+            }
+        }
+        int wn = WideCharToMultiByte(CP_UTF8, 0, cand.wstring().c_str(), -1, nullptr, 0, nullptr, nullptr);
+        if (wn > 1) {
+            dest.resize(static_cast<size_t>(wn - 1));
+            WideCharToMultiByte(CP_UTF8, 0, cand.wstring().c_str(), -1, dest.data(), wn, nullptr, nullptr);
+        }
+    }
+    if (dest.empty()) return {};
+
+    const std::string req_id = GenerateRandomHexToken(16);
+    auto tr = std::make_shared<ActiveTransfer>();
+    tr->info.transfer_id = req_id;
+    tr->info.file_id = att.file_id;
+    tr->info.filename = att.filename;
+    tr->info.local_path = dest;
+    tr->info.is_upload = false;
+    tr->info.bytes_done = 0;
+    tr->info.total_bytes = att.size_bytes;
+    tr->info.active = true;
+    tr->expected_sha256 = att.sha256;
+
+    {
+        std::lock_guard<std::mutex> lk(transfer_mtx_);
+        file_transfers_.push_back(tr);
+        has_file_transfers_.store(true, std::memory_order_release);
+    }
+
+    SendControl({
+        {"type", "file_download_init"},
+        {"client_req_id", req_id},
+        {"file_id", att.file_id}
+    });
+    return req_id;
+}
+
+void ClientCore::CancelFileTransfer(const std::string& transfer_id) {
+    std::lock_guard<std::mutex> lk(transfer_mtx_);
+    for (auto& t : file_transfers_) {
+        if (t->info.transfer_id == transfer_id) {
+            t->cancel.store(true);
+            t->info.cancelled = true;
+            break;
+        }
+    }
+}
+
+void ClientCore::DismissFileTransfer(const std::string& transfer_id) {
+    std::shared_ptr<ActiveTransfer> to_join;
+    {
+        std::lock_guard<std::mutex> lk(transfer_mtx_);
+        for (auto it = file_transfers_.begin(); it != file_transfers_.end(); ++it) {
+            if ((*it)->info.transfer_id == transfer_id && (*it)->done.load()) {
+                to_join = *it;
+                file_transfers_.erase(it);
+                has_file_transfers_.store(!file_transfers_.empty(), std::memory_order_release);
+                break;
+            }
+        }
+    }
+    if (to_join && to_join->worker.joinable()) {
+        to_join->worker.join();
+    }
+}
+
+std::vector<FileTransferProgress> ClientCore::GetFileTransfers() const {
+    if (!has_file_transfers_.load(std::memory_order_acquire)) return {};
+    std::lock_guard<std::mutex> lk(transfer_mtx_);
+    std::vector<FileTransferProgress> out;
+    out.reserve(file_transfers_.size());
+    for (const auto& t : file_transfers_) {
+        out.push_back(t->info);
+    }
+    return out;
+}
+
+std::string ClientCore::GetDownloadedFilePath(const std::string& file_id, bool verify_on_disk) const {
+    if (file_id.empty() || !has_downloaded_files_.load(std::memory_order_acquire)) return {};
+    std::lock_guard<std::mutex> lk(transfer_mtx_);
+    auto it = downloaded_files_.find(file_id);
+    if (it == downloaded_files_.end()) return {};
+    if (verify_on_disk) {
+        std::error_code ec;
+        if (!std::filesystem::exists(PathFromUtf8(it->second), ec)) {
+            return {};
+        }
+    }
+    return it->second;
+}
+
+void ClientCore::StartUploadStreamWorker(const std::string& req_id, const std::string& token, const std::string& file_id) {
+    std::string host;
+    uint16_t port = 0;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        host = connected_host_;
+        port = connected_port_;
+    }
+
+    std::lock_guard<std::mutex> tlk(transfer_mtx_);
+    std::shared_ptr<ActiveTransfer> tr;
+    for (auto& t : file_transfers_) {
+        if (t->info.transfer_id == req_id) {
+            t->info.file_id = file_id;
+            tr = t;
+            break;
+        }
+    }
+    if (!tr || tr->cancel.load() || !net_running_.load() || tr->worker.joinable()) return;
+
+    tr->worker = std::thread([this, tr, host, port, token, file_id]() {
+        auto finish_err = [&](const std::string& err) {
+            {
+                std::lock_guard<std::mutex> lk(transfer_mtx_);
+                tr->info.active = false;
+                tr->info.failed = !tr->cancel.load();
+                tr->info.cancelled = tr->cancel.load();
+                tr->info.error = err;
+            }
+            tr->done.store(true);
+            if (!err.empty() && !tr->cancel.load()) {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                pending_notifications_.push_back(err);
+            }
+        };
+
+        if (host.empty() || port == 0 || token.size() != 64) {
+            finish_err("Sem conexão ativa para enviar o arquivo.");
+            return;
+        }
+
+        HANDLE hf = CreateFileW(PathFromUtf8(tr->info.local_path).c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) {
+            finish_err("Falha ao abrir arquivo local para envio.");
+            return;
+        }
+
+        TcpSocket sock;
+        if (!sock.Connect(host, port, 8000)) {
+            CloseHandle(hf);
+            finish_err("Não foi possível abrir canal de streaming de arquivo.");
+            return;
+        }
+
+        uint8_t hdr[72]{};
+        uint32_t magic = kTcpFileMagic;
+        std::memcpy(hdr, &magic, 4);
+        hdr[4] = 1; // Upload
+        std::memcpy(hdr + 8, token.data(), 64);
+        if (!sock.SendAll(hdr, sizeof(hdr))) {
+            CloseHandle(hf);
+            sock.Close();
+            finish_err("Falha ao iniciar envio de arquivo.");
+            return;
+        }
+
+        std::vector<uint8_t> buf(kFileStreamChunkBytes);
+        uint64_t total = tr->info.total_bytes;
+        uint64_t sent = 0;
+        auto t_start = std::chrono::steady_clock::now();
+        auto last_ui = t_start;
+        bool ok = true;
+
+        while (sent < total && !tr->cancel.load() && net_running_.load()) {
+            DWORD want = static_cast<DWORD>(std::min<uint64_t>(total - sent, buf.size()));
+            DWORD got = 0;
+            if (!ReadFile(hf, buf.data(), want, &got, nullptr) || got == 0) {
+                ok = false;
+                break;
+            }
+            if (!sock.SendAll(buf.data(), static_cast<size_t>(got))) {
+                ok = false;
+                break;
+            }
+            sent += static_cast<uint64_t>(got);
+
+            auto now = std::chrono::steady_clock::now();
+            if (sent == total || std::chrono::duration_cast<std::chrono::milliseconds>(now - last_ui).count() >= 60) {
+                double sec = std::max(0.001, std::chrono::duration<double>(now - t_start).count());
+                float mbps = static_cast<float>((static_cast<double>(sent) / (1024.0 * 1024.0)) / sec);
+                std::lock_guard<std::mutex> lk(transfer_mtx_);
+                tr->info.bytes_done = sent;
+                tr->info.speed_mbps = mbps;
+                last_ui = now;
+            }
+        }
+        CloseHandle(hf);
+
+        if (tr->cancel.load()) {
+            sock.Close();
+            finish_err("Envio cancelado.");
+            return;
+        }
+        if (!ok || sent != total) {
+            sock.Close();
+            finish_err("Envio interrompido antes de concluir.");
+            return;
+        }
+
+        uint8_t ack[65]{};
+        if (!sock.RecvExact(ack, sizeof(ack), 30000) || ack[0] != 1) {
+            sock.Close();
+            finish_err("O servidor não confirmou o recebimento do arquivo.");
+            return;
+        }
+        sock.Close();
+
+        {
+            std::lock_guard<std::mutex> lk(transfer_mtx_);
+            tr->info.bytes_done = total;
+            tr->info.active = false;
+            tr->info.completed = true;
+            downloaded_files_[file_id] = tr->info.local_path;
+            has_downloaded_files_.store(true, std::memory_order_release);
+        }
+        tr->done.store(true);
+        BumpStateVersion();
+    });
+}
+
+void ClientCore::StartDownloadStreamWorker(const std::string& req_id, const std::string& token,
+                                           const std::string& file_id, uint64_t expected_size,
+                                           const std::string& expected_sha) {
+    std::string host;
+    uint16_t port = 0;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        host = connected_host_;
+        port = connected_port_;
+    }
+
+    std::lock_guard<std::mutex> tlk(transfer_mtx_);
+    std::shared_ptr<ActiveTransfer> tr;
+    for (auto& t : file_transfers_) {
+        if (t->info.transfer_id == req_id) {
+            if (expected_size > 0) t->info.total_bytes = expected_size;
+            if (!expected_sha.empty()) t->expected_sha256 = expected_sha;
+            tr = t;
+            break;
+        }
+    }
+    if (!tr || tr->cancel.load() || !net_running_.load() || tr->worker.joinable()) return;
+
+    tr->worker = std::thread([this, tr, host, port, token, file_id]() {
+        std::filesystem::path dst_p = PathFromUtf8(tr->info.local_path);
+        std::filesystem::path part_p = dst_p;
+        part_p += L".part";
+
+        auto finish_err = [&](const std::string& err) {
+            DeleteFileW(part_p.c_str());
+            {
+                std::lock_guard<std::mutex> lk(transfer_mtx_);
+                tr->info.active = false;
+                tr->info.failed = !tr->cancel.load();
+                tr->info.cancelled = tr->cancel.load();
+                tr->info.error = err;
+            }
+            tr->done.store(true);
+            if (!err.empty() && !tr->cancel.load()) {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                pending_notifications_.push_back(err);
+            }
+        };
+
+        if (host.empty() || port == 0 || token.size() != 64) {
+            finish_err("Sem conexão ativa para baixar o arquivo.");
+            return;
+        }
+
+        TcpSocket sock;
+        if (!sock.Connect(host, port, 8000)) {
+            finish_err("Falha ao abrir canal de download.");
+            return;
+        }
+
+        uint8_t hdr[72]{};
+        uint32_t magic = kTcpFileMagic;
+        std::memcpy(hdr, &magic, 4);
+        hdr[4] = 2; // Download
+        std::memcpy(hdr + 8, token.data(), 64);
+        if (!sock.SendAll(hdr, sizeof(hdr))) {
+            sock.Close();
+            finish_err("Falha ao solicitar arquivo.");
+            return;
+        }
+
+        uint8_t resp[9]{};
+        if (!sock.RecvExact(resp, sizeof(resp), 15000) || resp[0] != 1) {
+            sock.Close();
+            finish_err("Arquivo indisponível no servidor.");
+            return;
+        }
+        uint64_t total = 0;
+        std::memcpy(&total, resp + 1, sizeof(total));
+        {
+            std::lock_guard<std::mutex> lk(transfer_mtx_);
+            tr->info.total_bytes = total;
+        }
+
+        if (dst_p.has_parent_path()) {
+            std::error_code ec;
+            std::filesystem::create_directories(dst_p.parent_path(), ec);
+        }
+        HANDLE hf = CreateFileW(part_p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) {
+            sock.Close();
+            finish_err("Não foi possível criar o arquivo de destino.");
+            return;
+        }
+
+        StreamingSha256 hasher;
+        hasher.Init();
+
+        std::vector<uint8_t> buf(kFileStreamChunkBytes);
+        uint64_t recvd = 0;
+        auto t_start = std::chrono::steady_clock::now();
+        auto last_ui = t_start;
+        bool ok = true;
+
+        while (recvd < total && !tr->cancel.load() && net_running_.load()) {
+            size_t want = static_cast<size_t>(std::min<uint64_t>(total - recvd, buf.size()));
+            int got = sock.RecvSome(buf.data(), want, 15000);
+            if (got <= 0) {
+                ok = false;
+                break;
+            }
+            DWORD written = 0;
+            if (!WriteFile(hf, buf.data(), static_cast<DWORD>(got), &written, nullptr) ||
+                written != static_cast<DWORD>(got)) {
+                ok = false;
+                break;
+            }
+            hasher.Update(buf.data(), static_cast<size_t>(got));
+            recvd += static_cast<uint64_t>(got);
+
+            auto now = std::chrono::steady_clock::now();
+            if (recvd == total || std::chrono::duration_cast<std::chrono::milliseconds>(now - last_ui).count() >= 60) {
+                double sec = std::max(0.001, std::chrono::duration<double>(now - t_start).count());
+                float mbps = static_cast<float>((static_cast<double>(recvd) / (1024.0 * 1024.0)) / sec);
+                std::lock_guard<std::mutex> lk(transfer_mtx_);
+                tr->info.bytes_done = recvd;
+                tr->info.speed_mbps = mbps;
+                last_ui = now;
+            }
+        }
+        CloseHandle(hf);
+        sock.Close();
+
+        if (tr->cancel.load()) {
+            finish_err("Download cancelado.");
+            return;
+        }
+        if (!ok || recvd != total) {
+            finish_err("Download interrompido antes de concluir.");
+            return;
+        }
+
+        std::string got_sha;
+        hasher.FinalHex(got_sha);
+        if (!tr->expected_sha256.empty() && !got_sha.empty() && got_sha != tr->expected_sha256) {
+            finish_err("Falha na verificação de integridade SHA-256 do arquivo.");
+            return;
+        }
+
+        if (!MoveFileExW(part_p.c_str(), dst_p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            finish_err("Falha ao finalizar salvamento do arquivo.");
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(transfer_mtx_);
+            tr->info.bytes_done = total;
+            tr->info.active = false;
+            tr->info.completed = true;
+            downloaded_files_[file_id] = tr->info.local_path;
+            has_downloaded_files_.store(true, std::memory_order_release);
+        }
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            pending_notifications_.push_back("Download concluído: " + tr->info.filename);
+        }
+        tr->done.store(true);
+        BumpStateVersion();
+    });
+}
+
+void ClientCore::JoinVoiceChannel(uint64_t guild_id, uint64_t channel_id) {
+    uint32_t auto_watch_id = 0;
+    bool changed_channel = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (conn_state_ != ConnectionState::Connected) return;
+        changed_channel = (active_voice_channel_id_ != channel_id);
+        active_voice_guild_id_ = guild_id;
+        active_voice_channel_id_ = channel_id;
+        if (changed_channel || voice_joined_at_ms_ == 0) {
+            voice_joined_at_ms_ = NowSteadyMs();
+        }
+        dismissed_streamer_id_ = 0;
+        BumpStateVersion();
+        if (watching_streamer_id_ == 0 && !streaming_active_.load()) {
+            for (const auto& p : peers_) {
+                if (p.voice_channel_id == channel_id && p.streaming && p.id != self_peer_id_) {
+                    auto_watch_id = p.id;
+                    break;
+                }
+            }
+        }
+    }
+    audio_.SetCallActive(true);
+    if (changed_channel) {
+        audio_.PlaySoundCue(SoundCue::CallJoin);
+    }
+    SendControl({
+        {"type", "join_voice"},
+        {"guild_id", guild_id},
+        {"channel_id", channel_id}
+    });
+    SendControl({
+        {"type", "voice_state"},
+        {"muted", audio_.IsMuted()},
+        {"deafened", audio_.IsDeafened()},
+        {"speaking", false}
+    });
+    if (auto_watch_id != 0) {
+        WatchStream(auto_watch_id);
+    }
+}
+
+void ClientCore::LeaveVoiceChannel() {
+    StopScreenShare();
+    WatchStream(0);
+    bool was_in_call = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        was_in_call = (active_voice_channel_id_ != 0);
+        active_voice_guild_id_ = 0;
+        active_voice_channel_id_ = 0;
+        voice_joined_at_ms_ = 0;
+        resume_voice_guild_id_ = 0;
+        resume_voice_channel_id_ = 0;
+        dismissed_streamer_id_ = 0;
+        BumpStateVersion();
+    }
+    audio_.SetCallActive(false);
+    if (was_in_call) {
+        audio_.PlaySoundCue(SoundCue::CallLeave);
+    }
+    SendControl({{"type", "leave_voice"}});
+}
+
+void ClientCore::SetMuted(bool muted) {
+    bool changed = (audio_.IsMuted() != muted);
+    audio_.SetMuted(muted);
+    if (changed) {
+        audio_.PlaySoundCue(muted ? SoundCue::Mute : SoundCue::Unmute);
+    }
+    SendControl({
+        {"type", "voice_state"},
+        {"muted", muted},
+        {"deafened", audio_.IsDeafened()},
+        {"speaking", false}
+    });
+}
+
+void ClientCore::SetDeafened(bool deafened) {
+    bool changed = (audio_.IsDeafened() != deafened);
+    audio_.SetDeafened(deafened);
+    if (changed) {
+        audio_.PlaySoundCue(deafened ? SoundCue::Deafen : SoundCue::Undeafen);
+    }
+    SendControl({
+        {"type", "voice_state"},
+        {"muted", audio_.IsMuted()},
+        {"deafened", deafened},
+        {"speaking", false}
+    });
+}
+
+bool ClientCore::StartScreenShare(const StreamSettings& settings) {
+    StopScreenShare();
+
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (conn_state_ != ConnectionState::Connected || active_voice_channel_id_ == 0) {
+            status_message_ = "Entre em um canal de voz antes de compartilhar tela.";
+            return false;
+        }
+    }
+
+    StreamSettings resolved = settings;
+    auto monitors = ScreenCapture::EnumerateMonitors();
+    uint32_t nat_w = 1920, nat_h = 1080;
+    if (!monitors.empty()) {
+        int idx = std::clamp(resolved.monitor_index, 0, static_cast<int>(monitors.size()) - 1);
+        resolved.monitor_index = idx;
+        nat_w = monitors[static_cast<size_t>(idx)].width;
+        nat_h = monitors[static_cast<size_t>(idx)].height;
+    }
+    ResolvePresetDimensions(resolved.preset, nat_w, nat_h, resolved.width, resolved.height);
+    resolved.fps = std::clamp(resolved.fps, 15u, 120u);
+    resolved.bitrate_kbps = std::clamp(resolved.bitrate_kbps, 1500u, 80000u);
+
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        config_.stream = resolved;
+        SaveConfigIfLoaded();
+    }
+    if (relay_mode_.load()) {
+        // Keep bitrate smoothly inside the TLS 443 Cloud Relay throughput budget without altering saved P2P/LAN preference
+        resolved.bitrate_kbps = std::min(resolved.bitrate_kbps, 3800u);
+        resolved.fps = std::min(resolved.fps, 60u);
+    }
+    {
+        std::lock_guard<std::mutex> dlk(decode_q_mtx_);
+        decode_queue_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> tlk(telem_mtx_);
+        telem_.stream_error.clear();
+    }
+
+    remote_stream_viewers_.store(0, std::memory_order_relaxed);
+    streaming_active_.store(true);
+    local_preview_enabled_.store(resolved.local_preview);
+    force_keyframe_.store(true);
+
+    if (resolved.local_preview) {
+        WatchStream(0);
+    }
+
+    SendControl({
+        {"type", "start_stream"},
+        {"stream_info", resolved}
+    });
+
+    if (resolved.capture_system_audio) {
+        audio_.StartLoopbackCapture([this](const uint8_t* opus, size_t len, uint32_t seq, bool) {
+            if (!net_running_.load() || !streaming_active_.load()) return;
+            // Zero-viewer gating: skip game audio upload completely when nobody is watching the stream!
+            if (remote_stream_viewers_.load(std::memory_order_relaxed) == 0) return;
+            uint32_t pid = 0, tok = 0;
+            Endpoint ep;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                pid = self_peer_id_;
+                tok = udp_token_;
+                ep = server_udp_ep_;
+            }
+            if (!ep.valid) return;
+            UdpAudioPacketHeader hdr{};
+            hdr.type = UdpPacketType::StreamAudio;
+            hdr.flags = 1;
+            hdr.payload_len = static_cast<uint16_t>(len);
+            hdr.sender_id = pid;
+            hdr.udp_token = tok;
+            hdr.seq = seq;
+            hdr.timestamp_ms = NowSteadyMs();
+            uint8_t pkt[kMaxUdpDatagramBytes];
+            const size_t pkt_len = SerializeUdpAudioInto(hdr, opus, len, pkt, sizeof(pkt));
+            if (pkt_len > 0) {
+                SendUdpSafe(pkt, pkt_len, ep);
+            }
+        });
+    }
+
+    stream_thread_ = std::thread(&ClientCore::StreamCaptureLoop, this, resolved);
+    return true;
+}
+
+void ClientCore::StopScreenShare() {
+    bool was_streaming = streaming_active_.exchange(false);
+    local_preview_enabled_.store(false);
+    remote_stream_viewers_.store(0, std::memory_order_relaxed);
+    audio_.StopLoopbackCapture();
+    if (stream_thread_.joinable()) {
+        stream_thread_.join();
+    }
+    if (was_streaming) {
+        SendControl({{"type", "stop_stream"}});
+    }
+    {
+        std::lock_guard<std::mutex> lk(telem_mtx_);
+        telem_.streaming_out = false;
+        telem_.encode_fps = 0.0f;
+        telem_.tx_bitrate_mbps = 0.0f;
+        if (telem_.is_local_preview) {
+            telem_.active = false;
+            telem_.is_local_preview = false;
+        }
+    }
+}
+
+void ClientCore::WatchStream(uint32_t streamer_id) {
+    watch_gen_.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (streamer_id == self_peer_id_) {
+            local_preview_enabled_.store(streaming_active_.load());
+            watching_streamer_id_ = 0;
+            dismissed_streamer_id_ = 0;
+            force_keyframe_.store(true);
+            return;
+        }
+        if (streamer_id == 0) {
+            if (watching_streamer_id_ != 0) dismissed_streamer_id_ = watching_streamer_id_;
+        } else {
+            dismissed_streamer_id_ = 0;
+        }
+        watching_streamer_id_ = streamer_id;
+        BumpStateVersion();
+    }
+
+    if (streamer_id != 0) {
+        local_preview_enabled_.store(false);
+    }
+    const uint32_t now_watch_ms = NowSteadyMs();
+    watching_started_ms_.store(streamer_id != 0 ? now_watch_ms : 0u, std::memory_order_relaxed);
+    last_video_rx_ms_.store(0u, std::memory_order_relaxed);
+    last_video_decoded_ms_.store(0u, std::memory_order_relaxed);
+    audio_.ClearRemoteStreamAudio();
+    {
+        std::lock_guard<std::mutex> lk(decode_q_mtx_);
+        decode_queue_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(telem_mtx_);
+        telem_.active = (streamer_id != 0);
+        telem_.is_local_preview = false;
+        telem_.decode_fps = 0.0f;
+        telem_.rx_bitrate_mbps = 0.0f;
+        telem_.dropped_frames = 0;
+        telem_.stream_error.clear();
+    }
+
+    SendControl({
+        {"type", "watch_stream"},
+        {"streamer_id", streamer_id}
+    });
+    if (streamer_id != 0) {
+        // Refresh our live NAT UDP endpoint on the SFU immediately BEFORE requesting the first keyframe!
+        uint32_t pid = 0, tok = 0;
+        Endpoint ep;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            pid = self_peer_id_;
+            tok = udp_token_;
+            ep = server_udp_ep_;
+        }
+        if (ep.valid && pid != 0) {
+            UdpControlPacket hello{};
+            hello.type = UdpPacketType::Hello;
+            hello.peer_id = pid;
+            hello.udp_token = tok;
+            hello.timestamp_us = NowSteadyUs();
+            uint8_t out[kUdpControlPacketSize];
+            SerializeUdpControl(hello, out);
+            SendUdpSafe(out, sizeof(out), ep);
+        }
+        SendVideoPli(streamer_id);
+    }
+}
+
+void ClientCore::SetWindowVisible(bool visible) {
+    const bool prev = window_visible_.exchange(visible, std::memory_order_relaxed);
+    if (!prev && visible && streaming_active_.load() && local_preview_enabled_.load()) {
+        force_keyframe_.store(true);
+    }
+}
+
+void ClientCore::SendVideoPli(uint32_t streamer_id) {
+    if (streamer_id == 0) return;
+    uint32_t pid = 0, tok = 0;
+    Endpoint ep;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        pid = self_peer_id_;
+        tok = udp_token_;
+        ep = server_udp_ep_;
+    }
+    if (ep.valid) {
+        UdpControlPacket pli{};
+        pli.type = UdpPacketType::VideoPli;
+        pli.peer_id = pid;
+        pli.udp_token = tok;
+        pli.target_id = streamer_id;
+        pli.timestamp_us = NowSteadyUs();
+        uint8_t out[kUdpControlPacketSize];
+        SerializeUdpControl(pli, out);
+        SendUdpSafe(out, sizeof(out), ep);
+    }
+    SendControl({{"type", "request_keyframe"}, {"streamer_id", streamer_id}});
+}
+
+void ClientCore::TcpRecvLoop() {
+    last_tcp_rx_ms_.store(NowSteadyMs());
+    while (net_running_.load()) {
+        nlohmann::json msg;
+        int r = tcp_.RecvJsonFrame(msg, 120);
+        if (r == 0) continue;
+        if (r < 0) break;
+        last_tcp_rx_ms_.store(NowSteadyMs());
+        if (msg.is_object()) {
+            try {
+                HandleControlMessage(msg);
+            } catch (const std::exception& e) {
+                AppendAppLog(std::string("[Client] Exceção em HandleControlMessage: ") + e.what());
+            } catch (...) {
+                AppendAppLog("[Client] Exceção desconhecida em HandleControlMessage.");
+            }
+        }
+    }
+
+    if (net_running_.load()) {
+        streaming_active_.store(false);
+        local_preview_enabled_.store(false);
+        remote_stream_viewers_.store(0, std::memory_order_relaxed);
+        watch_gen_.fetch_add(1);
+        audio_.StopLoopbackCapture();
+        audio_.ClearRemoteStreamAudio();
+        std::string drop_log;
+        bool dropped_from_call = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            conn_state_ = ConnectionState::Disconnected;
+            // Remember active voice channel so auto-reconnect returns the user to the CS2 call seamlessly!
+            if (active_voice_guild_id_ != 0 && active_voice_channel_id_ != 0) {
+                dropped_from_call = true;
+                resume_voice_guild_id_ = active_voice_guild_id_;
+                resume_voice_channel_id_ = active_voice_channel_id_;
+            }
+            active_voice_guild_id_ = 0;
+            active_voice_channel_id_ = 0;
+            voice_joined_at_ms_ = 0;
+            watching_streamer_id_ = 0;
+            dismissed_streamer_id_ = 0;
+            if (!active_remote_link_.empty() || (kSingleOfficialServerMode && config_loaded_ && authenticated_)) {
+                reconnect_waiting_ = true;
+                reconnect_target_link_ = !active_remote_link_.empty() ? active_remote_link_ : std::string(kCompiledDedicatedInviteLink);
+                if (reconnect_target_name_.empty()) {
+                    reconnect_target_name_ = server_name_.empty() ? std::string(kCompiledDedicatedServerName) : server_name_;
+                }
+                next_reconnect_ms_ = NowSteadyMs() + 1500;
+                status_message_ = "Reconectando automaticamente em " + reconnect_target_name_ + "...";
+                pending_notifications_.push_back("Conexão oscilou — reconectando automaticamente na call...");
+                drop_log = "[Client] Queda inesperada em " + reconnect_target_name_ +
+                           " (relay=" + std::string(using_cloud_relay_ ? "1" : "0") +
+                           " rudp=" + std::string(using_rudp_tunnel_ ? "1" : "0") +
+                           " resume_voice=" + std::to_string(resume_voice_channel_id_) + ")";
+            } else {
+                status_message_ = "Conexão perdida com o servidor.";
+                pending_notifications_.push_back("Conexão encerrada pelo servidor.");
+                drop_log = "[Client] Conexão local encerrada pelo servidor.";
+            }
+            BumpStateVersion();
+        }
+        audio_.SetCallActive(false);
+        if (dropped_from_call) audio_.PlaySoundCue(SoundCue::CallLeave);
+        if (!drop_log.empty()) AppendAppLog(drop_log);
+    }
+    net_running_.store(false);
+}
+
+void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
+    const std::string type = msg.value("type", std::string{});
+    if (type == "keepalive_ack") return;
+
+    if (type == "auth_result") {
+        bool ok = msg.value("ok", false);
+        bool needs_ver = msg.value("needs_verification", false);
+        bool expired = msg.value("session_expired", false);
+        std::string em = msg.value("email", std::string{});
+        std::string fmsg = msg.value("message", std::string{});
+        std::string stok = msg.value("session_token", std::string{});
+
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auth_busy_ = false;
+        auth_needs_verification_ = needs_ver;
+        if (!em.empty()) auth_pending_email_ = em;
+        auth_feedback_msg_ = fmsg;
+        auth_feedback_is_error_ = !ok;
+
+        if (expired) {
+            authenticated_ = false;
+            config_.session_token.clear();
+            SaveConfigIfLoaded();
+            auth_feedback_msg_.clear();
+            auth_feedback_is_error_ = false;
+        }
+
+        if (ok && !needs_ver && msg.contains("account") && msg["account"].is_object()) {
+            self_account_ = msg["account"].get<AccountProfile>();
+            authenticated_ = true;
+            auth_needs_verification_ = false;
+            auth_feedback_msg_.clear();
+            auth_feedback_is_error_ = false;
+            config_.username = self_account_.display_name.empty() ? config_.username : self_account_.display_name;
+            config_.saved_email = self_account_.email;
+            if (!stok.empty()) config_.session_token = stok;
+            SaveConfigIfLoaded();
+            if (!fmsg.empty()) pending_notifications_.push_back(fmsg);
+        }
+        BumpStateVersion();
+        return;
+    }
+
+    if (type == "friends_sync") {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (msg.contains("friends") && msg["friends"].is_array()) {
+            friends_ = msg["friends"].get<std::vector<FriendEntry>>();
+        }
+        if (msg.contains("requests") && msg["requests"].is_array()) {
+            friend_requests_ = msg["requests"].get<std::vector<FriendRequestEntry>>();
+        }
+        BumpStateVersion();
+        return;
+    }
+
+    if (type == "message_deleted") {
+        uint64_t cid = msg.value("channel_id", uint64_t{0});
+        uint64_t mid = msg.value("message_id", uint64_t{0});
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auto it = messages_.find(cid);
+        if (it != messages_.end()) {
+            auto& vec = it->second;
+            vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const ChatMessage& m) { return m.id == mid; }), vec.end());
+            InvalidateChannelMsgCacheLocked(cid);
+        }
+        BumpStateVersion();
+        return;
+    }
+
+    if (type == "message_updated") {
+        if (!msg.contains("message") || !msg["message"].is_object()) return;
+        ChatMessage updated = msg["message"].get<ChatMessage>();
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auto it = messages_.find(updated.channel_id);
+        if (it != messages_.end()) {
+            for (auto& m : it->second) {
+                if (m.id == updated.id) {
+                    m = std::move(updated);
+                    InvalidateChannelMsgCacheLocked(m.channel_id);
+                    break;
+                }
+            }
+        }
+        BumpStateVersion();
+        return;
+    }
+
+    if (type == "typing_indicator") {
+        uint64_t cid = msg.value("channel_id", uint64_t{0});
+        uint32_t pid = msg.value("peer_id", 0u);
+        std::string uname = msg.value("username", std::string{});
+        if (cid == 0 || pid == 0 || uname.empty()) return;
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (pid == self_peer_id_) return;
+        auto& list = typing_state_[cid];
+        const uint32_t exp = NowSteadyMs() + 4200u;
+        bool updated = false;
+        for (auto& e : list) {
+            if (e.peer_id == pid) {
+                e.username = uname;
+                e.expires_ms = exp;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated && list.size() < 8) {
+            list.push_back(TypingEntry{pid, uname, exp});
+        }
+        BumpStateVersion();
+        return;
+    }
+
+    if (type == "force_voice_disconnect") {
+        std::string fmsg = msg.value("message", std::string{"Você foi desconectado da call."});
+        StopScreenShare();
+        WatchStream(0);
+        bool was_in_call = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            was_in_call = (active_voice_channel_id_ != 0);
+            active_voice_guild_id_ = 0;
+            active_voice_channel_id_ = 0;
+            voice_joined_at_ms_ = 0;
+            resume_voice_guild_id_ = 0;
+            resume_voice_channel_id_ = 0;
+            pending_notifications_.push_back(fmsg);
+            BumpStateVersion();
+        }
+        audio_.SetCallActive(false);
+        if (was_in_call) audio_.PlaySoundCue(SoundCue::CallLeave);
+        return;
+    }
+
+    if (type == "welcome") {
+        uint32_t pid = msg.value("peer_id", 0u);
+        uint32_t tok = msg.value("udp_token", 0u);
+        uint16_t uport = msg.value("udp_port", kDefaultPort);
+        std::string sname = msg.value("server_name", std::string{"GABCORD Server"});
+
+        Endpoint uep;
+        std::string auto_code;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            self_peer_id_ = pid;
+            udp_token_ = tok;
+            server_udp_port_ = uport;
+            server_name_ = sname;
+            conn_state_ = ConnectionState::Connected;
+            status_message_ = using_cloud_relay_
+                ? ("Conectado via Relay (Nuvem) em " + sname)
+                : (using_rudp_tunnel_ ? ("Conectado via P2P em " + sname) : ("Conectado em " + sname));
+            if (!using_rudp_tunnel_) {
+                ResolveEndpoint(connected_host_, uport, server_udp_ep_, AF_UNSPEC);
+            }
+            uep = server_udp_ep_;
+            auto_code = pending_auto_join_code_;
+            pending_auto_join_code_.clear();
+
+            if (msg.contains("guilds") && msg["guilds"].is_array()) {
+                guilds_ = msg["guilds"].get<std::vector<GuildInfo>>();
+            }
+            if (msg.contains("peers") && msg["peers"].is_array()) {
+                peers_ = msg["peers"].get<std::vector<PeerInfo>>();
+                ApplySavedPeerAudioPrefsLocked();
+            }
+            reconnect_waiting_ = false;
+            if (!active_remote_link_.empty() && !guilds_.empty()) {
+                const GuildInfo* best_g = &guilds_[0];
+                if (!auto_code.empty()) {
+                    for (const auto& g : guilds_) {
+                        if (g.invite_code == auto_code) { best_g = &g; break; }
+                    }
+                }
+                config_.RememberServer(best_g->name, active_remote_link_, best_g->accent_color);
+                reconnect_target_name_ = best_g->name;
+                SaveConfigIfLoaded();
+            }
+            BumpStateVersion();
+        }
+
+        if (uep.valid) {
+            UdpControlPacket hello{};
+            hello.type = UdpPacketType::Hello;
+            hello.peer_id = pid;
+            hello.udp_token = tok;
+            hello.timestamp_us = NowSteadyUs();
+            uint8_t out[kUdpControlPacketSize];
+            SerializeUdpControl(hello, out);
+            for (int i = 0; i < 3; ++i) {
+                SendUdpSafe(out, sizeof(out), uep);
+            }
+        }
+
+        if (!auto_code.empty()) {
+            JoinGuild(auto_code);
+        }
+
+        // Upload local avatar & banner media so connected peers can fetch them on demand
+        {
+            std::string av_h, bn_h;
+            std::vector<uint8_t> av_b, bn_b;
+            {
+                std::lock_guard<std::mutex> lk(media_mtx_);
+                av_h = self_avatar_hash_;
+                av_b = self_avatar_bytes_;
+                bn_h = self_banner_hash_;
+                bn_b = self_banner_bytes_;
+            }
+            if (!av_h.empty() && !av_b.empty()) {
+                SendControl({
+                    {"type", "set_profile_media"},
+                    {"kind", "avatar"},
+                    {"hash", av_h},
+                    {"data_b64", MediaBase64Encode(av_b.data(), av_b.size())}
+                });
+            }
+            if (!bn_h.empty() && !bn_b.empty()) {
+                SendControl({
+                    {"type", "set_profile_media"},
+                    {"kind", "banner"},
+                    {"hash", bn_h},
+                    {"data_b64", MediaBase64Encode(bn_b.data(), bn_b.size())}
+                });
+            }
+        }
+
+        std::vector<std::pair<uint64_t, uint64_t>> channels_to_fetch;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            for (const auto& g : guilds_) {
+                for (const auto& ch : g.channels) {
+                    if (ch.type == ChannelType::Text) {
+                        channels_to_fetch.push_back({g.id, ch.id});
+                    }
+                }
+            }
+        }
+        for (const auto& [gid, cid] : channels_to_fetch) {
+            RequestHistory(gid, cid);
+        }
+
+        // If reconnecting after a brief drop, automatically rejoin the exact voice channel!
+        uint64_t rg = 0, rc = 0;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            if (resume_voice_guild_id_ != 0 && resume_voice_channel_id_ != 0) {
+                for (const auto& g : guilds_) {
+                    if (g.id != resume_voice_guild_id_) continue;
+                    for (const auto& ch : g.channels) {
+                        if (ch.id == resume_voice_channel_id_ && ch.type == ChannelType::Voice) {
+                            rg = g.id;
+                            rc = ch.id;
+                            break;
+                        }
+                    }
+                    if (rc != 0) break;
+                }
+                resume_voice_guild_id_ = 0;
+                resume_voice_channel_id_ = 0;
+            }
+        }
+        if (rg != 0 && rc != 0) {
+            AppendAppLog("[Client] Retornando automaticamente à call (guild=" + std::to_string(rg) +
+                         ", ch=" + std::to_string(rc) + ").");
+            JoinVoiceChannel(rg, rc);
+        }
+        return;
+    }
+
+    if (type == "state_sync") {
+        bool guild_list_changed = false;
+        uint32_t auto_watch_id = 0;
+        bool play_peer_join = false;
+        bool play_peer_leave = false;
+        std::vector<std::pair<uint64_t, uint64_t>> new_text_channels;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            if (msg.contains("guilds") && msg["guilds"].is_array()) {
+                size_t old_n = guilds_.size();
+                guilds_ = msg["guilds"].get<std::vector<GuildInfo>>();
+                guild_list_changed = (guilds_.size() != old_n);
+                for (const auto& g : guilds_) {
+                    for (const auto& ch : g.channels) {
+                        if (ch.type == ChannelType::Text && messages_.find(ch.id) == messages_.end()) {
+                            new_text_channels.push_back({g.id, ch.id});
+                        }
+                    }
+                }
+            }
+            if (msg.contains("peers") && msg["peers"].is_array()) {
+                std::unordered_set<uint32_t> old_call_peers;
+                if (active_voice_channel_id_ != 0) {
+                    for (const auto& op : peers_) {
+                        if (op.id != self_peer_id_ && op.voice_channel_id == active_voice_channel_id_) {
+                            old_call_peers.insert(op.id);
+                        }
+                    }
+                }
+                peers_ = msg["peers"].get<std::vector<PeerInfo>>();
+                ApplySavedPeerAudioPrefsLocked();
+                if (active_voice_channel_id_ != 0) {
+                    std::unordered_set<uint32_t> new_call_peers;
+                    for (const auto& np : peers_) {
+                        if (np.id != self_peer_id_ && np.voice_channel_id == active_voice_channel_id_) {
+                            new_call_peers.insert(np.id);
+                            if (old_call_peers.find(np.id) == old_call_peers.end()) play_peer_join = true;
+                        }
+                    }
+                    for (uint32_t oid : old_call_peers) {
+                        if (new_call_peers.find(oid) == new_call_peers.end()) play_peer_leave = true;
+                    }
+                }
+            }
+            if (active_voice_channel_id_ != 0 && watching_streamer_id_ == 0 && !streaming_active_.load()) {
+                for (const auto& p : peers_) {
+                    if (p.voice_channel_id == active_voice_channel_id_ && p.streaming &&
+                        p.id != self_peer_id_ && p.id != dismissed_streamer_id_) {
+                        auto_watch_id = p.id;
+                        break;
+                    }
+                }
+            }
+            BumpStateVersion();
+        }
+        if (play_peer_join) audio_.PlaySoundCue(SoundCue::PeerJoin);
+        else if (play_peer_leave) audio_.PlaySoundCue(SoundCue::PeerLeave);
+        if (guild_list_changed && local_server_.IsRunning()) {
+            TriggerCloudHostPublishNow();
+        }
+        for (const auto& [ngid, ncid] : new_text_channels) {
+            RequestHistory(ngid, ncid);
+        }
+        if (auto_watch_id != 0) {
+            WatchStream(auto_watch_id);
+        }
+        return;
+    }
+
+    if (type == "peer_update") {
+        if (!msg.contains("peer") || !msg["peer"].is_object()) return;
+        PeerInfo p = msg["peer"].get<PeerInfo>();
+        {
+            std::lock_guard<std::mutex> mlk(media_mtx_);
+            if (!p.avatar_hash.empty() && media_bytes_.find(p.avatar_hash) == media_bytes_.end()) {
+                media_requested_.erase(p.avatar_hash);
+            }
+            if (!p.banner_hash.empty() && media_bytes_.find(p.banner_hash) == media_bytes_.end()) {
+                media_requested_.erase(p.banner_hash);
+            }
+        }
+        bool stop_watch = false;
+        uint32_t auto_watch_id = 0;
+        bool play_peer_join = false;
+        bool play_peer_leave = false;
+        bool play_stream_start = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            bool found = false;
+            bool was_streaming = false;
+            uint64_t prev_vch = 0;
+            for (auto& existing : peers_) {
+                if (existing.id == p.id) {
+                    was_streaming = existing.streaming;
+                    prev_vch = existing.voice_channel_id;
+                    existing = p;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                peers_.push_back(p);
+                ApplySavedPeerAudioPrefsLocked();
+            }
+            BumpStateVersion();
+            if (p.id != self_peer_id_ && active_voice_channel_id_ != 0) {
+                if (prev_vch != active_voice_channel_id_ && p.voice_channel_id == active_voice_channel_id_) {
+                    play_peer_join = true;
+                } else if (prev_vch == active_voice_channel_id_ && p.voice_channel_id != active_voice_channel_id_) {
+                    play_peer_leave = true;
+                } else if (p.voice_channel_id == active_voice_channel_id_ && p.streaming && !was_streaming) {
+                    play_stream_start = true;
+                }
+            }
+            if (!p.streaming && dismissed_streamer_id_ == p.id) {
+                dismissed_streamer_id_ = 0;
+            }
+            if (watching_streamer_id_ == p.id && !p.streaming) {
+                watching_streamer_id_ = 0;
+                stop_watch = true;
+            }
+            // Auto-open live stream in voice call stage for all friends in the same voice channel (Discord style!)
+            if (p.streaming && !was_streaming && p.id != self_peer_id_ &&
+                active_voice_channel_id_ != 0 && p.voice_channel_id == active_voice_channel_id_ &&
+                watching_streamer_id_ == 0 && !streaming_active_.load()) {
+                dismissed_streamer_id_ = 0;
+                auto_watch_id = p.id;
+            }
+        }
+        if (play_peer_join) audio_.PlaySoundCue(SoundCue::PeerJoin);
+        else if (play_peer_leave) audio_.PlaySoundCue(SoundCue::PeerLeave);
+        else if (play_stream_start) audio_.PlaySoundCue(SoundCue::StreamStart);
+        if (stop_watch) {
+            watch_gen_.fetch_add(1);
+            audio_.ClearRemoteStreamAudio();
+            {
+                std::lock_guard<std::mutex> dlk(decode_q_mtx_);
+                decode_queue_.clear();
+            }
+            std::lock_guard<std::mutex> lk(telem_mtx_);
+            telem_.active = false;
+            telem_.decode_fps = 0.0f;
+            telem_.rx_bitrate_mbps = 0.0f;
+        }
+        if (auto_watch_id != 0) {
+            WatchStream(auto_watch_id);
+        }
+        return;
+    }
+
+    if (type == "chat_message") {
+        if (!msg.contains("message") || !msg["message"].is_object()) return;
+        ChatMessage cm = msg["message"].get<ChatMessage>();
+        bool play_msg_snd = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            auto& vec = messages_[cm.channel_id];
+            bool dup = false;
+            for (auto it = vec.rbegin(); it != vec.rend(); ++it) {
+                if (it->id == cm.id) { dup = true; break; }
+                if (vec.size() > 64 && static_cast<size_t>(it - vec.rbegin()) > 64) break;
+            }
+            if (!dup) {
+                vec.push_back(cm);
+                if (vec.size() > 100000) vec.erase(vec.begin());
+                InvalidateChannelMsgCacheLocked(cm.channel_id);
+            }
+            // Clear typing indicator for this author immediately
+            auto tit = typing_state_.find(cm.channel_id);
+            if (tit != typing_state_.end()) {
+                auto& tl = tit->second;
+                tl.erase(std::remove_if(tl.begin(), tl.end(),
+                                        [&](const TypingEntry& e) { return e.peer_id == cm.author_id; }),
+                         tl.end());
+            }
+            if (cm.author_id != self_peer_id_) {
+                unread_channels_[cm.channel_id] = true;
+                const bool dnd = (config_.presence_status == PresenceStatus::Dnd);
+                if (!cm.is_system && !dnd && config_.chat_sounds_enabled) play_msg_snd = true;
+                // Detect @mention (@handle, @username, @everyone) for Windows taskbar flash + tray notification
+                if (!cm.is_system && !dnd && !cm.content.empty()) {
+                    std::string low = cm.content;
+                    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    std::string my_h = self_account_.handle;
+                    for (char& c : my_h) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    std::string my_u = config_.username;
+                    for (char& c : my_u) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    bool mentioned = (low.find("@everyone") != std::string::npos) ||
+                                     (!my_h.empty() && low.find("@" + my_h) != std::string::npos) ||
+                                     (!my_u.empty() && low.find("@" + my_u) != std::string::npos);
+                    if (mentioned) {
+                        pending_flash_title_ = "GABCORD — " + cm.author_name + " mencionou você";
+                        pending_flash_body_ = (cm.content.size() > 140) ? (cm.content.substr(0, 137) + "...") : cm.content;
+                        has_pending_flash_ = true;
+                    }
+                }
+            }
+            BumpStateVersion();
+        }
+        if (play_msg_snd) audio_.PlaySoundCue(SoundCue::MessageNotify, 0.7f);
+        return;
+    }
+
+    if (type == "file_upload_ready") {
+        std::string req_id = msg.value("client_req_id", std::string{});
+        bool ok = msg.value("ok", false);
+        if (!ok) {
+            std::string err = msg.value("error", std::string{"Falha ao iniciar envio de arquivo."});
+            {
+                std::lock_guard<std::mutex> lk(transfer_mtx_);
+                for (auto& t : file_transfers_) {
+                    if (t->info.transfer_id == req_id) {
+                        t->info.active = false;
+                        t->info.failed = true;
+                        t->info.error = err;
+                        t->done.store(true);
+                        break;
+                    }
+                }
+            }
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            pending_notifications_.push_back(err);
+            return;
+        }
+        StartUploadStreamWorker(req_id, msg.value("transfer_token", std::string{}), msg.value("file_id", std::string{}));
+        return;
+    }
+
+    if (type == "file_download_ready") {
+        std::string req_id = msg.value("client_req_id", std::string{});
+        bool ok = msg.value("ok", false);
+        if (!ok) {
+            std::string err = msg.value("error", std::string{"Falha ao iniciar download."});
+            {
+                std::lock_guard<std::mutex> lk(transfer_mtx_);
+                for (auto& t : file_transfers_) {
+                    if (t->info.transfer_id == req_id) {
+                        t->info.active = false;
+                        t->info.failed = true;
+                        t->info.error = err;
+                        t->done.store(true);
+                        break;
+                    }
+                }
+            }
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            pending_notifications_.push_back(err);
+            return;
+        }
+        StartDownloadStreamWorker(req_id,
+                                  msg.value("transfer_token", std::string{}),
+                                  msg.value("file_id", std::string{}),
+                                  msg.value("size_bytes", uint64_t{0}),
+                                  msg.value("sha256", std::string{}));
+        return;
+    }
+
+    if (type == "cloud_history_synced") {
+        uint64_t gid = msg.value("guild_id", uint64_t{0});
+        std::vector<std::pair<uint64_t, uint64_t>> to_fetch;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            for (const auto& g : guilds_) {
+                if (gid != 0 && g.id != gid) continue;
+                for (const auto& ch : g.channels) {
+                    if (ch.type == ChannelType::Text) to_fetch.push_back({g.id, ch.id});
+                }
+            }
+        }
+        for (const auto& [fg, fc] : to_fetch) {
+            RequestHistory(fg, fc);
+        }
+        return;
+    }
+
+    if (type == "chat_history") {
+        uint64_t cid = msg.value("channel_id", uint64_t{0});
+        if (cid == 0 || !msg.contains("messages") || !msg["messages"].is_array()) return;
+        auto incoming = msg["messages"].get<std::vector<ChatMessage>>();
+        const bool append = msg.value("append", false);
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auto& dst = messages_[cid];
+        if (!append) {
+            dst = std::move(incoming);
+        } else if (!incoming.empty()) {
+            std::unordered_set<uint64_t> existing_ids;
+            existing_ids.reserve(dst.size() + incoming.size());
+            for (const auto& em : dst) existing_ids.insert(em.id);
+            for (auto& nm : incoming) {
+                if (nm.id == 0 || existing_ids.insert(nm.id).second) {
+                    dst.push_back(std::move(nm));
+                }
+            }
+            std::stable_sort(dst.begin(), dst.end(),
+                             [](const ChatMessage& a, const ChatMessage& b) { return a.id < b.id; });
+        }
+        InvalidateChannelMsgCacheLocked(cid);
+        BumpStateVersion();
+        return;
+    }
+
+    if (type == "peer_media") {
+        std::string hash = msg.value("hash", std::string{});
+        std::string data_b64 = msg.value("data_b64", std::string{});
+        if (hash.empty()) return;
+        std::vector<uint8_t> decoded;
+        if (!data_b64.empty() && MediaBase64Decode(data_b64, decoded) && !decoded.empty()) {
+            std::lock_guard<std::mutex> lk(media_mtx_);
+            media_bytes_[hash] = std::move(decoded);
+        }
+        return;
+    }
+
+    if (type == "keyframe_requested") {
+        force_keyframe_.store(true);
+        pli_rx_count_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    if (type == "stream_codec_fallback") {
+        const uint8_t req_codec = static_cast<uint8_t>(msg.value("codec", static_cast<int>(VideoCodec::H264)));
+        if (req_codec == static_cast<uint8_t>(VideoCodec::H264)) {
+            fallback_h264_requested_.store(true, std::memory_order_release);
+            force_keyframe_.store(true);
+        }
+        return;
+    }
+
+    if (type == "stream_viewers") {
+        const uint32_t cnt = msg.value("count", 0u);
+        const uint32_t prev = remote_stream_viewers_.exchange(cnt, std::memory_order_relaxed);
+        if (cnt > prev) {
+            force_keyframe_.store(true);
+        }
+        return;
+    }
+
+    if (type == "error") {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        std::string emsg = msg.value("message", std::string{"Erro do servidor"});
+        status_message_ = emsg;
+        pending_notifications_.push_back(emsg);
+        BumpStateVersion();
+        return;
+    }
+}
+
+void ClientCore::UdpRecvLoop() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    std::vector<uint8_t> buf(kMaxUdpDatagramBytes + 64);
+    VideoReassembler reassembler;
+    uint32_t active_watch_id = 0;
+    uint32_t active_watch_gen = watch_gen_.load();
+
+    uint64_t rx_bytes_window = 0;
+    uint32_t rx_window_start_ms = NowSteadyMs();
+
+    // Real jitter (EWMA) + packet loss % tracking over rolling 20-ping window
+    struct PingSlot {
+        uint32_t seq = 0;
+        uint32_t sent_ms = 0;
+        bool acked = false;
+    };
+    std::deque<PingSlot> ping_window;
+    uint32_t ping_seq = 0;
+    uint32_t prev_rtt_ms = 0;
+    bool has_prev_rtt = false;
+    float jitter_ewma = 0.0f;
+
+    auto process_datagram = [&](const uint8_t* data, size_t n, const Endpoint& from) {
+        if (!data || n == 0) return;
+        if (IsStunBindingResponse(data, n)) return;
+
+        const auto ptype = static_cast<UdpPacketType>(data[0]);
+        if (ptype == UdpPacketType::RudpPacket) {
+            std::shared_ptr<RudpPeer> bridge;
+            {
+                std::lock_guard<std::mutex> rlk(rudp_mtx_);
+                bridge = rudp_client_;
+            }
+            if (bridge) {
+                bridge->OnUdpPacket(data, n, from);
+            }
+            return;
+        }
+        if (ptype == UdpPacketType::NatPunch) {
+            UdpNatPunchPacket p{};
+            if (DeserializeUdpNatPunch(data, n, p)) {
+                p.type = UdpPacketType::NatPunchAck;
+                p.role = 1;
+                uint8_t wire[kUdpNatPunchPacketSize]{};
+                SerializeUdpNatPunch(p, wire);
+                SendUdpSafe(wire, sizeof(wire), from);
+            }
+            return;
+        }
+        if (ptype == UdpPacketType::NatPunchAck) return;
+
+        if (ptype == UdpPacketType::Pong) {
+            UdpControlPacket ctrl;
+            if (DeserializeUdpControl(data, n, ctrl)) {
+                uint64_t now_us = NowSteadyUs();
+                if (now_us >= ctrl.timestamp_us) {
+                    uint32_t ms = static_cast<uint32_t>((now_us - ctrl.timestamp_us) / 1000ULL);
+                    rtt_ms_.store(ms);
+                    if (has_prev_rtt) {
+                        uint32_t diff = (ms >= prev_rtt_ms) ? (ms - prev_rtt_ms) : (prev_rtt_ms - ms);
+                        jitter_ewma = jitter_ewma * 0.75f + static_cast<float>(diff) * 0.25f;
+                        jitter_ms_.store(static_cast<uint32_t>(jitter_ewma + 0.5f));
+                    } else {
+                        has_prev_rtt = true;
+                    }
+                    prev_rtt_ms = ms;
+                }
+                if (ctrl.target_id != 0) {
+                    for (auto& slot : ping_window) {
+                        if (slot.seq == ctrl.target_id) {
+                            slot.acked = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if (ptype == UdpPacketType::VideoPli) {
+            force_keyframe_.store(true);
+            pli_rx_count_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
+        if (ptype == UdpPacketType::VoiceAudio) {
+            UdpAudioPacketHeader hdr;
+            if (DeserializeUdpAudioHeader(data, n, hdr)) {
+                audio_.PushRemoteVoicePacket(hdr.sender_id, hdr.seq,
+                                             data + kUdpAudioHeaderSize, hdr.payload_len);
+            }
+            return;
+        }
+
+        if (ptype == UdpPacketType::StreamAudio) {
+            UdpAudioPacketHeader hdr;
+            if (DeserializeUdpAudioHeader(data, n, hdr)) {
+                uint32_t watch_id = 0;
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    watch_id = watching_streamer_id_;
+                }
+                if (watch_id == hdr.sender_id) {
+                    audio_.PushRemoteStreamAudioPacket(hdr.seq, data + kUdpAudioHeaderSize, hdr.payload_len);
+                }
+            }
+            return;
+        }
+
+        if (ptype == UdpPacketType::VideoFragment) {
+            UdpVideoFragmentHeader hdr;
+            if (!DeserializeUdpVideoFragmentHeader(data, n, hdr)) return;
+
+            uint32_t watch_id = 0;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                watch_id = watching_streamer_id_;
+            }
+            if (watch_id == 0) {
+                if (active_watch_id != 0) {
+                    reassembler.Reset();
+                    active_watch_id = 0;
+                }
+                return;
+            }
+            if (watch_id != hdr.sender_id) return;
+
+            const uint32_t cur_watch_gen = watch_gen_.load();
+            if (active_watch_id != watch_id || active_watch_gen != cur_watch_gen) {
+                reassembler.Reset();
+                active_watch_id = watch_id;
+                active_watch_gen = cur_watch_gen;
+            }
+
+            rx_bytes_window += static_cast<uint64_t>(n);
+            const uint32_t now_ms = NowSteadyMs();
+            last_video_rx_ms_.store(now_ms, std::memory_order_relaxed);
+            if (now_ms - rx_window_start_ms >= 500) {
+                float mbps = static_cast<float>(rx_bytes_window * 8.0) /
+                             static_cast<float>((now_ms - rx_window_start_ms) * 1000.0);
+                std::lock_guard<std::mutex> lk(telem_mtx_);
+                telem_.rx_bitrate_mbps = mbps;
+                telem_.dropped_frames = reassembler.DroppedFrames();
+                rx_bytes_window = 0;
+                rx_window_start_ms = now_ms;
+            }
+
+            AssembledVideoFrame frame;
+            bool need_pli = false;
+            reassembler.SetNetworkProfile(relay_mode_.load(std::memory_order_relaxed),
+                                          rtt_ms_.load(std::memory_order_relaxed));
+            if (reassembler.PushFragment(hdr, data + kUdpVideoFragmentHeaderSize,
+                                         n - kUdpVideoFragmentHeaderSize,
+                                         now_ms, frame, need_pli)) {
+                EnqueueVideoForDecode(std::move(frame));
+            }
+            if (need_pli) {
+                SendVideoPli(watch_id);
+            }
+        }
+    };
+
+    uint32_t last_udp_ping_ms = NowSteadyMs();
+    uint32_t last_tcp_ka_ms = NowSteadyMs();
+    uint32_t last_watch_recovery_ms = 0;
+
+    auto pump_keepalives = [&]() {
+        const uint32_t now_ms = NowSteadyMs();
+        const bool need_udp = (now_ms - last_udp_ping_ms) >= 1000u;
+        const bool need_tcp = (now_ms - last_tcp_ka_ms) >= 8000u;
+        if (!need_udp && !need_tcp) return;
+
+        bool connected = false;
+        uint32_t pid = 0, tok = 0, watch_id = 0;
+        Endpoint ep;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            connected = (conn_state_ == ConnectionState::Connected);
+            pid = self_peer_id_;
+            tok = udp_token_;
+            ep = server_udp_ep_;
+            watch_id = watching_streamer_id_;
+        }
+        if (!connected) return;
+
+        // Viewer multi-peer watchdog: if watching a stream and no packets or no decoded frame arrived for >1.3s,
+        // refresh NAT UDP endpoint (Hello) and request a fresh IDR keyframe so NO viewer gets stuck on a black screen!
+        if (watch_id != 0 && !local_preview_enabled_.load(std::memory_order_relaxed) &&
+            (last_watch_recovery_ms == 0 || (now_ms - last_watch_recovery_ms) >= 1300u)) {
+            const uint32_t start_ms = watching_started_ms_.load(std::memory_order_relaxed);
+            const uint32_t rx_ms = last_video_rx_ms_.load(std::memory_order_relaxed);
+            const uint32_t dec_ms = last_video_decoded_ms_.load(std::memory_order_relaxed);
+            const uint32_t ref_rx = (rx_ms != 0) ? rx_ms : start_ms;
+            const uint32_t ref_dec = (dec_ms != 0) ? dec_ms : start_ms;
+            const bool stalled_rx = (ref_rx != 0 && (now_ms - ref_rx) >= 1100u);
+            const bool stalled_dec = (ref_dec != 0 && (now_ms - ref_dec) >= 1500u);
+            if (stalled_rx || stalled_dec) {
+                last_watch_recovery_ms = now_ms;
+                if (stalled_rx && ep.valid && pid != 0) {
+                    UdpControlPacket hello{};
+                    hello.type = UdpPacketType::Hello;
+                    hello.peer_id = pid;
+                    hello.udp_token = tok;
+                    hello.timestamp_us = NowSteadyUs();
+                    uint8_t out[kUdpControlPacketSize];
+                    SerializeUdpControl(hello, out);
+                    SendUdpSafe(out, sizeof(out), ep);
+                }
+                SendVideoPli(watch_id);
+            }
+        }
+
+        // Real dead-link detection aligned with Relay's 25s in-place WebSocket auto-reconnect window:
+        // Direct/P2P = 26s, Cloud Relay TLS 443 = 36s so seamless WS recovery NEVER trips TCP teardown mid-call!
+        const bool in_relay = relay_mode_.load(std::memory_order_relaxed);
+        const uint32_t dead_link_ms = in_relay ? 36000u : 26000u;
+        const uint32_t last_rx = last_tcp_rx_ms_.load();
+        if (last_rx != 0 && (now_ms - last_rx) > dead_link_ms) {
+            AppendAppLog("[Client] Dead-link TCP detectado (>" + std::to_string(dead_link_ms / 1000u) +
+                         "s sem keepalive_ack) — reiniciando túnel automaticamente.");
+            tcp_.Close();
+            return;
+        }
+
+        if (need_udp && ep.valid) {
+            last_udp_ping_ms = now_ms;
+            // Recompute rolling packet loss % from completed ping probes (older than 1.2s)
+            uint32_t completed = 0, lost = 0;
+            for (const auto& slot : ping_window) {
+                if (slot.acked || (now_ms - slot.sent_ms) >= 1200u) {
+                    ++completed;
+                    if (!slot.acked) ++lost;
+                }
+            }
+            if (completed >= 3) {
+                packet_loss_pct_.store(static_cast<uint8_t>(std::min<uint32_t>(100u, (lost * 100u) / completed)));
+            }
+            audio_.SetNetworkHint(jitter_ms_.load(std::memory_order_relaxed),
+                                  packet_loss_pct_.load(std::memory_order_relaxed),
+                                  in_relay);
+
+            uint32_t seq_num = ++ping_seq;
+            if (seq_num == 0) seq_num = ++ping_seq;
+            ping_window.push_back(PingSlot{seq_num, now_ms, false});
+            while (ping_window.size() > 20) ping_window.pop_front();
+
+            UdpControlPacket ping{};
+            ping.type = UdpPacketType::Ping;
+            ping.peer_id = pid;
+            ping.udp_token = tok;
+            ping.target_id = seq_num;
+            ping.timestamp_us = NowSteadyUs();
+            uint8_t out[kUdpControlPacketSize];
+            SerializeUdpControl(ping, out);
+            SendUdpSafe(out, sizeof(out), ep);
+        }
+        if (need_tcp) {
+            last_tcp_ka_ms = now_ms;
+            SendControl({{"type", "keepalive"}});
+        }
+    };
+
+    while (net_running_.load()) {
+        pump_keepalives();
+
+        if (relay_mode_.load()) {
+            std::deque<std::pair<Endpoint, std::vector<uint8_t>>> batch;
+            {
+                std::unique_lock<std::mutex> lk(relay_rx_mtx_);
+                if (relay_rx_queue_.empty()) {
+                    relay_rx_cv_.wait_for(lk, std::chrono::milliseconds(25), [&] {
+                        return !net_running_.load() || !relay_rx_queue_.empty();
+                    });
+                }
+                batch.swap(relay_rx_queue_);
+            }
+            for (const auto& [ep, pkt] : batch) {
+                if (!pkt.empty()) process_datagram(pkt.data(), pkt.size(), ep);
+            }
+            continue;
+        }
+
+        Endpoint from;
+        int n = udp_.RecvFrom(buf.data(), buf.size(), from, 15);
+        if (n <= 0) continue;
+        process_datagram(buf.data(), static_cast<size_t>(n), from);
+    }
+}
+
+void ClientCore::EnqueueVideoForDecode(AssembledVideoFrame&& frame) {
+    std::lock_guard<std::mutex> lk(decode_q_mtx_);
+    // Tight 3-frame ceiling keeps viewer latency minimal; fresh IDR keyframes immediately discard stale frames
+    if (frame.keyframe && decode_queue_.size() >= 2) {
+        decode_queue_.clear();
+    } else if (decode_queue_.size() >= 3) {
+        decode_queue_.pop_front();
+    }
+    decode_queue_.push_back(std::move(frame));
+    decode_q_cv_.notify_one();
+}
+
+void ClientCore::StreamCaptureLoop(StreamSettings settings) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    // Lower priority than games (e.g. CS2) so screen sharing NEVER steals CPU frames from the active game!
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    timeBeginPeriod(1);
+
+    // High-resolution Windows waitable timer eliminates 100% single-core spin-wait CPU burn during pacing!
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    HANDLE pace_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!pace_timer) {
+        pace_timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+    }
+    auto sleep_precise_us = [&](int64_t us) {
+        if (us <= 0) return;
+        if (pace_timer) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -(us * 10LL); // relative 100ns intervals
+            if (SetWaitableTimer(pace_timer, &due, 0, nullptr, nullptr, FALSE)) {
+                WaitForSingleObject(pace_timer, static_cast<DWORD>(us / 1000 + 25));
+                return;
+            }
+        }
+        if (us >= 1000) std::this_thread::sleep_for(std::chrono::microseconds(us));
+    };
+
+    ScreenCapture capture;
+    GpuVideoProcessor vproc;
+    MfVideoEncoder encoder;
+
+    auto report_err = [&](const std::string& e) {
+        {
+            std::lock_guard<std::mutex> lk(telem_mtx_);
+            telem_.stream_error = e;
+            telem_.streaming_out = false;
+            if (telem_.is_local_preview) {
+                telem_.active = false;
+                telem_.is_local_preview = false;
+            }
+        }
+        streaming_active_.store(false);
+        local_preview_enabled_.store(false);
+        remote_stream_viewers_.store(0, std::memory_order_relaxed);
+        audio_.StopLoopbackCapture();
+        if (net_running_.load()) {
+            SendControl({{"type", "stop_stream"}});
+        }
+    };
+
+    if (!capture.Init(settings.monitor_index)) {
+        report_err("Captura DXGI falhou: " + capture.LastError());
+        if (pace_timer) CloseHandle(pace_timer);
+        timeEndPeriod(1);
+        CoUninitialize();
+        return;
+    }
+
+    uint32_t vproc_in_w = capture.Width();
+    uint32_t vproc_in_h = capture.Height();
+    uint32_t out_w = 0, out_h = 0;
+    ResolvePresetDimensions(settings.preset, vproc_in_w, vproc_in_h, out_w, out_h);
+
+    if (!vproc.Init(capture.Device(), capture.Context(), vproc_in_w, vproc_in_h, out_w, out_h)) {
+        report_err("VideoProcessor GPU falhou: " + vproc.LastError());
+        if (pace_timer) CloseHandle(pace_timer);
+        timeEndPeriod(1);
+        CoUninitialize();
+        return;
+    }
+
+    const uint32_t user_max_fps = std::clamp(settings.fps, 15u, 120u);
+    const uint32_t user_max_kbps = std::clamp(settings.bitrate_kbps, 1000u, 80000u);
+    const bool init_relay = relay_mode_.load(std::memory_order_relaxed);
+    uint32_t effective_max_kbps = init_relay ? std::min(user_max_kbps, 3800u) : user_max_kbps;
+    uint32_t effective_max_fps = init_relay ? std::min(user_max_fps, 60u) : user_max_fps;
+    uint32_t cur_bitrate_kbps = effective_max_kbps;
+    uint32_t applied_bitrate_kbps = cur_bitrate_kbps;
+    uint32_t cur_target_fps = effective_max_fps;
+
+    fallback_h264_requested_.store(false, std::memory_order_relaxed);
+    pli_rx_count_.store(0u, std::memory_order_relaxed);
+
+    if (!encoder.Init(settings.codec, out_w, out_h, effective_max_fps, cur_bitrate_kbps, capture.Device())) {
+        report_err("Encoder MF falhou: " + encoder.EncoderName() + " " + encoder.LastError());
+        if (pace_timer) CloseHandle(pace_timer);
+        timeEndPeriod(1);
+        CoUninitialize();
+        return;
+    }
+    VideoCodec active_codec = encoder.ActiveCodec();
+
+    {
+        std::lock_guard<std::mutex> lk(telem_mtx_);
+        telem_.streaming_out = true;
+        telem_.encoder_name = encoder.EncoderName();
+        telem_.codec_label = VideoCodecLabel(active_codec);
+        telem_.stream_error.clear();
+        if (settings.local_preview) {
+            telem_.active = true;
+            telem_.is_local_preview = true;
+        }
+    }
+
+    uint32_t frame_id = 1;
+    uint64_t last_pts_100ns = 0;
+    std::vector<EncodedVideoFrame> encoded_frames;
+    std::vector<std::vector<uint8_t>> udp_packets;
+    std::vector<uint8_t> cpu_nv12;
+
+    uint32_t stat_frames = 0;
+    uint64_t stat_bytes = 0;
+    auto stat_t0 = std::chrono::steady_clock::now();
+    const auto stream_start_tp = stat_t0;
+    uint32_t last_encoded_ms = 0;
+    uint32_t last_keyframe_ms = NowSteadyMs();
+    uint32_t pli_window_start_ms = last_keyframe_ms;
+    uint32_t pli_window_base = 0;
+    int clean_net_ticks = 0;
+    bool sent_followup_kf = false;
+    auto next_tick = stat_t0;
+
+    while (streaming_active_.load()) {
+        // Automatic live codec fallback: if ANY viewer lacks HEVC decode support, switch seamlessly to H.264!
+        if (fallback_h264_requested_.exchange(false, std::memory_order_acq_rel) &&
+            active_codec != VideoCodec::H264) {
+            const VideoCodec prev_codec = active_codec;
+            encoder.Shutdown();
+            if (encoder.Init(VideoCodec::H264, out_w, out_h, cur_target_fps, cur_bitrate_kbps, capture.Device())) {
+                active_codec = encoder.ActiveCodec();
+                applied_bitrate_kbps = cur_bitrate_kbps;
+                sent_followup_kf = false;
+                force_keyframe_.store(true);
+                AppendAppLog("[Stream] Fallback automático de HEVC para H.264 ativado por compatibilidade de espectador.");
+                std::lock_guard<std::mutex> lk(telem_mtx_);
+                telem_.encoder_name = encoder.EncoderName();
+                telem_.codec_label = VideoCodecLabel(active_codec);
+            } else {
+                encoder.Init(prev_codec, out_w, out_h, cur_target_fps, cur_bitrate_kbps, capture.Device());
+                active_codec = encoder.ActiveCodec();
+                force_keyframe_.store(true);
+            }
+        }
+
+        const bool has_viewers = (remote_stream_viewers_.load(std::memory_order_relaxed) > 0);
+        const bool want_preview = local_preview_enabled_.load(std::memory_order_relaxed) &&
+                                  window_visible_.load(std::memory_order_relaxed);
+
+        // Zero-viewer + hidden/minimized/in-game idle mode:
+        // Do ZERO DXGI acquire, ZERO GPU NV12 conversion, ZERO NVENC encode, and ZERO upload!
+        if (!has_viewers && !want_preview) {
+            sleep_precise_us(35000);
+            next_tick = std::chrono::steady_clock::now();
+            auto stat_now = next_tick;
+            if (std::chrono::duration<double>(stat_now - stat_t0).count() >= 0.5) {
+                std::lock_guard<std::mutex> lk(telem_mtx_);
+                telem_.encode_fps = 0.0f;
+                telem_.tx_bitrate_mbps = 0.0f;
+                stat_frames = 0;
+                stat_bytes = 0;
+                stat_t0 = stat_now;
+            }
+            continue;
+        }
+
+        // Local-preview-only mode (0 remote viewers) caps smoothly at 30 FPS to keep gaming GPU ultra-light
+        const uint32_t active_fps = has_viewers ? cur_target_fps : std::min<uint32_t>(cur_target_fps, 30u);
+        const uint64_t eff_interval_us = 1000000ULL / std::max<uint32_t>(15u, active_fps);
+        const uint64_t duration_100ns = 10000000ULL / std::max<uint32_t>(15u, active_fps);
+
+        auto now = std::chrono::steady_clock::now();
+        if (now < next_tick) {
+            int64_t wait_us = std::chrono::duration_cast<std::chrono::microseconds>(next_tick - now).count();
+            sleep_precise_us(wait_us);
+            now = std::chrono::steady_clock::now();
+        }
+        next_tick += std::chrono::microseconds(eff_interval_us);
+        if (next_tick < now - std::chrono::milliseconds(50)) {
+            next_tick = now + std::chrono::microseconds(eff_interval_us);
+        }
+
+        ID3D11Texture2D* bgra = nullptr;
+        bool new_frame = false;
+        if (!capture.AcquireFrame(&bgra, 4, new_frame) || !bgra) {
+            continue;
+        }
+
+        const uint32_t now_ms = NowSteadyMs();
+        if (!sent_followup_kf && has_viewers &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - stream_start_tp).count() >= 450) {
+            sent_followup_kf = true;
+            force_keyframe_.store(true);
+        }
+        if (has_viewers && (now_ms - last_keyframe_ms) >= 5500u && new_frame) {
+            force_keyframe_.store(true);
+        }
+        const bool force_kf = force_keyframe_.load() || (frame_id == 1);
+
+        // Static-screen / unchanged-desktop skip:
+        // When DXGI reports no desktop damage, skip NV12 scaling, NVENC encode & network upload completely
+        // (sending only a gentle keepalive refresh every 280ms when viewers are watching)!
+        const bool periodic_refresh = has_viewers && (last_encoded_ms == 0 || (now_ms - last_encoded_ms) >= 280u);
+        if (!new_frame && !force_kf && !periodic_refresh) {
+            auto stat_now = std::chrono::steady_clock::now();
+            double dt_s = std::chrono::duration<double>(stat_now - stat_t0).count();
+            if (dt_s >= 0.5) {
+                std::lock_guard<std::mutex> lk(telem_mtx_);
+                telem_.encode_fps = static_cast<float>(stat_frames / dt_s);
+                telem_.tx_bitrate_mbps = static_cast<float>((stat_bytes * 8.0) / (dt_s * 1e6));
+                stat_frames = 0;
+                stat_bytes = 0;
+                stat_t0 = stat_now;
+            }
+            continue;
+        }
+
+        {
+            D3D11_TEXTURE2D_DESC bd{};
+            bgra->GetDesc(&bd);
+            if (bd.Width > 0 && bd.Height > 0 && (bd.Width != vproc_in_w || bd.Height != vproc_in_h)) {
+                if (vproc.Init(capture.Device(), capture.Context(), bd.Width, bd.Height, out_w, out_h)) {
+                    vproc_in_w = bd.Width;
+                    vproc_in_h = bd.Height;
+                }
+            }
+        }
+
+        ID3D11Texture2D* nv12_tex = vproc.ProcessBgraToNv12(bgra);
+        if (!nv12_tex) continue;
+
+        uint64_t pts_100ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now - stream_start_tp).count() / 100LL);
+        if (pts_100ns <= last_pts_100ns) pts_100ns = last_pts_100ns + 10000ULL;
+
+        encoded_frames.clear();
+        bool enc_ok = false;
+
+        if (encoder.UsesD3D11Input()) {
+            enc_ok = encoder.EncodeD3D11Texture(nv12_tex, pts_100ns, duration_100ns, force_kf, encoded_frames);
+        } else {
+            uint32_t stride = 0;
+            if (vproc.ReadbackNv12ToCpu(nv12_tex, cpu_nv12, stride)) {
+                enc_ok = encoder.EncodeCpuNv12(cpu_nv12.data(), stride, pts_100ns, duration_100ns, force_kf, encoded_frames);
+            }
+        }
+        if (!enc_ok) continue;
+        if (force_kf) force_keyframe_.store(false);
+        last_pts_100ns = pts_100ns;
+        last_encoded_ms = now_ms;
+
+        uint32_t pid = 0, tok = 0;
+        Endpoint ep;
+        if (has_viewers) {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            pid = self_peer_id_;
+            tok = udp_token_;
+            ep = server_udp_ep_;
+        }
+
+        const bool in_relay = relay_mode_.load(std::memory_order_relaxed);
+        const uint32_t ts_ms = NowSteadyMs();
+        for (auto& ef : encoded_frames) {
+            if (ef.data.empty()) continue;
+            if (ef.keyframe) last_keyframe_ms = ts_ms;
+            stat_frames++;
+
+            if (has_viewers && ep.valid && net_running_.load()) {
+                stat_bytes += ef.data.size();
+                if (VideoPacketizer::Packetize(pid, tok, frame_id, active_codec, ef.keyframe,
+                                               static_cast<uint16_t>(out_w), static_cast<uint16_t>(out_h),
+                                               ts_ms, ef.data.data(), ef.data.size(), udp_packets)) {
+                    const size_t total_pkts = udp_packets.size();
+                    // Over Cloud Relay, TxLoop already handles coalesced 36ms pacing cleanly -> send straight to queue!
+                    // Over Direct/P2P UDP, gently pace keyframes (4-pkt bursts up to 12ms) so consumer Wi-Fi routers NEVER drop IDRs!
+                    const size_t no_pace_limit = ef.keyframe ? 8u : 12u;
+                    if (in_relay || total_pkts <= no_pace_limit) {
+                        for (size_t i = 0; i < total_pkts; ++i) {
+                            SendUdpSafe(udp_packets[i].data(), udp_packets[i].size(), ep);
+                        }
+                    } else {
+                        const size_t burst_step = ef.keyframe ? 4u : 6u;
+                        const uint64_t pace_budget_us = ef.keyframe
+                            ? std::min<uint64_t>(std::max<uint64_t>(eff_interval_us * 55 / 100, 6000ULL), 12000ULL)
+                            : std::min<uint64_t>(eff_interval_us * 35 / 100, 5000ULL);
+                        const uint64_t num_steps = (total_pkts - 1) / burst_step;
+                        const int64_t step_us = (num_steps > 0)
+                            ? static_cast<int64_t>(std::min<uint64_t>(1000ULL, pace_budget_us / num_steps))
+                            : 0;
+                        for (size_t i = 0; i < total_pkts; ++i) {
+                            SendUdpSafe(udp_packets[i].data(), udp_packets[i].size(), ep);
+                            if (step_us >= 250 && ((i + 1) % burst_step) == 0 && (i + 1) < total_pkts) {
+                                sleep_precise_us(step_us);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (want_preview) {
+                AssembledVideoFrame preview_frame;
+                preview_frame.frame_id = frame_id;
+                preview_frame.codec = active_codec;
+                preview_frame.keyframe = ef.keyframe;
+                preview_frame.width = static_cast<uint16_t>(out_w);
+                preview_frame.height = static_cast<uint16_t>(out_h);
+                preview_frame.timestamp_ms = ts_ms;
+                preview_frame.bitstream = std::move(ef.data);
+                EnqueueVideoForDecode(std::move(preview_frame));
+            }
+
+            frame_id++;
+        }
+
+        // Every 500ms: update telemetry + run AIMD adaptive bitrate & FPS congestion control
+        auto stat_now = std::chrono::steady_clock::now();
+        double dt_s = std::chrono::duration<double>(stat_now - stat_t0).count();
+        if (dt_s >= 0.5) {
+            {
+                std::lock_guard<std::mutex> lk(telem_mtx_);
+                telem_.encode_fps = static_cast<float>(stat_frames / dt_s);
+                telem_.tx_bitrate_mbps = static_cast<float>((stat_bytes * 8.0) / (dt_s * 1e6));
+            }
+            stat_frames = 0;
+            stat_bytes = 0;
+            stat_t0 = stat_now;
+
+            if (has_viewers) {
+                effective_max_kbps = in_relay ? std::min(user_max_kbps, 3800u) : user_max_kbps;
+                effective_max_fps = in_relay ? std::min(user_max_fps, 60u) : user_max_fps;
+                const uint32_t floor_kbps = std::max<uint32_t>(800u, std::min<uint32_t>(effective_max_kbps / 3u, 1800u));
+
+                const uint8_t loss = packet_loss_pct_.load(std::memory_order_relaxed);
+                const uint32_t rtt = rtt_ms_.load(std::memory_order_relaxed);
+                const uint32_t jitter = jitter_ms_.load(std::memory_order_relaxed);
+
+                // Viewer-driven PLI-storm congestion protection: if any viewer is repeatedly requesting keyframes
+                // (>=3 PLIs in 3.5s), step bitrate down smoothly so even weaker Wi-Fi viewers lock on cleanly!
+                const uint32_t stat_now_ms = NowSteadyMs();
+                const uint32_t cur_plis = pli_rx_count_.load(std::memory_order_relaxed);
+                bool pli_storm = false;
+                if ((stat_now_ms - pli_window_start_ms) >= 3500u) {
+                    if ((cur_plis - pli_window_base) >= 3u) {
+                        pli_storm = true;
+                    }
+                    pli_window_start_ms = stat_now_ms;
+                    pli_window_base = cur_plis;
+                }
+
+                if (pli_storm || loss >= 10u || rtt >= 260u || jitter >= 65u) {
+                    clean_net_ticks = 0;
+                    cur_bitrate_kbps = std::max(floor_kbps, (cur_bitrate_kbps * 74u) / 100u);
+                    if (!pli_storm) cur_target_fps = std::max<uint32_t>(20u, effective_max_fps / 2u);
+                } else if (loss >= 4u || rtt >= 170u || jitter >= 40u) {
+                    clean_net_ticks = 0;
+                    cur_bitrate_kbps = std::max(floor_kbps, (cur_bitrate_kbps * 88u) / 100u);
+                    cur_target_fps = std::min<uint32_t>(effective_max_fps, 30u);
+                } else if (loss <= 1u && rtt < 140u && jitter < 30u) {
+                    ++clean_net_ticks;
+                    if (clean_net_ticks >= 3) {
+                        const uint32_t step = std::max<uint32_t>(250u, effective_max_kbps / 14u);
+                        cur_bitrate_kbps = std::min(effective_max_kbps, cur_bitrate_kbps + step);
+                        cur_target_fps = effective_max_fps;
+                    }
+                }
+                cur_bitrate_kbps = std::clamp(cur_bitrate_kbps, floor_kbps, effective_max_kbps);
+                const uint32_t diff = (cur_bitrate_kbps >= applied_bitrate_kbps)
+                    ? (cur_bitrate_kbps - applied_bitrate_kbps)
+                    : (applied_bitrate_kbps - cur_bitrate_kbps);
+                if (diff >= std::max<uint32_t>(200u, applied_bitrate_kbps / 20u)) {
+                    if (encoder.SetBitrate(cur_bitrate_kbps)) {
+                        applied_bitrate_kbps = cur_bitrate_kbps;
+                    }
+                }
+            }
+        }
+    }
+
+    encoder.Shutdown();
+    vproc.Shutdown();
+    capture.Shutdown();
+    if (pace_timer) CloseHandle(pace_timer);
+    timeEndPeriod(1);
+    CoUninitialize();
+}
+
+void ClientCore::VideoDecodeLoop() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
+    MfVideoDecoder decoder;
+    bool dec_ready = false;
+    VideoCodec dec_codec = VideoCodec::H264;
+    uint32_t dec_w = 0;
+    uint32_t dec_h = 0;
+    std::vector<DecodedNv12Frame> decoded;
+
+    uint32_t fps_frames = 0;
+    auto fps_t0 = std::chrono::steady_clock::now();
+    uint32_t last_fallback_req_ms = 0;
+
+    while (decode_running_.load()) {
+        AssembledVideoFrame frame;
+        {
+            std::unique_lock<std::mutex> lk(decode_q_mtx_);
+            if (!dec_ready) {
+                // Zero-wakeup deep standby when no video decoder is active!
+                decode_q_cv_.wait(lk, [&] {
+                    return !decode_running_.load() || !decode_queue_.empty();
+                });
+            } else {
+                // Auto-release DXVA D3D11 device + staging textures after 3s of no video frames (~30-60 MB freed!)
+                bool got = decode_q_cv_.wait_for(lk, std::chrono::milliseconds(3000), [&] {
+                    return !decode_running_.load() || !decode_queue_.empty();
+                });
+                if (!got && decode_running_.load() && decode_queue_.empty()) {
+                    lk.unlock();
+                    decoder.Shutdown();
+                    dec_ready = false;
+                    dec_w = dec_h = 0;
+                    std::vector<DecodedNv12Frame>().swap(decoded);
+                    {
+                        std::lock_guard<std::mutex> flk(latest_frame_mtx_);
+                        latest_frame_ = DecodedNv12Frame{};
+                        has_new_frame_ = false;
+                    }
+                    continue;
+                }
+            }
+            if (!decode_running_.load()) break;
+            if (decode_queue_.empty()) continue;
+            frame = std::move(decode_queue_.front());
+            decode_queue_.pop_front();
+        }
+
+        const uint32_t want_w = frame.width ? frame.width : 1920u;
+        const uint32_t want_h = frame.height ? frame.height : 1080u;
+        const bool dim_changed = frame.keyframe && frame.width > 0 && frame.height > 0 &&
+                                 (frame.width != dec_w || frame.height != dec_h);
+        if (!dec_ready || dec_codec != frame.codec || dim_changed) {
+            decoder.Shutdown();
+            dec_ready = decoder.Init(frame.codec, want_w, want_h);
+            dec_codec = frame.codec;
+            dec_w = want_w;
+            dec_h = want_h;
+            std::lock_guard<std::mutex> lk(telem_mtx_);
+            telem_.codec_label = VideoCodecLabel(frame.codec);
+            telem_.decoder_name = dec_ready ? decoder.DecoderName() : decoder.LastError();
+            if (!dec_ready) {
+                telem_.stream_error = (frame.codec == VideoCodec::HEVC)
+                    ? "Compatibilizando vídeo para H.264..."
+                    : ("Falha no decodificador: " + decoder.LastError());
+            } else {
+                telem_.stream_error.clear();
+            }
+        }
+
+        if (!dec_ready) {
+            if (frame.codec == VideoCodec::HEVC) {
+                const uint32_t now_fb_ms = NowSteadyMs();
+                if (last_fallback_req_ms == 0 || (now_fb_ms - last_fallback_req_ms) >= 1800u) {
+                    uint32_t watch_id = 0;
+                    {
+                        std::lock_guard<std::mutex> slk(state_mtx_);
+                        watch_id = watching_streamer_id_;
+                    }
+                    if (watch_id != 0) {
+                        last_fallback_req_ms = now_fb_ms;
+                        SendControl({
+                            {"type", "stream_codec_fallback"},
+                            {"streamer_id", watch_id},
+                            {"codec", static_cast<int>(VideoCodec::H264)}
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        auto t0 = std::chrono::steady_clock::now();
+        decoded.clear();
+        decoder.Decode(frame.bitstream.data(), frame.bitstream.size(),
+                       static_cast<uint64_t>(frame.timestamp_ms) * 10000ULL, decoded);
+        auto t1 = std::chrono::steady_clock::now();
+        float dec_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
+
+        if (!decoded.empty()) {
+            last_video_decoded_ms_.store(NowSteadyMs(), std::memory_order_relaxed);
+            auto& latest = decoded.back();
+            uint32_t w = latest.width;
+            uint32_t h = latest.height;
+            {
+                std::lock_guard<std::mutex> lk(latest_frame_mtx_);
+                latest_frame_ = std::move(latest);
+                has_new_frame_ = true;
+            }
+            fps_frames += static_cast<uint32_t>(decoded.size());
+
+            auto now = std::chrono::steady_clock::now();
+            double dt = std::chrono::duration<double>(now - fps_t0).count();
+            std::lock_guard<std::mutex> lk(telem_mtx_);
+            telem_.active = true;
+            telem_.stream_error.clear();
+            telem_.width = w;
+            telem_.height = h;
+            telem_.decode_ms = telem_.decode_ms * 0.8f + dec_ms * 0.2f;
+            if (dt >= 0.5) {
+                telem_.decode_fps = static_cast<float>(fps_frames / dt);
+                fps_frames = 0;
+                fps_t0 = now;
+            }
+        }
+    }
+
+    decoder.Shutdown();
+    CoUninitialize();
+}
+
+void ClientCore::RunAutoResumeIfNeeded() {
+    if (!auto_resume_pending_.exchange(false)) return;
+
+    bool is_auth = false;
+    bool already_conn = false;
+    bool want_auto_host = false;
+    std::string mode;
+    std::string last_link;
+    std::string first_recent;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        is_auth = authenticated_;
+        already_conn = (conn_state_ != ConnectionState::Disconnected);
+        want_auto_host = config_.auto_host_local;
+        mode = config_.active_server_mode;
+        last_link = config_.last_invite_link;
+        if (!config_.recent_servers.empty()) first_recent = config_.recent_servers[0].link;
+    }
+    if (!is_auth || already_conn) return;
+
+    // Single Official 24/7 Server Mode: every authenticated user connects mandatorily to GABCORD Squad (Vinhedo)
+    if (kSingleOfficialServerMode && config_loaded_ && kCompiledDedicatedInviteLink[0] != '\0') {
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            has_saved_local_server_ = false;
+        }
+        JoinByInviteLink(kCompiledDedicatedInviteLink, false);
+        return;
+    }
+
+    const bool has_saved_local = HasSavedLocalServerFile();
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        has_saved_local_server_ = has_saved_local;
+    }
+
+    if (mode == "remote" && !last_link.empty()) {
+        // If this user ALSO hosts their own local server, start it quietly in background so their friends can join!
+        if (want_auto_host && has_saved_local && !local_server_.IsRunning()) {
+            ResumeSavedLocalHost(false);
+        }
+        JoinByInviteLink(last_link, true);
+        return;
+    }
+
+    if ((want_auto_host || mode == "local") && has_saved_local) {
+        ResumeSavedLocalHost(true);
+        return;
+    }
+
+    if (!last_link.empty()) {
+        JoinByInviteLink(last_link, true);
+        return;
+    }
+
+    if (!first_recent.empty()) {
+        JoinByInviteLink(first_recent, true);
+        return;
+    }
+
+    // Zero-config 1-click startup: connect directly to the dedicated 24/7 Vinhedo server on first login!
+    if (kCompiledDedicatedInviteLink[0] != '\0') {
+        JoinByInviteLink(kCompiledDedicatedInviteLink, false);
+    }
+}
+
+void ClientCore::TickUi() {
+    const uint32_t now_ms = NowSteadyMs();
+
+    // Auto-start saved local server and/or auto-reconnect last friend server right after authentication!
+    RunAutoResumeIfNeeded();
+
+    // Seamless handoff if another member is ALREADY actively hosting our 24/7 server right now
+    // (avoids creating a split room when the original owner comes back online mid-call!)
+    {
+        std::string handoff_link;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            if (!pending_handoff_link_.empty()) {
+                handoff_link = std::move(pending_handoff_link_);
+                pending_handoff_link_.clear();
+            }
+        }
+        if (!handoff_link.empty()) {
+            StopLocalHost(false);
+            JoinByInviteLink(handoff_link, true);
+        }
+    }
+
+    // Lightweight background reconnect when waiting for a friend's host PC to come online
+    {
+        std::string retry_link;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            if (authenticated_ && reconnect_waiting_ && conn_state_ == ConnectionState::Disconnected &&
+                !reconnect_target_link_.empty() && now_ms >= next_reconnect_ms_) {
+                retry_link = reconnect_target_link_;
+                next_reconnect_ms_ = now_ms + 4000;
+            }
+        }
+        if (!retry_link.empty()) {
+            JoinByInviteLink(retry_link, true);
+        }
+    }
+
+    int hk_mute = 0;
+    int hk_deafen = 0;
+    int hk_leave = 0;
+    bool is_auth_now = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        is_auth_now = authenticated_;
+        hk_mute = config_.hotkey_mute_vk;
+        hk_deafen = config_.hotkey_deafen_vk;
+        hk_leave = config_.hotkey_leave_call_vk;
+
+        // Prune expired typing indicators cleanly
+        bool pruned_typing = false;
+        for (auto it = typing_state_.begin(); it != typing_state_.end(); ) {
+            auto& vec = it->second;
+            size_t before = vec.size();
+            vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                     [&](const TypingEntry& e) { return static_cast<int32_t>(now_ms - e.expires_ms) >= 0; }),
+                      vec.end());
+            if (vec.size() != before) pruned_typing = true;
+            if (vec.empty()) it = typing_state_.erase(it);
+            else ++it;
+        }
+        if (pruned_typing) BumpStateVersion();
+    }
+    if (is_auth_now && hk_mute > 0) {
+        bool down = (GetAsyncKeyState(hk_mute) & 0x8000) != 0;
+        if (down && !prev_mute_key_) SetMuted(!IsMuted());
+        prev_mute_key_ = down;
+    }
+    if (is_auth_now && hk_deafen > 0) {
+        bool down = (GetAsyncKeyState(hk_deafen) & 0x8000) != 0;
+        if (down && !prev_deafen_key_) SetDeafened(!IsDeafened());
+        prev_deafen_key_ = down;
+    }
+    if (is_auth_now && hk_leave > 0) {
+        bool down = (GetAsyncKeyState(hk_leave) & 0x8000) != 0;
+        if (down && !prev_leave_key_) LeaveVoiceChannel();
+        prev_leave_key_ = down;
+    }
+
+    if (net_running_.load()) {
+        if (relay_mode_.load()) {
+            std::shared_ptr<SupabaseRelaySession> rel;
+            {
+                std::lock_guard<std::mutex> rlk(rudp_mtx_);
+                rel = relay_client_;
+            }
+            // Only tear down TCP if relay exhausted all 25s of seamless in-place WS auto-reconnect retries!
+            if (rel && rel->IsPermanentlyDead()) {
+                tcp_.Close();
+            }
+        }
+
+        bool connected = false;
+        uint64_t vch = 0;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            connected = (conn_state_ == ConnectionState::Connected);
+            vch = active_voice_channel_id_;
+        }
+
+        if (connected && vch != 0) {
+            bool speaking = audio_.IsLocalSpeaking();
+            if (speaking != last_reported_speaking_) {
+                last_reported_speaking_ = speaking;
+                SendControl({
+                    {"type", "voice_state"},
+                    {"muted", audio_.IsMuted()},
+                    {"deafened", audio_.IsDeafened()},
+                    {"speaking", speaking}
+                });
+            }
+        }
+    }
+
+    if (window_visible_.load(std::memory_order_relaxed) && (now_ms - last_mem_check_ms_ >= 1000)) {
+        last_mem_check_ms_ = now_ms;
+        PROCESS_MEMORY_COUNTERS pmc{};
+        if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+            mem_mb_.store(static_cast<float>(pmc.WorkingSetSize) / (1024.0f * 1024.0f));
+        }
+        FILETIME ft_create{}, ft_exit{}, ft_kern{}, ft_user{}, ft_now{};
+        if (GetProcessTimes(GetCurrentProcess(), &ft_create, &ft_exit, &ft_kern, &ft_user)) {
+            GetSystemTimeAsFileTime(&ft_now);
+            auto to_u64 = [](const FILETIME& ft) -> uint64_t {
+                return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+            };
+            uint64_t proc_cpu = to_u64(ft_kern) + to_u64(ft_user);
+            uint64_t wall_now = to_u64(ft_now);
+            if (prev_sys_time_100ns_ != 0 && wall_now > prev_sys_time_100ns_) {
+                SYSTEM_INFO si{};
+                GetSystemInfo(&si);
+                uint64_t ncpu = std::max<uint64_t>(1, si.dwNumberOfProcessors);
+                double pct = 100.0 * static_cast<double>(proc_cpu - prev_proc_cpu_100ns_) /
+                             (static_cast<double>(wall_now - prev_sys_time_100ns_) * static_cast<double>(ncpu));
+                cpu_pct_.store(static_cast<float>(std::clamp(pct, 0.0, 100.0)));
+            }
+            prev_proc_cpu_100ns_ = proc_cpu;
+            prev_sys_time_100ns_ = wall_now;
+        }
+    }
+}
+
+std::shared_ptr<const ClientSnapshot> ClientCore::GetSnapshotPtr() const {
+    const uint64_t cur_ver = state_version_.load(std::memory_order_acquire);
+    const uint32_t cur_rtt = rtt_ms_.load(std::memory_order_relaxed);
+    const uint32_t cur_jit = jitter_ms_.load(std::memory_order_relaxed);
+    const uint8_t cur_loss = packet_loss_pct_.load(std::memory_order_relaxed);
+    const bool cur_stream = streaming_active_.load(std::memory_order_relaxed);
+    const bool cur_prev = local_preview_enabled_.load(std::memory_order_relaxed);
+    const bool cur_google = google_oauth_active_.load(std::memory_order_relaxed);
+    const bool cur_host = local_server_.IsRunning();
+    const bool cur_failover = host_is_failover_.load(std::memory_order_relaxed);
+    const uint16_t cur_hport = local_server_.TcpPort();
+    const bool cur_muted_spk = audio_.IsSpeakingWhileMuted();
+
+    {
+        std::lock_guard<std::mutex> clk(snap_cache_mtx_);
+        if (cached_snap_ && cached_snap_ver_ == cur_ver &&
+            cached_snap_->rtt_ms == cur_rtt &&
+            cached_snap_->jitter_ms == cur_jit &&
+            cached_snap_->packet_loss_pct == cur_loss &&
+            cached_snap_->local_streaming == cur_stream &&
+            cached_snap_->local_preview == cur_prev &&
+            cached_snap_->auth_google_waiting == cur_google &&
+            cached_snap_->host_running == cur_host &&
+            cached_snap_->host_is_failover == cur_failover &&
+            cached_snap_->host_port == cur_hport &&
+            cached_snap_->speaking_while_muted == cur_muted_spk) {
+            return cached_snap_;
+        }
+    }
+
+    auto s = std::make_shared<ClientSnapshot>();
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        s->conn_state = conn_state_;
+        s->server_name = server_name_;
+        s->status_message = status_message_;
+        s->connected_endpoint = connected_host_;
+        const bool is_local = (conn_state_ == ConnectionState::Connected &&
+                               !using_rudp_tunnel_ &&
+                               (connected_host_ == "127.0.0.1" || connected_host_ == "::1"));
+        if (conn_state_ == ConnectionState::Connected) {
+            if (is_local) s->transport_mode = cur_failover ? "Nuvem 24/7 (Host)" : "Local (24/7)";
+            else if (using_cloud_relay_) s->transport_mode = "Relay TLS 443";
+            else if (using_rudp_tunnel_) s->transport_mode = "P2P";
+            else s->transport_mode = "Direto";
+        }
+        s->self_peer_id = self_peer_id_;
+        s->rtt_ms = cur_rtt;
+        s->jitter_ms = cur_jit;
+        s->packet_loss_pct = cur_loss;
+        s->active_voice_guild_id = active_voice_guild_id_;
+        s->active_voice_channel_id = active_voice_channel_id_;
+        s->voice_joined_at_ms = voice_joined_at_ms_;
+        s->speaking_while_muted = cur_muted_spk;
+        s->presence_status = config_.presence_status;
+        s->watching_streamer_id = watching_streamer_id_;
+        s->local_streaming = cur_stream;
+        s->local_preview = cur_prev;
+        s->host_running = cur_host;
+        s->host_is_failover = cur_failover;
+        s->host_port = cur_hport;
+        s->has_saved_local_server = has_saved_local_server_;
+        s->connected_is_local = is_local;
+        s->reconnect_waiting = reconnect_waiting_;
+        s->reconnect_target_name = reconnect_target_name_;
+        s->active_remote_link = active_remote_link_;
+        s->nat_discovering = nat_discovering_;
+        s->nat = nat_result_;
+        s->authenticated = authenticated_;
+        s->auth_busy = auth_busy_;
+        s->auth_google_waiting = cur_google;
+        s->auth_needs_verification = auth_needs_verification_;
+        s->auth_pending_email = auth_pending_email_;
+        s->auth_feedback_msg = auth_feedback_msg_;
+        s->auth_feedback_is_error = auth_feedback_is_error_;
+        s->has_supabase = auth_config_.HasSupabaseConfigured();
+        s->has_email_provider = auth_config_.HasEmailProvider();
+        s->has_google_oauth = auth_config_.HasGoogleOAuth();
+        s->self_account = self_account_;
+        s->friends = friends_;
+        s->friend_requests = friend_requests_;
+        s->online_saved_codes = online_saved_codes_;
+        for (const auto& [cid, list] : typing_state_) {
+            auto& dst = s->typing_users[cid];
+            dst.reserve(list.size());
+            for (const auto& e : list) dst.push_back(e.username);
+        }
+        s->guilds = guilds_;
+        s->peers = peers_;
+    }
+
+    {
+        std::lock_guard<std::mutex> clk(snap_cache_mtx_);
+        cached_snap_ = s;
+        cached_snap_ver_ = cur_ver;
+    }
+    return s;
+}
+
+ClientSnapshot ClientCore::GetSnapshot() const {
+    return *GetSnapshotPtr();
+}
+
+void ClientCore::SetUiWakeWindow(HWND hwnd, uint32_t wake_msg) {
+    wake_msg_.store(wake_msg, std::memory_order_release);
+    wake_hwnd_.store(hwnd, std::memory_order_release);
+    wake_posted_.store(false, std::memory_order_release);
+}
+
+void ClientCore::ClearUiWakePending() {
+    wake_posted_.store(false, std::memory_order_release);
+}
+
+void ClientCore::BumpStateVersion() {
+    state_version_.fetch_add(1, std::memory_order_release);
+    HWND hw = wake_hwnd_.load(std::memory_order_acquire);
+    uint32_t wm = wake_msg_.load(std::memory_order_acquire);
+    if (hw && wm != 0 && !wake_posted_.exchange(true, std::memory_order_acq_rel)) {
+        if (!PostMessageW(hw, wm, 0, 0)) {
+            wake_posted_.store(false, std::memory_order_release);
+        }
+    }
+}
+
+void ClientCore::InvalidateChannelMsgCacheLocked(uint64_t channel_id) {
+    cached_channel_msgs_.erase(channel_id);
+    ++channel_msg_ver_seq_;
+}
+
+std::shared_ptr<const ChannelMessageSnapshot> ClientCore::GetChannelMessagesPtr(uint64_t channel_id) const {
+    static const std::shared_ptr<const ChannelMessageSnapshot> kEmptySnap =
+        std::make_shared<const ChannelMessageSnapshot>();
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    auto cit = cached_channel_msgs_.find(channel_id);
+    if (cit != cached_channel_msgs_.end() && cit->second) {
+        return cit->second;
+    }
+    auto it = messages_.find(channel_id);
+    if (it == messages_.end() || it->second.empty()) {
+        return kEmptySnap;
+    }
+    auto snap = std::make_shared<ChannelMessageSnapshot>();
+    snap->version = channel_msg_ver_seq_;
+    snap->messages = it->second;
+    for (const auto& m : snap->messages) {
+        if (m.pinned) ++snap->pinned_count;
+        snap->files_count += static_cast<int>(m.attachments.size());
+    }
+    cached_channel_msgs_[channel_id] = snap;
+    return snap;
+}
+
+std::vector<ChatMessage> ClientCore::GetChannelMessages(uint64_t channel_id) const {
+    return GetChannelMessagesPtr(channel_id)->messages;
+}
+
+bool ClientCore::ConsumeHasUnread(uint64_t channel_id) {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    auto it = unread_channels_.find(channel_id);
+    if (it != unread_channels_.end() && it->second) {
+        it->second = false;
+        return true;
+    }
+    return false;
+}
+
+bool ClientCore::HasUnread(uint64_t channel_id) const {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    auto it = unread_channels_.find(channel_id);
+    return (it != unread_channels_.end() && it->second);
+}
+
+bool ClientCore::ConsumeLatestVideoFrame(DecodedNv12Frame& out_frame) {
+    std::lock_guard<std::mutex> lk(latest_frame_mtx_);
+    if (!has_new_frame_) return false;
+    out_frame = std::move(latest_frame_);
+    has_new_frame_ = false;
+    return true;
+}
+
+VideoTelemetry ClientCore::GetVideoTelemetry() const {
+    std::lock_guard<std::mutex> lk(telem_mtx_);
+    return telem_;
+}
+
+} // namespace velox

@@ -1,0 +1,362 @@
+#include "client/client_config.hpp"
+#include "common/app_paths.hpp"
+#include "common/nat_traversal.hpp"
+
+#include <nlohmann/json.hpp>
+#include <algorithm>
+#include <fstream>
+
+namespace velox {
+
+bool HasSavedLocalServerFile(const std::string& state_path) {
+    const std::string resolved = state_path.empty() ? GetServerStatePath() : state_path;
+    std::ifstream f(PathFromUtf8(resolved), std::ios::binary);
+    if (!f.is_open()) return false;
+    try {
+        nlohmann::json j;
+        f >> j;
+        return j.is_object() && j.contains("guilds") && j["guilds"].is_array() && !j["guilds"].empty();
+    } catch (...) {
+        return false;
+    }
+}
+
+void ClientConfig::RememberServer(const std::string& name, const std::string& link, uint32_t accent_color) {
+    if (link.empty()) return;
+    InviteLinkData incoming{};
+    const bool has_code = DecodeInviteLink(link, incoming) && !incoming.invite_code.empty();
+    uint32_t preserved_color = accent_color & 0xFFFFFFu;
+    std::string preserved_transport;
+    bool preserved_pinned = false;
+
+    recent_servers.erase(
+        std::remove_if(recent_servers.begin(), recent_servers.end(),
+                       [&](const SavedServerBookmark& b) {
+                           bool match = (b.link == link);
+                           if (!match && has_code) {
+                               InviteLinkData existing{};
+                               if (DecodeInviteLink(b.link, existing) &&
+                                   !existing.invite_code.empty() &&
+                                   existing.invite_code == incoming.invite_code) {
+                                   match = true;
+                               }
+                           }
+                           if (match) {
+                               if (preserved_color == 0x5865F2u && b.accent_color != 0 && b.accent_color != 0x5865F2u) {
+                                   preserved_color = b.accent_color;
+                               }
+                               if (preserved_transport.empty() && !b.last_transport.empty()) {
+                                   preserved_transport = b.last_transport;
+                               }
+                               if (b.pinned) preserved_pinned = true;
+                           }
+                           return match;
+                       }),
+        recent_servers.end());
+
+    SavedServerBookmark entry{};
+    entry.name = name.empty() ? "Servidor GABCORD" : name;
+    entry.link = link;
+    entry.accent_color = preserved_color;
+    entry.last_transport = preserved_transport;
+    entry.pinned = preserved_pinned;
+
+    // Insert at front of its group (pinned stay on top, unpinned right after pinned)
+    auto insert_it = recent_servers.begin();
+    if (!entry.pinned) {
+        while (insert_it != recent_servers.end() && insert_it->pinned) {
+            ++insert_it;
+        }
+    }
+    recent_servers.insert(insert_it, std::move(entry));
+    if (recent_servers.size() > 24) recent_servers.resize(24);
+}
+
+static bool BookmarkMatchesKey(const SavedServerBookmark& b, const std::string& code_or_link) {
+    if (code_or_link.empty()) return false;
+    if (b.link == code_or_link) return true;
+    InviteLinkData bm_data{};
+    if (DecodeInviteLink(b.link, bm_data) && !bm_data.invite_code.empty()) {
+        if (bm_data.invite_code == code_or_link) return true;
+        InviteLinkData key_data{};
+        if (DecodeInviteLink(code_or_link, key_data) && !key_data.invite_code.empty() &&
+            key_data.invite_code == bm_data.invite_code) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ClientConfig::SetServerTransport(const std::string& code_or_link, const std::string& transport) {
+    if (code_or_link.empty()) return;
+    for (auto& b : recent_servers) {
+        if (BookmarkMatchesKey(b, code_or_link)) {
+            b.last_transport = transport;
+            return;
+        }
+    }
+}
+
+std::string ClientConfig::GetServerTransport(const std::string& code_or_link) const {
+    if (code_or_link.empty()) return {};
+    for (const auto& b : recent_servers) {
+        if (BookmarkMatchesKey(b, code_or_link)) {
+            return b.last_transport;
+        }
+    }
+    return {};
+}
+
+void ClientConfig::TogglePinServer(const std::string& link) {
+    if (link.empty()) return;
+    for (auto& b : recent_servers) {
+        if (b.link == link) {
+            b.pinned = !b.pinned;
+            break;
+        }
+    }
+    std::stable_sort(recent_servers.begin(), recent_servers.end(),
+                     [](const SavedServerBookmark& a, const SavedServerBookmark& b) {
+                         return a.pinned > b.pinned;
+                     });
+}
+
+void ClientConfig::RemoveSavedServer(const std::string& link) {
+    if (link.empty()) return;
+    recent_servers.erase(
+        std::remove_if(recent_servers.begin(), recent_servers.end(),
+                       [&](const SavedServerBookmark& b) { return b.link == link; }),
+        recent_servers.end());
+    if (last_invite_link == link) {
+        last_invite_link.clear();
+        if (active_server_mode == "remote") active_server_mode.clear();
+    }
+}
+
+bool ClientConfig::Load(const std::string& path) {
+    const std::string resolved = path.empty() ? GetClientConfigPath() : path;
+    std::ifstream f(PathFromUtf8(resolved), std::ios::binary);
+    if (!f.is_open()) {
+        // Fresh client.json, but if user already has a saved local server_state.json, enable auto-resume!
+        if (path.empty() && HasSavedLocalServerFile()) {
+            auto_host_local = true;
+            active_server_mode = "local";
+        }
+        return false;
+    }
+    try {
+        nlohmann::json j;
+        f >> j;
+        username = j.value("username", username);
+        accent_color = j.value("accent_color", accent_color) & 0xFFFFFFu;
+        banner_color = j.value("banner_color", accent_color) & 0xFFFFFFu;
+        custom_status = j.value("custom_status", custom_status);
+        bio = j.value("bio", bio);
+        saved_email = j.value("saved_email", saved_email);
+        session_token = j.value("session_token", session_token);
+        supabase_refresh_token = j.value("supabase_refresh_token", supabase_refresh_token);
+        cached_account_id = j.value("cached_account_id", uint64_t{0});
+        cached_cloud_uuid = j.value("cached_cloud_uuid", std::string{});
+        cached_handle = j.value("cached_handle", std::string{});
+        cached_is_app_owner = j.value("cached_is_app_owner", false);
+        last_host = j.value("last_host", last_host);
+        last_port = j.value("last_port", last_port);
+        host_port = j.value("host_port", host_port);
+        host_server_name = j.value("host_server_name", host_server_name);
+        custom_public_host = j.value("custom_public_host", custom_public_host);
+        hotkey_mute_vk = j.value("hotkey_mute_vk", hotkey_mute_vk);
+        hotkey_deafen_vk = j.value("hotkey_deafen_vk", hotkey_deafen_vk);
+        hotkey_leave_call_vk = j.value("hotkey_leave_call_vk", hotkey_leave_call_vk);
+        int loaded_ver = j.value("config_version", 0);
+        config_version = 24;
+        low_power_mode = j.value("low_power_mode", false);
+        // Migrate pre-v2.4 configs cleanly so clicking X minimizes to system tray by default (Discord behavior)
+        minimize_to_tray = (loaded_ver < 24) ? true : j.value("minimize_to_tray", true);
+        presence_status = static_cast<PresenceStatus>(std::clamp(j.value("presence_status", 0), 0, 3));
+        ui_theme = std::clamp(j.value("ui_theme", 0), 0, 3);
+        ui_scale = std::clamp(j.value("ui_scale", 1.0f), 0.90f, 1.20f);
+        chat_sounds_enabled = j.value("chat_sounds_enabled", true);
+        sync_server_theme_colors = j.value("sync_server_theme_colors", true);
+
+        peer_volumes.clear();
+        if (j.contains("peer_volumes") && j["peer_volumes"].is_object()) {
+            for (auto it = j["peer_volumes"].begin(); it != j["peer_volumes"].end(); ++it) {
+                try {
+                    uint64_t aid = std::stoull(it.key());
+                    if (aid != 0 && it.value().is_number()) {
+                        peer_volumes[aid] = std::clamp(it.value().get<float>(), 0.0f, 2.0f);
+                    }
+                } catch (...) {}
+            }
+        }
+        peer_mutes.clear();
+        if (j.contains("peer_mutes") && j["peer_mutes"].is_object()) {
+            for (auto it = j["peer_mutes"].begin(); it != j["peer_mutes"].end(); ++it) {
+                try {
+                    uint64_t aid = std::stoull(it.key());
+                    if (aid != 0 && it.value().is_boolean() && it.value().get<bool>()) {
+                        peer_mutes[aid] = true;
+                    }
+                } catch (...) {}
+            }
+        }
+
+        if (j.contains("auto_host_local")) {
+            auto_host_local = j.value("auto_host_local", false);
+        } else if (path.empty() && HasSavedLocalServerFile()) {
+            // Migrate existing users who already created a local server prior to auto-resume!
+            auto_host_local = true;
+        }
+        active_server_mode = j.value("active_server_mode", std::string{});
+        last_invite_link = j.value("last_invite_link", std::string{});
+        last_selected_guild_id = j.value("last_selected_guild_id", uint64_t{0});
+
+        recent_servers.clear();
+        if (j.contains("recent_servers") && j["recent_servers"].is_array()) {
+            for (const auto& item : j["recent_servers"]) {
+                SavedServerBookmark bm;
+                bm.name = item.value("name", std::string{"Servidor GABCORD"});
+                bm.link = item.value("link", std::string{});
+                bm.accent_color = item.value("accent_color", 0x5865F2u) & 0xFFFFFFu;
+                bm.last_transport = item.value("last_transport", std::string{});
+                bm.pinned = item.value("pinned", false);
+                if (!bm.link.empty()) recent_servers.push_back(std::move(bm));
+            }
+            std::stable_sort(recent_servers.begin(), recent_servers.end(),
+                             [](const SavedServerBookmark& a, const SavedServerBookmark& b) {
+                                 return a.pinned > b.pinned;
+                             });
+        }
+        if (active_server_mode.empty()) {
+            if (!last_invite_link.empty()) active_server_mode = "remote";
+            else if (auto_host_local) active_server_mode = "local";
+            else if (!recent_servers.empty()) {
+                active_server_mode = "remote";
+                last_invite_link = recent_servers[0].link;
+            }
+        }
+
+        if (j.contains("audio") && j["audio"].is_object()) {
+            const auto& a = j["audio"];
+            audio.capture_device_id = a.value("capture_device_id", audio.capture_device_id);
+            audio.render_device_id = a.value("render_device_id", audio.render_device_id);
+            audio.voice_bitrate_kbps = std::clamp(a.value("voice_bitrate_kbps", 96), 32, 128);
+            audio.master_output_volume = std::clamp(a.value("master_output_volume", 1.0f), 0.0f, 1.5f);
+            audio.stream_output_volume = std::clamp(a.value("stream_output_volume", 0.85f), 0.0f, 1.5f);
+            audio.call_sounds_enabled = a.value("call_sounds_enabled", true);
+            audio.call_sounds_volume = std::clamp(a.value("call_sounds_volume", 0.85f), 0.0f, 1.5f);
+            audio.ptt_virtual_key = a.value("ptt_virtual_key", 0x56);
+            audio.dsp.input_gain = std::clamp(a.value("input_gain", 1.0f), 0.0f, 3.0f);
+            audio.dsp.high_pass_enabled = a.value("high_pass_enabled", true);
+            audio.dsp.noise_suppression_enabled = a.value("noise_suppression_enabled", true);
+            if (a.contains("noise_suppression_mode")) {
+                audio.dsp.noise_suppression_mode = std::clamp(a.value("noise_suppression_mode", 1), 0, 2);
+                audio.dsp.noise_suppression_enabled = (audio.dsp.noise_suppression_mode > 0);
+            } else {
+                audio.dsp.noise_suppression_mode = audio.dsp.noise_suppression_enabled ? 1 : 0;
+            }
+            audio.dsp.voice_clarity_eq_enabled = a.value("voice_clarity_eq_enabled", true);
+            audio.dsp.agc_enabled = a.value("agc_enabled", true);
+            audio.dsp.use_push_to_talk = a.value("use_push_to_talk", false);
+            audio.dsp.auto_vad_sensitivity = a.value("auto_vad_sensitivity", false);
+            audio.dsp.vad_threshold_db = std::clamp(a.value("vad_threshold_db", -42.0f), -70.0f, -10.0f);
+            audio.dsp.vad_hold_ms = std::clamp(a.value("vad_hold_ms", 340.0f), 80.0f, 1200.0f);
+        }
+        if (j.contains("stream") && j["stream"].is_object()) {
+            stream = j["stream"].get<StreamSettings>();
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ClientConfig::Save(const std::string& path) const {
+    try {
+        nlohmann::json j;
+        j["username"] = username;
+        j["accent_color"] = accent_color;
+        j["banner_color"] = banner_color;
+        j["custom_status"] = custom_status;
+        j["bio"] = bio;
+        j["saved_email"] = saved_email;
+        j["session_token"] = session_token;
+        j["supabase_refresh_token"] = supabase_refresh_token;
+        j["cached_account_id"] = cached_account_id;
+        j["cached_cloud_uuid"] = cached_cloud_uuid;
+        j["cached_handle"] = cached_handle;
+        j["cached_is_app_owner"] = cached_is_app_owner;
+        j["last_host"] = last_host;
+        j["last_port"] = last_port;
+        j["host_port"] = host_port;
+        j["host_server_name"] = host_server_name;
+        j["custom_public_host"] = custom_public_host;
+        j["hotkey_mute_vk"] = hotkey_mute_vk;
+        j["hotkey_deafen_vk"] = hotkey_deafen_vk;
+        j["hotkey_leave_call_vk"] = hotkey_leave_call_vk;
+        j["config_version"] = config_version;
+        j["low_power_mode"] = low_power_mode;
+        j["minimize_to_tray"] = minimize_to_tray;
+        j["presence_status"] = static_cast<int>(presence_status);
+        j["ui_theme"] = std::clamp(ui_theme, 0, 3);
+        j["ui_scale"] = std::clamp(ui_scale, 0.90f, 1.20f);
+        j["chat_sounds_enabled"] = chat_sounds_enabled;
+        j["sync_server_theme_colors"] = sync_server_theme_colors;
+        j["auto_host_local"] = auto_host_local;
+        j["active_server_mode"] = active_server_mode;
+        j["last_invite_link"] = last_invite_link;
+        j["last_selected_guild_id"] = last_selected_guild_id;
+
+        nlohmann::json pv = nlohmann::json::object();
+        for (const auto& [aid, vol] : peer_volumes) {
+            if (aid != 0) pv[std::to_string(aid)] = vol;
+        }
+        j["peer_volumes"] = std::move(pv);
+        nlohmann::json pm = nlohmann::json::object();
+        for (const auto& [aid, muted] : peer_mutes) {
+            if (aid != 0 && muted) pm[std::to_string(aid)] = true;
+        }
+        j["peer_mutes"] = std::move(pm);
+
+        nlohmann::json rec = nlohmann::json::array();
+        for (const auto& bm : recent_servers) {
+            rec.push_back({
+                {"name", bm.name},
+                {"link", bm.link},
+                {"accent_color", bm.accent_color},
+                {"last_transport", bm.last_transport},
+                {"pinned", bm.pinned}
+            });
+        }
+        j["recent_servers"] = std::move(rec);
+
+        j["audio"] = {
+            {"capture_device_id", audio.capture_device_id},
+            {"render_device_id", audio.render_device_id},
+            {"voice_bitrate_kbps", audio.voice_bitrate_kbps},
+            {"master_output_volume", audio.master_output_volume},
+            {"stream_output_volume", audio.stream_output_volume},
+            {"call_sounds_enabled", audio.call_sounds_enabled},
+            {"call_sounds_volume", audio.call_sounds_volume},
+            {"ptt_virtual_key", audio.ptt_virtual_key},
+            {"input_gain", audio.dsp.input_gain},
+            {"high_pass_enabled", audio.dsp.high_pass_enabled},
+            {"noise_suppression_enabled", audio.dsp.noise_suppression_enabled},
+            {"noise_suppression_mode", audio.dsp.noise_suppression_mode},
+            {"voice_clarity_eq_enabled", audio.dsp.voice_clarity_eq_enabled},
+            {"agc_enabled", audio.dsp.agc_enabled},
+            {"use_push_to_talk", audio.dsp.use_push_to_talk},
+            {"auto_vad_sensitivity", audio.dsp.auto_vad_sensitivity},
+            {"vad_threshold_db", audio.dsp.vad_threshold_db},
+            {"vad_hold_ms", audio.dsp.vad_hold_ms}
+        };
+        j["stream"] = stream;
+
+        const std::string resolved = path.empty() ? GetClientConfigPath() : path;
+        return WriteFileAtomicUtf8(resolved, j.dump(2));
+    } catch (...) {
+        return false;
+    }
+}
+
+} // namespace velox

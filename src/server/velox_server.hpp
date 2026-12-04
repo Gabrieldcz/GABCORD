@@ -1,0 +1,343 @@
+#pragma once
+
+#include "common/auth_crypto.hpp"
+#include "common/cloud_relay.hpp"
+#include "common/net_socket.hpp"
+#include "common/protocol.hpp"
+#include "common/rudp_tunnel.hpp"
+#include "common/types.hpp"
+
+#include <atomic>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace velox {
+
+struct ServerStats {
+    uint32_t connected_peers = 0;
+    uint32_t guild_count = 0;
+    uint64_t udp_voice_packets_relayed = 0;
+    uint64_t udp_video_packets_relayed = 0;
+    uint64_t udp_bytes_relayed = 0;
+};
+
+class VeloxServer {
+public:
+    VeloxServer();
+    ~VeloxServer();
+
+    VeloxServer(const VeloxServer&) = delete;
+    VeloxServer& operator=(const VeloxServer&) = delete;
+
+    // port == 0 binds ephemeral ports (useful for automated tests & 24/7 failover hosts)
+    // state_file == "" uses %LOCALAPPDATA%\GABCORD\server_state.json automatically
+    // start_empty == true skips creating a starter guild (used when importing a 24/7 cloud guild snapshot)
+    bool Start(uint16_t port = kDefaultPort,
+               const std::string& state_file = "",
+               const std::string& server_name = "GABCORD",
+               uint32_t default_accent_color = 0x5865F2,
+               bool ensure_named_guild = false,
+               bool start_empty = false);
+    void Stop();
+
+    struct DirtyCloudMessage {
+        std::string invite_code;
+        uint64_t channel_id = 0;
+        ChatMessage msg{};
+        bool deleted = false;
+    };
+
+    // 24/7 Cloud Guild Snapshot Export / Import & Incremental Dirty Queue
+    bool ExportGuildCloudSnapshot(const std::string& invite_code,
+                                  std::string& out_state_json,
+                                  std::string& out_server_name,
+                                  uint32_t& out_accent_color,
+                                  int64_t& out_rev,
+                                  std::vector<ChatMessage>& out_all_messages) const;
+    bool ImportGuildCloudSnapshot(const std::string& invite_code,
+                                  const std::string& state_json,
+                                  int64_t cloud_rev,
+                                  const std::vector<std::pair<ChatMessage, bool>>& cloud_messages,
+                                  std::vector<ChatMessage>& out_local_only_messages,
+                                  bool& out_local_was_newer);
+    bool PopDirtyCloudWork(std::vector<std::string>& out_dirty_guild_codes,
+                           std::vector<DirtyCloudMessage>& out_dirty_messages);
+    void RequeueDirtyCloudWork(const std::vector<std::string>& guild_codes,
+                               const std::vector<DirtyCloudMessage>& messages);
+    bool HasDirtyCloudWork() const;
+
+    bool IsRunning() const { return running_.load(); }
+    uint16_t TcpPort() const { return tcp_port_; }
+    uint16_t UdpPort() const { return udp_port_; }
+    ServerStats GetStats() const;
+    size_t MediaBlobsBytes() const;
+
+    void SetLogCallback(std::function<void(const std::string&)> cb);
+    void SetAuthConfig(const AuthServerConfig& cfg);
+    void SetSingleGuildMode(bool enabled) { single_guild_mode_ = enabled; }
+    AuthServerConfig GetAuthConfig() const;
+
+    // Live NAT Hole Punching, Cloud Relay & Directory helpers (operates directly on live udp_socket_)
+    void SendStunRefreshProbe();
+    bool GetStunPublicEndpoint(std::string& out_ip, uint16_t& out_port) const;
+    bool GetStunPublicIPv6(std::string& out_ip, uint16_t& out_port) const;
+    std::vector<GuildInfo> GetHostedGuildSummaries() const;
+    void InitiateNatPunch(const std::string& session_nonce_hex,
+                          const std::vector<std::pair<std::string, uint16_t>>& peer_endpoints);
+    bool StartCloudRelayHostSession(const AuthServerConfig& cfg,
+                                    const std::string& access_token,
+                                    const std::string& session_nonce_hex);
+
+private:
+    struct StoredAccount {
+        uint64_t id = 0;
+        std::string email;          // canonical lowercase
+        std::string handle;         // canonical lowercase unique handle
+        std::string display_name;
+        std::string password_hash;  // PBKDF2-HMAC-SHA256
+        std::string google_sub;
+        bool email_verified = false;
+        std::string pending_code_hash;
+        int64_t pending_code_expires_ms = 0;
+        int64_t last_code_sent_ms = 0;
+        int failed_code_attempts = 0;
+        std::string session_token_hash;
+
+        uint32_t accent_color = 0x5865F2;
+        uint32_t banner_color = 0x5865F2;
+        std::string custom_status;
+        std::string bio;
+        std::string avatar_hash;
+        std::string banner_hash;
+
+        std::unordered_set<uint64_t> friends;
+        std::unordered_set<uint64_t> incoming_requests;
+        std::unordered_set<uint64_t> outgoing_requests;
+    };
+
+    struct ClientSession {
+        uint32_t peer_id = 0;
+        uint32_t udp_token = 0;
+        uint64_t account_id = 0;
+        bool authenticated = false;
+        bool is_loopback = false;
+        TcpSocket tcp;
+        std::mutex send_mtx;
+        Endpoint udp_ep{};
+        PeerInfo info{};
+        uint32_t watching_streamer_id = 0;
+        std::unordered_set<uint64_t> member_guilds;
+        std::atomic<bool> alive{true};
+        std::thread reader_thread;
+    };
+
+    struct StoredGuild {
+        GuildInfo info;
+        bool open_to_all = true;
+        std::unordered_set<std::string> allowed_usernames;
+        std::unordered_set<uint64_t> allowed_accounts;
+    };
+
+    struct StoredFileRecord {
+        std::string file_id;
+        uint64_t guild_id = 0;
+        uint64_t channel_id = 0;
+        std::string filename;
+        uint64_t size_bytes = 0;
+        std::string mime_type;
+        std::string sha256;
+        bool is_image = false;
+        bool is_gif = false;
+        std::string thumb_hash;
+        std::string disk_path;
+    };
+
+    struct PendingFileTransfer {
+        std::string token; // 64-char hex
+        bool is_upload = true;
+        uint32_t peer_id = 0;
+        uint64_t account_id = 0;
+        uint64_t guild_id = 0;
+        uint64_t channel_id = 0;
+        std::string file_id;
+        std::string filename;
+        uint64_t size_bytes = 0;
+        std::string mime_type;
+        std::string caption;
+        bool is_image = false;
+        bool is_gif = false;
+        std::string thumb_hash;
+        int64_t expires_ms = 0;
+    };
+
+    struct ConnectionWorker {
+        TcpSocket tcp;
+        bool is_loopback = false;
+        std::atomic<bool> done{false};
+        std::thread worker_thread;
+    };
+
+    struct SfuPeerRoute {
+        uint32_t peer_id = 0;
+        uint32_t udp_token = 0;
+        Endpoint udp_ep{};
+        uint64_t voice_channel_id = 0;
+        uint32_t watching_streamer_id = 0;
+        bool alive = false;
+        bool streaming = false;
+        bool server_muted = false;
+        bool deafened = false;
+    };
+
+    void AcceptLoop();
+    void UdpLoop();
+    void SyncSfuRoutesLocked();
+    void SendUdpRouted(const uint8_t* data, size_t len, const Endpoint& dst);
+    void SendUdpFanout(const uint8_t* data, size_t len, const Endpoint* eps, size_t count);
+    void HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoint& from);
+    void ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw);
+    void HandleFileStreamConnection(TcpSocket& sock);
+    void ClientLoop(std::shared_ptr<ClientSession> session);
+
+    void HandleControlMessage(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg);
+    void HandleHello(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg);
+    void HandleAuthRegister(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg);
+    void HandleAuthResendCode(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg);
+    void HandleAuthGoogle(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg);
+    void HandleDisconnect(const std::shared_ptr<ClientSession>& session);
+
+    bool SendToClient(const std::shared_ptr<ClientSession>& session, const nlohmann::json& j);
+    void NotifyStreamerViewerCountLocked(uint32_t streamer_id);
+    void BroadcastStateSyncLocked();
+    void BroadcastPeerUpdateLocked(const PeerInfo& peer);
+    void BroadcastToGuildMembersLocked(uint64_t guild_id, const nlohmann::json& j, uint32_t exclude_peer_id = 0);
+    bool UpsertGuildMemberLocked(StoredGuild& sg, const PeerInfo& info);
+    bool SyncMemberProfileAcrossGuildsLocked(const ClientSession& session);
+
+    void CompleteAuthenticatedLoginLocked(const std::shared_ptr<ClientSession>& session,
+                                          StoredAccount& acc,
+                                          const std::string& raw_session_token);
+    void SendFriendsSyncLocked(const std::shared_ptr<ClientSession>& session);
+    void PushFriendsSyncForAccountLocked(uint64_t account_id);
+    bool IsAccountOnlineLocked(uint64_t account_id) const;
+    bool IsAccountAppOwnerLocked(uint64_t account_id) const;
+    bool IsAccountBannedLocked(const StoredGuild& sg, uint64_t account_id) const;
+    std::string MakeUniqueHandleLocked(const std::string& base) const;
+    void EnsureDefaultRolesLocked(GuildInfo& g);
+
+    std::vector<GuildInfo> VisibleGuildsForLocked(const ClientSession& session) const;
+    std::vector<PeerInfo> SnapshotPeersLocked() const;
+    std::string GenerateInviteCodeLocked();
+    uint32_t GenerateRandomToken();
+
+    void CreateDefaultGuildIfEmptyLocked(uint32_t accent_color, bool ensure_named);
+    void DeleteStoredFileLocked(const std::string& file_id);
+    void DeleteStoredFilesForChannelLocked(uint64_t channel_id);
+    void DeleteStoredFilesForGuildLocked(uint64_t guild_id);
+    void EvictOverflowMessagesLocked(uint64_t channel_id);
+    void ReapRetiredWorkersLocked();
+    void LoadState();
+    std::string BuildStateJsonStringLocked() const;
+    void SaveStateLocked();
+    void MarkStateDirtyLocked();
+    void FlushDeferredStateIfNeeded(bool force = false);
+    void StoreMediaBlobLocked(const std::string& hash, std::string data_b64);
+    void LoadAccounts();
+    void SaveAccountsLocked();
+    void MarkGuildCloudDirtyLocked(uint64_t guild_id);
+    void QueueCloudMessageDirtyLocked(uint64_t guild_id, uint64_t channel_id,
+                                      const ChatMessage& msg, bool deleted = false);
+    void Log(const std::string& msg);
+
+    WinsockGuard wsa_;
+    std::atomic<bool> running_{false};
+    bool is_failover_host_ = false;
+    uint16_t tcp_port_ = 0;
+    uint16_t udp_port_ = 0;
+    std::string state_file_;
+    std::string accounts_file_;
+    std::string server_name_;
+
+    AuthServerConfig auth_config_{};
+    bool auth_config_explicit_ = false;
+
+    TcpSocket tcp_listener_;
+    UdpSocket udp_socket_;
+    std::mutex udp_send_mtx_;
+
+    // Live STUN mapping, authorized NAT punch sessions & active RUDP remote peer bridges
+    struct PendingNatPunch {
+        uint32_t session_id = 0;
+        uint64_t nonce_lo = 0;
+        uint64_t nonce_hi = 0;
+        std::vector<Endpoint> targets;
+        uint32_t expires_ms = 0;
+        uint32_t last_burst_ms = 0;
+        bool punched = false;
+    };
+    mutable std::mutex nat_mtx_;
+    std::string stun_public_ipv4_;
+    uint16_t stun_public_port_ = 0;
+    std::string stun_public_ipv6_;
+    uint16_t stun_public_v6_port_ = 0;
+    std::unordered_map<uint32_t, PendingNatPunch> pending_punches_;
+    std::unordered_map<uint32_t, std::shared_ptr<RudpPeer>> rudp_peers_;
+    std::unordered_map<uint32_t, std::shared_ptr<SupabaseRelaySession>> relay_sessions_;
+    std::unordered_map<uint16_t, uint32_t> bridged_loopback_ports_; // port -> registered NowSteadyMs()
+
+    std::thread accept_thread_;
+    std::thread udp_thread_;
+
+    mutable std::mutex state_mtx_;
+    bool single_guild_mode_ = false;
+    uint32_t next_peer_id_ = 1;
+    uint64_t next_account_id_ = 1;
+    uint64_t next_guild_id_ = 1;
+    uint64_t next_channel_id_ = 1;
+    uint64_t next_role_id_ = 1;
+    uint64_t next_message_id_ = 1;
+
+    std::unordered_map<uint64_t, StoredAccount> accounts_;
+    std::unordered_set<uint64_t> verified_cloud_owner_ids_; // Supabase-verified App Owner account IDs
+    std::unordered_map<uint32_t, std::shared_ptr<ClientSession>> sessions_;
+    std::vector<std::shared_ptr<ClientSession>> retired_sessions_;
+    std::vector<std::shared_ptr<ConnectionWorker>> conn_workers_;
+    std::unordered_map<uint64_t, StoredGuild> guilds_;
+    std::unordered_map<uint64_t, std::deque<ChatMessage>> channel_messages_;
+    std::unordered_map<std::string, StoredFileRecord> stored_files_;
+    std::unordered_map<std::string, PendingFileTransfer> pending_transfers_;
+    std::unordered_map<std::string, std::string> media_blobs_; // hash -> base64 image/GIF bytes
+    std::deque<std::string> media_blob_order_;
+    size_t media_blobs_bytes_ = 0;
+    static constexpr size_t kMaxMediaBlobsTotalBytes = 24u * 1024u * 1024u; // Strict 24 MiB RAM cap for 1 GB cloud VMs
+
+    // Lock-isolated flat SFU routing table so UDP voice/video forwarding NEVER blocks on state_mtx_ or disk I/O!
+    mutable std::mutex sfu_mtx_;
+    std::vector<SfuPeerRoute> sfu_routes_;
+
+    // Debounced out-of-lock state persistence
+    std::mutex disk_io_mtx_;
+    bool state_dirty_ = false;
+    uint32_t state_dirty_since_ms_ = 0;
+
+    // 24/7 Cloud Sync revision & incremental dirty queue (protected by state_mtx_)
+    std::unordered_map<std::string, int64_t> guild_cloud_revs_;
+    std::unordered_set<std::string> dirty_cloud_guilds_;
+    std::unordered_map<std::string, DirtyCloudMessage> dirty_cloud_messages_;
+
+    std::atomic<uint64_t> stat_voice_pkts_{0};
+    std::atomic<uint64_t> stat_video_pkts_{0};
+    std::atomic<uint64_t> stat_udp_bytes_{0};
+
+    std::mutex log_mtx_;
+    std::function<void(const std::string&)> log_cb_;
+};
+
+} // namespace velox
