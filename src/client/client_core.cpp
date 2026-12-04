@@ -1055,6 +1055,42 @@ std::string ClientCore::GetSelfBannerHash() const {
     return self_banner_hash_;
 }
 
+// Cache em disco das fotos/banners dos outros: %LOCALAPPDATA%\GABCORD\media\peers\<hash>.bin
+static std::filesystem::path PeerMediaCacheFile(const std::string& hash) {
+    for (char c : hash) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return {};
+    }
+    if (hash.size() < 8 || hash.size() > 128) return {};
+    return PathFromUtf8(GetAppDataDirUtf8()) / "media" / "peers" / (hash + ".bin");
+}
+
+static void SavePeerMediaToDisk(const std::string& hash, const std::vector<uint8_t>& bytes) {
+    const std::filesystem::path f = PeerMediaCacheFile(hash);
+    if (f.empty() || bytes.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(f.parent_path(), ec);
+    {
+        std::ofstream o(f, std::ios::binary | std::ios::trunc);
+        if (!o.is_open()) return;
+        o.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+    // Teto de 300 arquivos / 64 MB: apaga os mais antigos
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> files;
+    uintmax_t total = 0;
+    for (const auto& e : std::filesystem::directory_iterator(f.parent_path(), ec)) {
+        if (!e.is_regular_file(ec)) continue;
+        total += e.file_size(ec);
+        files.push_back({e.last_write_time(ec), e.path()});
+    }
+    if (files.size() <= 300 && total <= 64ull * 1024 * 1024) return;
+    std::sort(files.begin(), files.end());
+    for (const auto& [t, p] : files) {
+        if (files.size() <= 300 && total <= 64ull * 1024 * 1024) break;
+        uintmax_t sz = std::filesystem::file_size(p, ec);
+        if (p != f && std::filesystem::remove(p, ec)) total -= sz;
+    }
+}
+
 bool ClientCore::TryGetMediaBytes(const std::string& hash, std::vector<uint8_t>& out_bytes) {
     out_bytes.clear();
     if (hash.empty()) return false;
@@ -1068,8 +1104,21 @@ bool ClientCore::TryGetMediaBytes(const std::string& hash, std::vector<uint8_t>&
             out_bytes = it->second;
             return true;
         }
-        if (net_running_.load() && media_requested_.insert(hash).second) {
-            should_fetch = true;
+        if (media_requested_.insert(hash).second) {
+            // Primeira vez que esta imagem é pedida: tenta o cache do disco antes de pedir pela rede
+            std::vector<uint8_t> disk;
+            const std::filesystem::path f = PeerMediaCacheFile(hash);
+            if (!f.empty()) {
+                const auto u8 = f.u8string();
+                if (ReadBinaryFile(std::string(u8.begin(), u8.end()), kMaxProfileGifBytes, disk) && !disk.empty() &&
+                    ComputeMediaHashHex(disk.data(), disk.size()) == hash) {
+                    out_bytes = disk;
+                    media_bytes_[hash] = std::move(disk);
+                    return true;
+                }
+            }
+            if (net_running_.load()) should_fetch = true;
+            else media_requested_.erase(hash);
         }
     }
     if (should_fetch) {
@@ -4648,6 +4697,9 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         if (hash.empty()) return;
         std::vector<uint8_t> decoded;
         if (!data_b64.empty() && MediaBase64Decode(data_b64, decoded) && !decoded.empty()) {
+            if (decoded.size() <= kMaxProfileGifBytes && ComputeMediaHashHex(decoded.data(), decoded.size()) == hash) {
+                SavePeerMediaToDisk(hash, decoded);
+            }
             std::lock_guard<std::mutex> lk(media_mtx_);
             media_bytes_[hash] = std::move(decoded);
         }
