@@ -1518,17 +1518,27 @@ size_t VeloxServer::MediaBlobsBytes() const {
     return media_blobs_bytes_;
 }
 
+std::shared_ptr<const std::string> VeloxServer::MakeWireFrame(const nlohmann::json& j) {
+    std::string payload = j.dump();
+    if (payload.size() > kMaxTcpFrameBytes) return nullptr;
+    const uint32_t hdr[2] = {kTcpFrameMagic, static_cast<uint32_t>(payload.size())};
+    auto wire = std::make_shared<std::string>(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    *wire += payload;
+    return wire;
+}
+
 bool VeloxServer::SendToClient(const std::shared_ptr<ClientSession>& session, const nlohmann::json& j) {
     if (!session || !session->alive.load()) return false;
-    std::string payload = j.dump();
-    if (payload.size() > kMaxTcpFrameBytes) return false;
-    const uint32_t hdr[2] = {kTcpFrameMagic, static_cast<uint32_t>(payload.size())};
-    std::string wire(reinterpret_cast<const char*>(hdr), sizeof(hdr));
-    wire += payload;
+    return SendWireToClient(session, MakeWireFrame(j));
+}
+
+bool VeloxServer::SendWireToClient(const std::shared_ptr<ClientSession>& session,
+                                   const std::shared_ptr<const std::string>& wire) {
+    if (!session || !wire || !session->alive.load()) return false;
     {
         std::lock_guard<std::mutex> lk(session->out_mtx);
         if (session->out_stop) return false;
-        if (session->out_bytes + wire.size() > kMaxSessionOutBytes) {
+        if (session->out_bytes + wire->size() > kMaxSessionOutBytes) {
             // Cliente parado há muito tempo: derruba só ele (o app reconecta sozinho)
             session->out_stop = true;
             session->alive.store(false);
@@ -1536,8 +1546,8 @@ bool VeloxServer::SendToClient(const std::shared_ptr<ClientSession>& session, co
             session->tcp.Close();
             return false;
         }
-        session->out_bytes += wire.size();
-        session->out_q.push_back(std::move(wire));
+        session->out_bytes += wire->size();
+        session->out_q.push_back(wire);
     }
     session->out_cv.notify_one();
     return true;
@@ -1545,19 +1555,19 @@ bool VeloxServer::SendToClient(const std::shared_ptr<ClientSession>& session, co
 
 void VeloxServer::SessionWriterLoop(std::shared_ptr<ClientSession> session) {
     for (;;) {
-        std::string frame;
+        std::shared_ptr<const std::string> frame;
         {
             std::unique_lock<std::mutex> lk(session->out_mtx);
             session->out_cv.wait(lk, [&] { return session->out_stop || !session->out_q.empty(); });
             if (session->out_q.empty()) return; // parado e sem nada pendente
             frame = std::move(session->out_q.front());
             session->out_q.pop_front();
-            session->out_bytes -= frame.size();
+            session->out_bytes -= frame->size();
         }
         bool ok;
         {
             std::lock_guard<std::mutex> slk(session->send_mtx);
-            ok = session->tcp.SendAll(frame.data(), frame.size());
+            ok = session->tcp.SendAll(frame->data(), frame->size());
         }
         if (!ok) {
             std::lock_guard<std::mutex> lk(session->out_mtx);
@@ -1613,27 +1623,27 @@ std::vector<PeerInfo> VeloxServer::SnapshotPeersLocked() const {
 }
 
 void VeloxServer::BroadcastStateSyncLocked() {
-    auto peers = SnapshotPeersLocked();
+    // Quem enxerga o mesmo conjunto de servidores recebe exatamente o mesmo quadro: serializa uma vez por grupo
+    const nlohmann::json peers = SnapshotPeersLocked();
+    std::unordered_map<std::string, std::shared_ptr<const std::string>> by_view;
     for (const auto& [id, s] : sessions_) {
         if (!s->alive.load()) continue;
-        nlohmann::json msg{
-            {"type", "state_sync"},
-            {"guilds", VisibleGuildsForLocked(*s)},
-            {"peers", peers}
-        };
-        SendToClient(s, msg);
+        std::vector<GuildInfo> vis = VisibleGuildsForLocked(*s);
+        std::string key;
+        key.reserve(vis.size() * 8);
+        for (const auto& g : vis) { key += std::to_string(g.id); key.push_back(','); }
+        auto& wire = by_view[key];
+        if (!wire) {
+            wire = MakeWireFrame(nlohmann::json{{"type", "state_sync"}, {"guilds", std::move(vis)}, {"peers", peers}});
+        }
+        SendWireToClient(s, wire);
     }
 }
 
 void VeloxServer::BroadcastPeerUpdateLocked(const PeerInfo& peer) {
-    nlohmann::json msg{
-        {"type", "peer_update"},
-        {"peer", peer}
-    };
+    const auto wire = MakeWireFrame(nlohmann::json{{"type", "peer_update"}, {"peer", peer}});
     for (const auto& [id, s] : sessions_) {
-        if (s->alive.load()) {
-            SendToClient(s, msg);
-        }
+        if (s->alive.load()) SendWireToClient(s, wire);
     }
 }
 
@@ -1641,17 +1651,18 @@ void VeloxServer::BroadcastToGuildMembersLocked(uint64_t guild_id, const nlohman
     auto git = guilds_.find(guild_id);
     if (git == guilds_.end()) return;
     const auto& sg = git->second;
+    std::shared_ptr<const std::string> wire; // serializado só se alguém for receber
     for (const auto& [id, s] : sessions_) {
         if (!s->alive.load() || (exclude_peer_id != 0 && id == exclude_peer_id)) continue;
-        if (s->info.is_app_owner) {
-            SendToClient(s, j);
-            continue;
+        bool to_this = s->info.is_app_owner;
+        if (!to_this) {
+            if (s->account_id != 0 && IsAccountBannedLocked(sg, s->account_id)) continue;
+            to_this = sg.open_to_all || s->member_guilds.count(guild_id) > 0 ||
+                      (s->account_id != 0 && sg.allowed_accounts.count(s->account_id) > 0);
         }
-        if (s->account_id != 0 && IsAccountBannedLocked(sg, s->account_id)) continue;
-        if (sg.open_to_all || s->member_guilds.count(guild_id) > 0 ||
-            (s->account_id != 0 && sg.allowed_accounts.count(s->account_id) > 0)) {
-            SendToClient(s, j);
-        }
+        if (!to_this) continue;
+        if (!wire) wire = MakeWireFrame(j);
+        SendWireToClient(s, wire);
     }
 }
 
