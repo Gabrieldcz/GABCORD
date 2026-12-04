@@ -785,21 +785,12 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
                                           }, "Atribuir cargo", S(5.0f), kColDockBorder)) {
                         ImGui::OpenPopup("##assign_role_popup");
                     }
-                    if (ImGui::BeginPopup("##assign_role_popup")) {
-                        int32_t my_pos = GetHighestRolePosition(*active_guild, snap.self_account.account_id, snap.self_account.is_app_owner);
-                        for (const auto& r : active_guild->roles) {
-                            if (r.is_default) continue;
-                            if (!snap.self_account.is_app_owner && r.position >= my_pos) continue;
-                            bool has_r = false;
-                            for (const RoleInfo* mr : roles) if (mr->id == r.id) { has_r = true; break; }
-                            if (ImGui::Checkbox(r.name.c_str(), &has_r)) {
-                                core_->AssignRole(active_guild->id, peer.account_id, r.id, has_r);
-                            }
-                        }
-                        ImGui::EndPopup();
-                    }
                 }
                 if (font_small_) ImGui::PopFont();
+                if (can_assign_roles && BeginMenuPopup("##assign_role_popup", 2, 260.0f)) {
+                    RenderAssignRoleMenu(*active_guild, snap, peer);
+                    ImGui::EndPopup();
+                }
                 need_sep = true;
             }
         }
@@ -1784,10 +1775,35 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
 
             ImGui::BeginChild("##RoleEdit", ImVec2(0, body_h), false);
             if (live_sel) {
+                auto same_role = [](const RoleInfo& a, const RoleInfo& b) {
+                    return a.name == b.name && a.color == b.color && a.hoist == b.hoist && a.permissions == b.permissions;
+                };
+                const uint32_t now_ms = NowSteadyMs();
                 if (!draft_role_loaded_ || draft_role_.id != live_sel->id) {
                     draft_role_ = *live_sel;
+                    draft_role_sent_ = *live_sel;
                     std::snprintf(buf_role_name_, sizeof(buf_role_name_), "%s", draft_role_.name.c_str());
                     draft_role_loaded_ = true;
+                } else if (same_role(draft_role_, draft_role_sent_) &&
+                           (same_role(*live_sel, draft_role_sent_) || now_ms - draft_role_sent_ms_ > 3000u) &&
+                           !same_role(*live_sel, draft_role_)) {
+                    // Sem edição pendente: acompanha o que está no servidor (ex.: outro gestor mudou o cargo)
+                    const bool editing_name = ImGui::IsAnyItemActive();
+                    draft_role_ = *live_sel;
+                    draft_role_sent_ = *live_sel;
+                    if (!editing_name) std::snprintf(buf_role_name_, sizeof(buf_role_name_), "%s", draft_role_.name.c_str());
+                }
+
+                // Aviso fixo no topo: tudo salva sozinho
+                {
+                    if (font_small_) ImGui::PushFont(font_small_);
+                    const bool flash = now_ms - role_saved_flash_ms_ < 1800u && role_saved_flash_ms_ != 0;
+                    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(flash ? kColGreen : kColTextMuted), "%s",
+                                       !can_manage_roles ? "Você não tem permissão para editar cargos."
+                                       : flash ? "Alterações salvas"
+                                               : "As alterações são salvas automaticamente.");
+                    if (font_small_) ImGui::PopFont();
+                    ImGui::Dummy(ImVec2(0, S(2.0f)));
                 }
 
                 ImGui::BeginDisabled(!can_manage_roles);
@@ -1795,8 +1811,9 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
                     if (font_small_) ImGui::PushFont(font_small_);
                     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "NOME DO CARGO");
                     if (font_small_) ImGui::PopFont();
-                    ImGui::SetNextItemWidth(-1);
+                    ImGui::SetNextItemWidth(-S(8.0f));
                     ImGui::InputText("##rname", buf_role_name_, sizeof(buf_role_name_));
+                    if (ImGui::IsItemDeactivatedAfterEdit() && buf_role_name_[0]) draft_role_.name = buf_role_name_;
                     DrawItemFocusBorder(S(8.0f));
 
                     ImGui::Dummy(ImVec2(0, S(6.0f)));
@@ -1850,18 +1867,16 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
                 perm_cb("Ensurdecer membros na call", Perm_DeafenMembers);
                 perm_cb("Desconectar membros da call", Perm_MoveMembers);
 
-                ImGui::Dummy(ImVec2(0, S(12.0f)));
-                PushSuccessBtnStyle();
-                if (ImGui::Button("Salvar cargo", ImVec2(S(148.0f), S(34.0f)))) {
-                    draft_role_.name = buf_role_name_[0] ? buf_role_name_ : draft_role_.name;
+                // Salvamento automático: cada mudança vai para o servidor na hora
+                if (can_manage_roles && !same_role(draft_role_, draft_role_sent_)) {
                     core_->UpdateRole(active_guild->id, draft_role_);
-                    ShowToast("Cargo atualizado!", ToastKind::Success);
+                    draft_role_sent_ = draft_role_;
+                    draft_role_sent_ms_ = now_ms;
+                    role_saved_flash_ms_ = now_ms;
                 }
-                if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                PopSuccessBtnStyle();
 
                 if (!draft_role_.is_default) {
-                    ImGui::SameLine(0, S(10.0f));
+                    ImGui::Dummy(ImVec2(0, S(12.0f)));
                     PushDangerBtnStyle();
                     if (ImGui::Button("Excluir cargo", ImVec2(S(136.0f), S(34.0f)))) {
                         core_->DeleteRole(active_guild->id, draft_role_.id);
@@ -2457,6 +2472,89 @@ void AppUI::RenderUpdateCard(const ClientSnapshot& snap, const ImGuiViewport* vp
     ImGui::PopStyleColor(2);
 }
 
+bool AppUI::BeginMenuPopup(const char* id, int kind, float min_w) {
+    // Os painéis usam padding zero; sem isto o menu herdaria o zero e o texto ficaria colado/cortado nas bordas
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(10.0f), S(10.0f)));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, S(10.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImGui::ColorConvertU32ToFloat4(kColCardBg));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(kColBorderElev));
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowSizeConstraints(ImVec2(S(min_w), 0.0f),
+                                        ImVec2(std::max(S(min_w), vp->WorkSize.x - S(24.0f)), vp->WorkSize.y - S(24.0f)));
+    const ImGuiWindowFlags fl = ImGuiWindowFlags_NoSavedSettings;
+    bool open = false;
+    if (kind == 0) open = ImGui::BeginPopupContextItem(id);
+    else if (kind == 1) open = ImGui::BeginPopupContextWindow(id);
+    else open = ImGui::BeginPopup(id, fl);
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(3);
+    if (open) {
+        ImVec2 wp = ImGui::GetWindowPos();
+        ImVec2 ws = ImGui::GetWindowSize();
+        DrawSoftShadow(ImGui::GetBackgroundDrawList(), wp, ImVec2(wp.x + ws.x, wp.y + ws.y), S(10.0f), dpi_scale_);
+    }
+    return open;
+}
+
+void AppUI::RenderAssignRoleMenu(const GuildInfo& guild, const ClientSnapshot& snap, const PeerInfo& peer) {
+    if (font_semibold_) ImGui::PushFont(font_semibold_);
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextPrimary), "Cargos de %s", peer.username.c_str());
+    if (font_semibold_) ImGui::PopFont();
+    ImGui::Separator();
+
+    auto member_roles = GetMemberRolesSorted(guild, peer.account_id);
+    const int32_t my_pos = GetHighestRolePosition(guild, snap.self_account.account_id, snap.self_account.is_app_owner);
+    std::vector<const RoleInfo*> list;
+    for (const auto& r : guild.roles) if (!r.is_default) list.push_back(&r);
+    std::sort(list.begin(), list.end(), [](const RoleInfo* a, const RoleInfo* b) { return a->position > b->position; });
+
+    if (list.empty()) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "Nenhum cargo criado ainda.");
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float row_w = ImGui::GetContentRegionAvail().x;
+    const float row_h = S(32.0f);
+    for (const RoleInfo* r : list) {
+        bool has_r = false;
+        for (const RoleInfo* mr : member_roles) if (mr->id == r->id) { has_r = true; break; }
+        const bool allowed = snap.self_account.is_app_owner || r->position < my_pos;
+        ImGui::PushID(static_cast<int>(r->id));
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        ImGui::BeginDisabled(!allowed);
+        const bool clicked = ImGui::InvisibleButton("##role_row", ImVec2(row_w, row_h));
+        const bool hov = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
+        ImGui::EndDisabled();
+        if (hov && allowed) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (hov && allowed) dl->AddRectFilled(p, ImVec2(p.x + row_w, p.y + row_h), kColHoverRow, S(6.0f));
+        const ImU32 txt = allowed ? kColTextPrimary : kColTextMuted;
+        dl->AddCircleFilled(ImVec2(p.x + S(14.0f), p.y + row_h * 0.5f), S(5.5f), RgbToImU32(r->color));
+        std::string nm = TruncateToWidth(r->name, row_w - S(70.0f));
+        dl->AddText(ImVec2(p.x + S(28.0f), std::round(p.y + (row_h - ImGui::GetTextLineHeight()) * 0.5f)), txt, nm.c_str());
+        // Caixinha de marcação à direita
+        const float bx = S(18.0f);
+        ImVec2 b0(p.x + row_w - bx - S(8.0f), p.y + (row_h - bx) * 0.5f);
+        ImVec2 b1(b0.x + bx, b0.y + bx);
+        if (has_r) {
+            dl->AddRectFilled(b0, b1, kColBlurple, S(4.0f));
+            dl->AddLine(ImVec2(b0.x + bx * 0.24f, b0.y + bx * 0.52f), ImVec2(b0.x + bx * 0.43f, b0.y + bx * 0.72f),
+                        IM_COL32(255, 255, 255, 255), S(2.0f));
+            dl->AddLine(ImVec2(b0.x + bx * 0.43f, b0.y + bx * 0.72f), ImVec2(b0.x + bx * 0.78f, b0.y + bx * 0.30f),
+                        IM_COL32(255, 255, 255, 255), S(2.0f));
+        } else {
+            dl->AddRect(b0, b1, allowed ? kColTextSecondary : kColBorderPane, S(4.0f), 0, 1.5f);
+        }
+        if (!allowed && hov) ImGui::SetTooltip("Só quem tem um cargo acima deste pode atribuí-lo.");
+        if (clicked && allowed) core_->AssignRole(guild.id, peer.account_id, r->id, !has_r);
+        ImGui::PopID();
+    }
+    ImGui::Separator();
+    if (ImGui::Selectable("Gerenciar cargos do servidor...", false, 0, ImVec2(0, S(26.0f)))) {
+        open_roles_modal_ = true;
+        ImGui::CloseCurrentPopup();
+    }
+}
+
 void AppUI::OpenExternalUrl(const std::string& url) {
     if (url.empty()) return;
     if (url.rfind("https://", 0) != 0 && url.rfind("http://", 0) != 0) return;
@@ -2889,7 +2987,7 @@ void AppUI::RenderServerRail(const ClientSnapshot& snap) {
                                p, ImVec2(p.x + sz, p.y + sz), true);
         }
 
-        if (ImGui::BeginPopupContextItem("##guild_ctx")) {
+        if (BeginMenuPopup("##guild_ctx", 0)) {
             if (ImGui::MenuItem("Cargos e moderação")) {
                 viewing_friends_ = false;
                 selected_guild_id_ = g.id;
@@ -3070,7 +3168,7 @@ void AppUI::RenderServerRail(const ClientSnapshot& snap) {
                                        is_srv_online ? kColGreen : IM_COL32(128, 136, 154, 255),
                                        bp, ImVec2(bp.x + sz, bp.y + sz), true);
                 }
-                if (ImGui::BeginPopupContextItem("##saved_rem_ctx")) {
+                if (BeginMenuPopup("##saved_rem_ctx", 0)) {
                     if (ImGui::MenuItem("Conectar agora")) {
                         viewing_friends_ = false;
                         core_->JoinByInviteLink(bm.link);
@@ -3340,7 +3438,7 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                 bool hov = ImGui::IsItemHovered();
                 if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                 if (hov) ldl->AddRectFilled(rp, ImVec2(rp.x + rsz.x, rp.y + rsz.y), kColHoverRow, S(8.0f));
-                if (ImGui::BeginPopupContextItem("##rec_ctx")) {
+                if (BeginMenuPopup("##rec_ctx", 0)) {
                     if (ImGui::MenuItem("Remover dos salvos")) remove_idx = static_cast<int>(i);
                     ImGui::EndPopup();
                 }
@@ -3437,7 +3535,7 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                          (selected || unread || hov) ? kColTextPrimary : kColTextSecondary, cname.c_str());
             if (selected || unread) { if (font_semibold_) ImGui::PopFont(); }
 
-            if (ImGui::BeginPopupContextItem("##tch_ctx")) {
+            if (BeginMenuPopup("##tch_ctx", 0)) {
                 bool can_manage_ch = snap.self_account.is_app_owner ||
                                      GuildMemberHasPermission(*active_guild, snap.self_account.account_id,
                                                               snap.self_account.is_app_owner, Perm_ManageChannels);
@@ -3543,7 +3641,7 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                          (in_call || hov) ? kColTextPrimary : kColTextSecondary, cname.c_str());
             if (in_call) { if (font_semibold_) ImGui::PopFont(); }
 
-            if (ImGui::BeginPopupContextItem("##vch_ctx")) {
+            if (BeginMenuPopup("##vch_ctx", 0)) {
                 bool can_manage_ch = snap.self_account.is_app_owner ||
                                      GuildMemberHasPermission(*active_guild, snap.self_account.account_id,
                                                               snap.self_account.is_app_owner, Perm_ManageChannels);
@@ -3606,7 +3704,7 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                     ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                     ldl->AddRectFilled(pp, ImVec2(pp.x + psz.x, pp.y + psz.y), kColHoverRow, S(7.0f));
                 }
-                if (ImGui::BeginPopupContextItem("##vp_ctx")) {
+                if (BeginMenuPopup("##vp_ctx", 0)) {
                     RenderPeerContextMenu(peer, active_guild, snap, is_self);
                     ImGui::EndPopup();
                 }
@@ -3828,7 +3926,7 @@ void AppUI::RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h) 
         dl->AddRectFilled(ImVec2(wp.x + S(5.0f), wp.y + row_y + S(5.0f)),
                           ImVec2(wp.x + bx - S(4.0f), wp.y + row_y + row_h - S(5.0f)), kColHoverRow, S(8.0f));
     }
-    if (ImGui::BeginPopupContextItem("##self_presence_ctx")) {
+    if (BeginMenuPopup("##self_presence_ctx", 0)) {
         auto apply_quick_status = [&](const std::string& st) {
             const auto& c = core_->Config();
             core_->UpdateProfile(c.username, c.accent_color, c.banner_color, st, c.bio);
@@ -5509,7 +5607,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                         core_->DownloadChatFile(att);
                     }
                 }
-                if (ImGui::BeginPopupContextItem("##vn_ctx")) {
+                if (BeginMenuPopup("##vn_ctx", 0)) {
                     if (ImGui::MenuItem("Salvar áudio como...")) {
                         std::string dst;
                         if (SaveFileAsDialog(hwnd_, att.filename, dst)) {
@@ -5631,7 +5729,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 std::string sz_sub = FormatHumanBytes(att.size_bytes) + " · clique direito para mais opções";
                 icons::ShowItemTooltip(att.filename.c_str(), sz_sub.c_str());
             }
-            if (ImGui::BeginPopupContextItem("##att_ctx")) {
+            if (BeginMenuPopup("##att_ctx", 0)) {
                 if (ImGui::MenuItem("Baixar (pasta GABCORD)")) {
                     core_->DownloadChatFile(att);
                     ShowToast("Iniciando download: " + att.filename, ToastKind::Info);
@@ -6659,7 +6757,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
                 stream_theatre_mode_ = !stream_theatre_mode_;
             }
-            if (ImGui::BeginPopupContextItem("##vid_ctx")) {
+            if (BeginMenuPopup("##vid_ctx", 0)) {
                 ImGui::Checkbox("Mostrar estatísticas técnicas", &show_stream_stats_);
                 if (ImGui::MenuItem(stream_theatre_mode_ ? "Sair da tela cheia" : "Tela cheia")) {
                     stream_theatre_mode_ = !stream_theatre_mode_;
@@ -7038,7 +7136,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             else PopDangerBtnStyle();
         }
 
-        if (ImGui::BeginPopupContextWindow("##vtile_ctx")) {
+        if (BeginMenuPopup("##vtile_ctx", 1)) {
             RenderPeerContextMenu(*peer, active_guild, snap, is_self);
             ImGui::EndPopup();
         }
@@ -7329,7 +7427,7 @@ void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active
                 mdl->AddRectFilled(p, ImVec2(p.x + sz.x, p.y + sz.y), kColHoverRow, S(8.0f));
                 mdl->AddRect(p, ImVec2(p.x + sz.x, p.y + sz.y), kColBorderPane, S(8.0f), 0, 1.0f);
             }
-            if (ImGui::BeginPopupContextItem("##mem_ctx")) {
+            if (BeginMenuPopup("##mem_ctx", 0)) {
                 RenderPeerContextMenu(*peer, active_guild, snap, is_self);
                 ImGui::EndPopup();
             }
@@ -7449,7 +7547,7 @@ void AppUI::RenderPeerContextMenu(const PeerInfo& peer, const GuildInfo* active_
         if (peer.id != 0) {
             ImGui::Separator();
             float vol = core_->Audio().GetPeerVolume(peer.id) * 100.0f;
-            ImGui::SetNextItemWidth(S(172.0f));
+            ImGui::SetNextItemWidth(-1.0f);
             if (ImGui::SliderFloat("##peer_vol", &vol, peer.is_app_owner ? 25.0f : 0.0f, 200.0f, "Volume %.0f%%")) {
                 core_->SetPeerVolumePersistent(peer.id, peer.account_id, vol / 100.0f);
             }
@@ -7512,6 +7610,13 @@ void AppUI::RenderPeerContextMenu(const PeerInfo& peer, const GuildInfo* active_
             core_->WatchStream(peer.id);
             viewing_voice_stage_ = true;
         }
+    }
+    // Cargos direto no clique direito, para quem pode gerenciar cargos
+    if (active_guild && peer.account_id != 0 &&
+        GuildMemberHasPermission(*active_guild, snap.self_account.account_id, snap.self_account.is_app_owner, Perm_ManageRoles) &&
+        (!peer.is_app_owner || snap.self_account.is_app_owner)) {
+        ImGui::Dummy(ImVec2(0, S(4.0f)));
+        RenderAssignRoleMenu(*active_guild, snap, peer);
     }
 }
 

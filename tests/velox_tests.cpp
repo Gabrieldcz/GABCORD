@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <random>
 #include <string>
@@ -4103,6 +4104,62 @@ void TestV31SecurityHardening() {
     const bool b_reply = wait_type(cb, "chat_history", hb, 20);
     const bool b_blind = b_reply && hb["messages"].is_array() && hb["messages"].empty();
     CHECK(a_sees && b_blind, "Non-member cannot read another guild's chat history");
+
+    // 2d2. Cargos de verdade: permissão editada pelo dono e atribuída ao membro passa a valer na hora
+    {
+        cb.SendJsonFrame({{"type", "join_guild"}, {"invite_code", priv.invite_code}});
+        const uint64_t bob_aid = wb.contains("account") ? wb["account"].value("account_id", uint64_t{0}) : 0;
+        auto find_guild = [&](TcpSocket& s, const std::function<bool(const GuildInfo&)>& pred, int tries) -> bool {
+            for (int i = 0; i < tries; ++i) {
+                nlohmann::json st;
+                if (!wait_type(s, "state_sync", st, 5) || !st.contains("guilds")) continue;
+                for (const auto& g : st["guilds"].get<std::vector<GuildInfo>>()) {
+                    if (g.id == priv.id && pred(g)) return true;
+                }
+            }
+            return false;
+        };
+        auto has_channel = [](const GuildInfo& g, const std::string& n) {
+            for (const auto& c : g.channels) if (c.name == n) return true;
+            return false;
+        };
+        const bool bob_in = find_guild(cb, [&](const GuildInfo& g) {
+            for (const auto& m : g.members) if (m.account_id == bob_aid) return true;
+            return false;
+        }, 30);
+        cb.SendJsonFrame({{"type", "create_channel"}, {"guild_id", priv.id}, {"name", "canal-do-bob"}, {"channel_type", 0}});
+        nlohmann::json err1;
+        const bool denied_before = wait_type(cb, "error", err1, 20);
+
+        ca.SendJsonFrame({{"type", "create_role"}, {"guild_id", priv.id}, {"name", "Novo Cargo"}, {"color", 0x0EA5E9},
+                          {"permissions", kDefaultEveryonePerms}});
+        RoleInfo role{};
+        find_guild(ca, [&](const GuildInfo& g) {
+            for (const auto& r : g.roles) if (r.name == "Novo Cargo") { role = r; return true; }
+            return false;
+        }, 30);
+        ca.SendJsonFrame({{"type", "update_role"}, {"guild_id", priv.id}, {"role_id", role.id}, {"name", "Gerente"},
+                          {"color", 0x23A55A}, {"permissions", kDefaultEveryonePerms | Perm_ManageChannels},
+                          {"position", role.position}, {"hoist", false}});
+        ca.SendJsonFrame({{"type", "assign_role"}, {"guild_id", priv.id}, {"target_account_id", bob_aid},
+                          {"role_id", role.id}, {"assign", true}});
+        const bool role_applied = find_guild(cb, [&](const GuildInfo& g) {
+            return (ComputeGuildPermissions(g, bob_aid, false) & Perm_ManageChannels) != 0;
+        }, 40);
+        cb.SendJsonFrame({{"type", "create_channel"}, {"guild_id", priv.id}, {"name", "canal-do-bob"}, {"channel_type", 0}});
+        const bool created = find_guild(cb, [&](const GuildInfo& g) { return has_channel(g, "canal-do-bob"); }, 40);
+
+        ca.SendJsonFrame({{"type", "assign_role"}, {"guild_id", priv.id}, {"target_account_id", bob_aid},
+                          {"role_id", role.id}, {"assign", false}});
+        find_guild(cb, [&](const GuildInfo& g) {
+            return (ComputeGuildPermissions(g, bob_aid, false) & Perm_ManageChannels) == 0;
+        }, 40);
+        cb.SendJsonFrame({{"type", "create_channel"}, {"guild_id", priv.id}, {"name", "canal-proibido"}, {"channel_type", 0}});
+        nlohmann::json err2;
+        const bool denied_after = wait_type(cb, "error", err2, 20);
+        CHECK(bob_aid != 0 && bob_in && denied_before && role_applied && created && denied_after,
+              "Role permissions edited by the owner take effect for the member (and stop when the role is removed)");
+    }
 
     // 2e. UDP: SFU ignora pacote em texto puro e responde só ao envelope cifrado
     {

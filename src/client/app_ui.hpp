@@ -67,6 +67,10 @@ private:
     void OpenProfilePopout(const PeerInfo& peer, bool is_self, ImVec2 anchor, bool prefer_left);
     void RenderUserProfilePopout(const ClientSnapshot& snap, const GuildInfo* active_guild);
     void RenderToast(const ImGuiViewport* vp);
+    // Popup de menu com espaçamento próprio (não herda o padding zero dos painéis): 0 = clique direito no item,
+    // 1 = clique direito na janela, 2 = popup aberto com OpenPopup
+    bool BeginMenuPopup(const char* id, int kind, float min_w = 240.0f);
+    void RenderAssignRoleMenu(const GuildInfo& guild, const ClientSnapshot& snap, const PeerInfo& peer);
     void RenderUpdateCard(const ClientSnapshot& snap, const ImGuiViewport* vp);
     void RenderImageLightbox();
 
@@ -273,6 +277,9 @@ private:
     uint64_t selected_role_id_ = 0;
     RoleInfo draft_role_{};
     bool draft_role_loaded_ = false;
+    RoleInfo draft_role_sent_{};          // último estado enviado ao servidor (salvamento automático)
+    uint32_t draft_role_sent_ms_ = 0;
+    uint32_t role_saved_flash_ms_ = 0;
     char buf_role_name_[48]{};
 
     // Estado do card de popout de perfil de usuário estilo Discord
