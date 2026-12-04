@@ -156,7 +156,7 @@ void ClientCore::Initialize() {
             self_account_.handle = config_.cached_handle;
             self_account_.display_name = config_.username.empty() ? "Player" : config_.username;
             self_account_.email_verified = true;
-            self_account_.is_app_owner = config_.cached_is_app_owner || cfg_copy.IsAppOwnerEmail(config_.saved_email);
+            self_account_.is_app_owner = config_.cached_is_app_owner;
             if (config_.auto_host_local || !config_.last_invite_link.empty()) {
                 status_message_ = "Restaurando conexão...";
             }
@@ -386,6 +386,23 @@ void ClientCore::RefreshCloudFriendsAsync() {
 
 bool ClientCore::SendUdpSafe(const void* data, size_t len, const Endpoint& ep) {
     if (!data || len == 0 || !ep.valid) return false;
+    // Voz, vídeo e controle do SFU (tipos 1..7) só saem cifrados com a chave da sessão; nunca em texto puro
+    const uint8_t first = static_cast<const uint8_t*>(data)[0];
+    uint8_t sealed[kMaxUdpDatagramBytes + 64];
+    if (first >= static_cast<uint8_t>(UdpPacketType::Hello) && first <= static_cast<uint8_t>(UdpPacketType::VideoPli)) {
+        std::shared_ptr<UdpCipher> c;
+        uint32_t pid = 0;
+        {
+            std::lock_guard<std::mutex> clk(udp_cipher_mtx_);
+            c = udp_cipher_;
+            pid = udp_cipher_pid_;
+        }
+        if (!c) return false;
+        const size_t sn = c->Seal(kUdpDirClientToServer, pid, static_cast<const uint8_t*>(data), len, sealed, sizeof(sealed));
+        if (sn == 0) return false;
+        data = sealed;
+        len = sn;
+    }
     uint32_t rsid = 0;
     if (IsRelayEndpoint(ep, rsid)) {
         std::shared_ptr<SupabaseRelaySession> relay;
@@ -841,7 +858,7 @@ void ClientCore::ApplySupabaseAuthResult(const SupabaseAuthResult& r, bool silen
         self_account_.handle = r.handle;
         self_account_.display_name = r.display_name.empty() ? r.handle : r.display_name;
         self_account_.email_verified = r.email_verified;
-        self_account_.is_app_owner = auth_config_.IsAppOwnerEmail(r.email);
+        self_account_.is_app_owner = r.is_app_owner; // vem do perfil no banco
         self_account_.has_google = r.has_google;
 
         if (!self_account_.display_name.empty()) config_.username = self_account_.display_name;
@@ -2264,6 +2281,25 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
         udp_ = std::move(udp_sock);
     }
 
+    // Canal de controle sempre em TLS. No servidor oficial a chave pública do servidor é conferida (pin),
+    // então ninguém no meio do caminho consegue se passar por ele nem ler o token de login.
+    {
+        const std::string tls_pin = is_official_dedicated ? std::string(kOfficialServerTlsPin) : std::string();
+        std::string tls_err;
+        if (!tcp_.StartTlsClient(tls_pin, 8000, &tls_err)) {
+            AppendAppLog("[TLS] Falha na conexão segura: " + tls_err);
+            Disconnect(false);
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            status_message_ = "Falha na conexão segura com o servidor (TLS). " + tls_err;
+            BumpStateVersion();
+            return;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        tls_pin_for_session_ = is_official_dedicated ? std::string(kOfficialServerTlsPin) : std::string();
+    }
+
     std::string sess_tok;
     std::string cur_handle;
     {
@@ -2384,6 +2420,11 @@ void ClientCore::Disconnect(bool preserve_voice_resume) {
         using_cloud_relay_ = false;
         self_peer_id_ = 0;
         udp_token_ = 0;
+        {
+            std::lock_guard<std::mutex> clk(udp_cipher_mtx_);
+            udp_cipher_.reset();
+            udp_cipher_pid_ = 0;
+        }
         server_udp_port_ = 0;
         server_udp_ep_ = Endpoint{};
         active_voice_guild_id_ = 0;
@@ -3293,10 +3334,12 @@ std::string ClientCore::GetDownloadedFilePath(const std::string& file_id, bool v
 void ClientCore::StartUploadStreamWorker(const std::string& req_id, const std::string& token, const std::string& file_id) {
     std::string host;
     uint16_t port = 0;
+    std::string tls_pin;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         host = connected_host_;
         port = connected_port_;
+        tls_pin = tls_pin_for_session_;
     }
 
     std::lock_guard<std::mutex> tlk(transfer_mtx_);
@@ -3310,7 +3353,7 @@ void ClientCore::StartUploadStreamWorker(const std::string& req_id, const std::s
     }
     if (!tr || tr->cancel.load() || !net_running_.load() || tr->worker.joinable()) return;
 
-    tr->worker = std::thread([this, tr, host, port, token, file_id]() {
+    tr->worker = std::thread([this, tr, host, port, tls_pin, token, file_id]() {
         auto finish_err = [&](const std::string& err) {
             {
                 std::lock_guard<std::mutex> lk(transfer_mtx_);
@@ -3340,9 +3383,10 @@ void ClientCore::StartUploadStreamWorker(const std::string& req_id, const std::s
         }
 
         TcpSocket sock;
-        if (!sock.Connect(host, port, 8000)) {
+        if (!sock.Connect(host, port, 8000) || !sock.StartTlsClient(tls_pin, 8000)) {
+            sock.Close();
             CloseHandle(hf);
-            finish_err("Não foi possível abrir canal de streaming de arquivo.");
+            finish_err("Não foi possível abrir canal seguro de envio de arquivo.");
             return;
         }
 
@@ -3427,10 +3471,12 @@ void ClientCore::StartDownloadStreamWorker(const std::string& req_id, const std:
                                            const std::string& expected_sha) {
     std::string host;
     uint16_t port = 0;
+    std::string tls_pin;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         host = connected_host_;
         port = connected_port_;
+        tls_pin = tls_pin_for_session_;
     }
 
     std::lock_guard<std::mutex> tlk(transfer_mtx_);
@@ -3445,7 +3491,7 @@ void ClientCore::StartDownloadStreamWorker(const std::string& req_id, const std:
     }
     if (!tr || tr->cancel.load() || !net_running_.load() || tr->worker.joinable()) return;
 
-    tr->worker = std::thread([this, tr, host, port, token, file_id]() {
+    tr->worker = std::thread([this, tr, host, port, tls_pin, token, file_id]() {
         std::filesystem::path dst_p = PathFromUtf8(tr->info.local_path);
         std::filesystem::path part_p = dst_p;
         part_p += L".part";
@@ -3472,8 +3518,9 @@ void ClientCore::StartDownloadStreamWorker(const std::string& req_id, const std:
         }
 
         TcpSocket sock;
-        if (!sock.Connect(host, port, 8000)) {
-            finish_err("Falha ao abrir canal de download.");
+        if (!sock.Connect(host, port, 8000) || !sock.StartTlsClient(tls_pin, 8000)) {
+            sock.Close();
+            finish_err("Falha ao abrir canal seguro de download.");
             return;
         }
 
@@ -4102,6 +4149,12 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
     if (type == "welcome") {
         uint32_t pid = msg.value("peer_id", 0u);
         uint32_t tok = msg.value("udp_token", 0u);
+        {
+            auto cipher = UdpCipher::FromHex(msg.value("udp_key", std::string{}));
+            std::lock_guard<std::mutex> clk(udp_cipher_mtx_);
+            udp_cipher_ = std::move(cipher);
+            udp_cipher_pid_ = msg.value("peer_id", 0u);
+        }
         uint16_t uport = msg.value("udp_port", kDefaultPort);
         std::string sname = msg.value("server_name", std::string{"GABCORD Server"});
 
@@ -4608,6 +4661,23 @@ void ClientCore::UdpRecvLoop() {
         if (!data || n == 0) return;
         if (IsStunBindingResponse(data, n)) return;
 
+        // Pacotes do SFU chegam dentro do envelope AES-GCM; o que vier em texto puro com tipo de SFU é descartado
+        uint8_t dec_buf[kMaxUdpDatagramBytes + 64];
+        bool from_secure = false;
+        if (UdpCipher::IsEnvelope(data, n)) {
+            std::shared_ptr<UdpCipher> c;
+            {
+                std::lock_guard<std::mutex> clk(udp_cipher_mtx_);
+                c = udp_cipher_;
+            }
+            if (!c) return;
+            const size_t pn = c->Open(kUdpDirServerToClient, data, n, dec_buf, sizeof(dec_buf));
+            if (pn == 0) return;
+            data = dec_buf;
+            n = pn;
+            from_secure = true;
+        }
+
         const auto ptype = static_cast<UdpPacketType>(data[0]);
         if (ptype == UdpPacketType::RudpPacket) {
             std::shared_ptr<RudpPeer> bridge;
@@ -4632,6 +4702,7 @@ void ClientCore::UdpRecvLoop() {
             return;
         }
         if (ptype == UdpPacketType::NatPunchAck) return;
+        if (!from_secure) return;
 
         if (ptype == UdpPacketType::Pong) {
             UdpControlPacket ctrl;

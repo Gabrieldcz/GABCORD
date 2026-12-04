@@ -276,7 +276,7 @@ void ParseSupabaseUserObject(const AuthServerConfig& cfg, const nlohmann::json& 
         if (out.handle.size() < 3) out.handle = "user";
     }
     if (out.display_name.empty()) out.display_name = out.handle;
-    out.is_app_owner = out.email_verified && cfg.IsAppOwnerEmail(out.email);
+    out.is_app_owner = false; // vem do perfil no banco (SupabaseFetchOwnProfile)
 }
 
 void ParseQueryString(const std::string& qs, std::unordered_map<std::string, std::string>& out) {
@@ -358,8 +358,8 @@ bool SupabaseFetchOwnProfile(const AuthServerConfig& cfg,
         inout_auth.banner_color = p.value("banner_color", inout_auth.banner_color) & 0xFFFFFFu;
         inout_auth.custom_status = p.value("custom_status", inout_auth.custom_status);
         inout_auth.bio = p.value("bio", inout_auth.bio);
-        // Verificação oficial do dono: exige email verificado igual ao email de dono travado
-        inout_auth.is_app_owner = inout_auth.email_verified && cfg.IsAppOwnerEmail(inout_auth.email);
+        // Dono oficial: campo is_app_owner do perfil, calculado pelo banco (o cliente não consegue alterar)
+        inout_auth.is_app_owner = inout_auth.email_verified && p.value("is_app_owner", false);
         return true;
     } catch (...) {
         return false;
@@ -465,7 +465,7 @@ SupabaseAuthResult SupabaseVerifyEmailOtp(const AuthServerConfig& cfg,
             ParseSupabaseUserObject(cfg, j["user"], out);
         }
         out.email_verified = true;
-        out.is_app_owner = cfg.IsAppOwnerEmail(out.email);
+        out.is_app_owner = false;
         SupabaseFetchOwnProfile(cfg, out.access_token, out);
         out.ok = !out.access_token.empty();
         out.needs_verification = !out.ok;
@@ -727,7 +727,7 @@ SupabaseAuthResult SupabaseWaitEmailConfirmCallback(const AuthServerConfig& cfg,
     out.refresh_token = imp_refresh_token;
     if (out.ok) {
         out.email_verified = true;
-        out.is_app_owner = cfg.IsAppOwnerEmail(out.email);
+        out.is_app_owner = false;
         SupabaseFetchOwnProfile(cfg, out.access_token, out);
         out.message = out.is_app_owner ? "Bem-vindo, Dono do GABCORD!" : "E-mail confirmado com sucesso!";
     }
@@ -1056,7 +1056,7 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
                 fe.avatar_hash = p.value("avatar_hash", std::string{});
                 fe.banner_hash = p.value("banner_hash", std::string{});
                 fe.online = IsIsoTimestampRecent(p.value("last_seen_at", std::string{}), 100);
-                fe.is_app_owner = cfg.IsAppOwnerEmail(p.value("email", std::string{}));
+                fe.is_app_owner = p.value("is_app_owner", false);
                 res.friends.push_back(std::move(fe));
             } else if (e.status == "pending") {
                 FriendRequestEntry rq{};
@@ -1090,17 +1090,19 @@ bool SupabaseSendFriendRequest(const AuthServerConfig& cfg,
     out_message.clear();
     std::string norm_email = NormalizeEmail(handle_or_email);
     std::string norm_handle = NormalizeHandle(handle_or_email);
-    std::string query;
+    SbHttpResp hr;
     if (IsValidEmailFormat(norm_email)) {
-        query = "/rest/v1/profiles?email=eq." + UrlEnc(norm_email) + "&select=id,handle,display_name";
+        // O e-mail não fica mais visível na tabela de perfis: a busca exata é feita por uma função no banco
+        hr = SupabaseHttp(cfg, "POST", "/rest/v1/rpc/find_profile_by_email",
+                          nlohmann::json{{"p_email", norm_email}}.dump(), access_token);
     } else if (!norm_handle.empty()) {
-        query = "/rest/v1/profiles?handle=eq." + UrlEnc(norm_handle) + "&select=id,handle,display_name";
+        hr = SupabaseHttp(cfg, "GET",
+                          "/rest/v1/profiles?handle=eq." + UrlEnc(norm_handle) + "&select=id,handle,display_name",
+                          "", access_token);
     } else {
         out_message = "Digite um @usuario ou e-mail válido.";
         return false;
     }
-
-    SbHttpResp hr = SupabaseHttp(cfg, "GET", query, "", access_token);
     if (!hr.ok || hr.status != 200) {
         out_message = hr.ok ? ExtractSupabaseError(hr.body, hr.status) : hr.error;
         return false;
@@ -1258,9 +1260,9 @@ bool SupabaseLookupServerHost(const AuthServerConfig& cfg,
                               CloudServerHostRecord& out_host) {
     out_host = CloudServerHostRecord{};
     if (!cfg.HasSupabaseConfigured() || access_token.empty() || invite_code.empty()) return false;
-    SbHttpResp hr = SupabaseHttp(cfg, "GET",
-                                 "/rest/v1/server_hosts?invite_code=eq." + UrlEnc(invite_code) + "&select=*",
-                                 "", access_token);
+    // Só o próprio host lê a tabela; quem tem o código de convite consulta pela função do banco
+    SbHttpResp hr = SupabaseHttp(cfg, "POST", "/rest/v1/rpc/lookup_server_host",
+                                 nlohmann::json{{"p_invite_code", invite_code}}.dump(), access_token);
     if (!hr.ok || hr.status != 200) return false;
     try {
         auto arr = nlohmann::json::parse(hr.body);
@@ -1296,16 +1298,19 @@ bool SupabaseCheckServersOnline(const AuthServerConfig& cfg,
         in_list += UrlEnc(c);
     }
     if (in_list.empty()) return false;
-    SbHttpResp hr = SupabaseHttp(cfg, "GET",
-                                 "/rest/v1/server_hosts?invite_code=in.(" + in_list + ")&select=invite_code,updated_at",
-                                 "", access_token);
+    nlohmann::json codes = nlohmann::json::array();
+    for (const auto& c : invite_codes) if (!c.empty()) codes.push_back(c);
+    SbHttpResp hr = SupabaseHttp(cfg, "POST", "/rest/v1/rpc/guild_presence",
+                                 nlohmann::json{{"p_codes", codes}}.dump(), access_token);
     if (!hr.ok || hr.status != 200) return false;
     try {
         auto arr = nlohmann::json::parse(hr.body);
         if (!arr.is_array()) return true;
         for (const auto& r : arr) {
             std::string code = r.value("invite_code", std::string{});
-            if (!code.empty() && IsIsoTimestampRecent(r.value("updated_at", std::string{}), 40, hr.server_utc)) {
+            const std::string upd = (r.contains("host_updated_at") && r["host_updated_at"].is_string())
+                                        ? r["host_updated_at"].get<std::string>() : std::string{};
+            if (!code.empty() && !upd.empty() && IsIsoTimestampRecent(upd, 40, hr.server_utc)) {
                 out_online_codes.insert(std::move(code));
             }
         }
@@ -1594,16 +1599,17 @@ bool SupabaseCheckCloudGuildsExist(const AuthServerConfig& cfg,
         in_list += UrlEnc(c);
     }
     if (in_list.empty()) return false;
-    SbHttpResp hr = SupabaseHttp(cfg, "GET",
-                                 "/rest/v1/cloud_guilds?invite_code=in.(" + in_list + ")&select=invite_code",
-                                 "", access_token);
+    nlohmann::json codes = nlohmann::json::array();
+    for (const auto& c : invite_codes) if (!c.empty()) codes.push_back(c);
+    SbHttpResp hr = SupabaseHttp(cfg, "POST", "/rest/v1/rpc/guild_presence",
+                                 nlohmann::json{{"p_codes", codes}}.dump(), access_token);
     if (!hr.ok || hr.status != 200) return false;
     try {
         auto arr = nlohmann::json::parse(hr.body);
         if (!arr.is_array()) return true;
         for (const auto& r : arr) {
             std::string code = r.value("invite_code", std::string{});
-            if (!code.empty()) out_cloud_codes.insert(std::move(code));
+            if (!code.empty() && r.value("in_cloud", false)) out_cloud_codes.insert(std::move(code));
         }
         return true;
     } catch (...) {

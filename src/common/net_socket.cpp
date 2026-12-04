@@ -1,5 +1,6 @@
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"
+#include "common/secure_channel.hpp"
 
 #ifdef _WIN32
 #include <iphlpapi.h>
@@ -441,6 +442,8 @@ bool IsRelayEndpoint(const Endpoint& ep, uint32_t& out_session_id) {
 // TcpSocket
 // ============================================================================
 
+TcpSocket::TcpSocket() = default;
+
 TcpSocket::TcpSocket(SOCKET s) : sock_(s) {
     ConfigureSocket();
 }
@@ -449,9 +452,11 @@ TcpSocket::~TcpSocket() {
     Close();
 }
 
-TcpSocket::TcpSocket(TcpSocket&& o) noexcept : sock_(o.sock_), dual_stack_(o.dual_stack_) {
+TcpSocket::TcpSocket(TcpSocket&& o) noexcept
+    : sock_(o.sock_), dual_stack_(o.dual_stack_), tls_(std::move(o.tls_)), rbuf_(std::move(o.rbuf_)) {
     o.sock_ = INVALID_SOCKET;
     o.dual_stack_ = false;
+    o.rbuf_.clear();
 }
 
 TcpSocket& TcpSocket::operator=(TcpSocket&& o) noexcept {
@@ -459,8 +464,11 @@ TcpSocket& TcpSocket::operator=(TcpSocket&& o) noexcept {
         Close();
         sock_ = o.sock_;
         dual_stack_ = o.dual_stack_;
+        tls_ = std::move(o.tls_);
+        rbuf_ = std::move(o.rbuf_);
         o.sock_ = INVALID_SOCKET;
         o.dual_stack_ = false;
+        o.rbuf_.clear();
     }
     return *this;
 }
@@ -506,6 +514,8 @@ void TcpSocket::ConfigureSocket() {
 
 bool TcpSocket::Connect(const std::string& host, uint16_t port, int timeout_ms) {
     Close();
+    tls_.reset();
+    rbuf_.clear();
     Endpoint ep;
     if (!ResolveEndpoint(host, port, ep, AF_UNSPEC)) return false;
 
@@ -554,6 +564,8 @@ bool TcpSocket::Connect(const std::string& host, uint16_t port, int timeout_ms) 
 bool TcpSocket::ConnectBestCandidate(const std::vector<std::pair<std::string, uint16_t>>& candidates,
                                      std::string& out_connected_host, int timeout_ms) {
     Close();
+    tls_.reset();
+    rbuf_.clear();
     out_connected_host.clear();
     if (candidates.empty()) return false;
 
@@ -656,6 +668,8 @@ bool TcpSocket::ConnectBestCandidate(const std::vector<std::pair<std::string, ui
 
 bool TcpSocket::Listen(uint16_t port, const std::string& bind_ip) {
     Close();
+    tls_.reset();
+    rbuf_.clear();
     dual_stack_ = false;
 
     // Prefere dual-stack IPv6+IPv4 quando não foi pedido um endereço IPv4 específico para o bind
@@ -732,8 +746,85 @@ uint16_t TcpSocket::BoundPort() const {
     return 0;
 }
 
+bool TcpSocket::StartTlsClient(const std::string& pin_hex, int timeout_ms, std::string* out_error) {
+    if (sock_ == INVALID_SOCKET) return false;
+    if (tls_) return true;
+    std::string err;
+    auto s = TlsSession::Client(static_cast<uintptr_t>(sock_), pin_hex, timeout_ms, err);
+    if (!s) {
+        if (out_error) *out_error = err;
+        return false;
+    }
+    tls_ = std::move(s);
+    return true;
+}
+
+bool TcpSocket::StartTlsServer(const std::shared_ptr<TlsServerIdentity>& identity, int timeout_ms, std::string* out_error) {
+    if (sock_ == INVALID_SOCKET) return false;
+    if (tls_) return true;
+    std::string err;
+    auto s = TlsSession::Server(static_cast<uintptr_t>(sock_), identity, timeout_ms, err);
+    if (!s) {
+        if (out_error) *out_error = err;
+        return false;
+    }
+    tls_ = std::move(s);
+    return true;
+}
+
+int TcpSocket::PeekRawByte(uint8_t& out_byte, int timeout_ms) {
+    out_byte = 0;
+    if (sock_ == INVALID_SOCKET) return -1;
+    if (!WaitSocketReadable(sock_, std::max(1, timeout_ms))) return 0;
+    char b = 0;
+    int n = static_cast<int>(recv(sock_, &b, 1, MSG_PEEK));
+    if (n == 1) {
+        out_byte = static_cast<uint8_t>(b);
+        return 1;
+    }
+    return -1;
+}
+
+bool TcpSocket::WaitReadable(int timeout_ms) {
+    if (!rbuf_.empty()) return true;
+    if (tls_ && tls_->HasBuffered()) return true;
+    return WaitSocketReadable(sock_, timeout_ms);
+}
+
+int TcpSocket::ReadSome(void* data, size_t max_len, int timeout_ms) {
+    if (sock_ == INVALID_SOCKET || !data || max_len == 0) return -1;
+    if (!rbuf_.empty()) {
+        const size_t k = std::min(max_len, rbuf_.size());
+        std::memcpy(data, rbuf_.data(), k);
+        rbuf_.erase(0, k);
+        return static_cast<int>(k);
+    }
+    if (!tls_) {
+        if (timeout_ms > 0 && !WaitSocketReadable(sock_, timeout_ms)) return 0;
+        int chunk = static_cast<int>(max_len > 65536 ? 65536 : max_len);
+        int n = static_cast<int>(recv(sock_, static_cast<char*>(data), chunk, 0));
+        return n > 0 ? n : -1;
+    }
+    const bool unlimited = timeout_ms <= 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(unlimited ? 0 : timeout_ms);
+    for (;;) {
+        int r = tls_->Read(data, max_len);
+        if (r != 0) return r;
+        if (sock_ == INVALID_SOCKET) return -1;
+        int wait_ms = 1000;
+        if (!unlimited) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return 0;
+            wait_ms = static_cast<int>(std::min<int64_t>(
+                1000, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
+        }
+        WaitSocketReadable(sock_, std::max(1, wait_ms));
+    }
+}
+
 bool TcpSocket::SendAll(const void* data, size_t len) {
     if (sock_ == INVALID_SOCKET) return false;
+    if (tls_) return tls_->Write(data, len);
     const auto* ptr = static_cast<const char*>(data);
     size_t sent = 0;
     while (sent < len) {
@@ -750,11 +841,7 @@ bool TcpSocket::RecvExact(void* data, size_t len, int timeout_ms) {
     auto* ptr = static_cast<char*>(data);
     size_t got = 0;
     while (got < len) {
-        if (timeout_ms > 0 && !WaitSocketReadable(sock_, timeout_ms)) {
-            return false;
-        }
-        int chunk = static_cast<int>((len - got) > 65536 ? 65536 : (len - got));
-        int n = static_cast<int>(recv(sock_, ptr + got, chunk, 0));
+        int n = ReadSome(ptr + got, len - got, timeout_ms);
         if (n <= 0) return false;
         got += static_cast<size_t>(n);
     }
@@ -762,15 +849,30 @@ bool TcpSocket::RecvExact(void* data, size_t len, int timeout_ms) {
 }
 
 int TcpSocket::RecvSome(void* data, size_t max_len, int timeout_ms) {
-    if (sock_ == INVALID_SOCKET || !data || max_len == 0) return -1;
-    if (timeout_ms > 0 && !WaitSocketReadable(sock_, timeout_ms)) return 0;
-    int n = static_cast<int>(recv(sock_, static_cast<char*>(data), static_cast<int>(max_len), 0));
-    return n;
+    return ReadSome(data, max_len, timeout_ms);
 }
 
 int TcpSocket::PeekMagic(uint32_t& out_magic, int timeout_ms) {
     out_magic = 0;
     if (sock_ == INVALID_SOCKET) return -1;
+    if (tls_) {
+        auto tdeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+        while (rbuf_.size() < 4) {
+            char tmp[512];
+            int n = tls_->Read(tmp, sizeof(tmp));
+            if (n < 0) return -1;
+            if (n > 0) {
+                rbuf_.append(tmp, static_cast<size_t>(n));
+                continue;
+            }
+            auto now = std::chrono::steady_clock::now();
+            if (now >= tdeadline) return 0;
+            int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(tdeadline - now).count());
+            WaitSocketReadable(sock_, std::max(1, std::min(rem, 50)));
+        }
+        std::memcpy(&out_magic, rbuf_.data(), 4);
+        return 1;
+    }
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
     for (;;) {
         auto now = std::chrono::steady_clock::now();
@@ -793,14 +895,15 @@ bool TcpSocket::SendJsonFrame(const nlohmann::json& j) {
     std::string payload = j.dump();
     if (payload.size() > kMaxTcpFrameBytes) return false;
     uint32_t hdr[2] = { kTcpFrameMagic, static_cast<uint32_t>(payload.size()) };
-    if (!SendAll(hdr, sizeof(hdr))) return false;
-    if (!payload.empty() && !SendAll(payload.data(), payload.size())) return false;
-    return true;
+    // Cabeçalho + JSON num único envio (um único registro TLS por quadro)
+    std::string wire(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    wire += payload;
+    return SendAll(wire.data(), wire.size());
 }
 
 int TcpSocket::RecvJsonFrame(nlohmann::json& out, int timeout_ms) {
     if (sock_ == INVALID_SOCKET) return -1;
-    if (timeout_ms > 0 && !WaitSocketReadable(sock_, timeout_ms)) {
+    if (timeout_ms > 0 && !WaitReadable(timeout_ms)) {
         return 0;
     }
 
@@ -820,6 +923,8 @@ int TcpSocket::RecvJsonFrame(nlohmann::json& out, int timeout_ms) {
 }
 
 void TcpSocket::Close() {
+    // Não destrói a sessão TLS aqui: outra thread pode estar lendo; só a desliga do socket
+    if (tls_) tls_->Detach();
     if (sock_ != INVALID_SOCKET) {
         shutdown(sock_, kShutdownBoth);
         CloseSock(sock_);

@@ -33,6 +33,20 @@ if(NOT nlohmann_json_FOUND)
     FetchContent_MakeAvailable(nlohmann_json)
 endif()
 
+# Mbed TLS 3.6 (TLS 1.2/1.3 no canal TCP e ChaCha20-Poly1305 na voz/vídeo UDP; mesmo código no Windows e no Linux)
+set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
+set(USE_SHARED_MBEDTLS_LIBRARY OFF CACHE BOOL "" FORCE)
+set(USE_STATIC_MBEDTLS_LIBRARY ON CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    mbedtls
+    GIT_REPOSITORY https://github.com/Mbed-TLS/mbedtls.git
+    GIT_TAG        v3.6.8
+    GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(mbedtls)
+
 if(WIN32)
     # 1. Dear ImGui v1.91.9 (interface immediate-mode acelerada por GPU, sem o peso de Electron/Chromium)
     FetchContent_Declare(
@@ -122,9 +136,10 @@ if(WIN32)
         src/common/cloud_relay.cpp
         src/common/auth_crypto.cpp
         src/common/supabase_client.cpp
+        src/common/secure_channel.cpp
     )
     target_include_directories(velox_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(velox_common PUBLIC nlohmann_json::nlohmann_json ws2_32 iphlpapi advapi32 bcrypt winhttp secur32 crypt32 shell32 ole32)
+    target_link_libraries(velox_common PUBLIC mbedtls mbedx509 mbedcrypto nlohmann_json::nlohmann_json ws2_32 iphlpapi advapi32 bcrypt winhttp secur32 crypt32 shell32 ole32)
 else()
     find_package(OpenSSL REQUIRED)
     find_package(CURL REQUIRED)
@@ -138,9 +153,10 @@ else()
         src/common/cloud_relay_linux.cpp
         src/common/auth_crypto_linux.cpp
         src/common/supabase_client_linux.cpp
+        src/common/secure_channel.cpp
     )
     target_include_directories(velox_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(velox_common PUBLIC nlohmann_json::nlohmann_json OpenSSL::Crypto CURL::libcurl Threads::Threads)
+    target_link_libraries(velox_common PUBLIC mbedtls mbedx509 mbedcrypto nlohmann_json::nlohmann_json OpenSSL::Crypto CURL::libcurl Threads::Threads)
 endif()
 gabcord_apply_warnings(velox_common)
 

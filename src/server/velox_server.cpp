@@ -385,8 +385,7 @@ void VeloxServer::CompleteAuthenticatedLoginLocked(const std::shared_ptr<ClientS
             session->member_guilds.insert(gid);
             if (UpsertGuildMemberLocked(sg, session->info)) members_changed = true;
         } else if (!IsAccountBannedLocked(sg, acc.id) &&
-                   (sg.open_to_all || sg.allowed_accounts.count(acc.id) > 0 ||
-                    sg.allowed_usernames.count(acc.display_name) > 0)) {
+                   (sg.open_to_all || sg.allowed_accounts.count(acc.id) > 0)) {
             session->member_guilds.insert(gid);
             if (UpsertGuildMemberLocked(sg, session->info)) members_changed = true;
         }
@@ -415,6 +414,7 @@ void VeloxServer::CompleteAuthenticatedLoginLocked(const std::shared_ptr<ClientS
         {"type", "welcome"},
         {"peer_id", session->peer_id},
         {"udp_token", session->udp_token},
+        {"udp_key", session->udp_key_hex},
         {"udp_port", udp_port_},
         {"server_name", server_name_},
         {"account", ap},
@@ -750,6 +750,24 @@ void VeloxServer::StoreMediaBlobLocked(const std::string& hash, std::string data
     }
 }
 
+bool VeloxServer::CanAccessGuildLocked(const ClientSession& s, uint64_t gid) {
+    auto git = guilds_.find(gid);
+    if (gid == 0 || git == guilds_.end()) return false;
+    if (s.info.is_app_owner) return true;
+    if (s.member_guilds.count(gid) == 0) return false;
+    return !(s.account_id != 0 && IsAccountBannedLocked(git->second, s.account_id));
+}
+
+uint64_t VeloxServer::GuildOfChannelLocked(uint64_t cid) const {
+    if (cid == 0) return 0;
+    for (const auto& [gid, sg] : guilds_) {
+        for (const auto& ch : sg.info.channels) {
+            if (ch.id == cid) return gid;
+        }
+    }
+    return 0;
+}
+
 void VeloxServer::SyncSfuRoutesLocked() {
     std::lock_guard<std::mutex> slk(sfu_mtx_);
     std::vector<SfuPeerRoute> next;
@@ -759,6 +777,7 @@ void VeloxServer::SyncSfuRoutesLocked() {
         SfuPeerRoute r{};
         r.peer_id = s->peer_id;
         r.udp_token = s->udp_token;
+        r.cipher = s->udp_cipher;
         r.voice_channel_id = s->info.voice_channel_id;
         r.watching_streamer_id = s->watching_streamer_id;
         r.alive = true;
@@ -1070,6 +1089,22 @@ bool VeloxServer::Start(uint16_t port, const std::string& state_file, const std:
         accounts_file_ = state_file_ + ".accounts.json";
     }
     server_name_ = server_name;
+    {
+        std::string tls_err;
+        const std::filesystem::path sp = PathFromUtf8(state_file_);
+        std::string tls_dir = ".";
+        if (sp.has_parent_path()) {
+            const auto u8 = sp.parent_path().u8string();
+            tls_dir.assign(u8.begin(), u8.end());
+        }
+        tls_identity_ = LoadOrCreateTlsIdentity(tls_dir, tls_err);
+        if (!tls_identity_) {
+            Log("[TLS] Falha ao carregar a identidade TLS: " + tls_err);
+            return false;
+        }
+        tls_pin_ = TlsIdentityPin(*tls_identity_);
+        Log("[TLS] Canal criptografado ativo. Pin da chave do servidor: " + tls_pin_);
+    }
     if (!auth_config_explicit_) {
         auth_config_.Load();
     }
@@ -1478,8 +1513,7 @@ std::vector<GuildInfo> VeloxServer::VisibleGuildsForLocked(const ClientSession& 
             continue;
         }
         if (sg.open_to_all || session.member_guilds.count(gid) > 0 ||
-            (session.account_id != 0 && sg.allowed_accounts.count(session.account_id) > 0) ||
-            sg.allowed_usernames.count(session.info.username) > 0) {
+            (session.account_id != 0 && sg.allowed_accounts.count(session.account_id) > 0)) {
             out.push_back(sg.info);
         }
     }
@@ -1536,8 +1570,7 @@ void VeloxServer::BroadcastToGuildMembersLocked(uint64_t guild_id, const nlohman
         }
         if (s->account_id != 0 && IsAccountBannedLocked(sg, s->account_id)) continue;
         if (sg.open_to_all || s->member_guilds.count(guild_id) > 0 ||
-            (s->account_id != 0 && sg.allowed_accounts.count(s->account_id) > 0) ||
-            sg.allowed_usernames.count(s->info.username) > 0) {
+            (s->account_id != 0 && sg.allowed_accounts.count(s->account_id) > 0)) {
             SendToClient(s, j);
         }
     }
@@ -1707,6 +1740,43 @@ void VeloxServer::AcceptLoop() {
 }
 
 void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
+    // Todo cliente atual abre a conexão com TLS (primeiro byte 0x16 = handshake).
+    // Versões antigas em texto puro recebem um aviso para atualizar e são desconectadas.
+    {
+        uint8_t first = 0;
+        int pr = 0;
+        const uint32_t first_deadline_ms = NowSteadyMs() + 15000u;
+        while (running_.load()) {
+            pr = cw->tcp.PeekRawByte(first, 150);
+            if (pr != 0) break;
+            if (static_cast<int32_t>(NowSteadyMs() - first_deadline_ms) >= 0) { pr = -1; break; }
+        }
+        if (pr != 1 || !running_.load()) {
+            cw->tcp.Close();
+            cw->done.store(true);
+            return;
+        }
+        if (first != 0x16) {
+            if (first == 'V') {
+                cw->tcp.SendJsonFrame({
+                    {"type", "auth_result"},
+                    {"ok", false},
+                    {"needs_verification", false},
+                    {"message", "Sua versão do GABCORD está desatualizada. Baixe a versão nova para conectar com segurança."}
+                });
+            }
+            cw->tcp.Close();
+            cw->done.store(true);
+            return;
+        }
+        std::string tls_err;
+        if (!cw->tcp.StartTlsServer(tls_identity_, 8000, &tls_err)) {
+            cw->tcp.Close();
+            cw->done.store(true);
+            return;
+        }
+    }
+
     uint32_t magic = 0;
     while (running_.load()) {
         int r = cw->tcp.PeekMagic(magic, 150);
@@ -1736,6 +1806,13 @@ void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
     session->tcp = std::move(cw->tcp);
     session->is_loopback = cw->is_loopback;
     session->udp_token = GenerateRandomToken();
+    session->udp_key_hex = SecureRandomHex(32);
+    session->udp_cipher = UdpCipher::FromHex(session->udp_key_hex);
+    if (!session->udp_cipher) {
+        session->tcp.Close();
+        cw->done.store(true);
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         session->peer_id = next_peer_id_++;
@@ -2354,7 +2431,8 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
 
     if (sb_ver.ok && sb_ver.email_verified) {
         uint64_t aid = UuidToAccountId(sb_ver.user_uuid);
-        bool is_owner = auth_config_.IsAppOwnerEmail(sb_ver.email);
+        // Dono do app vem do perfil no Supabase (is_app_owner, calculado no banco), nunca de e-mail no código
+        bool is_owner = sb_ver.is_app_owner;
         session->authenticated = true;
         session->account_id = aid;
         session->info.account_id = aid;
@@ -2392,9 +2470,18 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
             if (claimed_any) SaveStateLocked();
         }
     } else {
-        // Entrada P2P não verificada: NUNCA concede is_app_owner!
+        // Sem login verificado: não entra em nenhum servidor, não vê ninguém e não recebe nada
         session->info.is_app_owner = false;
         session->info.handle = NormalizeHandle(msg.value("handle", std::string{}));
+        if (!allow_guests_for_testing_) {
+            SendToClient(session, nlohmann::json{
+                {"type", "auth_result"},
+                {"ok", false},
+                {"needs_verification", false},
+                {"message", "Sua sessão expirou. Entre na sua conta de novo para conectar."}
+            });
+            return;
+        }
     }
 
     session->info.username = SanitizeName(msg.value("username", session->info.username), 32, "Jogador");
@@ -2421,8 +2508,7 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
             if (UpsertGuildMemberLocked(sg, session->info)) roster_changed = true;
         } else if (!IsAccountBannedLocked(sg, session->account_id) &&
                    (single_guild_mode_ || sg.open_to_all ||
-                    (session->account_id != 0 && sg.allowed_accounts.count(session->account_id) > 0) ||
-                    sg.allowed_usernames.count(session->info.username) > 0)) {
+                    (session->account_id != 0 && sg.allowed_accounts.count(session->account_id) > 0))) {
             session->member_guilds.insert(gid);
             if (single_guild_mode_) {
                 if (session->account_id != 0) sg.allowed_accounts.insert(session->account_id);
@@ -2437,6 +2523,7 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
         {"type", "welcome"},
         {"peer_id", session->peer_id},
         {"udp_token", session->udp_token},
+        {"udp_key", session->udp_key_hex},
         {"udp_port", udp_port_},
         {"server_name", server_name_},
         {"guilds", VisibleGuildsForLocked(*session)},
@@ -2588,6 +2675,17 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         session->info.streaming = false;
         SyncSfuRoutesLocked();
         BroadcastStateSyncLocked();
+        return;
+    }
+
+    // Daqui para baixo, só sessões com login verificado (conta do Supabase ou conta local confirmada)
+    if (!allow_guests_for_testing_ && (!session->authenticated || session->account_id == 0)) {
+        SendToClient(session, nlohmann::json{
+            {"type", "auth_result"},
+            {"ok", false},
+            {"needs_verification", false},
+            {"message", "Entre na sua conta para usar o GABCORD."}
+        });
         return;
     }
 
@@ -3394,8 +3492,11 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         }
         const StoredFileRecord& rec = fit->second;
         auto git = guilds_.find(rec.guild_id);
-        if (git != guilds_.end() && !session->info.is_app_owner &&
-            session->account_id != 0 && IsAccountBannedLocked(git->second, session->account_id)) {
+        // Só membros (não banidos) do servidor onde o arquivo foi enviado podem baixá-lo
+        const bool can_download = session->info.is_app_owner ||
+            (git != guilds_.end() && session->member_guilds.count(rec.guild_id) > 0 &&
+             !(session->account_id != 0 && IsAccountBannedLocked(git->second, session->account_id)));
+        if (!can_download) {
             fail("Sem permissão para baixar este arquivo.");
             return;
         }
@@ -3558,6 +3659,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         uint64_t mid = msg.value("message_id", uint64_t{0});
+        if (GuildOfChannelLocked(cid) != gid || !CanAccessGuildLocked(*session, gid)) return;
         std::string raw_emoji = msg.value("emoji", std::string{});
         std::string emoji;
         for (char ch : raw_emoji) {
@@ -3615,6 +3717,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         if (gid == 0 || cid == 0) return;
+        if (GuildOfChannelLocked(cid) != gid || !CanAccessGuildLocked(*session, gid)) return;
         BroadcastToGuildMembersLocked(gid, nlohmann::json{
             {"type", "typing_indicator"},
             {"guild_id", gid},
@@ -3634,8 +3737,13 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                                      ? kMaxMessagesPerChannel
                                      : std::clamp<size_t>(msg.value("limit", kMaxMessagesPerChannel), 1u, kMaxMessagesPerChannel);
 
+        // Só membros do servidor dono do canal leem o histórico
+        const uint64_t owner_gid = GuildOfChannelLocked(cid);
+        const bool can_read = owner_gid != 0 && CanAccessGuildLocked(*session, owner_gid);
+        if (can_read) gid = owner_gid;
+
         auto it = channel_messages_.find(cid);
-        if (it == channel_messages_.end() || it->second.empty()) {
+        if (!can_read || it == channel_messages_.end() || it->second.empty()) {
             SendToClient(session, nlohmann::json{
                 {"type", "chat_history"},
                 {"guild_id", gid},
@@ -3754,6 +3862,14 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     if (type == "watch_stream") {
         uint32_t prev_target = session->watching_streamer_id;
         uint32_t target_id = msg.value("streamer_id", 0u);
+        // Só assiste a quem está transmitindo numa call de um servidor do qual você é membro
+        if (target_id != 0) {
+            auto tit = sessions_.find(target_id);
+            if (tit == sessions_.end() || !tit->second ||
+                !CanAccessGuildLocked(*session, tit->second->info.voice_guild_id)) {
+                target_id = 0;
+            }
+        }
         session->watching_streamer_id = target_id;
         SyncSfuRoutesLocked();
         if (prev_target != 0 && prev_target != target_id) {
@@ -3909,12 +4025,46 @@ void VeloxServer::HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoi
         return;
     }
 
-    // 3. Controle do SFU em tempo real / Voice / StreamAudio / Video — trava SÓ sfu_mtx_ (NUNCA state_mtx_ nem I/O de disco!)
+    // 3. Voz / vídeo / controle do SFU: só aceitos dentro do envelope AES-256-GCM da sessão (chave entregue pelo TLS).
+    //    Pacotes de SFU em texto puro (clientes antigos ou forjados) são descartados.
+    if (UdpCipher::IsEnvelope(buf, n)) {
+        uint32_t env_peer = 0;
+        if (!UdpCipher::PeekPeerId(buf, n, env_peer) || env_peer == 0) return;
+        std::shared_ptr<UdpCipher> cipher;
+        {
+            std::lock_guard<std::mutex> slk(sfu_mtx_);
+            for (const auto& r : sfu_routes_) {
+                if (r.peer_id == env_peer) { cipher = r.cipher; break; }
+            }
+        }
+        if (!cipher) return;
+        uint8_t plain[kMaxUdpDatagramBytes + 64];
+        const size_t pn = cipher->Open(kUdpDirClientToServer, buf, n, plain, sizeof(plain));
+        if (pn == 0) return;
+        HandleSfuDatagram(plain, pn, from, env_peer);
+    }
+}
+
+void VeloxServer::SendSfuSealed(const uint8_t* data, size_t len, const Endpoint& dst,
+                                const std::shared_ptr<UdpCipher>& cipher) {
+    if (!data || len == 0 || !dst.valid || !cipher) return;
+    uint8_t wire[kMaxUdpDatagramBytes + 64];
+    const size_t wn = cipher->Seal(kUdpDirServerToClient, 0, data, len, wire, sizeof(wire));
+    if (wn > 0) SendUdpRouted(wire, wn, dst);
+}
+
+void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from, uint32_t envelope_peer_id) {
+    if (!buf || n == 0) return;
+    const auto ptype = static_cast<UdpPacketType>(buf[0]);
+
+    // Controle do SFU em tempo real / Voice / StreamAudio / Video — trava SÓ sfu_mtx_ (NUNCA state_mtx_ nem I/O de disco!)
     if (ptype == UdpPacketType::Hello || ptype == UdpPacketType::Ping || ptype == UdpPacketType::VideoPli) {
         UdpControlPacket ctrl;
         if (!DeserializeUdpControl(buf, n, ctrl)) return;
+        if (ctrl.peer_id != envelope_peer_id) return;
 
         Endpoint pli_target{};
+        std::shared_ptr<UdpCipher> reply_cipher, pli_cipher;
         bool should_reply = false;
         UdpControlPacket reply = ctrl;
 
@@ -3926,6 +4076,7 @@ void VeloxServer::HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoi
             }
             if (!sender || sender->udp_token != ctrl.udp_token) return;
             sender->udp_ep = from;
+            reply_cipher = sender->cipher;
 
             if (ptype == UdpPacketType::Hello) {
                 should_reply = true;
@@ -3936,6 +4087,7 @@ void VeloxServer::HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoi
                 for (const auto& r : sfu_routes_) {
                     if (r.peer_id == ctrl.target_id && r.udp_ep.valid) {
                         pli_target = r.udp_ep;
+                        pli_cipher = r.cipher;
                         break;
                     }
                 }
@@ -3945,12 +4097,12 @@ void VeloxServer::HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoi
         if (should_reply) {
             uint8_t out[kUdpControlPacketSize];
             SerializeUdpControl(reply, out);
-            SendUdpRouted(out, sizeof(out), from);
+            SendSfuSealed(out, sizeof(out), from, reply_cipher);
         } else if (pli_target.valid) {
             ctrl.udp_token = 0;
             uint8_t out[kUdpControlPacketSize];
             SerializeUdpControl(ctrl, out);
-            SendUdpRouted(out, sizeof(out), pli_target);
+            SendSfuSealed(out, sizeof(out), pli_target, pli_cipher);
         }
         return;
     }
@@ -3958,12 +4110,9 @@ void VeloxServer::HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoi
     if (ptype == UdpPacketType::VoiceAudio || ptype == UdpPacketType::StreamAudio) {
         UdpAudioPacketHeader hdr;
         if (!DeserializeUdpAudioHeader(buf, n, hdr)) return;
+        if (hdr.sender_id != envelope_peer_id) return;
 
-        // Array de distribuição na pilha, sem alocação, para até 64 ouvintes simultâneos na call
-        constexpr size_t kStackCap = 64;
-        Endpoint stack_targets[kStackCap];
-        size_t stack_count = 0;
-        std::vector<Endpoint> overflow_targets;
+        std::vector<std::pair<Endpoint, std::shared_ptr<UdpCipher>>> targets;
         {
             std::lock_guard<std::mutex> slk(sfu_mtx_);
             SfuPeerRoute* sender = nullptr;
@@ -3977,30 +4126,22 @@ void VeloxServer::HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoi
             if (ch_id == 0) return;
             if (ptype == UdpPacketType::VoiceAudio && sender->server_muted) return;
 
+            targets.reserve(16);
             for (const auto& peer : sfu_routes_) {
                 if (peer.peer_id == hdr.sender_id || !peer.alive || !peer.udp_ep.valid || peer.deafened) continue;
                 bool match = (ptype == UdpPacketType::VoiceAudio)
                                  ? (peer.voice_channel_id == ch_id)
                                  : (peer.watching_streamer_id == hdr.sender_id);
-                if (match) {
-                    if (stack_count < kStackCap) stack_targets[stack_count++] = peer.udp_ep;
-                    else overflow_targets.push_back(peer.udp_ep);
-                }
+                if (match) targets.emplace_back(peer.udp_ep, peer.cipher);
             }
         }
 
-        const size_t total_targets = stack_count + overflow_targets.size();
-        if (total_targets > 0) {
-            // Remove o token UDP privado do remetente antes de repassar
+        if (!targets.empty()) {
+            // Remove o token UDP privado do remetente antes de repassar; cada ouvinte recebe cifrado com a própria chave
             std::memset(buf + 8, 0, 4);
-            if (stack_count > 0) {
-                SendUdpFanout(buf, n, stack_targets, stack_count);
-            }
-            if (!overflow_targets.empty()) {
-                SendUdpFanout(buf, n, overflow_targets.data(), overflow_targets.size());
-            }
-            stat_voice_pkts_.fetch_add(total_targets, std::memory_order_relaxed);
-            stat_udp_bytes_.fetch_add(total_targets * static_cast<uint64_t>(n), std::memory_order_relaxed);
+            for (const auto& [ep, c] : targets) SendSfuSealed(buf, n, ep, c);
+            stat_voice_pkts_.fetch_add(targets.size(), std::memory_order_relaxed);
+            stat_udp_bytes_.fetch_add(targets.size() * static_cast<uint64_t>(n), std::memory_order_relaxed);
         }
         return;
     }
@@ -4008,11 +4149,9 @@ void VeloxServer::HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoi
     if (ptype == UdpPacketType::VideoFragment) {
         UdpVideoFragmentHeader hdr;
         if (!DeserializeUdpVideoFragmentHeader(buf, n, hdr)) return;
+        if (hdr.sender_id != envelope_peer_id) return;
 
-        constexpr size_t kStackCap = 64;
-        Endpoint stack_targets[kStackCap];
-        size_t stack_count = 0;
-        std::vector<Endpoint> overflow_targets;
+        std::vector<std::pair<Endpoint, std::shared_ptr<UdpCipher>>> targets;
         {
             std::lock_guard<std::mutex> slk(sfu_mtx_);
             SfuPeerRoute* sender = nullptr;
@@ -4023,27 +4162,18 @@ void VeloxServer::HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoi
             sender->udp_ep = from;
             if (!sender->streaming) return;
 
+            targets.reserve(16);
             for (const auto& peer : sfu_routes_) {
                 if (peer.peer_id == hdr.sender_id || !peer.alive || !peer.udp_ep.valid) continue;
-                if (peer.watching_streamer_id == hdr.sender_id) {
-                    if (stack_count < kStackCap) stack_targets[stack_count++] = peer.udp_ep;
-                    else overflow_targets.push_back(peer.udp_ep);
-                }
+                if (peer.watching_streamer_id == hdr.sender_id) targets.emplace_back(peer.udp_ep, peer.cipher);
             }
         }
 
-        const size_t total_targets = stack_count + overflow_targets.size();
-        if (total_targets > 0) {
-            // Remove o token UDP privado do remetente antes de repassar
+        if (!targets.empty()) {
             std::memset(buf + 8, 0, 4);
-            if (stack_count > 0) {
-                SendUdpFanout(buf, n, stack_targets, stack_count);
-            }
-            if (!overflow_targets.empty()) {
-                SendUdpFanout(buf, n, overflow_targets.data(), overflow_targets.size());
-            }
-            stat_video_pkts_.fetch_add(total_targets, std::memory_order_relaxed);
-            stat_udp_bytes_.fetch_add(total_targets * static_cast<uint64_t>(n), std::memory_order_relaxed);
+            for (const auto& [ep, c] : targets) SendSfuSealed(buf, n, ep, c);
+            stat_video_pkts_.fetch_add(targets.size(), std::memory_order_relaxed);
+            stat_udp_bytes_.fetch_add(targets.size() * static_cast<uint64_t>(n), std::memory_order_relaxed);
         }
         return;
     }

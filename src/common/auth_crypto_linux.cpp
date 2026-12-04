@@ -86,15 +86,11 @@ bool AuthServerConfig::Save(const std::string& path) const {
 }
 
 bool AuthServerConfig::IsAppOwnerEmail(const std::string& email) const {
+    // Só vale para contas locais do servidor: o dono é quem roda o servidor e define owner_email na config.
     std::string norm = NormalizeEmail(email);
     if (norm.empty()) return false;
-    std::string compiled = NormalizeEmail(kCompiledAppOwnerEmail);
-    if (!compiled.empty() && norm == compiled) return true;
-    if (compiled.empty()) {
-        std::string cfg_owner = NormalizeEmail(owner_email);
-        if (!cfg_owner.empty() && norm == cfg_owner) return true;
-    }
-    return false;
+    std::string cfg_owner = NormalizeEmail(owner_email);
+    return !cfg_owner.empty() && norm == cfg_owner;
 }
 
 std::string AuthServerConfig::EffectiveSupabaseUrl() const {

@@ -13,6 +13,7 @@
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"
 #include "common/rudp_tunnel.hpp"
+#include "common/secure_channel.hpp"
 #include "common/supabase_client.hpp"
 #include "server/velox_server.hpp"
 #include "video/mf_decoder.hpp"
@@ -25,6 +26,7 @@
 #include <d3d11.h>
 
 #include <algorithm>
+#include <map>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -50,6 +52,46 @@ int g_failures = 0;
         std::printf("  [PASS] %s\n", msg); \
     } \
 } while (0)
+
+// Conecta ao VeloxServer já abrindo o TLS (todo cliente atual conecta assim)
+static bool ConnectTls(TcpSocket& s, const std::string& host, uint16_t port, int timeout_ms) {
+    return s.Connect(host, port, timeout_ms) && s.StartTlsClient("", 8000);
+}
+
+// Socket UDP de teste que cifra/decifra os pacotes do SFU com a chave da sessão recebida no "welcome"
+struct SfuTestUdp {
+    UdpSocket sock;
+    std::shared_ptr<UdpCipher> cipher;
+    uint32_t peer_id = 0;
+    void SetKey(const nlohmann::json& welcome) {
+        cipher = UdpCipher::FromHex(welcome.value("udp_key", std::string{}));
+        peer_id = welcome.value("peer_id", 0u);
+    }
+    bool Bind(uint16_t port, const std::string& ip = "", int buf = 8 * 1024 * 1024) { return sock.Bind(port, ip, buf); }
+    uint16_t BoundPort() const { return sock.BoundPort(); }
+    void Close() { sock.Close(); }
+    bool BindIPv4(uint16_t port, const std::string& ip, int buf) { return sock.BindIPv4(port, ip, buf); }
+    bool SendTo(const void* data, size_t len, const Endpoint& ep) {
+        if (!cipher) return false;
+        uint8_t w[kMaxUdpDatagramBytes + 64];
+        const size_t n = cipher->Seal(kUdpDirClientToServer, peer_id, static_cast<const uint8_t*>(data), len, w, sizeof(w));
+        return n > 0 && sock.SendTo(w, n, ep);
+    }
+    int RecvFrom(void* buf, size_t max_len, Endpoint& from, int timeout_ms = 20) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+        for (;;) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return 0;
+            int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            uint8_t w[kMaxUdpDatagramBytes + 128];
+            int n = sock.RecvFrom(w, sizeof(w), from, std::max(1, rem));
+            if (n <= 0) return n;
+            if (!cipher || !UdpCipher::IsEnvelope(w, static_cast<size_t>(n))) continue; // texto puro nunca é aceito
+            const size_t pn = cipher->Open(kUdpDirServerToClient, w, static_cast<size_t>(n), static_cast<uint8_t*>(buf), max_len);
+            if (pn > 0) return static_cast<int>(pn);
+        }
+    }
+};
 
 void TestProtocolAndTransport() {
     std::printf("\n=== 1. Protocol & UDP Video Transport ===\n");
@@ -253,12 +295,13 @@ void TestServerLoopback() {
     std::remove(tmp_state.c_str());
 
     VeloxServer server;
+    server.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
     CHECK(server.Start(0, tmp_state, "TestVelox"), "VeloxServer starts on ephemeral TCP/UDP ports");
     uint16_t tcp_port = server.TcpPort();
     uint16_t udp_port = server.UdpPort();
 
     TcpSocket c1, c2;
-    CHECK(c1.Connect("127.0.0.1", tcp_port, 2000) && c2.Connect("127.0.0.1", tcp_port, 2000),
+    CHECK(ConnectTls(c1, "127.0.0.1", tcp_port, 2000) && ConnectTls(c2, "127.0.0.1", tcp_port, 2000),
           "Two TCP clients connect to VeloxServer");
 
     c1.SendJsonFrame({{"type", "hello"}, {"username", "Alpha"}, {"accent_color", 0x5865F2}});
@@ -372,13 +415,15 @@ void TestServerLoopback() {
     c2.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", id1}});
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
 
-    UdpSocket u1, u2;
+    SfuTestUdp u1, u2;
     u1.Bind(0);
     u2.Bind(0);
+    u1.SetKey(w1);
+    u2.SetKey(w2);
     Endpoint srv_ep;
     ResolveIPv4("127.0.0.1", udp_port, srv_ep);
 
-    auto send_hello = [&](UdpSocket& u, uint32_t pid, uint32_t tok) {
+    auto send_hello = [&](SfuTestUdp& u, uint32_t pid, uint32_t tok) {
         UdpControlPacket h{UdpPacketType::Hello, pid, tok, 0, NowSteadyUs()};
         uint8_t b[kUdpControlPacketSize];
         SerializeUdpControl(h, b);
@@ -581,13 +626,13 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
           "Supabase URL parser and deterministic UUID->account_id mapping valid");
 
     AuthServerConfig acfg{};
-    // Tentar falsificar owner_email na config NÃO PODE substituir o email compilado do dono do app!
-    acfg.owner_email = "hacker@evil.test";
+    // O dono de contas locais vem só do owner_email da config do servidor (nenhum e-mail fica gravado no código)
+    acfg.owner_email = "dono@gabcord.test";
     acfg.dev_local_outbox_path = outbox_file;
-    CHECK(acfg.IsAppOwnerEmail("dono@exemplo.com") &&
-          acfg.IsAppOwnerEmail("  dono@exemplo.com  ") &&
-          !acfg.IsAppOwnerEmail("hacker@evil.test"),
-          "Compiled App Owner email lock cannot be overridden by config tampering");
+    CHECK(acfg.IsAppOwnerEmail("dono@gabcord.test") &&
+          acfg.IsAppOwnerEmail("  DONO@GABCORD.TEST  ") &&
+          !acfg.IsAppOwnerEmail("hacker@evil.test") && !acfg.IsAppOwnerEmail(""),
+          "Local App Owner comes only from the server's owner_email config");
     CHECK(acfg.HasSupabaseConfigured() &&
           acfg.EffectiveSupabaseUrl() == "https://fhfmgifmhmheullmouhw.supabase.co" &&
           acfg.EffectiveSupabaseAnonKey().rfind("sb_publishable_", 0) == 0,
@@ -621,11 +666,12 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
     };
 
     TcpSocket s_owner, s_admin, s_member;
-    CHECK(s_owner.Connect("127.0.0.1", tcp_port, 2000) &&
-          s_admin.Connect("127.0.0.1", tcp_port, 2000) &&
-          s_member.Connect("127.0.0.1", tcp_port, 2000),
+    CHECK(ConnectTls(s_owner, "127.0.0.1", tcp_port, 2000) &&
+          ConnectTls(s_admin, "127.0.0.1", tcp_port, 2000) &&
+          ConnectTls(s_member, "127.0.0.1", tcp_port, 2000),
           "Three TCP clients connect for auth, friends & roles verification");
 
+    std::map<uint32_t, std::string> udp_keys;
     auto register_and_verify = [&](TcpSocket& s, const std::string& email, const std::string& handle,
                                    const std::string& name, const std::string& pw,
                                    uint64_t& out_aid, uint32_t& out_pid, uint32_t& out_tok,
@@ -659,6 +705,7 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
         out_session_tok = r_ok.value("session_token", std::string{});
         out_pid = w_ok.value("peer_id", 0u);
         out_tok = w_ok.value("udp_token", 0u);
+        udp_keys[out_pid] = w_ok.value("udp_key", std::string{});
         return out_aid != 0 && !out_session_tok.empty();
     };
 
@@ -669,7 +716,7 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
     std::string owner_stok, admin_stok, member_stok;
 
     bool reg_ok =
-        register_and_verify(s_owner, "dono@exemplo.com", "gabriel_adm", "Gabriel", "OwnerPass123",
+        register_and_verify(s_owner, "dono@gabcord.test", "gabriel_adm", "Gabriel", "OwnerPass123",
                             owner_aid, owner_pid, owner_tok, owner_flag, owner_stok) &&
         register_and_verify(s_admin, "admin@gabcord.test", "amigo_admin", "AmigoAdmin", "AdminPass123",
                             admin_aid, admin_pid, admin_tok, admin_flag, admin_stok) &&
@@ -768,12 +815,16 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
     CHECK(admin_server_muted, "App Owner successfully server-mutes Guild Owner on another user's guild");
 
     // Verifica que o SFU UDP descarta o VoiceAudio do AmigoAdmin mutado no servidor!
-    UdpSocket u_owner, u_admin;
+    SfuTestUdp u_owner, u_admin;
     u_owner.Bind(0);
     u_admin.Bind(0);
+    u_owner.cipher = UdpCipher::FromHex(udp_keys[owner_pid]);
+    u_owner.peer_id = owner_pid;
+    u_admin.cipher = UdpCipher::FromHex(udp_keys[admin_pid]);
+    u_admin.peer_id = admin_pid;
     Endpoint srv_ep;
     ResolveIPv4("127.0.0.1", udp_port, srv_ep);
-    auto bind_u = [&](UdpSocket& u, uint32_t pid, uint32_t tok) {
+    auto bind_u = [&](SfuTestUdp& u, uint32_t pid, uint32_t tok) {
         UdpControlPacket h{UdpPacketType::Hello, pid, tok, 0, NowSteadyUs()};
         uint8_t b[kUdpControlPacketSize];
         SerializeUdpControl(h, b);
@@ -861,6 +912,7 @@ void TestUnlimitedStreamingFileTransfer() {
     std::remove(tmp_state.c_str());
 
     VeloxServer server;
+    server.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
     CHECK(server.Start(0, tmp_state, "FileStreamHub"), "VeloxServer starts for unlimited file streaming test");
     const uint16_t tcp_port = server.TcpPort();
 
@@ -878,7 +930,7 @@ void TestUnlimitedStreamingFileTransfer() {
     };
 
     TcpSocket c1, c2;
-    CHECK(c1.Connect("127.0.0.1", tcp_port, 2000) && c2.Connect("127.0.0.1", tcp_port, 2000),
+    CHECK(ConnectTls(c1, "127.0.0.1", tcp_port, 2000) && ConnectTls(c2, "127.0.0.1", tcp_port, 2000),
           "Two control clients connect for streaming file transfer");
 
     c1.SendJsonFrame({{"type", "hello"}, {"username", "Uploader"}, {"accent_color", 0x5865F2}});
@@ -916,7 +968,7 @@ void TestUnlimitedStreamingFileTransfer() {
 
     // 4. Transmite 10 MiB numa conexão TCP 'VLF1' separada enquanto manda chat ao mesmo tempo!
     TcpSocket data_up;
-    CHECK(data_up.Connect("127.0.0.1", tcp_port, 2000), "Separate 'VLF1' upload data socket connects to same TCP port");
+    CHECK(ConnectTls(data_up, "127.0.0.1", tcp_port, 2000), "Separate 'VLF1' upload data socket connects to same TCP port");
     uint8_t up_hdr[72]{};
     std::memcpy(up_hdr, &kTcpFileMagic, 4);
     up_hdr[4] = 1; // upload
@@ -989,7 +1041,7 @@ void TestUnlimitedStreamingFileTransfer() {
     const std::string dl_token = dl_ready.value("transfer_token", std::string{});
 
     TcpSocket data_dl;
-    CHECK(data_dl.Connect("127.0.0.1", tcp_port, 2000), "Separate 'VLF1' download data socket connects");
+    CHECK(ConnectTls(data_dl, "127.0.0.1", tcp_port, 2000), "Separate 'VLF1' download data socket connects");
     uint8_t dl_hdr[72]{};
     std::memcpy(dl_hdr, &kTcpFileMagic, 4);
     dl_hdr[4] = 2; // download
@@ -1051,6 +1103,7 @@ void TestAutoResumeAndSavedServers() {
     // 1. O host cria um servidor, fecha e reabre com ensure_named_guild=false -> nenhuma duplicata!
     {
         VeloxServer s1;
+        s1.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
         CHECK(s1.Start(0, st_path, "Squad do Amigo", 0x0EA5E9, true), "First local server creation succeeds");
         CHECK(s1.GetStats().guild_count == 1, "Initial host starts with exactly 1 created guild");
         s1.Stop();
@@ -1059,11 +1112,12 @@ void TestAutoResumeAndSavedServers() {
 
     {
         VeloxServer s2;
+        s2.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
         CHECK(s2.Start(0, st_path, "Outro Nome", 0x5865F2, false), "Resuming saved local host succeeds");
         CHECK(s2.GetStats().guild_count == 1, "Resuming saved local host loads exact saved guild without duplicates");
 
         TcpSocket c;
-        CHECK(c.Connect("127.0.0.1", s2.TcpPort(), 2000), "Host client reconnects to resumed saved server");
+        CHECK(ConnectTls(c, "127.0.0.1", s2.TcpPort(), 2000), "Host client reconnects to resumed saved server");
         c.SendJsonFrame({{"type", "hello"}, {"username", "AmigoHost"}, {"accent_color", 0x0EA5E9}});
         nlohmann::json w;
         bool got_w = false;
@@ -1128,6 +1182,7 @@ void TestNatHolePunchingAndRudpTunnel() {
     std::remove(st_path.c_str());
 
     VeloxServer server;
+    server.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
     CHECK(server.Start(0, st_path, "NatPunchHub"), "VeloxServer starts for NAT punch + RUDP tunnel test");
     const uint16_t udp_port = server.UdpPort();
 
@@ -1218,7 +1273,7 @@ void TestNatHolePunchingAndRudpTunnel() {
 
     // 4. Conecta o canal de controle 'VLX1' ATRAVÉS do túnel RUDP com perda -> hello -> welcome -> chat!
     TcpSocket tun_ctrl;
-    CHECK(tun_ctrl.Connect("127.0.0.1", bridge_port, 3000), "Control TCP connects through RUDP bridge");
+    CHECK(ConnectTls(tun_ctrl, "127.0.0.1", bridge_port, 3000), "Control TCP connects through RUDP bridge");
     tun_ctrl.SendJsonFrame({{"type", "hello"}, {"username", "RemoteAmigo"}, {"accent_color", 0x23A55A}});
 
     auto wait_msg = [](TcpSocket& s, const std::string& want, nlohmann::json& out, int tries = 80) -> bool {
@@ -1282,7 +1337,7 @@ void TestNatHolePunchingAndRudpTunnel() {
     const std::string file_id = up_rdy.value("file_id", std::string{});
 
     TcpSocket tun_up;
-    CHECK(tun_up.Connect("127.0.0.1", bridge_port, 3000), "Second concurrent RUDP stream opens for 'VLF1' file upload");
+    CHECK(ConnectTls(tun_up, "127.0.0.1", bridge_port, 3000), "Second concurrent RUDP stream opens for 'VLF1' file upload");
     uint8_t uh[72]{};
     std::memcpy(uh, &kTcpFileMagic, 4);
     uh[4] = 1;
@@ -1528,12 +1583,13 @@ void TestEndToEndScreenShareBetweenPeers() {
     std::remove(st_path.c_str());
 
     VeloxServer server;
+    server.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
     CHECK(server.Start(0, st_path, "ShareStageHub"), "VeloxServer starts for 2-peer screen share test");
     const uint16_t tcp_port = server.TcpPort();
     const uint16_t udp_port = server.UdpPort();
 
     TcpSocket t_streamer, t_viewer;
-    CHECK(t_streamer.Connect("127.0.0.1", tcp_port, 2000) && t_viewer.Connect("127.0.0.1", tcp_port, 2000),
+    CHECK(ConnectTls(t_streamer, "127.0.0.1", tcp_port, 2000) && ConnectTls(t_viewer, "127.0.0.1", tcp_port, 2000),
           "Streamer and Viewer TCP clients connect");
     t_streamer.SendJsonFrame({{"type", "hello"}, {"username", "StreamerA"}});
     t_viewer.SendJsonFrame({{"type", "hello"}, {"username", "ViewerB"}});
@@ -1560,12 +1616,14 @@ void TestEndToEndScreenShareBetweenPeers() {
     uint64_t vcid = 0;
     for (const auto& ch : guilds[0].channels) if (ch.type == ChannelType::Voice) { vcid = ch.id; break; }
 
-    UdpSocket u_a, u_b;
+    SfuTestUdp u_a, u_b;
     CHECK(u_a.Bind(0, "", 4 * 1024 * 1024) && u_b.Bind(0, "", 4 * 1024 * 1024),
           "Streamer and Viewer bind UDP sockets");
+    u_a.SetKey(w_a);
+    u_b.SetKey(w_b);
     Endpoint srv_ep;
     ResolveIPv4("127.0.0.1", udp_port, srv_ep);
-    auto send_udp_hello = [&](UdpSocket& u, uint32_t pid, uint32_t tok) {
+    auto send_udp_hello = [&](SfuTestUdp& u, uint32_t pid, uint32_t tok) {
         UdpControlPacket h{};
         h.type = UdpPacketType::Hello;
         h.peer_id = pid;
@@ -1802,6 +1860,7 @@ void TestLiveCloudRelayEndToEnd() {
     std::remove(st_path.c_str());
 
     VeloxServer server;
+    server.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
     server.SetLogCallback([](const std::string& m) { std::printf("  [SRV] %s\n", m.c_str()); });
     CHECK(server.Start(0, st_path, "CloudRelayHub"), "VeloxServer starts for live Cloud Relay test");
     if (!out_v6.empty()) {
@@ -1833,10 +1892,21 @@ void TestLiveCloudRelayEndToEnd() {
 
     std::atomic<bool> got_pong{false};
     std::atomic<uint32_t> relay_rtt_ms{0};
+    std::mutex rel_cipher_mtx;
+    std::shared_ptr<UdpCipher> rel_cipher;
     bool cli_joined = cli_relay->Start(
         auth_cfg, "", nonce_hex, sid,
         [&](const uint8_t* data, size_t len) {
             if (!data || len == 0) return;
+            uint8_t dec[kMaxUdpDatagramBytes + 64];
+            if (UdpCipher::IsEnvelope(data, len)) {
+                std::shared_ptr<UdpCipher> c;
+                { std::lock_guard<std::mutex> lk(rel_cipher_mtx); c = rel_cipher; }
+                const size_t pn = c ? c->Open(kUdpDirServerToClient, data, len, dec, sizeof(dec)) : 0;
+                if (pn == 0) return;
+                data = dec;
+                len = pn;
+            }
             const auto pt = static_cast<UdpPacketType>(data[0]);
             if (pt == UdpPacketType::RudpPacket) {
                 cli_bridge->OnUdpPacket(data, len, virt_ep);
@@ -1874,7 +1944,7 @@ void TestLiveCloudRelayEndToEnd() {
     };
 
     TcpSocket rel_ctrl;
-    CHECK(br_ok && rel_ctrl.Connect("127.0.0.1", bridge_port, 5000),
+    CHECK(br_ok && ConnectTls(rel_ctrl, "127.0.0.1", bridge_port, 5000),
           "Control TCP connects through live Cloud Relay RUDP bridge");
     rel_ctrl.SendJsonFrame({{"type", "hello"}, {"username", "RelayAmigo"}, {"accent_color", 0x5865F2}});
 
@@ -1888,6 +1958,17 @@ void TestLiveCloudRelayEndToEnd() {
     CHECK(got_wel, "Remote peer completes JSON hello/welcome over live TLS 443 Cloud Relay");
     uint32_t rel_pid = wel.is_object() ? wel.value("peer_id", 0u) : 0u;
     uint32_t rel_tok = wel.is_object() ? wel.value("udp_token", 0u) : 0u;
+    if (wel.is_object()) {
+        std::lock_guard<std::mutex> lk(rel_cipher_mtx);
+        rel_cipher = UdpCipher::FromHex(wel.value("udp_key", std::string{}));
+    }
+    auto send_rel_sealed = [&](const uint8_t* d, size_t l) {
+        std::shared_ptr<UdpCipher> c;
+        { std::lock_guard<std::mutex> lk(rel_cipher_mtx); c = rel_cipher; }
+        uint8_t w[kMaxUdpDatagramBytes + 64];
+        const size_t wn = c ? c->Seal(kUdpDirClientToServer, rel_pid, d, l, w, sizeof(w)) : 0;
+        if (wn > 0) cli_relay->SendPacket(w, wn);
+    };
     auto guilds = (wel.is_object() && wel.contains("guilds")) ? wel.at("guilds").get<std::vector<GuildInfo>>() : std::vector<GuildInfo>{};
     uint64_t gid = guilds.empty() ? 0 : guilds[0].id;
     uint64_t tcid = 0, vcid = 0;
@@ -1907,7 +1988,7 @@ void TestLiveCloudRelayEndToEnd() {
         p.timestamp_us = NowSteadyUs();
         uint8_t wire[kUdpControlPacketSize]{};
         SerializeUdpControl(p, wire);
-        cli_relay->SendPacket(wire, sizeof(wire));
+        send_rel_sealed(wire, sizeof(wire));
         for (int i = 0; i < 60 && !got_pong.load(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
@@ -1917,12 +1998,13 @@ void TestLiveCloudRelayEndToEnd() {
 
     // 5. Repasse de áudio ao vivo pelo SFU de voz, do peer no Cloud Relay -> peer direto local!
     TcpSocket local_ctrl;
-    UdpSocket local_udp;
+    SfuTestUdp local_udp;
     bool got_voice = false;
-    if (local_ctrl.Connect("127.0.0.1", server.TcpPort(), 2000) && local_udp.Bind(0, "127.0.0.1") && vcid != 0) {
+    if (ConnectTls(local_ctrl, "127.0.0.1", server.TcpPort(), 2000) && local_udp.Bind(0, "127.0.0.1") && vcid != 0) {
         local_ctrl.SendJsonFrame({{"type", "hello"}, {"username", "HostLocal"}});
         nlohmann::json lw;
         if (wait_msg(local_ctrl, "welcome", lw, 40)) {
+            local_udp.SetKey(lw);
             uint32_t lpid = lw.value("peer_id", 0u);
             uint32_t ltok = lw.value("udp_token", 0u);
             Endpoint srv_ep;
@@ -1951,7 +2033,7 @@ void TestLiveCloudRelayEndToEnd() {
             ah.timestamp_ms = NowSteadyMs();
             std::vector<uint8_t> apkt;
             SerializeUdpAudio(ah, opus_dummy, sizeof(opus_dummy), apkt);
-            cli_relay->SendPacket(apkt.data(), apkt.size());
+            send_rel_sealed(apkt.data(), apkt.size());
 
             uint8_t rb[512]{};
             for (int i = 0; i < 40; ++i) {
@@ -2001,7 +2083,7 @@ void TestLiveCloudRelayEndToEnd() {
     TcpSocket rel_up;
     bool uack_ok = false;
     std::string got_sha;
-    if (!up_tok.empty() && rel_up.Connect("127.0.0.1", bridge_port, 5000)) {
+    if (!up_tok.empty() && ConnectTls(rel_up, "127.0.0.1", bridge_port, 5000)) {
         uint8_t uh[72]{};
         std::memcpy(uh, &kTcpFileMagic, 4);
         uh[4] = 1;
@@ -2223,6 +2305,7 @@ void TestV2OptimizationsRosterAndChatFeatures() {
     {
         AuthServerConfig acfg;
         acfg.dev_local_outbox_path = outbox_file;
+        acfg.owner_email = "dono@gabcord.test";
 
         auto wait_type = [](TcpSocket& sock, const std::string& want, nlohmann::json& out, int max_tries = 60) -> bool {
             for (int i = 0; i < max_tries; ++i) {
@@ -2264,12 +2347,12 @@ void TestV2OptimizationsRosterAndChatFeatures() {
         uint16_t port = srv.TcpPort();
 
         TcpSocket c_owner, c_friend;
-        CHECK(c_owner.Connect("127.0.0.1", port, 2000) && c_friend.Connect("127.0.0.1", port, 2000),
+        CHECK(ConnectTls(c_owner, "127.0.0.1", port, 2000) && ConnectTls(c_friend, "127.0.0.1", port, 2000),
               "Owner and Friend connect to RosterV2Hub");
 
         nlohmann::json w_owner, w_friend;
         std::string tok_owner, tok_friend;
-        CHECK(reg_and_login(c_owner, "dono@exemplo.com", "dono_v2", "Gabriel", w_owner, tok_owner) &&
+        CHECK(reg_and_login(c_owner, "dono@gabcord.test", "dono_v2", "Gabriel", w_owner, tok_owner) &&
               reg_and_login(c_friend, "amigo.v2@test.local", "amigo_v2", "AmigoV2", w_friend, tok_friend),
               "Owner and Friend authenticate cleanly");
 
@@ -2391,7 +2474,7 @@ void TestV2OptimizationsRosterAndChatFeatures() {
         srv2.SetAuthConfig(acfg);
         CHECK(srv2.Start(0, st_file, "RosterV2Hub"), "VeloxServer restarts loading persisted v2.0 state");
         TcpSocket c_re;
-        CHECK(c_re.Connect("127.0.0.1", srv2.TcpPort(), 2000), "Owner reconnects after server restart");
+        CHECK(ConnectTls(c_re, "127.0.0.1", srv2.TcpPort(), 2000), "Owner reconnects after server restart");
         c_re.SendJsonFrame({{"type", "hello"}, {"username", "Gabriel"}, {"session_token", tok_owner}});
         nlohmann::json w_re;
         CHECK(wait_type(c_re, "welcome", w_re), "Owner receives welcome with persisted guilds");
@@ -2495,11 +2578,12 @@ void TestV23FullHistoryInstantLoginAndThemeIcons() {
 
         {
             VeloxServer srv1;
+            srv1.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
             CHECK(srv1.Start(0, st_file, "HistV23Hub", 0x5865F2, true),
                   "VeloxServer starts for 320-message full-history test");
 
             TcpSocket c_owner;
-            CHECK(c_owner.Connect("127.0.0.1", srv1.TcpPort(), 2000), "Owner connects to send 320 messages");
+            CHECK(ConnectTls(c_owner, "127.0.0.1", srv1.TcpPort(), 2000), "Owner connects to send 320 messages");
             c_owner.SendJsonFrame({{"type", "hello"}, {"username", "Fundador"}, {"accent_color", 0x5865F2}});
             nlohmann::json w;
             CHECK(wait_type(c_owner, "welcome", w), "Owner receives welcome");
@@ -2526,11 +2610,12 @@ void TestV23FullHistoryInstantLoginAndThemeIcons() {
         // Reinicia o servidor e entra como um usuário novinho pedindo o histórico completo ("all": true, "limit": 0)
         {
             VeloxServer srv2;
+            srv2.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
             CHECK(srv2.Start(0, st_file, "HistV23Hub", 0x5865F2, false),
                   "VeloxServer reloads all 320 persisted messages after restart");
 
             TcpSocket c_new;
-            CHECK(c_new.Connect("127.0.0.1", srv2.TcpPort(), 2000), "Brand-new joining user connects");
+            CHECK(ConnectTls(c_new, "127.0.0.1", srv2.TcpPort(), 2000), "Brand-new joining user connects");
             c_new.SendJsonFrame({{"type", "hello"}, {"username", "NovoMembro"}, {"accent_color", 0x23A55A}});
             nlohmann::json w2;
             CHECK(wait_type(c_new, "welcome", w2), "New member receives welcome");
@@ -2716,10 +2801,11 @@ void TestV24AlwaysOnCloudFailoverAndTrayMigration() {
         // Fase A: o PC do dono cria a guild e 5 mensagens iniciais, exporta o snapshot 24/7 para a nuvem e desliga
         {
             VeloxServer owner_srv;
+            owner_srv.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
             CHECK(owner_srv.Start(0, owner_st, "AlwaysOnSquad", 0x3898EC, true, false),
                   "Owner VeloxServer starts and creates initial guild");
             TcpSocket c;
-            CHECK(c.Connect("127.0.0.1", owner_srv.TcpPort(), 2000), "Owner connects locally");
+            CHECK(ConnectTls(c, "127.0.0.1", owner_srv.TcpPort(), 2000), "Owner connects locally");
             c.SendJsonFrame({{"type", "hello"}, {"username", "Gabriel"}, {"accent_color", 0x3898EC}});
             nlohmann::json w;
             CHECK(wait_type(c, "welcome", w), "Owner receives welcome");
@@ -2761,6 +2847,7 @@ void TestV24AlwaysOnCloudFailoverAndTrayMigration() {
 
         {
             VeloxServer fail_srv;
+            fail_srv.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
             CHECK(fail_srv.Start(0, fail_st, snap1_name, snap1_color, false, true),
                   "Friend A failover VeloxServer starts empty without touching personal server_state.json");
             std::vector<ChatMessage> local_only;
@@ -2770,7 +2857,7 @@ void TestV24AlwaysOnCloudFailoverAndTrayMigration() {
                   "Failover host imports exact guild and all 5 historical messages from cloud snapshot");
 
             TcpSocket cf;
-            CHECK(cf.Connect("127.0.0.1", fail_srv.TcpPort(), 2000), "Friend connects to 24/7 failover host");
+            CHECK(ConnectTls(cf, "127.0.0.1", fail_srv.TcpPort(), 2000), "Friend connects to 24/7 failover host");
             cf.SendJsonFrame({{"type", "hello"}, {"username", "AmigoNoite"}, {"accent_color", 0x23A55A}});
             nlohmann::json wf;
             CHECK(wait_type(cf, "welcome", wf), "Friend receives welcome from failover host");
@@ -2831,6 +2918,7 @@ void TestV24AlwaysOnCloudFailoverAndTrayMigration() {
         // Fase C: na manhã seguinte o PC do dono liga de novo a partir do arquivo local desatualizado e mescla o estado da nuvem da noite!
         {
             VeloxServer owner_re;
+            owner_re.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
             CHECK(owner_re.Start(0, owner_st, "AlwaysOnSquad", 0x3898EC, false, false),
                   "Owner PC restarts next morning from local server_state.json");
             std::vector<ChatMessage> local_only;
@@ -2840,7 +2928,7 @@ void TestV24AlwaysOnCloudFailoverAndTrayMigration() {
                   "Owner PC merges overnight cloud snapshot cleanly without data loss");
 
             TcpSocket co;
-            CHECK(co.Connect("127.0.0.1", owner_re.TcpPort(), 2000), "Owner reconnects after morning cloud merge");
+            CHECK(ConnectTls(co, "127.0.0.1", owner_re.TcpPort(), 2000), "Owner reconnects after morning cloud merge");
             co.SendJsonFrame({{"type", "hello"}, {"username", "Gabriel"}, {"accent_color", 0x3898EC}});
             nlohmann::json wo;
             CHECK(wait_type(co, "welcome", wo), "Owner receives welcome with merged overnight guild");
@@ -3103,10 +3191,11 @@ void TestV25NetworkQoSZeroAllocAndLightScreenShare() {
         const std::string st_path = (std::filesystem::temp_directory_path() / "gabcord_test_v25_viewers.json").string();
         std::remove(st_path.c_str());
         VeloxServer srv;
+        srv.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
         CHECK(srv.Start(0, st_path, "ViewerGateHub"), "VeloxServer starts for stream_viewers test");
 
         TcpSocket c_stream, c_watch;
-        CHECK(c_stream.Connect("127.0.0.1", srv.TcpPort(), 2000) && c_watch.Connect("127.0.0.1", srv.TcpPort(), 2000),
+        CHECK(ConnectTls(c_stream, "127.0.0.1", srv.TcpPort(), 2000) && ConnectTls(c_watch, "127.0.0.1", srv.TcpPort(), 2000),
               "Streamer and Viewer connect to test server");
         c_stream.SendJsonFrame({{"type", "hello"}, {"username", "HostGamer"}});
         c_watch.SendJsonFrame({{"type", "hello"}, {"username", "FriendWatcher"}});
@@ -3222,13 +3311,14 @@ void TestV27RamCpuStandbyAndSfuOptimization() {
         std::remove((st_path + ".accounts.json").c_str());
 
         VeloxServer srv;
+        srv.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
         CHECK(srv.Start(0, st_path, "V27Squad"), "VeloxServer starts for v2.7 SFU & media budget test");
 
         TcpSocket ta, tb, tc;
-        UdpSocket ua, ub, uc;
-        CHECK(ta.Connect("127.0.0.1", srv.TcpPort(), 2000) &&
-              tb.Connect("127.0.0.1", srv.TcpPort(), 2000) &&
-              tc.Connect("127.0.0.1", srv.TcpPort(), 2000) &&
+        SfuTestUdp ua, ub, uc;
+        CHECK(ConnectTls(ta, "127.0.0.1", srv.TcpPort(), 2000) &&
+              ConnectTls(tb, "127.0.0.1", srv.TcpPort(), 2000) &&
+              ConnectTls(tc, "127.0.0.1", srv.TcpPort(), 2000) &&
               ua.BindIPv4(0, "127.0.0.1", 65536) &&
               ub.BindIPv4(0, "127.0.0.1", 65536) &&
               uc.BindIPv4(0, "127.0.0.1", 65536),
@@ -3254,6 +3344,9 @@ void TestV27RamCpuStandbyAndSfuOptimization() {
         uint32_t pid_a = wa.value("peer_id", 0u), tok_a = wa.value("udp_token", 0u);
         uint32_t pid_b = wb.value("peer_id", 0u), tok_b = wb.value("udp_token", 0u);
         uint32_t pid_c = wc.value("peer_id", 0u), tok_c = wc.value("udp_token", 0u);
+        ua.SetKey(wa);
+        ub.SetKey(wb);
+        uc.SetKey(wc);
         auto gs = wa.at("guilds").get<std::vector<GuildInfo>>();
         uint64_t gid = gs[0].id;
         uint64_t tcid = 0, vcid = 0;
@@ -3264,7 +3357,7 @@ void TestV27RamCpuStandbyAndSfuOptimization() {
 
         Endpoint srv_ep{};
         ResolveIPv4("127.0.0.1", srv.UdpPort(), srv_ep);
-        auto udp_hello = [&](UdpSocket& u, uint32_t pid, uint32_t tok) {
+        auto udp_hello = [&](SfuTestUdp& u, uint32_t pid, uint32_t tok) {
             UdpControlPacket p{}; p.type = UdpPacketType::Hello; p.peer_id = pid; p.udp_token = tok;
             uint8_t w[kUdpControlPacketSize]{}; SerializeUdpControl(p, w);
             u.SendTo(w, sizeof(w), srv_ep);
@@ -3363,6 +3456,7 @@ void TestV28ChatActionsZeroCopyAndWakeup() {
     }
 
     VeloxServer srv;
+    srv.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
     CHECK(srv.Start(0, st_path, "V28 Chat Squad", 0x5865F2, true), "Start isolated VeloxServer for v2.8 chat action tests");
 
     // Cria uma janela Win32 oculta só de mensagens para verificar a entrega do WM_STATE_WAKE pelo ClientCore!
@@ -3524,6 +3618,7 @@ void TestV29SingleOfficialServerAndMutualVisibility() {
     std::filesystem::remove(st_path + ".accounts.json", ec);
 
     VeloxServer srv;
+    srv.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
     srv.SetSingleGuildMode(true);
     CHECK(srv.Start(0, st_path, "GABCORD Squad", 0x5865F2, true),
           "VeloxServer starts cleanly in SingleGuildMode");
@@ -3730,12 +3825,13 @@ void TestV30CropVoiceNoteProcessLoopbackAndMultiViewer() {
     std::filesystem::remove(st_path + ".accounts.json", ec);
 
     VeloxServer srv;
+    srv.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
     srv.SetSingleGuildMode(true);
     CHECK(srv.Start(0, st_path, "GABCORD Squad", 0x5865F2, true), "Started VeloxServer for 3-peer multi-viewer SFU test");
 
-    auto connect_peer = [&](const std::string& name, TcpSocket& tcp, UdpSocket& udp,
+    auto connect_peer = [&](const std::string& name, TcpSocket& tcp, SfuTestUdp& udp,
                             uint32_t& out_pid, uint32_t& out_tok, uint64_t& out_gid, uint64_t& out_vcid) -> bool {
-        if (!tcp.Connect("127.0.0.1", srv.TcpPort(), 3000)) return false;
+        if (!ConnectTls(tcp, "127.0.0.1", srv.TcpPort(), 3000)) return false;
         if (!udp.Bind(0, "", 2 * 1024 * 1024)) return false;
         if (!tcp.SendJsonFrame({{"type", "hello"}, {"username", name}, {"accent_color", 0x5865F2}})) return false;
         nlohmann::json msg;
@@ -3745,6 +3841,7 @@ void TestV30CropVoiceNoteProcessLoopbackAndMultiViewer() {
             if (r > 0 && msg.value("type", std::string{}) == "welcome") {
                 out_pid = msg.value("peer_id", 0u);
                 out_tok = msg.value("udp_token", 0u);
+                udp.SetKey(msg);
                 if (msg.contains("guilds") && msg["guilds"].is_array() && !msg["guilds"].empty()) {
                     out_gid = msg["guilds"][0].value("id", uint64_t{0});
                     for (const auto& ch : msg["guilds"][0]["channels"]) {
@@ -3761,7 +3858,7 @@ void TestV30CropVoiceNoteProcessLoopbackAndMultiViewer() {
     };
 
     TcpSocket t_str, t_v1, t_v2;
-    UdpSocket u_str, u_v1, u_v2;
+    SfuTestUdp u_str, u_v1, u_v2;
     uint32_t p_str = 0, tok_str = 0, p_v1 = 0, tok_v1 = 0, p_v2 = 0, tok_v2 = 0;
     uint64_t gid = 0, vcid = 0;
     bool c_ok = connect_peer("AmigoStreamer", t_str, u_str, p_str, tok_str, gid, vcid) &&
@@ -3772,7 +3869,7 @@ void TestV30CropVoiceNoteProcessLoopbackAndMultiViewer() {
     if (c_ok) {
         Endpoint srv_udp{};
         ResolveIPv4("127.0.0.1", srv.UdpPort(), srv_udp);
-        auto send_hello = [&](UdpSocket& u, uint32_t pid, uint32_t tok) {
+        auto send_hello = [&](SfuTestUdp& u, uint32_t pid, uint32_t tok) {
             UdpControlPacket h{};
             h.type = UdpPacketType::Hello;
             h.peer_id = pid;
@@ -3802,7 +3899,7 @@ void TestV30CropVoiceNoteProcessLoopbackAndMultiViewer() {
               "VideoPacketizer splits 5.2 KB IDR into multiple UDP fragments");
         for (const auto& pkt : pkts) u_str.SendTo(pkt.data(), pkt.size(), srv_udp);
 
-        auto recv_assembled = [&](UdpSocket& u) -> bool {
+        auto recv_assembled = [&](SfuTestUdp& u) -> bool {
             VideoReassembler reasm;
             uint8_t rx[kMaxUdpDatagramBytes + 64];
             auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
@@ -3852,6 +3949,195 @@ void TestV30CropVoiceNoteProcessLoopbackAndMultiViewer() {
     std::filesystem::remove(st_path + ".accounts.json", ec);
 }
 
+
+void TestV31SecurityHardening() {
+    std::printf("\n=== 20. v3.1 Security: TLS + Pin, Login Gate, Private History, Encrypted SFU UDP ===\n");
+    WinsockGuard wsa;
+    std::error_code ec;
+
+    // 1. Envelope UDP AES-256-GCM: ida e volta, repetição, adulteração, reflexão e chave errada
+    {
+        const std::string key = SecureRandomHex(32);
+        auto a = UdpCipher::FromHex(key);
+        auto b = UdpCipher::FromHex(key);
+        CHECK(key.size() == 64 && a && b && !UdpCipher::FromHex("abc"), "Per-session 256-bit UDP key generated and parsed");
+        uint8_t plain[40];
+        std::memset(plain, 0x42, sizeof(plain));
+        uint8_t w[128], out[128];
+        uint32_t pid = 0;
+        const size_t wn = a->Seal(kUdpDirClientToServer, 7, plain, sizeof(plain), w, sizeof(w));
+        const size_t on = b->Open(kUdpDirClientToServer, w, wn, out, sizeof(out), &pid);
+        CHECK(wn == sizeof(plain) + kUdpEnvelopeOverhead && on == sizeof(plain) && pid == 7 &&
+              std::memcmp(out, plain, sizeof(plain)) == 0 && std::memcmp(w + kUdpEnvelopeHeaderBytes, plain, 8) != 0,
+              "AES-256-GCM UDP envelope roundtrip (payload is not readable on the wire)");
+        CHECK(b->Open(kUdpDirClientToServer, w, wn, out, sizeof(out)) == 0, "Replayed UDP envelope is rejected");
+        const size_t wn2 = a->Seal(kUdpDirClientToServer, 7, plain, sizeof(plain), w, sizeof(w));
+        w[20] ^= 0x01;
+        CHECK(b->Open(kUdpDirClientToServer, w, wn2, out, sizeof(out)) == 0, "Tampered UDP envelope is rejected");
+        const size_t wn3 = a->Seal(kUdpDirServerToClient, 7, plain, sizeof(plain), w, sizeof(w));
+        CHECK(b->Open(kUdpDirClientToServer, w, wn3, out, sizeof(out)) == 0, "Envelope cannot be reflected to the other direction");
+        auto wrong = UdpCipher::FromHex(SecureRandomHex(32));
+        const size_t wn4 = a->Seal(kUdpDirClientToServer, 7, plain, sizeof(plain), w, sizeof(w));
+        CHECK(wrong && wrong->Open(kUdpDirClientToServer, w, wn4, out, sizeof(out)) == 0, "Envelope with another session's key is rejected");
+    }
+
+    // 2. Servidor em modo de produção (sem convidados)
+    const std::string st_file = (std::filesystem::temp_directory_path() / "gabcord_v31_security.json").string();
+    const std::string outbox = (std::filesystem::temp_directory_path() / "gabcord_v31_outbox.json").string();
+    std::filesystem::remove(st_file, ec);
+    std::filesystem::remove(st_file + ".accounts.json", ec);
+    std::filesystem::remove(outbox, ec);
+
+    AuthServerConfig acfg;
+    acfg.dev_local_outbox_path = outbox;
+    VeloxServer srv;
+    srv.SetAuthConfig(acfg);
+    CHECK(srv.Start(0, st_file, "SecHub", 0x5865F2, true), "Production-mode VeloxServer starts (guests disabled)");
+    const uint16_t port = srv.TcpPort();
+    CHECK(srv.TlsPin().size() == 64, "Server creates its TLS identity and exposes the 64-hex public key pin");
+
+    auto wait_type = [](TcpSocket& s, const std::string& want, nlohmann::json& out, int tries = 40) -> bool {
+        for (int i = 0; i < tries; ++i) {
+            nlohmann::json m;
+            int r = s.RecvJsonFrame(m, 80);
+            if (r == 1 && m.value("type", std::string{}) == want) { out = std::move(m); return true; }
+            if (r < 0) return false;
+        }
+        return false;
+    };
+
+    // 2a. Cliente antigo sem TLS: recebe aviso para atualizar e é desconectado
+    {
+        TcpSocket legacy;
+        bool sent = legacy.Connect("127.0.0.1", port, 2000) &&
+                    legacy.SendJsonFrame({{"type", "hello"}, {"username", "Antigo"}, {"supabase_access_token", "segredo"}});
+        nlohmann::json lr;
+        bool told = sent && legacy.RecvJsonFrame(lr, 3000) == 1 &&
+                    lr.value("type", std::string{}) == "auth_result" && !lr.value("ok", true);
+        int r2 = 0;
+        for (int i = 0; i < 40; ++i) {
+            nlohmann::json t;
+            r2 = legacy.RecvJsonFrame(t, 100);
+            if (r2 < 0) break;
+        }
+        CHECK(told && r2 < 0, "Plaintext (old) client is told to update and disconnected");
+    }
+
+    // 2b. Pin da chave do servidor
+    {
+        TcpSocket bad;
+        const bool bad_ok = bad.Connect("127.0.0.1", port, 2000) && bad.StartTlsClient(std::string(64, '0'), 4000);
+        CHECK(!bad_ok, "Client refuses a server whose TLS key does not match the pin (blocks man-in-the-middle)");
+        bad.Close();
+    }
+
+    // 2c. Sem login: não recebe welcome nem consegue usar nada
+    {
+        TcpSocket guest;
+        CHECK(guest.Connect("127.0.0.1", port, 2000) && guest.StartTlsClient(srv.TlsPin(), 4000),
+              "Client accepts the server with the correct pinned TLS key");
+        guest.SendJsonFrame({{"type", "hello"}, {"username", "Intruso"}});
+        nlohmann::json ar, wel;
+        const bool refused = wait_type(guest, "auth_result", ar) && !ar.value("ok", true);
+        guest.SendJsonFrame({{"type", "fetch_history"}, {"guild_id", 1}, {"channel_id", 1}, {"all", true}});
+        nlohmann::json ar2;
+        const bool refused2 = wait_type(guest, "auth_result", ar2) && !ar2.value("ok", true);
+        guest.SendJsonFrame({{"type", "keepalive"}});
+        const bool no_welcome = !wait_type(guest, "welcome", wel, 8);
+        CHECK(refused && refused2 && no_welcome, "Unauthenticated session gets no welcome, no guilds and no history");
+        guest.Close();
+    }
+
+    // 2d. Contas locais A e B; A cria servidor privado; B não lê o histórico nem baixa nada de lá
+    auto read_code = [&]() -> std::string {
+        std::ifstream f(outbox, std::ios::binary);
+        if (!f.is_open()) return {};
+        nlohmann::json j;
+        try { f >> j; } catch (...) { return {}; }
+        return j.value("code", std::string{});
+    };
+    auto reg = [&](TcpSocket& s, const std::string& email, const std::string& handle, nlohmann::json& wel) -> bool {
+        if (!ConnectTls(s, "127.0.0.1", port, 2000)) return false;
+        s.SendJsonFrame({{"type", "auth_register"}, {"email", email}, {"handle", handle},
+                         {"display_name", handle}, {"password", "SenhaBoa123!"}});
+        nlohmann::json r1, r2;
+        if (!wait_type(s, "auth_result", r1) || !r1.value("ok", false)) return false;
+        const std::string code = read_code();
+        if (code.size() != 6) return false;
+        s.SendJsonFrame({{"type", "auth_verify_code"}, {"email", email}, {"code", code}});
+        if (!wait_type(s, "auth_result", r2) || !r2.value("ok", false)) return false;
+        return wait_type(s, "welcome", wel);
+    };
+    TcpSocket ca, cb;
+    nlohmann::json wa, wb;
+    CHECK(reg(ca, "alice@sec.test", "alice_sec", wa) && reg(cb, "bob@sec.test", "bob_sec", wb),
+          "Two verified local accounts log in over TLS");
+
+    // No modo de testes não existe single_guild_mode; A cria um servidor fechado
+    ca.SendJsonFrame({{"type", "create_guild"}, {"name", "Privado da Alice"}, {"open_to_all", false}});
+    GuildInfo priv{};
+    for (int i = 0; i < 30 && priv.id == 0; ++i) {
+        nlohmann::json st;
+        if (wait_type(ca, "state_sync", st, 5) && st.contains("guilds")) {
+            for (const auto& g : st["guilds"].get<std::vector<GuildInfo>>()) {
+                if (g.name == "Privado da Alice") { priv = g; break; }
+            }
+        }
+    }
+    uint64_t priv_text = 0;
+    for (const auto& ch : priv.channels) if (ch.type == ChannelType::Text) { priv_text = ch.id; break; }
+    CHECK(priv.id != 0 && priv_text != 0, "Alice creates a closed (invite-only) guild");
+
+    ca.SendJsonFrame({{"type", "send_message"}, {"guild_id", priv.id}, {"channel_id", priv_text}, {"content", "senha do wifi: 1234"}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    ca.SendJsonFrame({{"type", "fetch_history"}, {"guild_id", priv.id}, {"channel_id", priv_text}, {"all", true}});
+    nlohmann::json ha;
+    bool a_sees = false;
+    for (int i = 0; i < 10 && !a_sees; ++i) {
+        if (wait_type(ca, "chat_history", ha, 10) && ha["messages"].is_array() && !ha["messages"].empty()) a_sees = true;
+    }
+    // B pede o canal privado (até mentindo o guild_id)
+    cb.SendJsonFrame({{"type", "fetch_history"}, {"guild_id", 1}, {"channel_id", priv_text}, {"all", true}});
+    nlohmann::json hb;
+    const bool b_reply = wait_type(cb, "chat_history", hb, 20);
+    const bool b_blind = b_reply && hb["messages"].is_array() && hb["messages"].empty();
+    CHECK(a_sees && b_blind, "Non-member cannot read another guild's chat history");
+
+    // 2e. UDP: SFU ignora pacote em texto puro e responde só ao envelope cifrado
+    {
+        Endpoint srv_ep;
+        ResolveIPv4("127.0.0.1", srv.UdpPort(), srv_ep);
+        SfuTestUdp ua;
+        ua.Bind(0);
+        ua.SetKey(wa);
+        UdpControlPacket h{UdpPacketType::Hello, wa.value("peer_id", 0u), wa.value("udp_token", 0u), 0, NowSteadyUs()};
+        uint8_t hb2[kUdpControlPacketSize];
+        SerializeUdpControl(h, hb2);
+        ua.sock.SendTo(hb2, sizeof(hb2), srv_ep);
+        uint8_t rb[256];
+        Endpoint f;
+        const bool plain_ignored = ua.sock.RecvFrom(rb, sizeof(rb), f, 300) <= 0;
+        ua.SendTo(hb2, sizeof(hb2), srv_ep);
+        const bool sealed_ok = ua.RecvFrom(rb, sizeof(rb), f, 500) == static_cast<int>(kUdpControlPacketSize);
+        // Bob tenta usar o peer_id/token da Alice com a chave dele: rejeitado
+        SfuTestUdp ub;
+        ub.Bind(0);
+        ub.SetKey(wb);
+        ub.peer_id = wa.value("peer_id", 0u);
+        ub.SendTo(hb2, sizeof(hb2), srv_ep);
+        const bool spoof_blocked = ub.sock.RecvFrom(rb, sizeof(rb), f, 300) <= 0;
+        CHECK(plain_ignored && sealed_ok && spoof_blocked,
+              "SFU drops plaintext and spoofed UDP, answers only the session's encrypted envelope");
+    }
+
+    ca.Close();
+    cb.Close();
+    srv.Stop();
+    std::filesystem::remove(st_file, ec);
+    std::filesystem::remove(st_file + ".accounts.json", ec);
+    std::filesystem::remove(outbox, ec);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3898,6 +4184,7 @@ int main(int argc, char** argv) {
     TestV28ChatActionsZeroCopyAndWakeup();
     TestV29SingleOfficialServerAndMutualVisibility();
     TestV30CropVoiceNoteProcessLoopbackAndMultiViewer();
+    TestV31SecurityHardening();
 
     // Benchmarks reais de encode + decode + renderização em hardware na GPU!
     RunHardwarePipelineBench(VideoCodec::H264, 1920, 1080, 60, 9000);

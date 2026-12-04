@@ -17,12 +17,16 @@ inline constexpr int SOCKET_ERROR = -1;
 #endif
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 #include <nlohmann/json.hpp>
 
 namespace velox {
+
+class TlsSession;
+class TlsServerIdentity;
 
 class WinsockGuard {
 public:
@@ -64,7 +68,7 @@ bool IsRelayEndpoint(const Endpoint& ep, uint32_t& out_session_id);
 
 class TcpSocket {
 public:
-    TcpSocket() = default;
+    TcpSocket();
     explicit TcpSocket(SOCKET s);
     ~TcpSocket();
 
@@ -96,12 +100,25 @@ public:
     // Retorna 1 quando recebeu um quadro, 0 no timeout, -1 em erro/desconexão
     int RecvJsonFrame(nlohmann::json& out, int timeout_ms = 100);
 
+    // TLS 1.2 sobre o socket já conectado. pin_hex vazio = criptografa sem fixar a chave do servidor.
+    bool StartTlsClient(const std::string& pin_hex, int timeout_ms = 8000, std::string* out_error = nullptr);
+    bool StartTlsServer(const std::shared_ptr<TlsServerIdentity>& identity, int timeout_ms = 8000,
+                        std::string* out_error = nullptr);
+    bool IsTls() const { return static_cast<bool>(tls_); }
+    // Espia o primeiro byte bruto (antes do TLS): 1 = ok, 0 = timeout, -1 = fechado/erro
+    int PeekRawByte(uint8_t& out_byte, int timeout_ms = 150);
+
     void Close();
 
 private:
     void ConfigureSocket();
+    bool WaitReadable(int timeout_ms);
+    // >0 bytes, 0 timeout, -1 fechado/erro (timeout_ms <= 0 = espera sem limite)
+    int ReadSome(void* data, size_t max_len, int timeout_ms);
     SOCKET sock_ = INVALID_SOCKET;
     bool dual_stack_ = false;
+    std::unique_ptr<TlsSession> tls_;
+    std::string rbuf_; // texto puro já decifrado e ainda não consumido (PeekMagic sobre TLS)
 };
 
 class UdpSocket {

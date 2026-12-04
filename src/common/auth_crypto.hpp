@@ -8,9 +8,8 @@
 
 namespace velox {
 
-// Email permanente compilado do dono do app (em minúsculas).
-// SÓ esta conta verificada recebe no servidor a imunidade de dono do app e todos os poderes de admin.
-inline constexpr const char* kCompiledAppOwnerEmail = "dono@exemplo.com";
+// O dono do app NÃO fica mais no código: no Supabase ele vem do campo is_app_owner do perfil
+// (calculado no banco a partir de uma tabela privada); em contas locais vem de owner_email na config do servidor.
 
 // Configuração pública de autenticação e amigos na nuvem do Supabase (segura para embutir no cliente; o RLS protege todos os dados).
 // Definida uma vez pelo dono do app para os usuários finais não precisarem configurar nada (Google em 1 clique + verificação de email de verdade).
@@ -22,6 +21,8 @@ inline constexpr const char* kCompiledSupabaseAnonKey = "sb_publishable_5hMZk1o6
 inline constexpr bool        kSingleOfficialServerMode    = true;
 inline constexpr const char* kCompiledDedicatedServerName = "GABCORD Squad";
 inline constexpr const char* kCompiledDedicatedServerHost = "144.33.12.173";
+// SHA-256 da chave pública TLS do servidor oficial: o cliente recusa qualquer outro servidor se passando por ele.
+inline constexpr const char* kOfficialServerTlsPin = "cedb7a8bb335abac4704ec46e43bb768e146c0d4930b20c0f380ec3c47afddad";
 inline constexpr uint16_t    kCompiledDedicatedServerPort = 47890;
 inline constexpr const char* kCompiledDedicatedInviteCode = "GAB-A3MTLX";
 inline constexpr const char* kCompiledDedicatedInviteLink =

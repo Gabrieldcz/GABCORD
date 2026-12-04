@@ -9,6 +9,7 @@
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"
 #include "common/rudp_tunnel.hpp"
+#include "common/secure_channel.hpp"
 #include "common/types.hpp"
 #include "server/velox_server.hpp"
 #include "video/mf_decoder.hpp"
@@ -452,6 +453,10 @@ private:
     std::mutex tcp_send_mtx_;
     UdpSocket udp_;
     std::mutex udp_send_mtx_;
+    std::mutex udp_cipher_mtx_;
+    std::shared_ptr<UdpCipher> udp_cipher_;   // chave AES-GCM da voz/vídeo recebida do servidor pelo TLS
+    uint32_t udp_cipher_pid_ = 0;
+    std::string tls_pin_for_session_;         // pin TLS do servidor atual (vazio fora do servidor oficial)
     Endpoint server_udp_ep_{};
     bool using_rudp_tunnel_ = false;
     bool using_cloud_relay_ = false;

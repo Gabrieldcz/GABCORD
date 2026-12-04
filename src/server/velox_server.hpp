@@ -5,6 +5,7 @@
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"
 #include "common/rudp_tunnel.hpp"
+#include "common/secure_channel.hpp"
 #include "common/types.hpp"
 
 #include <atomic>
@@ -76,6 +77,10 @@ public:
     bool IsRunning() const { return running_.load(); }
     uint16_t TcpPort() const { return tcp_port_; }
     uint16_t UdpPort() const { return udp_port_; }
+    // SHA-256 da chave pública TLS do servidor (o valor que o cliente fixa para o servidor oficial)
+    std::string TlsPin() const { return tls_pin_; }
+    // SÓ para os testes automatizados: permite sessões sem login (em produção fica sempre desligado)
+    void SetAllowGuestsForTesting(bool allow) { allow_guests_for_testing_ = allow; }
     ServerStats GetStats() const;
     size_t MediaBlobsBytes() const;
 
@@ -125,6 +130,8 @@ private:
     struct ClientSession {
         uint32_t peer_id = 0;
         uint32_t udp_token = 0;
+        std::string udp_key_hex;                 // chave AES-256-GCM da voz/vídeo desta sessão (vai só pelo TLS)
+        std::shared_ptr<UdpCipher> udp_cipher;
         uint64_t account_id = 0;
         bool authenticated = false;
         bool is_loopback = false;
@@ -187,6 +194,7 @@ private:
     struct SfuPeerRoute {
         uint32_t peer_id = 0;
         uint32_t udp_token = 0;
+        std::shared_ptr<UdpCipher> cipher;
         Endpoint udp_ep{};
         uint64_t voice_channel_id = 0;
         uint32_t watching_streamer_id = 0;
@@ -199,9 +207,13 @@ private:
     void AcceptLoop();
     void UdpLoop();
     void SyncSfuRoutesLocked();
+    bool CanAccessGuildLocked(const ClientSession& s, uint64_t gid);
+    uint64_t GuildOfChannelLocked(uint64_t cid) const;
     void SendUdpRouted(const uint8_t* data, size_t len, const Endpoint& dst);
     void SendUdpFanout(const uint8_t* data, size_t len, const Endpoint* eps, size_t count);
     void HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoint& from);
+    void HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from, uint32_t envelope_peer_id);
+    void SendSfuSealed(const uint8_t* data, size_t len, const Endpoint& dst, const std::shared_ptr<UdpCipher>& cipher);
     void ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw);
     void HandleFileStreamConnection(TcpSocket& sock);
     void ClientLoop(std::shared_ptr<ClientSession> session);
@@ -257,6 +269,9 @@ private:
     void Log(const std::string& msg);
 
     WinsockGuard wsa_;
+    std::shared_ptr<TlsServerIdentity> tls_identity_;
+    std::string tls_pin_;
+    bool allow_guests_for_testing_ = false;
     std::atomic<bool> running_{false};
     bool is_failover_host_ = false;
     uint16_t tcp_port_ = 0;

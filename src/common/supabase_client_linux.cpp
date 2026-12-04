@@ -117,7 +117,7 @@ void ParseSupabaseUserObjLinux(const AuthServerConfig& cfg, const nlohmann::json
         if (out.handle.size() < 3) out.handle = "user";
     }
     if (out.display_name.empty()) out.display_name = out.handle;
-    out.is_app_owner = out.email_verified && cfg.IsAppOwnerEmail(out.email);
+    out.is_app_owner = false; // vem do perfil no banco (SupabaseFetchOwnProfile)
 }
 
 } // namespace
@@ -208,7 +208,7 @@ bool SupabaseFetchOwnProfile(const AuthServerConfig& cfg,
         inout_auth.banner_color = p.value("banner_color", inout_auth.banner_color) & 0xFFFFFFu;
         inout_auth.custom_status = p.value("custom_status", inout_auth.custom_status);
         inout_auth.bio = p.value("bio", inout_auth.bio);
-        inout_auth.is_app_owner = inout_auth.email_verified && cfg.IsAppOwnerEmail(inout_auth.email);
+        inout_auth.is_app_owner = inout_auth.email_verified && p.value("is_app_owner", false);
         return true;
     } catch (...) {
         return false;
