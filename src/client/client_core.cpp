@@ -60,13 +60,11 @@ void ClientCore::Initialize() {
         std::lock_guard<std::mutex> lk(media_mtx_);
         if (has_av && !av.empty()) {
             self_avatar_hash_ = ComputeMediaHashHex(av.data(), av.size());
-            self_avatar_bytes_ = av;
-            media_bytes_[self_avatar_hash_] = std::move(av);
+            self_avatar_bytes_ = std::move(av);
         }
         if (has_bn && !bn.empty()) {
             self_banner_hash_ = ComputeMediaHashHex(bn.data(), bn.size());
-            self_banner_bytes_ = bn;
-            media_bytes_[self_banner_hash_] = std::move(bn);
+            self_banner_bytes_ = std::move(bn);
         }
     }
 
@@ -985,10 +983,7 @@ bool ClientCore::SetLocalAvatar(const std::vector<uint8_t>& bytes) {
     {
         std::lock_guard<std::mutex> lk(media_mtx_);
         self_avatar_hash_ = hash;
-        self_avatar_bytes_ = bytes;
-        if (!hash.empty()) {
-            media_bytes_[hash] = bytes;
-        }
+        self_avatar_bytes_ = bytes; // a própria foto fica só aqui (sem segunda cópia no mapa)
     }
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
@@ -1020,9 +1015,6 @@ bool ClientCore::SetLocalBanner(const std::vector<uint8_t>& bytes) {
         std::lock_guard<std::mutex> lk(media_mtx_);
         self_banner_hash_ = hash;
         self_banner_bytes_ = bytes;
-        if (!hash.empty()) {
-            media_bytes_[hash] = bytes;
-        }
     }
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
@@ -1101,11 +1093,26 @@ bool ClientCore::TryGetMediaBytes(const std::string& hash, std::vector<uint8_t>&
     bool should_fetch = false;
     {
         std::lock_guard<std::mutex> lk(media_mtx_);
+        if (hash == self_avatar_hash_ && !self_avatar_bytes_.empty()) { out_bytes = self_avatar_bytes_; return true; }
+        if (hash == self_banner_hash_ && !self_banner_bytes_.empty()) { out_bytes = self_banner_bytes_; return true; }
         auto it = media_bytes_.find(hash);
         if (it != media_bytes_.end()) {
             if (it->second.empty()) return false;
             out_bytes = it->second;
             return true;
+        }
+        if (media_on_disk_.count(hash)) {
+            // Já tinha ido para a GPU e foi solta da RAM: relê do disco (sem guardar de novo)
+            const std::filesystem::path f = PeerMediaCacheFile(hash);
+            std::vector<uint8_t> disk;
+            const auto u8 = f.u8string();
+            if (!f.empty() && ReadBinaryFile(std::string(u8.begin(), u8.end()), kMaxProfileGifBytes, disk) &&
+                !disk.empty() && ComputeMediaHashHex(disk.data(), disk.size()) == hash) {
+                out_bytes = std::move(disk);
+                return true;
+            }
+            media_on_disk_.erase(hash); // arquivo sumiu (limpeza do cache): busca pela rede
+            media_requested_.erase(hash);
         }
         if (media_requested_.insert(hash).second) {
             // Primeira vez que esta imagem é pedida: tenta o cache do disco antes de pedir pela rede
@@ -1131,6 +1138,18 @@ bool ClientCore::TryGetMediaBytes(const std::string& hash, std::vector<uint8_t>&
         });
     }
     return false;
+}
+
+void ClientCore::ReleaseMediaBytes(const std::string& hash) {
+    if (hash.empty()) return;
+    std::lock_guard<std::mutex> lk(media_mtx_);
+    auto it = media_bytes_.find(hash);
+    if (it == media_bytes_.end() || it->second.empty()) return;
+    std::error_code ec;
+    const std::filesystem::path f = PeerMediaCacheFile(hash);
+    if (f.empty() || !std::filesystem::exists(f, ec)) return; // sem cópia no disco: mantém na RAM
+    media_bytes_.erase(it);
+    media_on_disk_.insert(hash);
 }
 
 bool ClientCore::PopNotification(std::string& out_msg) {
@@ -4437,10 +4456,12 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         PeerInfo p = msg["peer"].get<PeerInfo>();
         {
             std::lock_guard<std::mutex> mlk(media_mtx_);
-            if (!p.avatar_hash.empty() && media_bytes_.find(p.avatar_hash) == media_bytes_.end()) {
+            if (!p.avatar_hash.empty() && media_bytes_.find(p.avatar_hash) == media_bytes_.end() &&
+                !media_on_disk_.count(p.avatar_hash)) {
                 media_requested_.erase(p.avatar_hash);
             }
-            if (!p.banner_hash.empty() && media_bytes_.find(p.banner_hash) == media_bytes_.end()) {
+            if (!p.banner_hash.empty() && media_bytes_.find(p.banner_hash) == media_bytes_.end() &&
+                !media_on_disk_.count(p.banner_hash)) {
                 media_requested_.erase(p.banner_hash);
             }
         }

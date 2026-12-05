@@ -147,6 +147,8 @@ public:
     std::string GetSelfAvatarHash() const;
     std::string GetSelfBannerHash() const;
     bool TryGetMediaBytes(const std::string& hash, std::vector<uint8_t>& out_bytes);
+    // Depois que a imagem já foi para a placa de vídeo, solta a cópia da RAM se ela estiver salva no disco
+    void ReleaseMediaBytes(const std::string& hash);
 
     // Hospedagem de servidor em 1 clique sem configuração (inicia servidor dual-stack + UPnP/STUN/IPv6 automáticos + conecta sozinho)
     bool StartLocalHost(uint16_t port, const std::string& server_name, uint32_t accent_color = 0x5865F2);
@@ -457,6 +459,7 @@ private:
     std::vector<uint8_t> self_banner_bytes_;
     std::unordered_map<std::string, std::vector<uint8_t>> media_bytes_;
     std::unordered_set<std::string> media_requested_;
+    std::unordered_set<std::string> media_on_disk_; // soltas da RAM, relidas do disco se precisar de novo
 
     // Transferências de arquivo no chat por streaming, sem limite de tamanho
     struct ActiveTransfer {

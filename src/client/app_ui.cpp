@@ -472,8 +472,8 @@ ID3D11ShaderResourceView* AppUI::ResolveMediaSrv(const std::string& hash, bool i
     if (!core_ || hash.empty()) return nullptr;
     if (!media_cache_.HasEntry(hash, is_banner)) {
         std::vector<uint8_t> raw;
-        if (core_->TryGetMediaBytes(hash, raw)) {
-            media_cache_.UploadFromBytes(hash, is_banner, raw);
+        if (core_->TryGetMediaBytes(hash, raw) && media_cache_.UploadFromBytes(hash, is_banner, raw)) {
+            core_->ReleaseMediaBytes(hash);
         }
     }
     return media_cache_.GetSrv(hash, is_banner, now_ms);
@@ -486,8 +486,8 @@ ID3D11ShaderResourceView* AppUI::ResolveChatPreviewSrv(const std::string& hash, 
     if (!core_ || hash.empty()) return nullptr;
     if (!media_cache_.HasChatPreview(hash)) {
         std::vector<uint8_t> raw;
-        if (core_->TryGetMediaBytes(hash, raw)) {
-            media_cache_.UploadChatPreview(hash, raw);
+        if (core_->TryGetMediaBytes(hash, raw) && media_cache_.UploadChatPreview(hash, raw)) {
+            core_->ReleaseMediaBytes(hash);
         }
     }
     return media_cache_.GetChatPreviewSrv(hash, now_ms, out_w, out_h);
