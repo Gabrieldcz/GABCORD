@@ -1,4 +1,4 @@
-# GABCORD — Call Ultra-Leve estilo Discord + Tela 4K @ 120 FPS (Sem Radmin / Sem ZeroTier)
+# GABCORD — Call Ultra-Leve estilo Discord + Tela 4K @ 120 FPS 
 
 Software nativo de voz, chat por servidores e compartilhamento de tela até **4K @ 120 FPS**, escrito em **C++20 + Direct3D 11 + Dear ImGui + WASAPI + Opus 48 kHz + Windows Media Foundation (NVENC / AMF / QuickSync)**.
 
