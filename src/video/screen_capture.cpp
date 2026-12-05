@@ -1,6 +1,7 @@
 #include "video/screen_capture.hpp"
 
 #include <windows.h>
+#include <algorithm>
 #include <cstdio>
 
 namespace velox {
@@ -158,6 +159,13 @@ bool ScreenCapture::InitDuplicationOnly() {
         last_error_ = "EnumOutputs falhou.";
         return false;
     }
+    {
+        DXGI_OUTPUT_DESC od{};
+        if (SUCCEEDED(output->GetDesc(&od))) {
+            origin_x_ = od.DesktopCoordinates.left;
+            origin_y_ = od.DesktopCoordinates.top;
+        }
+    }
 
     IDXGIOutput1* output1 = nullptr;
     hr = output->QueryInterface(__uuidof(IDXGIOutput1), reinterpret_cast<void**>(&output1));
@@ -184,6 +192,16 @@ bool ScreenCapture::InitDuplicationOnly() {
     }
 
     // Cria uma textura persistente em cache na GPU com o tamanho do monitor
+    if (!CreateCachedTexture(DXGI_FORMAT_B8G8R8A8_UNORM)) {
+        last_error_ = "Falha ao criar textura de cache BGRA.";
+        ReleaseDuplication();
+        return false;
+    }
+    has_cached_frame_ = false;
+    return true;
+}
+
+bool ScreenCapture::CreateCachedTexture(DXGI_FORMAT format) {
     if (cached_tex_) {
         cached_tex_->Release();
         cached_tex_ = nullptr;
@@ -193,18 +211,55 @@ bool ScreenCapture::InitDuplicationOnly() {
     td.Height = height_;
     td.MipLevels = 1;
     td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.Format = format;
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-    hr = device_->CreateTexture2D(&td, nullptr, &cached_tex_);
-    if (FAILED(hr) || !cached_tex_) {
-        last_error_ = "Falha ao criar textura de cache BGRA.";
-        ReleaseDuplication();
-        return false;
+    gdi_ok_ = false;
+    if (format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+        // Compatível com GDI para desenhar o cursor com DrawIconEx (mesma memória de vídeo, sem cópia extra)
+        td.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
+        if (SUCCEEDED(device_->CreateTexture2D(&td, nullptr, &cached_tex_)) && cached_tex_) {
+            gdi_ok_ = true;
+            return true;
+        }
+        td.MiscFlags = 0;
     }
-    has_cached_frame_ = false;
-    return true;
+    return SUCCEEDED(device_->CreateTexture2D(&td, nullptr, &cached_tex_)) && cached_tex_;
+}
+
+void ScreenCapture::DrawCursorOverlay() {
+    if (!gdi_ok_ || !cached_tex_) return;
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) return;
+    ICONINFO ii{};
+    if (!GetIconInfo(ci.hCursor, &ii)) return;
+    int cw = 32, ch = 32;
+    BITMAP bm{};
+    if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm)) {
+        cw = bm.bmWidth;
+        ch = bm.bmHeight;
+    } else if (ii.hbmMask && GetObjectW(ii.hbmMask, sizeof(bm), &bm)) {
+        cw = bm.bmWidth;
+        ch = bm.bmHeight / 2; // cursor monocromático: máscara AND + XOR empilhadas
+    }
+    const int x = ci.ptScreenPos.x - origin_x_ - static_cast<int>(ii.xHotspot);
+    const int y = ci.ptScreenPos.y - origin_y_ - static_cast<int>(ii.yHotspot);
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    if (x + cw <= 0 || y + ch <= 0 || x >= static_cast<int>(width_) || y >= static_cast<int>(height_)) return; // em outro monitor
+
+    IDXGISurface1* surf = nullptr;
+    if (FAILED(cached_tex_->QueryInterface(__uuidof(IDXGISurface1), reinterpret_cast<void**>(&surf))) || !surf) return;
+    HDC hdc = nullptr;
+    if (SUCCEEDED(surf->GetDC(FALSE, &hdc)) && hdc) {
+        DrawIconEx(hdc, x, y, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+        RECT dirty{std::max(0, x), std::max(0, y), std::min(static_cast<int>(width_), x + cw),
+                   std::min(static_cast<int>(height_), y + ch)};
+        surf->ReleaseDC(&dirty);
+    }
+    surf->Release();
 }
 
 void ScreenCapture::ReleaseDuplication() {
@@ -275,23 +330,16 @@ bool ScreenCapture::AcquireFrame(ID3D11Texture2D** out_tex, uint32_t timeout_ms,
     if (SUCCEEDED(hr) && acquired_tex) {
         D3D11_TEXTURE2D_DESC ad{};
         acquired_tex->GetDesc(&ad);
-        if (ad.Width != width_ || ad.Height != height_ || !cached_tex_) {
-            if (cached_tex_) cached_tex_->Release();
+        D3D11_TEXTURE2D_DESC cd{};
+        if (cached_tex_) cached_tex_->GetDesc(&cd);
+        if (ad.Width != width_ || ad.Height != height_ || !cached_tex_ || cd.Format != ad.Format) {
             width_ = ad.Width;
             height_ = ad.Height;
-            D3D11_TEXTURE2D_DESC td{};
-            td.Width = width_;
-            td.Height = height_;
-            td.MipLevels = 1;
-            td.ArraySize = 1;
-            td.Format = ad.Format;
-            td.SampleDesc.Count = 1;
-            td.Usage = D3D11_USAGE_DEFAULT;
-            td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-            device_->CreateTexture2D(&td, nullptr, &cached_tex_);
+            CreateCachedTexture(ad.Format);
         }
         if (cached_tex_) {
             context_->CopyResource(cached_tex_, acquired_tex);
+            DrawCursorOverlay();
             has_cached_frame_ = true;
             out_new_frame = true;
             *out_tex = cached_tex_;

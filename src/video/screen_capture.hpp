@@ -47,12 +47,18 @@ public:
 private:
     bool InitDuplicationOnly();
     void ReleaseDuplication();
+    bool CreateCachedTexture(DXGI_FORMAT format);
+    // Desenha o cursor do mouse por cima do quadro (a duplicação do DXGI entrega a tela sem ele)
+    void DrawCursorOverlay();
 
     int monitor_index_ = 0;
     int adapter_index_ = 0;
     int output_index_ = 0;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
+    int origin_x_ = 0; // canto do monitor na área de trabalho virtual (para posicionar o cursor)
+    int origin_y_ = 0;
+    bool gdi_ok_ = false; // textura aceita GDI (BGRA 8 bits): dá para desenhar o cursor
 
     ID3D11Device* device_ = nullptr;
     ID3D11DeviceContext* context_ = nullptr;

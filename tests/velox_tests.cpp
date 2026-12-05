@@ -3952,6 +3952,113 @@ void TestV30CropVoiceNoteProcessLoopbackAndMultiViewer() {
 }
 
 
+// Cursor do mouse aparece no compartilhamento de tela (a duplicação do DXGI entrega a tela sem ele)
+static bool ReadCaptureRegion(ScreenCapture& cap, ID3D11Texture2D* tex, int x, int y, int w, int h, std::vector<uint8_t>& out) {
+    D3D11_TEXTURE2D_DESC td{};
+    tex->GetDesc(&td);
+    td.Width = static_cast<UINT>(w); td.Height = static_cast<UINT>(h);
+    td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.MiscFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Texture2D* st = nullptr;
+    if (FAILED(cap.Device()->CreateTexture2D(&td, nullptr, &st)) || !st) return false;
+    D3D11_BOX box{static_cast<UINT>(x), static_cast<UINT>(y), 0, static_cast<UINT>(x + w), static_cast<UINT>(y + h), 1};
+    cap.Context()->CopySubresourceRegion(st, 0, 0, 0, 0, tex, 0, &box);
+    D3D11_MAPPED_SUBRESOURCE m{};
+    bool ok = SUCCEEDED(cap.Context()->Map(st, 0, D3D11_MAP_READ, 0, &m));
+    if (ok) {
+        out.resize(static_cast<size_t>(w) * h * 4);
+        for (int r = 0; r < h; ++r) std::memcpy(out.data() + static_cast<size_t>(r) * w * 4, static_cast<uint8_t*>(m.pData) + static_cast<size_t>(r) * m.RowPitch, static_cast<size_t>(w) * 4);
+        cap.Context()->Unmap(st, 0);
+    }
+    st->Release();
+    return ok;
+}
+
+void TestScreenShareCursor() {
+    std::printf("\n[TEST] Cursor do mouse no compartilhamento de tela\n");
+    ScreenCapture cap;
+    if (!cap.Init(0)) {
+        std::printf("  (sem monitor para capturar: %s) pulando\n", cap.LastError().c_str());
+        return;
+    }
+    POINT saved{};
+    GetCursorPos(&saved);
+    auto mons = ScreenCapture::EnumerateMonitors();
+    // Coordenadas do monitor 0 na área de trabalho virtual
+    RECT mr{0, 0, static_cast<LONG>(cap.Width()), static_cast<LONG>(cap.Height())};
+    {
+        HMONITOR hm = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{}; mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(hm, &mi)) mr = mi.rcMonitor;
+    }
+    const int px = static_cast<int>(cap.Width() / 2), py = static_cast<int>(cap.Height() / 2);
+    // Janela preta parada embaixo do ponto de teste, para o fundo não mudar entre as capturas
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"GabcordCursorTest";
+    RegisterClassW(&wc);
+    HWND bg = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP | WS_VISIBLE,
+                              mr.left + px - 400, mr.top + py - 100, 800, 200, nullptr, nullptr, wc.hInstance, nullptr);
+    auto pump = [](int ms) {
+        const DWORD end = GetTickCount() + static_cast<DWORD>(ms);
+        while (GetTickCount() < end) {
+            MSG m;
+            while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+            Sleep(10);
+        }
+    };
+    pump(400);
+    auto grab = [&](int cx, int cy, std::vector<uint8_t>& region) {
+        ID3D11Texture2D* tex = nullptr;
+        bool fresh = false;
+        for (int i = 0; i < 30 && cap.AcquireFrame(&tex, 30, fresh) && fresh; ++i) {} // descarta quadros antigos
+        SetCursorPos(mr.left + cx, mr.top + cy);
+        pump(150);
+        int tries = 0;
+        for (; tries < 20; ++tries) {
+            if (cap.AcquireFrame(&tex, 50, fresh) && fresh) break;
+        }
+        std::printf("  quadro novo=%d depois de %d tentativas\n", fresh ? 1 : 0, tries);
+        return tex && ReadCaptureRegion(cap, tex, px - 4, py - 4, 40, 40, region);
+    };
+    std::vector<uint8_t> with_cursor, without_cursor, with_again;
+    const int away = px > 300 ? px - 300 : px + 300;
+    const bool a = grab(px, py, with_cursor);
+    const bool b = grab(away, py, without_cursor);
+    const bool c = grab(px, py, with_again);
+    CURSORINFO ci{}; ci.cbSize = sizeof(ci);
+    GetCursorInfo(&ci);
+    SetCursorPos(saved.x, saved.y);
+    if (bg) DestroyWindow(bg);
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    CHECK(a && b && c, "Captura do monitor com o cursor em dois lugares");
+    auto count_diff = [](const std::vector<uint8_t>& x, const std::vector<uint8_t>& y) {
+        size_t d = 0;
+        for (size_t i = 0; i < x.size() && i < y.size(); ++i) d += x[i] != y[i] ? 1 : 0;
+        return d;
+    };
+    const size_t diff_moved = (a && b) ? count_diff(with_cursor, without_cursor) : 0;
+    const size_t diff_same = (a && c) ? count_diff(with_cursor, with_again) : 0;
+    std::printf("  bytes diferentes: cursor saiu = %zu, cursor voltou = %zu (de %zu); cursor visivel=%d pos=%ld,%ld\n",
+                diff_moved, diff_same, with_cursor.size(), (ci.flags & CURSOR_SHOWING) ? 1 : 0, ci.ptScreenPos.x, ci.ptScreenPos.y);
+    if (!(ci.flags & CURSOR_SHOWING)) {
+        std::printf("  (cursor escondido pelo Windows agora, nada a desenhar) pulando a comparação\n");
+    } else {
+        CHECK(diff_moved > 200 && diff_same * 4 < diff_moved, "Cursor desenhado no quadro capturado (some quando o mouse sai dali)");
+    }
+
+    // O quadro com o cursor continua indo para a conversão NV12 do encoder normalmente
+    GpuVideoProcessor vp;
+    ID3D11Texture2D* tex = nullptr;
+    bool fresh = false;
+    cap.AcquireFrame(&tex, 50, fresh);
+    const bool vp_ok = tex && vp.Init(cap.Device(), cap.Context(), cap.Width(), cap.Height(), 1920, 1080);
+    CHECK(vp_ok && vp.ProcessBgraToNv12(tex) != nullptr, "Quadro com cursor convertido para NV12 na GPU");
+    (void)mons;
+}
+
 void TestV31SecurityHardening() {
     std::printf("\n=== 20. v3.1 Security: TLS + Pin, Login Gate, Private History, Encrypted SFU UDP ===\n");
     WinsockGuard wsa;
@@ -4308,6 +4415,11 @@ int main(int argc, char** argv) {
         CoUninitialize();
         return (g_failures == 0) ? 0 : 1;
     }
+    if (argc >= 2 && std::string(argv[1]) == "--cursor-only") {
+        TestScreenShareCursor();
+        CoUninitialize();
+        return (g_failures == 0) ? 0 : 1;
+    }
     if (argc >= 2 && std::string(argv[1]) == "--audio-only") {
         TestAudioDspAndOpus();
         CoUninitialize();
@@ -4344,6 +4456,7 @@ int main(int argc, char** argv) {
     TestV29SingleOfficialServerAndMutualVisibility();
     TestV30CropVoiceNoteProcessLoopbackAndMultiViewer();
     TestV31SecurityHardening();
+    TestScreenShareCursor();
 
     // Benchmarks reais de encode + decode + renderização em hardware na GPU!
     RunHardwarePipelineBench(VideoCodec::H264, 1920, 1080, 60, 9000);
