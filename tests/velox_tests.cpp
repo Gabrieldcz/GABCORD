@@ -4393,6 +4393,42 @@ void TestV31SecurityHardening() {
               "Server offers the update only to clients on an older version");
         write_manifest("https://site-falso.example/GABCORD.exe");
         CHECK(offer_for("1.0.0").empty(), "Server never offers an update from a non-official URL");
+
+        // Atualização obrigatória: versão antiga recebe o pedido de atualização e cai antes de logar
+        {
+            std::ofstream f(upd, std::ios::binary | std::ios::trunc);
+            f << nlohmann::json{{"version", "9.9.9"}, {"url", std::string(kOfficialUpdateUrlPrefix) + "v9.9.9/GABCORD.exe"},
+                                {"sha256", sha}, {"notes", "teste"}, {"required", true}}.dump();
+        }
+        auto try_login = [&](const std::string& ver, std::vector<std::string>& got, bool& closed) {
+            got.clear();
+            closed = false;
+            TcpSocket c;
+            if (!ConnectTls(c, "127.0.0.1", port, 2000)) return;
+            const std::string em = "obr" + std::to_string(++upd_n) + "@sec.test";
+            nlohmann::json regm{{"type", "auth_register"}, {"email", em}, {"handle", "obr_user" + std::to_string(upd_n)},
+                                {"display_name", "Obrigatoria"}, {"password", "SenhaBoa123!"}};
+            if (!ver.empty()) regm["app_version"] = ver;
+            c.SendJsonFrame(regm);
+            for (int i = 0; i < 40; ++i) {
+                nlohmann::json m;
+                const int r = c.RecvJsonFrame(m, 100);
+                if (r < 0) { closed = true; break; }
+                if (r > 0 && m.is_object()) got.push_back(m.value("type", std::string{}));
+            }
+        };
+        auto has = [](const std::vector<std::string>& v, const char* t) { return std::find(v.begin(), v.end(), t) != v.end(); };
+        std::vector<std::string> g_old, g_legacy, g_new;
+        bool c_old = false, c_legacy = false, c_new = false;
+        try_login("1.3.0", g_old, c_old);
+        try_login("", g_legacy, c_legacy);
+        try_login("9.9.9", g_new, c_new);
+        CHECK(c_old && has(g_old, "update_required") && has(g_old, "update_available") && !has(g_old, "auth_result"),
+              "Atualização obrigatória: versão antiga recebe o pedido de atualização e é desconectada antes de logar");
+        CHECK(c_legacy && has(g_legacy, "error") && !has(g_legacy, "auth_result"),
+              "Atualização obrigatória: versão sem atualizador (1.1) recebe o aviso e é desconectada");
+        CHECK(!c_new && has(g_new, "auth_result") && !has(g_new, "update_required"),
+              "Atualização obrigatória: versão atual entra normalmente");
         std::filesystem::remove(upd, ec);
     }
 

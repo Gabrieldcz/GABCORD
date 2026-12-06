@@ -144,6 +144,7 @@ private:
         uint32_t watching_streamer_id = 0;
         std::unordered_set<uint64_t> member_guilds;
         std::atomic<bool> alive{true};
+        std::atomic<bool> update_blocked{false}; // versão antiga com atualização obrigatória: recebe o aviso e cai
         std::thread reader_thread;
         // Fila de saída com thread própria: um cliente com internet lenta só atrasa a si mesmo, nunca os outros
         std::mutex out_mtx;
@@ -151,6 +152,7 @@ private:
         std::deque<std::shared_ptr<const std::string>> out_q;
         size_t out_bytes = 0;
         bool out_stop = false;
+        bool out_busy = false; // escritor no meio de um envio
         std::thread writer_thread;
     };
 
@@ -220,6 +222,8 @@ private:
     bool CanAccessGuildLocked(const ClientSession& s, uint64_t gid);
     // Atualização automática: oferece a versão do arquivo update.json (pasta do estado) a quem estiver atrás
     void SendUpdateOfferLocked(const std::shared_ptr<ClientSession>& session);
+    // Atualização obrigatória: se a versão do app é antiga, manda o aviso e marca para desconectar (antes de logar)
+    bool BlockOutdatedClient(const std::shared_ptr<ClientSession>& session, const nlohmann::json& hello);
     bool ShouldNotifyLegacyClient(const std::string& ip);
     uint64_t GuildOfChannelLocked(uint64_t cid) const;
     void SendUdpRouted(const uint8_t* data, size_t len, const Endpoint& dst);

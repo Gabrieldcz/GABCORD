@@ -1563,11 +1563,16 @@ void VeloxServer::SessionWriterLoop(std::shared_ptr<ClientSession> session) {
             frame = std::move(session->out_q.front());
             session->out_q.pop_front();
             session->out_bytes -= frame->size();
+            session->out_busy = true;
         }
         bool ok;
         {
             std::lock_guard<std::mutex> slk(session->send_mtx);
             ok = session->tcp.SendAll(frame->data(), frame->size());
+        }
+        {
+            std::lock_guard<std::mutex> lk(session->out_mtx);
+            session->out_busy = false;
         }
         if (!ok) {
             std::lock_guard<std::mutex> lk(session->out_mtx);
@@ -2248,6 +2253,17 @@ void VeloxServer::ClientLoop(std::shared_ptr<ClientSession> session) {
         } catch (...) {
             Log("[Server] Exceção desconhecida ao processar mensagem de cliente.");
         }
+        if (session->update_blocked.load()) {
+            // Espera o aviso de atualização sair pela rede (até 3 s) e encerra a conexão
+            for (int i = 0; i < 60; ++i) {
+                {
+                    std::lock_guard<std::mutex> lk(session->out_mtx);
+                    if (session->out_q.empty() && !session->out_busy) break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            break;
+        }
     }
     HandleDisconnect(session);
 }
@@ -2521,6 +2537,51 @@ bool VeloxServer::ShouldNotifyLegacyClient(const std::string& ip) {
     return true;
 }
 
+bool VeloxServer::BlockOutdatedClient(const std::shared_ptr<ClientSession>& session, const nlohmann::json& hello) {
+    if (update_manifest_path_.empty() || session->update_blocked.load()) return session->update_blocked.load();
+    std::ifstream f(PathFromUtf8(update_manifest_path_), std::ios::binary);
+    if (!f.is_open()) return false;
+    nlohmann::json m;
+    try { f >> m; } catch (...) { return false; }
+    if (!m.is_object() || !m.value("required", false)) return false;
+    const std::string ver = m.value("version", std::string{});
+    const std::string url = m.value("url", std::string{});
+    const std::string sha = m.value("sha256", std::string{});
+    if (ver.empty() || url.rfind(kOfficialUpdateUrlPrefix, 0) != 0 || !IsSha256Hex(sha)) return false;
+    std::string app_ver;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        app_ver = session->app_version;
+    }
+    if (CompareVersions(app_ver, ver) >= 0) return false;
+
+    const std::string notes = m.value("notes", std::string{});
+    if (!app_ver.empty()) {
+        // 1.2 e 1.3 mostram o cartão "Atualizar agora"; a 1.4 em diante baixa e instala sozinha (update_required)
+        SendToClient(session, nlohmann::json{{"type", "update_available"}, {"version", ver}, {"url", url},
+                                             {"sha256", sha}, {"notes", notes}});
+        SendToClient(session, nlohmann::json{{"type", "update_required"}, {"version", ver}, {"url", url},
+                                             {"sha256", sha}, {"notes", notes}});
+        if (CompareVersions(app_ver, "1.4.0") < 0) {
+            SendToClient(session, nlohmann::json{
+                {"type", "error"},
+                {"message", "Atualização obrigatória: clique em \"Atualizar agora\" para continuar usando o GABCORD " + ver + "."}});
+        }
+    } else {
+        SendToClient(session, nlohmann::json{
+            {"type", "error"},
+            {"message", "Atualização obrigatória: baixe o GABCORD " + ver +
+                        " em github.com/Gabrieldcz/GABCORD/releases para continuar."}});
+    }
+    session->update_blocked.store(true);
+    const std::string who = hello.value("username", std::string{});
+    if (ShouldNotifyLegacyClient("blk:" + (app_ver.empty() ? std::string("1.1") : app_ver) + ":" + who)) {
+        Log("[Server] Versão antiga bloqueada (" + (app_ver.empty() ? std::string("1.1 ou anterior") : app_ver) +
+            "), atualização para " + ver + " enviada" + (who.empty() ? std::string{} : ": " + who));
+    }
+    return true;
+}
+
 void VeloxServer::SendUpdateOfferLocked(const std::shared_ptr<ClientSession>& session) {
     if (update_manifest_path_.empty()) return;
     std::ifstream f(PathFromUtf8(update_manifest_path_), std::ios::binary);
@@ -2693,7 +2754,8 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
     SendUpdateOfferLocked(session);
     BroadcastStateSyncLocked();
     Log("[Server] Conectado: " + session->info.username + " (#" + std::to_string(session->peer_id) + ")" +
-        (session->info.is_app_owner ? " [DONO DO APP]" : ""));
+        (session->info.is_app_owner ? " [DONO DO APP]" : "") +
+        " v" + (session->app_version.empty() ? std::string("1.1") : session->app_version));
 }
 
 void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
@@ -2705,7 +2767,10 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             std::lock_guard<std::mutex> vlk(state_mtx_);
             session->app_version = vit->get<std::string>().substr(0, 24);
         }
+        // Barra versão antiga antes de qualquer login (nem chega a consultar o Supabase)
+        if (BlockOutdatedClient(session, msg)) return;
     }
+    if (session->update_blocked.load()) return;
 
     // Heartbeat leve de aplicação via TCP, sem lock (evita quedas de TCP ocioso por NAT/roteador durante calls longas)
     if (type == "keepalive") {
