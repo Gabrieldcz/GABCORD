@@ -1880,9 +1880,13 @@ void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
                     {"needs_verification", false},
                     {"message", old_msg}
                 });
-                // O app antigo mostra "error" como aviso na tela; limitado para não repetir a cada reconexão
-                if (ShouldNotifyLegacyClient(cw->peer_ip)) {
+                // O app antigo só mostra "error" como aviso na tela (ele ignora o auth_result enquanto reconecta).
+                // A cada 20 s, para a pessoa ver o motivo em vez de só "conexão oscilou"
+                if (ShouldNotifyLegacyClient(cw->peer_ip, 20u * 1000u)) {
                     cw->tcp.SendJsonFrame({{"type", "error"}, {"message", old_msg}});
+                }
+                if (ShouldNotifyLegacyClient("log:" + cw->peer_ip)) {
+                    Log("[Server] App sem criptografia (1.1 ou anterior) recusado de " + cw->peer_ip + ": precisa baixar a versão nova");
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(300));
             }
@@ -2527,12 +2531,12 @@ void VeloxServer::HandleAuthGoogle(const std::shared_ptr<ClientSession>& session
     CompleteAuthenticatedLoginLocked(session, *found, raw_tok);
 }
 
-bool VeloxServer::ShouldNotifyLegacyClient(const std::string& ip) {
+bool VeloxServer::ShouldNotifyLegacyClient(const std::string& ip, uint32_t interval_ms) {
     std::lock_guard<std::mutex> lk(legacy_notice_mtx_);
     const uint32_t now = NowSteadyMs();
     if (legacy_notice_ms_.size() > 4096) legacy_notice_ms_.clear();
     auto it = legacy_notice_ms_.find(ip);
-    if (it != legacy_notice_ms_.end() && now - it->second < 10u * 60u * 1000u) return false;
+    if (it != legacy_notice_ms_.end() && now - it->second < interval_ms) return false;
     legacy_notice_ms_[ip] = now;
     return true;
 }

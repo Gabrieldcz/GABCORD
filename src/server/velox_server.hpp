@@ -224,7 +224,7 @@ private:
     void SendUpdateOfferLocked(const std::shared_ptr<ClientSession>& session);
     // Atualização obrigatória: se a versão do app é antiga, manda o aviso e marca para desconectar (antes de logar)
     bool BlockOutdatedClient(const std::shared_ptr<ClientSession>& session, const nlohmann::json& hello);
-    bool ShouldNotifyLegacyClient(const std::string& ip);
+    bool ShouldNotifyLegacyClient(const std::string& ip, uint32_t interval_ms = 10u * 60u * 1000u);
     uint64_t GuildOfChannelLocked(uint64_t cid) const;
     void SendUdpRouted(const uint8_t* data, size_t len, const Endpoint& dst);
     void SendUdpFanout(const uint8_t* data, size_t len, const Endpoint* eps, size_t count);
