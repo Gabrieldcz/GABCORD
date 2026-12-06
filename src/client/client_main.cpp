@@ -3,6 +3,7 @@
 #include "client/client_core.hpp"
 #include "client/theme_icon_gen.hpp"
 #include "common/app_paths.hpp"
+#include "common/app_version.hpp"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -426,6 +427,50 @@ LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+// Versão (do arquivo .exe) do GABCORD que já está aberto; vazio se não der para ler
+std::string RunningInstanceVersion(HWND wnd, DWORD& out_pid) {
+    out_pid = 0;
+    GetWindowThreadProcessId(wnd, &out_pid);
+    if (out_pid == 0 || out_pid == GetCurrentProcessId()) return {};
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, out_pid);
+    if (!proc) return {};
+    wchar_t path[MAX_PATH * 2]{};
+    DWORD len = static_cast<DWORD>(sizeof(path) / sizeof(path[0]));
+    const BOOL ok = QueryFullProcessImageNameW(proc, 0, path, &len);
+    CloseHandle(proc);
+    if (!ok) return {};
+    DWORD dummy = 0;
+    const DWORD sz = GetFileVersionInfoSizeW(path, &dummy);
+    if (sz == 0) return {};
+    std::vector<uint8_t> buf(sz);
+    if (!GetFileVersionInfoW(path, 0, sz, buf.data())) return {};
+    VS_FIXEDFILEINFO* fi = nullptr;
+    UINT fl = 0;
+    if (!VerQueryValueW(buf.data(), L"\\", reinterpret_cast<void**>(&fi), &fl) || !fi) return {};
+    char v[48];
+    std::snprintf(v, sizeof(v), "%u.%u.%u", HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS), HIWORD(fi->dwFileVersionLS));
+    return v;
+}
+
+// Um GABCORD mais antigo aberto (até escondido na bandeja) é fechado para esta versão abrir no lugar dele
+bool CloseOlderRunningInstance(HWND existing) {
+    DWORD pid = 0;
+    const std::string ver = RunningInstanceVersion(existing, pid);
+    if (pid == 0 || ver.empty()) return false;
+    // A 1.1 e anteriores tinham versão de arquivo 3.x por engano: também contam como antigas
+    const bool older = ver.rfind("3.", 0) == 0 || velox::CompareVersions(ver, velox::kGabcordVersion) < 0;
+    if (!older) return false;
+    HANDLE proc = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid);
+    if (!proc) return false;
+    PostMessageW(existing, WM_ENDSESSION, TRUE, 0);
+    if (WaitForSingleObject(proc, 3000) != WAIT_OBJECT_0) {
+        TerminateProcess(proc, 0);
+        WaitForSingleObject(proc, 3000);
+    }
+    CloseHandle(proc);
+    return true;
+}
+
 } // namespace
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
@@ -440,6 +485,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     std::string startup_link = ExtractInviteArgFromCmdLine();
     {
         HWND existing = FindWindowW(kGabcordWndClass, nullptr);
+        if (existing && CloseOlderRunningInstance(existing)) existing = nullptr;
         if (existing) {
             if (!startup_link.empty()) {
                 COPYDATASTRUCT cds{};
