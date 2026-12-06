@@ -4754,7 +4754,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         return;
     }
 
-    if (type == "update_available") {
+    if (type == "update_available" || type == "update_required") {
         const std::string ver = msg.value("version", std::string{});
         const std::string url = msg.value("url", std::string{});
         const std::string sha = msg.value("sha256", std::string{});
@@ -4762,14 +4762,19 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         if (CompareVersions(kGabcordVersion, ver) >= 0 || url.rfind(kOfficialUpdateUrlPrefix, 0) != 0 || !IsSha256Hex(sha)) {
             return;
         }
-        std::lock_guard<std::mutex> lk(state_mtx_);
-        if (update_state_.load() == 1 || update_state_.load() == 2) return;
-        if (update_version_ != ver) update_dismissed_ = false;
-        update_version_ = ver;
-        update_url_ = url;
-        update_sha_ = sha;
-        update_notes_ = msg.value("notes", std::string{}).substr(0, 300);
-        BumpStateVersion();
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            if (type == "update_required") update_required_ = true;
+            if (update_state_.load() == 1 || update_state_.load() == 2) { BumpStateVersion(); return; }
+            if (update_version_ != ver) update_dismissed_ = false;
+            update_version_ = ver;
+            update_url_ = url;
+            update_sha_ = sha;
+            update_notes_ = msg.value("notes", std::string{}).substr(0, 300);
+            BumpStateVersion();
+        }
+        // Atualiza sozinho assim que o servidor avisa: baixa, confere e reabre na versão nova
+        if (update_state_.load() == 0) StartAppUpdate();
         return;
     }
 
@@ -5899,7 +5904,8 @@ std::shared_ptr<const ClientSnapshot> ClientCore::GetSnapshotPtr() const {
         s->has_saved_local_server = has_saved_local_server_;
         s->connected_is_local = is_local;
         s->reconnect_waiting = reconnect_waiting_;
-        s->update_available = !update_version_.empty() && !update_dismissed_;
+        s->update_available = !update_version_.empty() && (!update_dismissed_ || update_required_);
+        s->update_required = update_required_ && !update_version_.empty();
         s->update_version = update_version_;
         s->update_notes = update_notes_;
         s->update_state = update_state_.load();

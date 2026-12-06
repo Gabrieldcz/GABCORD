@@ -656,6 +656,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             }
             core.SetWindowVisible(false);
             core.TickUi();
+            if (ui.PollReadyUpdate()) continue; // atualização baixada com o app na bandeja: instala e reabre
             MsgWaitForMultipleObjects(0, nullptr, FALSE, in_voice_call ? 45u : 150u, QS_ALLINPUT);
             continue;
         }

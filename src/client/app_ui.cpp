@@ -2446,18 +2446,75 @@ std::string AppUI::FormatCallDuration(uint32_t elapsed_ms) {
     return buf;
 }
 
-void AppUI::RenderUpdateCard(const ClientSnapshot& snap, const ImGuiViewport* vp) {
-    // Atualização pronta: troca o exe, abre a versão nova e fecha esta
+bool AppUI::PollReadyUpdate() {
+    // Atualização pronta: troca o exe, abre a versão nova e fecha esta (roda até com a janela escondida na bandeja)
+    if (!core_) return false;
     std::string ready_exe;
     if (core_->TakeReadyUpdate(ready_exe)) {
         std::string err;
         if (InstallUpdateAndRelaunch(ready_exe, err)) {
             PostMessageW(hwnd_, WM_ENDSESSION, TRUE, 0);
-            return;
+            return true;
         }
         core_->ReportUpdateInstallFailure(err);
     }
+    return false;
+}
+
+void AppUI::RenderUpdateCard(const ClientSnapshot& snap, const ImGuiViewport* vp) {
+    if (PollReadyUpdate()) return;
     if (!snap.update_available) return;
+
+    if (snap.update_required) {
+        // Atualização obrigatória: cobre o app inteiro até terminar (o servidor não deixa entrar com a versão antiga)
+        ImGui::SetNextWindowPos(vp->WorkPos);
+        ImGui::SetNextWindowSize(vp->WorkSize);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::ColorConvertU32ToFloat4(WithAlpha(kColCardBg, 250)));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        const ImGuiWindowFlags ffl = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings;
+        if (ImGui::Begin("##GabcordUpdateRequired", nullptr, ffl)) {
+            ImGui::SetWindowFocus();
+            const float bw = std::min(S(420.0f), vp->WorkSize.x - S(40.0f));
+            ImGui::SetCursorPos(ImVec2((vp->WorkSize.x - bw) * 0.5f, vp->WorkSize.y * 0.36f));
+            ImGui::BeginGroup();
+            if (font_title_) ImGui::PushFont(font_title_);
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextPrimary), "Atualizando o GABCORD");
+            if (font_title_) ImGui::PopFont();
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kColTextMuted));
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + bw);
+            ImGui::Text("Versão %s -> %s. O app reabre sozinho quando terminar.", kGabcordVersion, snap.update_version.c_str());
+            if (!snap.update_notes.empty()) ImGui::TextUnformatted(snap.update_notes.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::PopStyleColor();
+            ImGui::Dummy(ImVec2(0, S(8.0f)));
+            if (snap.update_state == 3) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kColRed));
+                ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + bw);
+                ImGui::TextUnformatted(snap.update_error.empty() ? "Falha ao baixar a atualização." : snap.update_error.c_str());
+                ImGui::PopTextWrapPos();
+                ImGui::PopStyleColor();
+                ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(kColBlurple));
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IM_COL32(255, 255, 255, 255)));
+                if (ImGui::Button("Tentar de novo", ImVec2(S(150.0f), S(32.0f)))) core_->StartAppUpdate();
+                ImGui::PopStyleColor(2);
+                ImGui::SameLine();
+                if (ImGui::Button("Baixar pelo site", ImVec2(S(140.0f), S(32.0f)))) {
+                    OpenExternalUrl("https://github.com/Gabrieldcz/GABCORD/releases/latest");
+                }
+            } else {
+                char lbl[48];
+                std::snprintf(lbl, sizeof(lbl), snap.update_state == 2 ? "Instalando..." : "Baixando... %d%%", snap.update_progress);
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImGui::ColorConvertU32ToFloat4(kColBlurple));
+                ImGui::ProgressBar(static_cast<float>(snap.update_progress) / 100.0f, ImVec2(bw, S(24.0f)), lbl);
+                ImGui::PopStyleColor();
+            }
+            ImGui::EndGroup();
+        }
+        ImGui::End();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+        return;
+    }
 
     const float w = S(340.0f);
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - w - S(18.0f), vp->WorkPos.y + vp->WorkSize.y - S(18.0f)),

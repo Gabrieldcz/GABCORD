@@ -92,6 +92,7 @@ struct ClientSnapshot {
     std::string active_remote_link;
     // Atualização automática (0 = nada, 1 = baixando, 2 = pronta para instalar, 3 = falhou)
     bool update_available = false;
+    bool update_required = false; // servidor só deixa entrar depois de atualizar
     std::string update_version;
     std::string update_notes;
     int update_state = 0;
@@ -362,6 +363,7 @@ private:
     std::string update_error_;
     std::string update_ready_path_;
     bool update_dismissed_ = false;
+    bool update_required_ = false;
     std::atomic<int> update_state_{0};
     std::atomic<int> update_progress_{0};
     std::thread update_thread_;

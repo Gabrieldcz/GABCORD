@@ -72,6 +72,10 @@ private:
     bool BeginMenuPopup(const char* id, int kind, float min_w = 240.0f);
     void RenderAssignRoleMenu(const GuildInfo& guild, const ClientSnapshot& snap, const PeerInfo& peer);
     void RenderUpdateCard(const ClientSnapshot& snap, const ImGuiViewport* vp);
+public:
+    // Instala a atualização já baixada e reabre o app (chamado também com a janela escondida)
+    bool PollReadyUpdate();
+private:
     void RenderImageLightbox();
 
     // Tela de login e modal de configuração
