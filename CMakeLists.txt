@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(GABCORD VERSION 1.4.0 LANGUAGES C CXX)
+project(GABCORD VERSION 1.5.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -259,6 +259,8 @@ target_include_directories(gabcord_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/assets
 )
+target_link_libraries(GABCORD PRIVATE version)
+
 target_link_libraries(gabcord_tests PRIVATE
     velox_common
     velox_server_core
