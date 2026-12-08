@@ -6428,6 +6428,13 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
     const float scroll_y = ImGui::GetScrollY();
     const float scroll_max_y = ImGui::GetScrollMaxY();
+    // Chegou ao topo rolando e o servidor tem mais antigas: pede a página anterior (uma por vez, só na chegada ao topo)
+    static float s_prev_chat_scroll_y = 0.0f;
+    if (scroll_max_y > 0.0f && scroll_y <= S(4.0f) && s_prev_chat_scroll_y > S(4.0f) &&
+        msg_snap->has_more_older && search_filter_low.empty()) {
+        core_->RequestOlderHistory(active_text_ch->guild_id, active_text_ch->id);
+    }
+    s_prev_chat_scroll_y = scroll_y;
     chat_at_bottom_ = (scroll_max_y <= S(16.0f)) || (scroll_y >= scroll_max_y - S(70.0f));
     if (chat_at_bottom_) chat_unread_below_ = 0;
     ImGui::EndChild();

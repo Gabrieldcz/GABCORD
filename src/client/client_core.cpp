@@ -2632,6 +2632,8 @@ void ClientCore::Disconnect(bool preserve_voice_resume) {
         peers_.clear();
         messages_.clear();
         cached_channel_msgs_.clear();
+        history_has_more_.clear();
+        history_older_pending_.clear();
         unread_channels_.clear();
         typing_state_.clear();
         status_message_ = "Desconectado";
@@ -3320,6 +3322,27 @@ void ClientCore::RequestHistory(uint64_t guild_id, uint64_t channel_id, bool tai
         {"all", true},
         {"limit", 0}
     });
+}
+
+bool ClientCore::RequestOlderHistory(uint64_t guild_id, uint64_t channel_id) {
+    uint64_t before_id = 0;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auto mit = history_has_more_.find(channel_id);
+        if (mit == history_has_more_.end() || !mit->second) return false;
+        if (history_older_pending_.count(channel_id)) return false;
+        auto it = messages_.find(channel_id);
+        if (it == messages_.end() || it->second.empty()) return false;
+        if (it->second.size() >= kMaxChannelMessagesInRam) return false; // já está no teto da memória
+        for (const auto& m : it->second) {
+            if (m.id != 0) { before_id = m.id; break; }
+        }
+        if (before_id == 0) return false;
+        history_older_pending_.insert(channel_id);
+    }
+    SendControl({{"type", "fetch_history"}, {"guild_id", guild_id}, {"channel_id", channel_id},
+                 {"before_id", before_id}, {"limit", 200}});
+    return true;
 }
 
 uint32_t ClientCore::NextReconnectDelayMsLocked() {
@@ -4690,7 +4713,10 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
             }
             if (!dup) {
                 vec.push_back(cm);
-                if (vec.size() > 100000) vec.erase(vec.begin());
+                if (vec.size() > kMaxChannelMessagesInRam) {
+                    vec.erase(vec.begin(), vec.begin() + static_cast<ptrdiff_t>(vec.size() - kMaxChannelMessagesInRam));
+                    history_has_more_[cm.channel_id] = true;
+                }
                 InvalidateChannelMsgCacheLocked(cm.channel_id);
             }
             // Limpa na hora o indicador de digitação deste autor
@@ -4809,6 +4835,11 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         const bool append = msg.value("append", false);
         std::lock_guard<std::mutex> lk(state_mtx_);
         auto& dst = messages_[cid];
+        // Servidor com paginação manda has_more; respostas de página antiga (before_id) chegam com append
+        if (msg.contains("has_more") && !msg.value("merge", false)) {
+            history_has_more_[cid] = msg.value("has_more", false);
+        }
+        if (append) history_older_pending_.erase(cid);
         if (msg.value("merge", false)) {
             // Janela das últimas mensagens: tudo daqui pra frente passa a ser o que o servidor mandou
             if (incoming.empty()) {
@@ -4835,6 +4866,10 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
             }
             std::stable_sort(dst.begin(), dst.end(),
                              [](const ChatMessage& a, const ChatMessage& b) { return a.id < b.id; });
+        }
+        if (dst.size() > kMaxChannelMessagesInRam) {
+            // Teto na memória: fica com as mais novas
+            dst.erase(dst.begin(), dst.begin() + static_cast<ptrdiff_t>(dst.size() - kMaxChannelMessagesInRam));
         }
         InvalidateChannelMsgCacheLocked(cid);
         BumpStateVersion();
@@ -6155,6 +6190,11 @@ std::shared_ptr<const ChannelMessageSnapshot> ClientCore::GetChannelMessagesPtr(
     }
     auto snap = std::make_shared<ChannelMessageSnapshot>();
     snap->version = channel_msg_ver_seq_;
+    {
+        auto mit = history_has_more_.find(channel_id);
+        snap->has_more_older = (mit != history_has_more_.end() && mit->second) &&
+                               it->second.size() < kMaxChannelMessagesInRam;
+    }
     snap->messages = it->second;
     for (const auto& m : snap->messages) {
         if (m.pinned) ++snap->pinned_count;

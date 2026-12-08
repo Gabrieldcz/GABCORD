@@ -80,8 +80,12 @@ struct ChannelMessageSnapshot {
     uint64_t version = 0;
     int pinned_count = 0;
     int files_count = 0;
+    bool has_more_older = false; // o servidor tem mensagens mais antigas (RequestOlderHistory ao rolar até o topo)
     std::vector<ChatMessage> messages;
 };
+
+// Teto de mensagens na memória por canal (o resto fica no servidor e vem por página ao rolar para cima)
+constexpr size_t kMaxChannelMessagesInRam = 2000;
 
 struct ClientSnapshot {
     ConnectionState conn_state = ConnectionState::Disconnected;
@@ -262,6 +266,8 @@ public:
     void SendTypingIndicator(uint64_t guild_id, uint64_t channel_id);
     // tail_only: na reconexão pede só as últimas mensagens e mescla com o que já está na tela
     void RequestHistory(uint64_t guild_id, uint64_t channel_id, bool tail_only = false);
+    // Pede a página anterior (before_id) quando o usuário rola até o topo. false = nada a pedir agora.
+    bool RequestOlderHistory(uint64_t guild_id, uint64_t channel_id);
 
     // Transferências de arquivo no chat por streaming, sem limite de tamanho (stream binário de 256 KiB com RAM O(1) sobre 'VLF1')
     std::string UploadChatFile(uint64_t guild_id, uint64_t channel_id, const std::string& local_path,
@@ -510,6 +516,8 @@ private:
     mutable uint64_t cached_snap_ver_ = 0;
     mutable std::shared_ptr<const ClientSnapshot> cached_snap_;
     mutable std::unordered_map<uint64_t, std::shared_ptr<const ChannelMessageSnapshot>> cached_channel_msgs_;
+    std::unordered_map<uint64_t, bool> history_has_more_;      // sob state_mtx_
+    std::unordered_set<uint64_t> history_older_pending_;       // página antiga já pedida, esperando resposta
     uint64_t channel_msg_ver_seq_ = 1;
 
     // Estado do cliente de autenticação e amigos
