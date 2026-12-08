@@ -218,13 +218,86 @@ void ClientCore::Shutdown() {
         if (decode_thread_.joinable()) decode_thread_.join();
     }
     audio_.Stop();
-    SaveConfigIfLoaded();
+    // Todas as threads já pararam: aplica o que ficou na fila e grava de uma vez
+    ApplyPendingConfigEdits();
+    if (config_loaded_) WriteConfigNow();
 }
 
-void ClientCore::SaveConfigIfLoaded() const {
-    if (config_loaded_) {
-        config_.Save();
+void ClientCore::SetUiThread() {
+    ui_thread_id_.store(GetCurrentThreadId(), std::memory_order_release);
+}
+
+ClientConfig ClientCore::ConfigCopy() const {
+    std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+    return config_;
+}
+
+void ClientCore::PostUiWake() const {
+    HWND hw = wake_hwnd_.load(std::memory_order_acquire);
+    uint32_t wm = wake_msg_.load(std::memory_order_acquire);
+    if (hw && wm != 0 && !wake_posted_.exchange(true, std::memory_order_acq_rel)) {
+        if (!PostMessageW(hw, wm, 0, 0)) {
+            wake_posted_.store(false, std::memory_order_release);
+        }
     }
+}
+
+// Pede para gravar o config. Com a interface rodando, só marca e acorda a interface: o arquivo é gravado
+// no próximo TickUi, fora de state_mtx_ (quem chama costuma estar com ela pega). Sem interface (testes,
+// inicialização), copia sob config_mtx_ e grava na hora.
+void ClientCore::SaveConfigIfLoaded() const {
+    if (!config_loaded_) return;
+    if (ui_thread_id_.load(std::memory_order_acquire) != 0) {
+        config_dirty_.store(true, std::memory_order_release);
+        PostUiWake();
+        return;
+    }
+    WriteConfigNow();
+}
+
+void ClientCore::WriteConfigNow() const {
+    config_dirty_.store(false, std::memory_order_release);
+    ClientConfig copy;
+    {
+        std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+        copy = config_;
+    }
+    std::lock_guard<std::mutex> wk(config_write_mtx_);
+    copy.Save();
+}
+
+// Muda o config. Na thread da interface (ou sem interface) aplica na hora; numa thread de fundo
+// com a interface rodando, enfileira e a interface aplica no próximo TickUi.
+void ClientCore::EditConfig(std::function<void(ClientConfig&)> fn, bool save) {
+    const unsigned long ui = ui_thread_id_.load(std::memory_order_acquire);
+    if (ui == 0 || ui == GetCurrentThreadId()) {
+        {
+            std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+            fn(config_);
+        }
+        if (save) SaveConfigIfLoaded();
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> ek(config_edits_mtx_);
+        config_edits_.push_back(std::move(fn));
+    }
+    if (save && config_loaded_) config_dirty_.store(true, std::memory_order_release);
+    PostUiWake();
+}
+
+void ClientCore::ApplyPendingConfigEdits() {
+    std::vector<std::function<void(ClientConfig&)>> edits;
+    {
+        std::lock_guard<std::mutex> ek(config_edits_mtx_);
+        edits.swap(config_edits_);
+    }
+    if (edits.empty()) return;
+    {
+        std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+        for (auto& fn : edits) fn(config_);
+    }
+    BumpStateVersion(); // a interface mostra o que mudou (nome, servidores salvos...)
 }
 
 void ClientCore::JoinGoogleThread() {
@@ -288,6 +361,7 @@ void ClientCore::StartCloudFriendsLoop() {
                 bool need_refresh = false;
                 {
                     std::lock_guard<std::mutex> lk(state_mtx_);
+                    std::lock_guard<std::recursive_mutex> ck(config_mtx_);
                     if (authenticated_ && auth_config_.HasSupabaseConfigured() &&
                         !config_.supabase_refresh_token.empty() &&
                         cloud_token_refresh_at_ms_ > 0 && now_epoch_ms >= cloud_token_refresh_at_ms_) {
@@ -304,8 +378,8 @@ void ClientCore::StartCloudFriendsLoop() {
                         if (rr.ok && !rr.access_token.empty()) {
                             cloud_access_token_ = rr.access_token;
                             if (!rr.refresh_token.empty()) {
-                                config_.supabase_refresh_token = rr.refresh_token;
-                                SaveConfigIfLoaded();
+                                const std::string new_ref = rr.refresh_token;
+                                EditConfig([new_ref](ClientConfig& c) { c.supabase_refresh_token = new_ref; });
                             }
                             const int delay_sec = std::clamp((rr.expires_in * 3) / 4, 240, 2700);
                             cloud_token_refresh_at_ms_ = NowEpochMs() + static_cast<int64_t>(delay_sec) * 1000LL;
@@ -337,6 +411,7 @@ void ClientCore::StartCloudFriendsLoop() {
                     cfg_copy = auth_config_;
                     tok = cloud_access_token_;
                     uuid = self_account_.cloud_uuid;
+                    std::lock_guard<std::recursive_mutex> ck(config_mtx_);
                     for (const auto& bm : config_.recent_servers) {
                         InviteLinkData d{};
                         if (DecodeInviteLink(bm.link, d) && !d.invite_code.empty()) {
@@ -356,7 +431,12 @@ void ClientCore::StartCloudFriendsLoop() {
                     bool new_req = fr.requests.size() > friend_requests_.size();
                     friends_ = std::move(fr.friends);
                     friend_requests_ = std::move(fr.requests);
-                    if (new_req && config_.presence_status != PresenceStatus::Dnd) {
+                    bool dnd_now = false;
+                    {
+                        std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+                        dnd_now = (config_.presence_status == PresenceStatus::Dnd);
+                    }
+                    if (new_req && !dnd_now) {
                         pending_flash_title_ = "GABCORD — Novo pedido de amizade";
                         pending_flash_body_ = "Você recebeu uma nova solicitação de amizade.";
                         has_pending_flash_ = true;
@@ -808,12 +888,13 @@ void ClientCore::ApplySupabaseAuthResult(const SupabaseAuthResult& r, bool silen
                     cloud_access_token_.clear();
                     cloud_token_refresh_at_ms_ = 0;
                     self_account_ = AccountProfile{};
-                    config_.supabase_refresh_token.clear();
-                    config_.cached_account_id = 0;
-                    config_.cached_cloud_uuid.clear();
-                    config_.cached_handle.clear();
-                    config_.cached_is_app_owner = false;
-                    SaveConfigIfLoaded();
+                    EditConfig([](ClientConfig& c) {
+                        c.supabase_refresh_token.clear();
+                        c.cached_account_id = 0;
+                        c.cached_cloud_uuid.clear();
+                        c.cached_handle.clear();
+                        c.cached_is_app_owner = false;
+                    });
                     auth_feedback_msg_ = "Sua sessão expirou. Faça login novamente.";
                     auth_feedback_is_error_ = true;
                     BumpStateVersion();
@@ -864,18 +945,19 @@ void ClientCore::ApplySupabaseAuthResult(const SupabaseAuthResult& r, bool silen
         self_account_.is_app_owner = r.is_app_owner; // vem do perfil no banco
         self_account_.has_google = r.has_google;
 
-        if (!self_account_.display_name.empty()) config_.username = self_account_.display_name;
-        if (r.accent_color != 0) config_.accent_color = r.accent_color & 0xFFFFFFu;
-        if (r.banner_color != 0) config_.banner_color = r.banner_color & 0xFFFFFFu;
-        if (!r.custom_status.empty()) config_.custom_status = r.custom_status;
-        if (!r.bio.empty()) config_.bio = r.bio;
-        config_.saved_email = r.email;
-        if (!r.refresh_token.empty()) config_.supabase_refresh_token = r.refresh_token;
-        config_.cached_account_id = self_account_.account_id;
-        config_.cached_cloud_uuid = self_account_.cloud_uuid;
-        config_.cached_handle = self_account_.handle;
-        config_.cached_is_app_owner = self_account_.is_app_owner;
-        SaveConfigIfLoaded();
+        EditConfig([r, acc = self_account_](ClientConfig& c) {
+            if (!acc.display_name.empty()) c.username = acc.display_name;
+            if (r.accent_color != 0) c.accent_color = r.accent_color & 0xFFFFFFu;
+            if (r.banner_color != 0) c.banner_color = r.banner_color & 0xFFFFFFu;
+            if (!r.custom_status.empty()) c.custom_status = r.custom_status;
+            if (!r.bio.empty()) c.bio = r.bio;
+            c.saved_email = r.email;
+            if (!r.refresh_token.empty()) c.supabase_refresh_token = r.refresh_token;
+            c.cached_account_id = acc.account_id;
+            c.cached_cloud_uuid = acc.cloud_uuid;
+            c.cached_handle = acc.handle;
+            c.cached_is_app_owner = acc.is_app_owner;
+        });
 
         if (!silent_refresh && !r.message.empty()) {
             pending_notifications_.push_back(r.message);
@@ -925,11 +1007,14 @@ void ClientCore::SaveConfig() {
 void ClientCore::UpdateProfile(const std::string& username, uint32_t accent_color,
                                uint32_t banner_color, const std::string& custom_status,
                                const std::string& bio) {
-    config_.username = username.empty() ? "Player" : username;
-    config_.accent_color = accent_color & 0xFFFFFFu;
-    config_.banner_color = banner_color & 0xFFFFFFu;
-    config_.custom_status = custom_status;
-    config_.bio = bio;
+    {
+        std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+        config_.username = username.empty() ? "Player" : username;
+        config_.accent_color = accent_color & 0xFFFFFFu;
+        config_.banner_color = banner_color & 0xFFFFFFu;
+        config_.custom_status = custom_status;
+        config_.bio = bio;
+    }
     SaveConfigIfLoaded();
 
     std::string sb_tok, sb_uuid;
@@ -1191,8 +1276,7 @@ void ClientCore::OnSystemResume() {
 void ClientCore::SetPresenceStatus(PresenceStatus status) {
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
-        config_.presence_status = status;
-        SaveConfigIfLoaded();
+        EditConfig([status](ClientConfig& c) { c.presence_status = status; });
         for (auto& p : peers_) {
             if (p.id == self_peer_id_) {
                 p.presence = status;
@@ -1213,27 +1297,28 @@ void ClientCore::SetPeerVolumePersistent(uint32_t peer_id, uint64_t account_id, 
     float clamped = std::clamp(volume, 0.0f, 2.0f);
     audio_.SetPeerVolume(peer_id, clamped);
     if (account_id != 0) {
-        std::lock_guard<std::mutex> lk(state_mtx_);
-        if (std::fabs(clamped - 1.0f) < 0.01f) {
-            config_.peer_volumes.erase(account_id);
-        } else {
-            config_.peer_volumes[account_id] = clamped;
-        }
-        SaveConfigIfLoaded();
+        EditConfig([account_id, clamped](ClientConfig& c) {
+            if (std::fabs(clamped - 1.0f) < 0.01f) {
+                c.peer_volumes.erase(account_id);
+            } else {
+                c.peer_volumes[account_id] = clamped;
+            }
+        });
     }
 }
 
 void ClientCore::SetPeerMutePersistent(uint32_t peer_id, uint64_t account_id, bool muted) {
     audio_.SetPeerLocalMute(peer_id, muted);
     if (account_id != 0) {
-        std::lock_guard<std::mutex> lk(state_mtx_);
-        if (muted) config_.peer_mutes[account_id] = true;
-        else config_.peer_mutes.erase(account_id);
-        SaveConfigIfLoaded();
+        EditConfig([account_id, muted](ClientConfig& c) {
+            if (muted) c.peer_mutes[account_id] = true;
+            else c.peer_mutes.erase(account_id);
+        });
     }
 }
 
 void ClientCore::ApplySavedPeerAudioPrefsLocked() {
+    std::lock_guard<std::recursive_mutex> ck(config_mtx_);
     for (const auto& p : peers_) {
         if (p.id == 0 || p.id == self_peer_id_ || p.account_id == 0) continue;
         auto vit = config_.peer_volumes.find(p.account_id);
@@ -1303,11 +1388,12 @@ bool ClientCore::StartLocalHost(uint16_t port, const std::string& server_name, u
             }
             {
                 std::lock_guard<std::mutex> lk(state_mtx_);
-                config_.auto_host_local = true;
-                config_.active_server_mode = "local";
-                config_.host_server_name = server_name;
+                EditConfig([server_name](ClientConfig& c) {
+                    c.auto_host_local = true;
+                    c.active_server_mode = "local";
+                    c.host_server_name = server_name;
+                });
                 has_saved_local_server_ = true;
-                SaveConfigIfLoaded();
             }
             CreateGuild(server_name, accent_color, true);
             if (!cloud_host_running_.load()) StartCloudHostRendezvousLoop();
@@ -1327,12 +1413,13 @@ bool ClientCore::StartLocalHost(uint16_t port, const std::string& server_name, u
 
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
-        config_.host_port = local_server_.TcpPort();
-        config_.host_server_name = server_name;
-        config_.auto_host_local = true;
-        config_.active_server_mode = "local";
+        EditConfig([server_name, tp = local_server_.TcpPort()](ClientConfig& c) {
+            c.host_port = tp;
+            c.host_server_name = server_name;
+            c.auto_host_local = true;
+            c.active_server_mode = "local";
+        });
         has_saved_local_server_ = true;
-        SaveConfigIfLoaded();
 
         nat_discovering_ = true;
         nat_result_ = NatDiscoveryResult{};
@@ -1367,17 +1454,24 @@ bool ClientCore::ResumeSavedLocalHost(bool connect_client) {
 
     if (!local_server_.IsRunning()) {
         local_server_.SetAuthConfig(auth_config_);
-        uint16_t want_port = config_.host_port ? config_.host_port : kDefaultPort;
-        std::string sname = config_.host_server_name.empty() ? "GABCORD" : config_.host_server_name;
+        uint16_t want_port = kDefaultPort;
+        std::string sname;
+        uint32_t s_accent = 0;
+        {
+            std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+            want_port = config_.host_port ? config_.host_port : kDefaultPort;
+            sname = config_.host_server_name.empty() ? "GABCORD" : config_.host_server_name;
+            s_accent = config_.accent_color;
+        }
         // ensure_named_guild = false -> carrega as guilds salvas SEM criar duplicatas!
-        if (!local_server_.Start(want_port, GetServerStatePath(), sname, config_.accent_color, false)) {
-            if (!local_server_.Start(0, GetServerStatePath(), sname, config_.accent_color, false)) {
+        if (!local_server_.Start(want_port, GetServerStatePath(), sname, s_accent, false)) {
+            if (!local_server_.Start(0, GetServerStatePath(), sname, s_accent, false)) {
                 return false;
             }
         }
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
-            config_.host_port = local_server_.TcpPort();
+            EditConfig([tp = local_server_.TcpPort()](ClientConfig& c) { c.host_port = tp; }, false);
             has_saved_local_server_ = true;
             nat_discovering_ = true;
             nat_result_ = NatDiscoveryResult{};
@@ -1394,10 +1488,11 @@ bool ClientCore::ResumeSavedLocalHost(bool connect_client) {
         bool already_local = false;
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
-            config_.auto_host_local = true;
-            config_.active_server_mode = "local";
+            EditConfig([](ClientConfig& c) {
+                c.auto_host_local = true;
+                c.active_server_mode = "local";
+            });
             has_saved_local_server_ = true;
-            SaveConfigIfLoaded();
             already_local = (conn_state_ == ConnectionState::Connected &&
                              !using_rudp_tunnel_ &&
                              (connected_host_ == "127.0.0.1" || connected_host_ == "::1"));
@@ -1413,12 +1508,10 @@ void ClientCore::StopLocalHost(bool disable_auto_host) {
     StopCloudHostRendezvousLoop();
     JoinNatThread();
     if (disable_auto_host) {
-        std::lock_guard<std::mutex> lk(state_mtx_);
-        config_.auto_host_local = false;
-        if (config_.active_server_mode == "local") {
-            config_.active_server_mode.clear();
-        }
-        SaveConfigIfLoaded();
+        EditConfig([](ClientConfig& c) {
+            c.auto_host_local = false;
+            if (c.active_server_mode == "local") c.active_server_mode.clear();
+        });
     }
     if (local_server_.IsRunning()) {
         NatDiscoveryResult nat_copy;
@@ -1457,11 +1550,12 @@ void ClientCore::LeaveCurrentServer() {
         reconnect_target_link_.clear();
         reconnect_target_name_.clear();
         active_remote_link_.clear();
-        if (config_.active_server_mode == "remote") {
-            config_.active_server_mode.clear();
-            config_.last_invite_link.clear();
-            SaveConfigIfLoaded();
-        }
+        EditConfig([](ClientConfig& c) {
+            if (c.active_server_mode == "remote") {
+                c.active_server_mode.clear();
+                c.last_invite_link.clear();
+            }
+        });
     }
     Disconnect();
 }
@@ -1493,11 +1587,12 @@ void ClientCore::RetryAutoReconnectNow() {
 
 void ClientCore::SetLastSelectedGuild(uint64_t guild_id) {
     if (guild_id == 0) return;
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    if (config_.last_selected_guild_id != guild_id) {
-        config_.last_selected_guild_id = guild_id;
-        SaveConfigIfLoaded();
+    bool changed = false;
+    {
+        std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+        changed = (config_.last_selected_guild_id != guild_id);
     }
+    if (changed) EditConfig([guild_id](ClientConfig& c) { c.last_selected_guild_id = guild_id; });
 }
 
 void ClientCore::ConnectAsync(const std::string& host, uint16_t port, const std::string& auto_join_code) {
@@ -1560,6 +1655,7 @@ bool ClientCore::JoinByInviteLink(const std::string& link_or_addr, bool is_auto_
             bool has_cloud = false;
             {
                 std::lock_guard<std::mutex> lk(state_mtx_);
+                std::lock_guard<std::recursive_mutex> ck(config_mtx_);
                 has_cloud = auth_config_.HasSupabaseConfigured() &&
                             (!cloud_access_token_.empty() || !config_.supabase_refresh_token.empty());
             }
@@ -1593,10 +1689,11 @@ bool ClientCore::JoinByInviteLink(const std::string& link_or_addr, bool is_auto_
         conn_state_ = ConnectionState::Connecting;
         status_message_ = (is_auto_reconnect ? "Reconectando em " : "Conectando em ") + disp_name + "...";
         if (!raw_link.empty()) {
-            config_.RememberServer(disp_name, raw_link);
-            config_.active_server_mode = "remote";
-            config_.last_invite_link = raw_link;
-            SaveConfigIfLoaded();
+            EditConfig([disp_name, raw_link](ClientConfig& c) {
+                c.RememberServer(disp_name, raw_link);
+                c.active_server_mode = "remote";
+                c.last_invite_link = raw_link;
+            });
         }
         BumpStateVersion();
     }
@@ -1912,6 +2009,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
             sb_cfg = auth_config_;
             sb_tok = cloud_access_token_;
             self_uuid = self_account_.cloud_uuid;
+            std::lock_guard<std::recursive_mutex> ck(config_mtx_);
             has_ref = !config_.supabase_refresh_token.empty();
         }
         if (!sb_cfg.HasSupabaseConfigured() || !sb_tok.empty() || !has_ref || gen != connect_gen_.load()) break;
@@ -1966,7 +2064,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
     //    Guarda em cache o último transporte vencedor por invite_code, para as próximas entradas conectarem quase na hora!
     std::string cached_transport;
     {
-        std::lock_guard<std::mutex> lk(state_mtx_);
+        std::lock_guard<std::recursive_mutex> ck(config_mtx_);
         cached_transport = config_.GetServerTransport(!auto_join_code.empty() ? auto_join_code : raw_link);
     }
 
@@ -2378,6 +2476,9 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
 
     std::string sess_tok;
     std::string cur_handle;
+    std::string hello_username, hello_status, hello_bio;
+    uint32_t hello_accent = 0, hello_banner = 0;
+    PresenceStatus hello_presence = PresenceStatus::Online;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         connected_host_ = winner_host;
@@ -2389,25 +2490,38 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
         }
         pending_auto_join_code_ = auto_join_code;
         reconnect_waiting_ = false;
-        config_.last_host = winner_host;
-        config_.last_port = winner_port;
-        sess_tok = config_.session_token;
+        {
+            std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+            sess_tok = config_.session_token;
+            hello_username = config_.username;
+            hello_accent = config_.accent_color;
+            hello_banner = config_.banner_color;
+            hello_status = config_.custom_status;
+            hello_bio = config_.bio;
+            hello_presence = config_.presence_status;
+        }
         sb_tok = cloud_access_token_;
         cur_handle = self_account_.handle;
         if (!raw_link.empty()) {
             active_remote_link_ = raw_link;
             reconnect_target_link_ = raw_link;
             reconnect_target_name_ = display_name.empty() ? winner_host : display_name;
-            config_.RememberServer(display_name.empty() ? winner_host : display_name, raw_link,
-                                   has_cloud_host ? cloud_host.accent_color : 0x5865F2u);
-            config_.SetServerTransport(!auto_join_code.empty() ? auto_join_code : raw_link,
-                                       via_relay ? "relay" : (via_rudp ? "p2p" : "direct"));
-            config_.active_server_mode = "remote";
-            config_.last_invite_link = raw_link;
         } else if (!via_rudp && (winner_host == "127.0.0.1" || winner_host == "::1")) {
             active_remote_link_.clear();
         }
-        SaveConfigIfLoaded();
+        EditConfig([winner_host, winner_port, raw_link, name = (display_name.empty() ? winner_host : display_name),
+                    accent = (has_cloud_host ? cloud_host.accent_color : 0x5865F2u),
+                    tkey = (!auto_join_code.empty() ? auto_join_code : raw_link),
+                    tmode = std::string(via_relay ? "relay" : (via_rudp ? "p2p" : "direct"))](ClientConfig& c) {
+            c.last_host = winner_host;
+            c.last_port = winner_port;
+            if (!raw_link.empty()) {
+                c.RememberServer(name, raw_link, accent);
+                c.SetServerTransport(tkey, tmode);
+                c.active_server_mode = "remote";
+                c.last_invite_link = raw_link;
+            }
+        });
         BumpStateVersion();
     }
     last_tcp_rx_ms_.store(NowSteadyMs());
@@ -2445,14 +2559,14 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
         {"session_token", sess_tok},
         {"supabase_access_token", sb_tok},
         {"handle", cur_handle},
-        {"username", config_.username},
-        {"accent_color", config_.accent_color},
-        {"banner_color", config_.banner_color},
-        {"custom_status", config_.custom_status},
-        {"bio", config_.bio},
+        {"username", hello_username},
+        {"accent_color", hello_accent},
+        {"banner_color", hello_banner},
+        {"custom_status", hello_status},
+        {"bio", hello_bio},
         {"avatar_hash", av_hash},
         {"banner_hash", bn_hash},
-        {"presence", static_cast<int>(config_.presence_status)},
+        {"presence", static_cast<int>(hello_presence)},
         {"protocol_version", kProtocolVersion}
     });
 }
@@ -2567,6 +2681,7 @@ std::string ClientCore::BuildShareableInviteLink(uint64_t guild_id) const {
         }
         data.public_ipv6 = nat_result_.public_ipv6;
         data.lan_ipv4 = nat_result_.lan_ipv4;
+        std::lock_guard<std::recursive_mutex> ck(config_mtx_);
         data.custom_host = config_.custom_public_host;
     } else if (conn_state_ == ConnectionState::Connected) {
         data.port = (using_rudp_tunnel_ && last_joined_link_.port) ? last_joined_link_.port
@@ -2897,13 +3012,14 @@ void ClientCore::AuthLogout() {
         self_account_ = AccountProfile{};
         friends_.clear();
         friend_requests_.clear();
-        config_.session_token.clear();
-        config_.supabase_refresh_token.clear();
-        config_.cached_account_id = 0;
-        config_.cached_cloud_uuid.clear();
-        config_.cached_handle.clear();
-        config_.cached_is_app_owner = false;
-        SaveConfigIfLoaded();
+        EditConfig([](ClientConfig& c) {
+            c.session_token.clear();
+            c.supabase_refresh_token.clear();
+            c.cached_account_id = 0;
+            c.cached_cloud_uuid.clear();
+            c.cached_handle.clear();
+            c.cached_is_app_owner = false;
+        });
         BumpStateVersion();
     }
 }
@@ -3863,9 +3979,7 @@ bool ClientCore::StartScreenShare(const StreamSettings& settings) {
     resolved.bitrate_kbps = std::clamp(resolved.bitrate_kbps, 1500u, 80000u);
 
     {
-        std::lock_guard<std::mutex> lk(state_mtx_);
-        config_.stream = resolved;
-        SaveConfigIfLoaded();
+        EditConfig([resolved](ClientConfig& c) { c.stream = resolved; });
     }
     if (relay_mode_.load()) {
         // Mantém o bitrate suavemente dentro do orçamento de vazão do Cloud Relay TLS 443 sem alterar a preferência salva de P2P/LAN
@@ -4149,8 +4263,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
 
         if (expired) {
             authenticated_ = false;
-            config_.session_token.clear();
-            SaveConfigIfLoaded();
+            EditConfig([](ClientConfig& c) { c.session_token.clear(); });
             auth_feedback_msg_.clear();
             auth_feedback_is_error_ = false;
         }
@@ -4161,10 +4274,11 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
             auth_needs_verification_ = false;
             auth_feedback_msg_.clear();
             auth_feedback_is_error_ = false;
-            config_.username = self_account_.display_name.empty() ? config_.username : self_account_.display_name;
-            config_.saved_email = self_account_.email;
-            if (!stok.empty()) config_.session_token = stok;
-            SaveConfigIfLoaded();
+            EditConfig([acc = self_account_, stok](ClientConfig& c) {
+                if (!acc.display_name.empty()) c.username = acc.display_name;
+                c.saved_email = acc.email;
+                if (!stok.empty()) c.session_token = stok;
+            });
             if (!fmsg.empty()) pending_notifications_.push_back(fmsg);
         }
         BumpStateVersion();
@@ -4309,9 +4423,10 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
                         if (g.invite_code == auto_code) { best_g = &g; break; }
                     }
                 }
-                config_.RememberServer(best_g->name, active_remote_link_, best_g->accent_color);
+                EditConfig([n = best_g->name, l = active_remote_link_, a = best_g->accent_color](ClientConfig& c) {
+                    c.RememberServer(n, l, a);
+                });
                 reconnect_target_name_ = best_g->name;
-                SaveConfigIfLoaded();
             }
             BumpStateVersion();
         }
@@ -4575,6 +4690,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
             }
             if (cm.author_id != self_peer_id_) {
                 unread_channels_[cm.channel_id] = true;
+                std::lock_guard<std::recursive_mutex> ck(config_mtx_);
                 const bool dnd = (config_.presence_status == PresenceStatus::Dnd);
                 if (!cm.is_system && !dnd && config_.chat_sounds_enabled) play_msg_snd = true;
                 // Detecta @menção (@handle, @username, @everyone) para piscar a barra de tarefas do Windows + notificação na bandeja
@@ -5738,6 +5854,10 @@ void ClientCore::RunAutoResumeIfNeeded() {
 void ClientCore::TickUi() {
     const uint32_t now_ms = NowSteadyMs();
 
+    // Mudanças de config pedidas pelas threads de fundo + gravação pendente (fora de qualquer trava)
+    ApplyPendingConfigEdits();
+    if (config_dirty_.load(std::memory_order_acquire) && config_loaded_) WriteConfigNow();
+
     // Inicia sozinho o servidor local salvo e/ou reconecta ao último servidor de amigo logo depois da autenticação!
     RunAutoResumeIfNeeded();
 
@@ -5932,7 +6052,10 @@ std::shared_ptr<const ClientSnapshot> ClientCore::GetSnapshotPtr() const {
         s->active_voice_channel_id = active_voice_channel_id_;
         s->voice_joined_at_ms = voice_joined_at_ms_;
         s->speaking_while_muted = cur_muted_spk;
-        s->presence_status = config_.presence_status;
+        {
+            std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+            s->presence_status = config_.presence_status;
+        }
         s->watching_streamer_id = watching_streamer_id_;
         s->local_streaming = cur_stream;
         s->local_camera_on = (camera_mode_.load(std::memory_order_relaxed) == kCameraModeCall);
@@ -6001,13 +6124,7 @@ void ClientCore::ClearUiWakePending() {
 
 void ClientCore::BumpStateVersion() {
     state_version_.fetch_add(1, std::memory_order_release);
-    HWND hw = wake_hwnd_.load(std::memory_order_acquire);
-    uint32_t wm = wake_msg_.load(std::memory_order_acquire);
-    if (hw && wm != 0 && !wake_posted_.exchange(true, std::memory_order_acq_rel)) {
-        if (!PostMessageW(hw, wm, 0, 0)) {
-            wake_posted_.store(false, std::memory_order_release);
-        }
-    }
+    PostUiWake();
 }
 
 void ClientCore::InvalidateChannelMsgCacheLocked(uint64_t channel_id) {

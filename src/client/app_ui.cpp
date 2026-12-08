@@ -3338,11 +3338,17 @@ void AppUI::RenderServerRail(const ClientSnapshot& snap) {
                 ImGui::Dummy(ImVec2(0, S(6.0f)));
             }
             if (!toggle_pin_link.empty()) {
-                core_->Config().TogglePinServer(toggle_pin_link);
+                {
+                    auto ck = core_->LockConfig(); // a lista de servidores também é lida pelas threads de fundo
+                    core_->Config().TogglePinServer(toggle_pin_link);
+                }
                 core_->SaveConfig();
             }
             if (!remove_bm_link.empty()) {
-                core_->Config().RemoveSavedServer(remove_bm_link);
+                {
+                    auto ck = core_->LockConfig();
+                    core_->Config().RemoveSavedServer(remove_bm_link);
+                }
                 core_->SaveConfig();
             }
         }

@@ -9,6 +9,7 @@
 #include <unistd.h>
 #endif
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -289,8 +290,15 @@ bool WriteFileAtomicUtf8(const std::string& utf8_path, const void* data, size_t 
         std::error_code ec;
         std::filesystem::create_directories(dst.parent_path(), ec);
     }
+    // .tmp com nome único (processo + thread + contador): duas gravações ao mesmo tempo nunca escrevem no mesmo rascunho
+    static std::atomic<uint32_t> s_tmp_seq{0};
     std::filesystem::path tmp = dst;
-    tmp += ".tmp";
+#ifdef _WIN32
+    tmp += ".tmp" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetCurrentThreadId()) + "_" +
+           std::to_string(s_tmp_seq.fetch_add(1, std::memory_order_relaxed));
+#else
+    tmp += ".tmp" + std::to_string(s_tmp_seq.fetch_add(1, std::memory_order_relaxed));
+#endif
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out.is_open()) return false;

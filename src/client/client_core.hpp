@@ -23,6 +23,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -152,9 +153,19 @@ public:
     void Initialize();
     void Shutdown();
 
-    // Acesso à configuração
+    // Acesso à configuração.
+    // Regra de threads: a thread da interface é a única que escreve no config_ (as threads de fundo mandam
+    // a mudança por EditConfig, que a interface aplica no próximo TickUi). Por isso a interface lê sem trava.
+    // Threads de fundo leem sob config_mtx_ e a interface trava config_mtx_ só quando escreve em algo que
+    // uma thread de fundo lê (servidores salvos, perfil). config_mtx_ é a trava mais interna: pode ser
+    // pega com state_mtx_ já pego, nunca o contrário, e nunca se bloqueia nada com ela pega.
     ClientConfig& Config() { return config_; }
     const ClientConfig& Config() const { return config_; }
+    std::unique_lock<std::recursive_mutex> LockConfig() const { return std::unique_lock<std::recursive_mutex>(config_mtx_); }
+    ClientConfig ConfigCopy() const;
+    // Chamado pelo client_main na thread da janela: a partir daí as escritas de fundo vão para a fila da interface
+    // e a gravação do arquivo acontece no TickUi, fora de qualquer trava
+    void SetUiThread();
     void ApplyAudioConfig();
     void SaveConfig();
     void UpdateProfile(const std::string& username, uint32_t accent_color,
@@ -369,6 +380,10 @@ private:
                               std::atomic<bool>* cancel_early = nullptr);
     void ApplySavedPeerAudioPrefsLocked();
     void SaveConfigIfLoaded() const;
+    void EditConfig(std::function<void(ClientConfig&)> fn, bool save = true);
+    void ApplyPendingConfigEdits();
+    void WriteConfigNow() const;
+    void PostUiWake() const;
     void BumpStateVersion();
     void InvalidateChannelMsgCacheLocked(uint64_t channel_id);
     void StopAllFileTransfers();
@@ -406,6 +421,12 @@ private:
     WinsockGuard wsa_;
     ClientConfig config_;
     bool config_loaded_ = false;
+    mutable std::recursive_mutex config_mtx_;
+    mutable std::mutex config_write_mtx_; // uma gravação do arquivo por vez
+    std::mutex config_edits_mtx_;
+    std::vector<std::function<void(ClientConfig&)>> config_edits_;
+    mutable std::atomic<bool> config_dirty_{false};
+    std::atomic<unsigned long> ui_thread_id_{0};
     VeloxServer local_server_;
     AudioEngine audio_;
 
@@ -475,7 +496,7 @@ private:
     std::atomic<uint64_t> state_version_{1};
     std::atomic<HWND> wake_hwnd_{nullptr};
     std::atomic<uint32_t> wake_msg_{0};
-    std::atomic<bool> wake_posted_{false};
+    mutable std::atomic<bool> wake_posted_{false};
     mutable std::mutex snap_cache_mtx_;
     mutable uint64_t cached_snap_ver_ = 0;
     mutable std::shared_ptr<const ClientSnapshot> cached_snap_;

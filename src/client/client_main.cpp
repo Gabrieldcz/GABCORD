@@ -557,6 +557,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     g_core_ptr = &core;
     core.SetUiWakeWindow(hwnd, WM_STATE_WAKE);
     core.Initialize();
+    core.SetUiThread(); // daqui em diante só esta thread escreve no config (as de fundo enfileiram)
     InstallTrayIcon(hwnd, app_icon_small ? app_icon_small : app_icon_big);
     g_last_input_tick = GetTickCount();
 

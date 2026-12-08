@@ -60,6 +60,7 @@ bool ClientCore::StartCameraThreadLocked(int mode) {
     CameraSettings settings;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
+        std::lock_guard<std::recursive_mutex> ck(config_mtx_);
         settings = config_.camera;
     }
     {
