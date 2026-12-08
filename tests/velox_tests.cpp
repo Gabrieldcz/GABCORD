@@ -5539,6 +5539,8 @@ void TestSoundboard() {
     auto cleanup = [&]() {
         std::remove(st_file.c_str());
         std::remove((st_file + ".accounts.json").c_str());
+        std::remove((st_file + ".bak").c_str());
+        std::remove((st_file + ".accounts.json.bak").c_str());
         std::remove((st_file + ".soundboard.json").c_str());
         std::remove(outbox.c_str());
         std::error_code ec;
