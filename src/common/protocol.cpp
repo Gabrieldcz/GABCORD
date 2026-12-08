@@ -558,6 +558,8 @@ void to_json(nlohmann::json& j, const PeerInfo& p) {
     };
     if (!p.activity.empty()) j["activity"] = p.activity;
     if (p.ping_ms != 0) j["ping_ms"] = p.ping_ms;
+    // Só vai quando não é o PC (o padrão): o JSON do peer não cresce à toa
+    if (!p.platform.empty() && p.platform != "windows") j["platform"] = p.platform;
     if (p.np_active) {
         j["np"] = nlohmann::json{{"title", p.np_title}, {"by", p.np_by}, {"paused", p.np_paused},
                                  {"volume", p.np_volume}, {"queue", p.np_queue}};
@@ -594,6 +596,11 @@ void from_json(const nlohmann::json& j, PeerInfo& p) {
     p.activity.clear();
     if (j.contains("activity") && j["activity"].is_string()) p.activity = j["activity"].get<std::string>().substr(0, 96);
     p.ping_ms = static_cast<uint16_t>(std::clamp(j.contains("ping_ms") && j["ping_ms"].is_number() ? j["ping_ms"].get<int>() : 0, 0, 9999));
+    p.platform.clear();
+    if (j.contains("platform") && j["platform"].is_string()) {
+        p.platform = j["platform"].get<std::string>().substr(0, 16);
+        if (p.platform == "windows") p.platform.clear();
+    }
     p.np_active = false;
     p.np_title.clear();
     p.np_by.clear();

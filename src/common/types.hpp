@@ -246,6 +246,9 @@ struct PeerInfo {
     // Recursos extras (só vão no JSON quando têm valor; versões antigas ignoram)
     std::string activity;   // "Jogando CS2 — Mirage 7x5", detectado no PC da pessoa
     uint16_t ping_ms = 0;   // ping da pessoa até o servidor na call (0 = não informado)
+    // Aparelho desta sessão: vazio = PC com Windows (padrão, não vai no JSON); "android", "ios"...
+    // A mesma conta pode ter uma sessão no PC e outra no celular ao mesmo tempo (dois peers, mesmo account_id)
+    std::string platform;
     // GABBOT: card "Tocando agora"
     bool np_active = false;
     bool np_paused = false;
@@ -254,6 +257,9 @@ struct PeerInfo {
     std::string np_title;
     std::string np_by;
 };
+
+// A sessão está num celular (Android ou iOS)
+inline bool PeerOnMobile(const PeerInfo& p) { return p.platform == "android" || p.platform == "ios"; }
 
 void ResolvePresetDimensions(ResolutionPreset preset, uint32_t native_w, uint32_t native_h,
                              uint32_t& out_w, uint32_t& out_h);
