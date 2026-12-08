@@ -3136,7 +3136,7 @@ void ClientCore::SendChatMessage(uint64_t guild_id, uint64_t channel_id, const s
     if (reply_to_id != 0) {
         payload["reply_to_id"] = reply_to_id;
     }
-    SendControl(payload);
+    if (!SendControl(payload)) NoteFailedSend(guild_id, channel_id, content, reply_to_id); // client_core_extras.cpp
 }
 
 void ClientCore::EditChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& new_content) {

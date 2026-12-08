@@ -324,4 +324,197 @@ void AppUI::RenderExtrasSettings() {
     if (ImGui::IsItemDeactivatedAfterEdit()) core_->FlushExtrasIfDirty();
 }
 
+// ============================================================================
+// Enquete no chat
+// ============================================================================
+
+void AppUI::RenderPollMessage(const ChatMessage& m, uint64_t guild_id, uint64_t channel_id, const ClientSnapshot& snap,
+                              float width) {
+    PollSpec ps;
+    std::string err;
+    if (!ParsePollCommand(m.content, ps, err) || !err.empty()) return;
+    const ui::Palette pal = ui::Pal();
+    const uint64_t my_id = (snap.self_account.account_id != 0)
+        ? snap.self_account.account_id
+        : (0x8000000000000000ull | static_cast<uint64_t>(snap.self_peer_id));
+    std::vector<size_t> counts(ps.options.size(), 0);
+    int mine = -1;
+    size_t total = 0;
+    for (const auto& r : m.reactions) {
+        const int oi = PollOptionFromKey(r.emoji);
+        if (oi < 0 || static_cast<size_t>(oi) >= counts.size()) continue;
+        counts[static_cast<size_t>(oi)] = r.actor_ids.size();
+        total += r.actor_ids.size();
+        if (std::find(r.actor_ids.begin(), r.actor_ids.end(), my_id) != r.actor_ids.end()) mine = oi;
+    }
+    const float w = std::min(width, S(440.0f));
+    ImGui::BeginGroup();
+    if (font_small_) ImGui::PushFont(font_small_);
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_muted), "ENQUETE");
+    if (font_small_) ImGui::PopFont();
+    if (font_semibold_) ImGui::PushFont(font_semibold_);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + w);
+    ImGui::TextUnformatted(ps.question.c_str());
+    ImGui::PopTextWrapPos();
+    if (font_semibold_) ImGui::PopFont();
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    const float row_h = S(30.0f);
+    const float x0 = ImGui::GetCursorPosX();
+    for (size_t i = 0; i < ps.options.size(); ++i) {
+        ImGui::PushID(static_cast<int>(i) + 9100);
+        ImGui::SetCursorPosX(x0);
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        if (ImGui::InvisibleButton("##opt", ImVec2(w, row_h))) core_->VotePoll(guild_id, channel_id, m.id, static_cast<int>(i));
+        const bool hov = ImGui::IsItemHovered();
+        if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        const float frac = total > 0 ? static_cast<float>(counts[i]) / static_cast<float>(total) : 0.0f;
+        d->AddRectFilled(p, ImVec2(p.x + w, p.y + row_h), hov ? pal.hover_row : pal.card_inner_bg, S(7.0f));
+        if (frac > 0.0f) {
+            d->AddRectFilled(p, ImVec2(p.x + std::max(S(8.0f), w * frac), p.y + row_h), ui::Alpha(pal.blurple, 90), S(7.0f));
+        }
+        if (static_cast<int>(i) == mine) d->AddRect(p, ImVec2(p.x + w, p.y + row_h), pal.blurple, S(7.0f), 0, 1.5f);
+        char right[32];
+        std::snprintf(right, sizeof(right), "%zu (%d%%)", counts[i], static_cast<int>(std::lround(frac * 100.0f)));
+        const ImVec2 rs = ImGui::CalcTextSize(right);
+        const std::string label = TruncateToWidth(ps.options[i], w - rs.x - S(30.0f));
+        const float ty = p.y + (row_h - ImGui::GetTextLineHeight()) * 0.5f;
+        d->AddText(ImVec2(p.x + S(10.0f), ty), pal.text_primary, label.c_str());
+        d->AddText(ImVec2(p.x + w - rs.x - S(10.0f), ty), pal.text_secondary, right);
+        ImGui::Dummy(ImVec2(0, S(2.0f)));
+        ImGui::PopID();
+    }
+    if (font_small_) ImGui::PushFont(font_small_);
+    ImGui::SetCursorPosX(x0);
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_muted), "%zu voto(s) · clique para votar (de novo para tirar)", total);
+    if (font_small_) ImGui::PopFont();
+    ImGui::EndGroup();
+}
+
+// ============================================================================
+// Comandos "/" e mensagem que não saiu
+// ============================================================================
+
+void AppUI::RenderSlashAutocomplete(ImVec2 input_min, float max_w) {
+    const std::vector<SlashCommandInfo> cmds = FilterSlashCommands(buf_chat_input_);
+    if (cmds.empty()) return;
+    const ui::Palette pal = ui::Pal();
+    const float row_h = S(38.0f);
+    const float pop_h = static_cast<float>(cmds.size()) * (row_h + S(2.0f)) + S(12.0f);
+    const float pop_w = std::min(S(420.0f), std::max(S(240.0f), max_w));
+    ImGui::SetNextWindowPos(ImVec2(input_min.x, input_min.y - pop_h - S(6.0f)), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(pop_w, pop_h), ImGuiCond_Always);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::ColorConvertU32ToFloat4(pal.card_bg));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(pal.border_elev));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, S(9.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(6.0f), S(6.0f)));
+    if (ImGui::Begin("##SlashAuto", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
+                         ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar)) {
+        for (size_t i = 0; i < cmds.size(); ++i) {
+            ImGui::PushID(static_cast<int>(i));
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            if (ImGui::Selectable("##sc", false, 0, ImVec2(0, row_h))) {
+                std::snprintf(buf_chat_input_, sizeof(buf_chat_input_), "%s ", cmds[i].name);
+                focus_chat_input_ = true;
+            }
+            ImDrawList* d = ImGui::GetWindowDrawList();
+            d->AddText(ImVec2(p.x + S(6.0f), p.y + S(2.0f)), pal.text_primary, cmds[i].usage);
+            if (font_small_) ImGui::PushFont(font_small_);
+            d->AddText(ImVec2(p.x + S(6.0f), p.y + S(20.0f)), pal.text_muted, cmds[i].desc);
+            if (font_small_) ImGui::PopFont();
+            ImGui::PopID();
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+}
+
+void AppUI::RenderUnsentBanner(ImVec2 input_min, float max_w) {
+    ClientCore::FailedSend f;
+    if (!core_->PeekFailedSend(f)) return;
+    const ui::Palette pal = ui::Pal();
+    const float pop_w = std::min(S(460.0f), std::max(S(260.0f), max_w));
+    ImGui::SetNextWindowPos(ImVec2(input_min.x, input_min.y - S(8.0f)), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+    ImGui::SetNextWindowSize(ImVec2(pop_w, 0), ImGuiCond_Always);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::ColorConvertU32ToFloat4(pal.card_bg));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(pal.red));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, S(9.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(10.0f), S(8.0f)));
+    if (ImGui::Begin("##UnsentMsg", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
+                         ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.red), "Mensagem não enviada (sem conexão)");
+        if (font_small_) ImGui::PushFont(font_small_);
+        std::string prev = f.content;
+        for (char& c : prev) if (c == '\n' || c == '\r') c = ' ';
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_secondary), "%s", TruncateToWidth(prev, pop_w - S(24.0f)).c_str());
+        if (font_small_) ImGui::PopFont();
+        if (ImGui::SmallButton("Tentar de novo")) core_->RetryFailedSend();
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Copiar")) ImGui::SetClipboardText(f.content.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Descartar")) core_->DropFailedSend();
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+}
+
+// ============================================================================
+// Atalhos novos
+// ============================================================================
+
+void AppUI::HandleExtraShortcuts(const ClientSnapshot& snap) {
+    const ImGuiIO& io = ImGui::GetIO();
+    // Zoom 90% a 150%
+    if (io.KeyCtrl && !io.KeyAlt) {
+        const float sc = core_->Config().ui_scale;
+        float ns = sc;
+        if (ImGui::IsKeyPressed(ImGuiKey_Equal, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadAdd, false)) {
+            ns = std::min(1.50f, std::round(sc * 10.0f + 1.0f) / 10.0f);
+        } else if (ImGui::IsKeyPressed(ImGuiKey_Minus, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadSubtract, false)) {
+            ns = std::max(0.90f, std::round(sc * 10.0f - 1.0f) / 10.0f);
+        } else if (ImGui::IsKeyPressed(ImGuiKey_0, false) || ImGui::IsKeyPressed(ImGuiKey_Keypad0, false)) {
+            ns = 1.0f;
+        }
+        if (std::fabs(ns - sc) > 0.001f) {
+            core_->Config().ui_scale = ns;
+            core_->SaveConfig();
+            ShowToast("Zoom " + std::to_string(static_cast<int>(std::lround(ns * 100.0f))) + "% (Ctrl+0 volta ao normal)", 1600);
+        }
+    }
+    // Alt+seta: canal de texto de cima/de baixo
+    if (io.KeyAlt && !io.KeyCtrl && selected_guild_id_ != 0 &&
+        (ImGui::IsKeyPressed(ImGuiKey_UpArrow, true) || ImGui::IsKeyPressed(ImGuiKey_DownArrow, true))) {
+        const int dir = ImGui::IsKeyPressed(ImGuiKey_UpArrow, true) ? -1 : 1;
+        for (const auto& g : snap.guilds) {
+            if (g.id != selected_guild_id_) continue;
+            std::vector<uint64_t> ids;
+            for (const auto& ch : g.channels) if (ch.type == ChannelType::Text) ids.push_back(ch.id);
+            if (ids.empty()) break;
+            auto it = std::find(ids.begin(), ids.end(), selected_text_channel_id_);
+            int idx = it == ids.end() ? 0 : static_cast<int>(it - ids.begin()) + dir;
+            idx = std::clamp(idx, 0, static_cast<int>(ids.size()) - 1);
+            if (ids[static_cast<size_t>(idx)] != selected_text_channel_id_ || viewing_voice_stage_) {
+                selected_text_channel_id_ = ids[static_cast<size_t>(idx)];
+                viewing_voice_stage_ = false;
+                viewing_friends_ = false;
+                core_->ConsumeHasUnread(selected_text_channel_id_);
+                core_->RequestHistory(g.id, selected_text_channel_id_);
+            }
+            break;
+        }
+    }
+    // Esc no canal aberto: marca tudo como lido e desce para o fim
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && selected_text_channel_id_ != 0 && !viewing_voice_stage_ &&
+        !viewing_friends_ && editing_msg_id_ == 0 &&
+        !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+        core_->ConsumeHasUnread(selected_text_channel_id_);
+        new_msgs_after_id_ = 0;
+        force_scroll_bottom_ = true;
+    }
+}
+
 } // namespace velox

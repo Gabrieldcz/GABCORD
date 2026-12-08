@@ -364,6 +364,19 @@ public:
     // Soundboard: ouvir o som só no seu PC; "" = tocou, senão o motivo
     std::string PreviewSoundboard(uint64_t guild_id, const std::string& key);
     // "Iniciar com o Windows" (HKCU\...\Run); minimized = abre escondido na bandeja
+    // Última mensagem lida por canal (linha "Novas mensagens"), guardada em recursos.json
+    uint64_t LastReadId(uint64_t channel_id) const;
+    void SetLastReadId(uint64_t channel_id, uint64_t message_id);
+    // Mensagem que não saiu (sem conexão): a UI mostra "Tentar de novo"
+    struct FailedSend {
+        uint64_t guild_id = 0;
+        uint64_t channel_id = 0;
+        uint64_t reply_to_id = 0;
+        std::string content;
+    };
+    bool PeekFailedSend(FailedSend& out) const;
+    void DropFailedSend();
+    void RetryFailedSend();
     static bool IsStartWithWindows();
     static bool SetStartWithWindows(bool enable, bool minimized);
 
@@ -374,6 +387,7 @@ private:
     std::string NotificationBodyFor(const ChatMessage& cm) const;
     // Roda a cada quadro no TickUi, mas só trabalha de tempos em tempos (jogo aberto, ping, ausente...)
     void TickExtras(uint32_t now_ms);
+    void NoteFailedSend(uint64_t guild_id, uint64_t channel_id, const std::string& content, uint64_t reply_to_id);
     // Mensagens novas do servidor (call_invite, call_ping_result); true = tratou
     bool HandleExtrasMessage(const std::string& type, const nlohmann::json& msg);
     uint32_t extras_next_game_check_ms_ = 0;
@@ -388,6 +402,7 @@ private:
     std::string extras_game_;
     std::string extras_activity_;
     CallInvite extras_call_invite_;
+    std::deque<FailedSend> extras_failed_sends_;
     void TickSoundboardHotkeys(bool authed);
     std::array<bool, 256> extras_sb_prev_{};
     mutable std::mutex extras_mtx_;

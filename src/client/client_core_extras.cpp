@@ -408,4 +408,58 @@ bool ClientCore::SetStartWithWindows(bool enable, bool minimized) {
     return r == ERROR_SUCCESS;
 }
 
+// ============================================================================
+// Última lida e mensagens que não saíram
+// ============================================================================
+
+uint64_t ClientCore::LastReadId(uint64_t channel_id) const {
+    std::lock_guard<std::mutex> lk(extras_mtx_);
+    auto it = extras_.last_read.find(channel_id);
+    return it == extras_.last_read.end() ? 0 : it->second;
+}
+
+void ClientCore::SetLastReadId(uint64_t channel_id, uint64_t message_id) {
+    if (channel_id == 0 || message_id == 0) return;
+    std::lock_guard<std::mutex> lk(extras_mtx_);
+    uint64_t& cur = extras_.last_read[channel_id];
+    if (message_id <= cur) return;
+    cur = message_id;
+    if (extras_.last_read.size() > 2000) { // não cresce sem limite: fica com os 2000 mais recentes
+        std::vector<std::pair<uint64_t, uint64_t>> v(extras_.last_read.begin(), extras_.last_read.end());
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        v.resize(2000);
+        extras_.last_read = std::unordered_map<uint64_t, uint64_t>(v.begin(), v.end());
+    }
+    extras_dirty_ = true; // grava junto no próximo flush (a cada 30 s)
+}
+
+void ClientCore::NoteFailedSend(uint64_t guild_id, uint64_t channel_id, const std::string& content, uint64_t reply_to_id) {
+    std::lock_guard<std::mutex> lk(extras_rt_mtx_);
+    if (extras_failed_sends_.size() >= 5) extras_failed_sends_.pop_front();
+    extras_failed_sends_.push_back({guild_id, channel_id, reply_to_id, content});
+}
+
+bool ClientCore::PeekFailedSend(FailedSend& out) const {
+    std::lock_guard<std::mutex> lk(extras_rt_mtx_);
+    if (extras_failed_sends_.empty()) return false;
+    out = extras_failed_sends_.front();
+    return true;
+}
+
+void ClientCore::DropFailedSend() {
+    std::lock_guard<std::mutex> lk(extras_rt_mtx_);
+    if (!extras_failed_sends_.empty()) extras_failed_sends_.pop_front();
+}
+
+void ClientCore::RetryFailedSend() {
+    FailedSend f;
+    {
+        std::lock_guard<std::mutex> lk(extras_rt_mtx_);
+        if (extras_failed_sends_.empty()) return;
+        f = extras_failed_sends_.front();
+        extras_failed_sends_.pop_front();
+    }
+    SendChatMessage(f.guild_id, f.channel_id, f.content, f.reply_to_id); // se falhar de novo, volta para a fila
+}
+
 } // namespace velox

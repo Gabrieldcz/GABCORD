@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <unordered_set>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -384,6 +385,21 @@ private:
     // Configurações > Jogo e Avisos
     void RenderExtrasSettings();
     int start_with_windows_state_ = -1; // -1 = ainda não leu do registro
+    // Chat: pular até a mensagem, spoilers revelados, linha "Novas mensagens"
+    uint64_t jump_to_msg_id_ = 0;
+    uint64_t flash_msg_id_ = 0;
+    uint32_t flash_msg_until_ms_ = 0;
+    std::unordered_set<uint64_t> revealed_spoilers_;
+    uint64_t divider_tracked_cid_ = 0;
+    uint64_t new_msgs_after_id_ = 0;
+    // Enquete: votos e resultado ao vivo no lugar do texto "/enquete ..."
+    void RenderPollMessage(const ChatMessage& m, uint64_t guild_id, uint64_t channel_id, const ClientSnapshot& snap, float width);
+    // Lista de comandos "/" acima do campo de mensagem
+    void RenderSlashAutocomplete(ImVec2 input_min, float max_w);
+    // Aviso de mensagem que não saiu, com "Tentar de novo"
+    void RenderUnsentBanner(ImVec2 input_min, float max_w);
+    // Atalhos novos: Ctrl+= / Ctrl+- / Ctrl+0 (zoom), Alt+setas (canal), Esc (marca como lido)
+    void HandleExtraShortcuts(const ClientSnapshot& snap);
     bool confirm_open_req_ = false;
     int confirm_host_ = kConfirmRoot;
     std::string confirm_title_;
