@@ -1,6 +1,7 @@
 #include "client/client_core.hpp"
 #include "client/media_cache.hpp"
 #include "common/app_paths.hpp"
+#include "common/global_keys.hpp"
 #include "common/app_version.hpp"
 #include "client/app_updater.hpp"
 
@@ -44,6 +45,7 @@ ClientCore::ClientCore() = default;
 
 ClientCore::~ClientCore() {
     Shutdown();
+    if (video_frame_event_) CloseHandle(video_frame_event_);
 }
 
 void ClientCore::Initialize() {
@@ -5930,6 +5932,7 @@ void ClientCore::VideoDecodeLoop() {
                 std::swap(latest_frame_, latest); // o quadro antigo volta para o pool
                 has_new_frame_ = true;
             }
+            if (video_frame_event_) SetEvent(video_frame_event_);
             fps_frames += static_cast<uint32_t>(n_dec);
 
             auto now = std::chrono::steady_clock::now();
@@ -6051,6 +6054,9 @@ void ClientCore::RestoreMediaAfterReconnect() {
     }
 }
 
+void ClientCore::HotkeyToggleMute() { SetMuted(!IsMuted()); }
+void ClientCore::HotkeyToggleDeafen() { SetDeafened(!IsDeafened()); }
+
 void ClientCore::TickUi() {
     const uint32_t now_ms = NowSteadyMs();
 
@@ -6121,20 +6127,24 @@ void ClientCore::TickUi() {
         }
         if (pruned_typing) BumpStateVersion();
     }
-    if (is_auth_now && hk_mute > 0) {
-        bool down = (GetAsyncKeyState(hk_mute) & 0x8000) != 0;
-        if (down && !prev_mute_key_) SetMuted(!IsMuted());
-        prev_mute_key_ = down;
-    }
-    if (is_auth_now && hk_deafen > 0) {
-        bool down = (GetAsyncKeyState(hk_deafen) & 0x8000) != 0;
-        if (down && !prev_deafen_key_) SetDeafened(!IsDeafened());
-        prev_deafen_key_ = down;
-    }
-    if (is_auth_now && hk_leave > 0) {
-        bool down = (GetAsyncKeyState(hk_leave) & 0x8000) != 0;
-        if (down && !prev_leave_key_) LeaveVoiceChannel();
-        prev_leave_key_ = down;
+    // Atalhos globais: toques contados pelo Raw Input (global_keys), então nenhum toque rápido se perde
+    // mesmo com o TickUi espaçado na bandeja. Para acrescentar um atalho, veja src/common/global_keys.hpp.
+    {
+        struct GlobalHotkey {
+            int vk;
+            void (ClientCore::*action)();
+        };
+        const GlobalHotkey table[] = {
+            {hk_mute, &ClientCore::HotkeyToggleMute},
+            {hk_deafen, &ClientCore::HotkeyToggleDeafen},
+            {hk_leave, &ClientCore::LeaveVoiceChannel},
+        };
+        global_keys::RevalidateStuckKeys();
+        for (const auto& hk : table) {
+            if (hk.vk <= 0) continue;
+            const bool pressed = global_keys::ConsumePress(hk.vk); // consome mesmo deslogado (não dispara atrasado)
+            if (is_auth_now && pressed) (this->*hk.action)();
+        }
     }
 
     if (net_running_.load()) {

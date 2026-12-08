@@ -338,6 +338,9 @@ public:
     std::shared_ptr<const ChannelMessageSnapshot> GetChannelMessagesPtr(uint64_t channel_id) const;
     std::vector<ChatMessage> GetChannelMessages(uint64_t channel_id) const;
     void SetUiWakeWindow(HWND hwnd, uint32_t wake_msg = 0);
+    // Sinalizado a cada quadro de stream decodificado: a interface assistindo stream dorme nele
+    // em vez de redesenhar sem parar
+    HANDLE VideoFrameEvent() const { return video_frame_event_; }
     void ClearUiWakePending();
     bool ConsumeHasUnread(uint64_t channel_id);
     bool HasUnread(uint64_t channel_id) const;
@@ -621,9 +624,9 @@ private:
     std::atomic<uint32_t> last_tcp_rx_ms_{0};
     uint32_t last_ping_sent_ms_ = 0;
     bool last_reported_speaking_ = false;
-    bool prev_mute_key_ = false;
-    bool prev_deafen_key_ = false;
-    bool prev_leave_key_ = false;
+    HANDLE video_frame_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    void HotkeyToggleMute();   // ações dos atalhos globais (tabela no TickUi)
+    void HotkeyToggleDeafen();
     uint32_t last_mem_check_ms_ = 0;
     uint64_t prev_proc_cpu_100ns_ = 0;
     uint64_t prev_sys_time_100ns_ = 0;

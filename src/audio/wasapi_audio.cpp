@@ -1,6 +1,7 @@
 #include "audio/wasapi_audio.hpp"
 #include "audio/voice_note.hpp"
 #include "common/app_paths.hpp"
+#include "common/global_keys.hpp"
 #include "common/protocol.hpp"
 
 #include <windows.h>
@@ -1199,7 +1200,7 @@ void AudioEngine::CaptureLoop() {
 
                     bool ptt_down = false;
                     if (cfg.dsp.use_push_to_talk && cfg.ptt_virtual_key > 0) {
-                        ptt_down = (GetAsyncKeyState(cfg.ptt_virtual_key) & 0x8000) != 0;
+                        ptt_down = global_keys::IsDown(cfg.ptt_virtual_key); // estado do Raw Input: load atômico, sem chamada ao sistema
                     }
 
                     float level_db = -90.0f;

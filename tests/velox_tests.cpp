@@ -15,6 +15,7 @@
 #include "common/protocol.hpp"
 #include "common/rudp_tunnel.hpp"
 #include "common/secure_channel.hpp"
+#include "common/global_keys.hpp"
 #include "common/app_version.hpp"
 #include "common/supabase_client.hpp"
 #include "server/velox_server.hpp"
@@ -5756,6 +5757,58 @@ void TestAppRevisionFixes() {
         CHECK(total > 0 && hybrid == total, "Opus 96 kbps voz: todos os pacotes no modo híbrido (camada SILK presente)");
         // O SILK só manda LBRR em quadro com voz ativa (os vales do envelope sintético ficam sem)
         CHECK(lbrr >= total * 6 / 10, "Opus 96 kbps voz: FEC (LBRR) presente nos quadros com voz, então não precisa baixar a taxa");
+    }
+
+    // --- Teclas globais por Raw Input: toque rápido entre dois ticks não se perde; Shift sem lado
+    {
+        namespace gk = velox::global_keys;
+        gk::SetActiveForTest(true);
+        gk::ConsumePress(0x77); // F8: zera
+        gk::InjectForTest(0x77, true);
+        gk::InjectForTest(0x77, false); // apertou e soltou antes do próximo TickUi
+        CHECK(!gk::IsDown(0x77) && gk::ConsumePress(0x77), "Atalho: toque rápido (desceu e subiu entre dois ticks) é contado");
+        CHECK(!gk::ConsumePress(0x77), "Atalho: o mesmo toque não dispara duas vezes");
+        gk::InjectForTest(0xA1, true); // Shift direito
+        CHECK(gk::IsDown(0x10) && gk::IsDown(0xA1) && !gk::IsDown(0xA0), "PTT em Shift: Shift direito conta como Shift");
+        gk::InjectForTest(0xA0, true);
+        gk::InjectForTest(0xA1, false);
+        CHECK(gk::IsDown(0x10), "PTT em Shift: soltar um lado com o outro apertado mantém o Shift apertado");
+        gk::InjectForTest(0xA0, false);
+        CHECK(!gk::IsDown(0x10), "PTT em Shift: soltando os dois lados o Shift solta");
+        gk::SetActiveForTest(false);
+    }
+
+    // --- Gravação atômica concorrente: cada escrita usa o seu .tmp (antes duas threads trocavam o arquivo uma da outra)
+    {
+        const std::string path = (std::filesystem::temp_directory_path() / "gabcord_rev_atomic_test.json").string();
+        std::atomic<int> fails{0};
+        std::vector<std::thread> ths;
+        for (int t = 0; t < 6; ++t) {
+            ths.emplace_back([&, t] {
+                const std::string body(4096 + t * 977, static_cast<char>('a' + t));
+                for (int i = 0; i < 40; ++i) {
+                    if (!velox::WriteFileAtomicUtf8(path, body)) fails.fetch_add(1);
+                }
+            });
+        }
+        for (auto& th : ths) th.join();
+        std::ifstream in(std::filesystem::path(path), std::ios::binary);
+        std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        bool uniform = !got.empty();
+        for (char c : got) if (c != got[0]) { uniform = false; break; }
+        const bool size_ok = !got.empty() && got.size() == static_cast<size_t>(4096 + (got[0] - 'a') * 977);
+        size_t leftovers = 0;
+        for (const auto& e : std::filesystem::directory_iterator(std::filesystem::temp_directory_path())) {
+            const std::string fn = e.path().filename().string();
+            if (fn.rfind("gabcord_rev_atomic_test.json.", 0) == 0) ++leftovers;
+        }
+        std::printf("  escrita atômica: %d falha(s) de gravação, %zu sobra(s) .tmp\n", fails.load(), leftovers);
+        CHECK(uniform && size_ok, "Gravação atômica concorrente: o arquivo final é inteiro de uma das escritas (nunca misturado)");
+        CHECK(leftovers == 0, "Gravação atômica concorrente: nenhum .tmp sobrando");
+        CHECK(fails.load() == 0, "Gravação atômica concorrente: nenhuma gravação perdida (troca do arquivo tenta de novo)");
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
     }
 }
 
