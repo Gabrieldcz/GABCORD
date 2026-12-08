@@ -234,6 +234,8 @@ void MfVideoDecoder::Shutdown() {
     }
     if (staging_tex_) { staging_tex_->Release(); staging_tex_ = nullptr; }
     staging_w_ = staging_h_ = 0;
+    if (sw_out_sample_) { sw_out_sample_->Release(); sw_out_sample_ = nullptr; }
+    sw_out_bytes_ = 0;
     if (dxgi_mgr_) { dxgi_mgr_->Release(); dxgi_mgr_ = nullptr; }
     if (d3d_ctx_) { d3d_ctx_->Release(); d3d_ctx_ = nullptr; }
     if (d3d_device_) { d3d_device_->Release(); d3d_device_ = nullptr; }
@@ -246,8 +248,45 @@ void MfVideoDecoder::Shutdown() {
 
 bool MfVideoDecoder::Decode(const uint8_t* annexb_data, size_t len, uint64_t pts_100ns,
                             std::vector<DecodedNv12Frame>& out_frames) {
-    out_frames.clear();
+    size_t n = 0;
+    const bool ok = DecodeInto(annexb_data, len, pts_100ns, out_frames, n);
+    out_frames.resize(n);
+    return ok;
+}
+
+IMFSample* MfVideoDecoder::GetSoftwareOutputSample(DWORD need_bytes) {
+    if (sw_out_sample_ && sw_out_bytes_ >= need_bytes) {
+        IMFMediaBuffer* b = nullptr;
+        if (SUCCEEDED(sw_out_sample_->GetBufferByIndex(0, &b)) && b) {
+            b->SetCurrentLength(0);
+            b->Release();
+        }
+        return sw_out_sample_;
+    }
+    if (sw_out_sample_) { sw_out_sample_->Release(); sw_out_sample_ = nullptr; }
+    sw_out_bytes_ = 0;
+    IMFSample* s = nullptr;
+    if (FAILED(MFCreateSample(&s)) || !s) return nullptr;
+    IMFMediaBuffer* obuf = nullptr;
+    if (FAILED(MFCreateMemoryBuffer(need_bytes, &obuf)) || !obuf) {
+        s->Release();
+        return nullptr;
+    }
+    s->AddBuffer(obuf);
+    obuf->Release();
+    sw_out_sample_ = s;
+    sw_out_bytes_ = need_bytes;
+    return sw_out_sample_;
+}
+
+bool MfVideoDecoder::DecodeInto(const uint8_t* annexb_data, size_t len, uint64_t pts_100ns,
+                                std::vector<DecodedNv12Frame>& out_frames, size_t& out_count) {
+    out_count = 0;
     if (!mft_ || !annexb_data || len == 0) return false;
+    auto next_slot = [&]() -> DecodedNv12Frame& {
+        if (out_count >= out_frames.size()) out_frames.emplace_back();
+        return out_frames[out_count];
+    };
 
     IMFMediaBuffer* buf = nullptr;
     if (FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(len), &buf)) || !buf) return false;
@@ -278,8 +317,7 @@ bool MfVideoDecoder::Decode(const uint8_t* annexb_data, size_t len, uint64_t pts
         DWORD status = 0;
         if (SUCCEEDED(mft_->ProcessOutput(0, 1, &odb, &status))) {
             if (odb.pSample) {
-                DecodedNv12Frame f;
-                if (ExtractNv12Sample(odb.pSample, f)) out_frames.push_back(std::move(f));
+                if (ExtractNv12Sample(odb.pSample, next_slot())) ++out_count;
                 odb.pSample->Release();
             }
             if (odb.pEvents) odb.pEvents->Release();
@@ -298,16 +336,11 @@ bool MfVideoDecoder::Decode(const uint8_t* annexb_data, size_t len, uint64_t pts
         IMFSample* alloc_sample = nullptr;
 
         if (!output_provides_samples_) {
+            // Decodificador de CPU: a mesma amostra de saída serve para todos os quadros (antes ~3 MB novos por quadro)
             MFT_OUTPUT_STREAM_INFO osi{};
             mft_->GetOutputStreamInfo(0, &osi);
             DWORD need_bytes = std::max<DWORD>(osi.cbSize, coded_w_ * coded_h_ * 3 / 2 + 4096);
-            if (SUCCEEDED(MFCreateSample(&alloc_sample)) && alloc_sample) {
-                IMFMediaBuffer* obuf = nullptr;
-                if (SUCCEEDED(MFCreateMemoryBuffer(need_bytes, &obuf)) && obuf) {
-                    alloc_sample->AddBuffer(obuf);
-                    obuf->Release();
-                }
-            }
+            alloc_sample = GetSoftwareOutputSample(need_bytes);
             odb.pSample = alloc_sample;
         }
 
@@ -316,21 +349,16 @@ bool MfVideoDecoder::Decode(const uint8_t* annexb_data, size_t len, uint64_t pts
         if (odb.pEvents) odb.pEvents->Release();
 
         if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-            if (alloc_sample) alloc_sample->Release();
             if (!ConfigureOutputType()) break;
             continue;
         }
         if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(hr)) {
-            if (alloc_sample) alloc_sample->Release();
             break;
         }
 
         if (odb.pSample) {
-            DecodedNv12Frame f;
-            if (ExtractNv12Sample(odb.pSample, f)) {
-                out_frames.push_back(std::move(f));
-            }
-            odb.pSample->Release();
+            if (ExtractNv12Sample(odb.pSample, next_slot())) ++out_count;
+            if (odb.pSample != alloc_sample) odb.pSample->Release(); // a amostra reaproveitada continua nossa
         }
     }
 

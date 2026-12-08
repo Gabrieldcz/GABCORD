@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/wasapi_audio.hpp"
+#include "client/app_updater.hpp"
 #include "client/client_config.hpp"
 #include "client/client_extras_config.hpp"
 #include "common/chat_extras.hpp"
@@ -83,8 +84,12 @@ struct ChannelMessageSnapshot {
     uint64_t version = 0;
     int pinned_count = 0;
     int files_count = 0;
+    bool has_more_older = false; // o servidor tem mensagens mais antigas (RequestOlderHistory ao rolar até o topo)
     std::vector<ChatMessage> messages;
 };
+
+// Teto de mensagens na memória por canal (o resto fica no servidor e vem por página ao rolar para cima)
+constexpr size_t kMaxChannelMessagesInRam = 2000;
 
 struct ClientSnapshot {
     ConnectionState conn_state = ConnectionState::Disconnected;
@@ -93,9 +98,13 @@ struct ClientSnapshot {
     std::string connected_endpoint;
     std::string transport_mode; // "", "Local", "Direto", "P2P", "Relay TLS 443"
     uint32_t self_peer_id = 0;
+    // rtt/jitter/perda: valor de quando o snapshot foi montado (não entram na chave do cache, senão o
+    // snapshot inteiro seria refeito a cada ping). Para mostrar ao vivo use ClientCore::LiveNetStats().
     uint32_t rtt_ms = 0;
     uint32_t jitter_ms = 0;
     uint8_t packet_loss_pct = 0;
+    bool capture_device_missing = false; // microfone escolhido desconectado: usando o padrão do Windows
+    bool render_device_missing = false;  // saída escolhida desconectada: usando o padrão do Windows
     uint64_t active_voice_guild_id = 0;
     uint64_t active_voice_channel_id = 0;
     uint32_t voice_joined_at_ms = 0;
@@ -156,9 +165,19 @@ public:
     void Initialize();
     void Shutdown();
 
-    // Acesso à configuração
+    // Acesso à configuração.
+    // Regra de threads: a thread da interface é a única que escreve no config_ (as threads de fundo mandam
+    // a mudança por EditConfig, que a interface aplica no próximo TickUi). Por isso a interface lê sem trava.
+    // Threads de fundo leem sob config_mtx_ e a interface trava config_mtx_ só quando escreve em algo que
+    // uma thread de fundo lê (servidores salvos, perfil). config_mtx_ é a trava mais interna: pode ser
+    // pega com state_mtx_ já pego, nunca o contrário, e nunca se bloqueia nada com ela pega.
     ClientConfig& Config() { return config_; }
     const ClientConfig& Config() const { return config_; }
+    std::unique_lock<std::recursive_mutex> LockConfig() const { return std::unique_lock<std::recursive_mutex>(config_mtx_); }
+    ClientConfig ConfigCopy() const;
+    // Chamado pelo client_main na thread da janela: a partir daí as escritas de fundo vão para a fila da interface
+    // e a gravação do arquivo acontece no TickUi, fora de qualquer trava
+    void SetUiThread();
     void ApplyAudioConfig();
     void SaveConfig();
     void UpdateProfile(const std::string& username, uint32_t accent_color,
@@ -251,6 +270,8 @@ public:
     void SendTypingIndicator(uint64_t guild_id, uint64_t channel_id);
     // tail_only: na reconexão pede só as últimas mensagens e mescla com o que já está na tela
     void RequestHistory(uint64_t guild_id, uint64_t channel_id, bool tail_only = false);
+    // Pede a página anterior (before_id) quando o usuário rola até o topo. false = nada a pedir agora.
+    bool RequestOlderHistory(uint64_t guild_id, uint64_t channel_id);
 
     // Transferências de arquivo no chat por streaming, sem limite de tamanho (stream binário de 256 KiB com RAM O(1) sobre 'VLF1')
     std::string UploadChatFile(uint64_t guild_id, uint64_t channel_id, const std::string& local_path,
@@ -313,9 +334,17 @@ public:
     std::shared_ptr<const ClientSnapshot> GetSnapshotPtr() const;
     ClientSnapshot GetSnapshot() const;
     uint64_t StateVersion() const { return state_version_.load(std::memory_order_acquire); }
+    struct NetStats { uint32_t rtt_ms = 0; uint32_t jitter_ms = 0; uint8_t loss_pct = 0; };
+    NetStats LiveNetStats() const {
+        return NetStats{rtt_ms_.load(std::memory_order_relaxed), jitter_ms_.load(std::memory_order_relaxed),
+                        packet_loss_pct_.load(std::memory_order_relaxed)};
+    }
     std::shared_ptr<const ChannelMessageSnapshot> GetChannelMessagesPtr(uint64_t channel_id) const;
     std::vector<ChatMessage> GetChannelMessages(uint64_t channel_id) const;
     void SetUiWakeWindow(HWND hwnd, uint32_t wake_msg = 0);
+    // Sinalizado a cada quadro de stream decodificado: a interface assistindo stream dorme nele
+    // em vez de redesenhar sem parar
+    HANDLE VideoFrameEvent() const { return video_frame_event_; }
     void ClearUiWakePending();
     bool ConsumeHasUnread(uint64_t channel_id);
     bool HasUnread(uint64_t channel_id) const;
@@ -453,6 +482,10 @@ private:
                               std::atomic<bool>* cancel_early = nullptr);
     void ApplySavedPeerAudioPrefsLocked();
     void SaveConfigIfLoaded() const;
+    void EditConfig(std::function<void(ClientConfig&)> fn, bool save = true);
+    void ApplyPendingConfigEdits();
+    void WriteConfigNow() const;
+    void PostUiWake() const;
     void BumpStateVersion();
     void InvalidateChannelMsgCacheLocked(uint64_t channel_id);
     void StopAllFileTransfers();
@@ -490,6 +523,12 @@ private:
     WinsockGuard wsa_;
     ClientConfig config_;
     bool config_loaded_ = false;
+    mutable std::recursive_mutex config_mtx_;
+    mutable std::mutex config_write_mtx_; // uma gravação do arquivo por vez
+    std::mutex config_edits_mtx_;
+    std::vector<std::function<void(ClientConfig&)>> config_edits_;
+    mutable std::atomic<bool> config_dirty_{false};
+    std::atomic<unsigned long> ui_thread_id_{0};
     VeloxServer local_server_;
     AudioEngine audio_;
 
@@ -514,6 +553,7 @@ private:
     std::atomic<int> update_state_{0};
     std::atomic<int> update_progress_{0};
     std::thread update_thread_;
+    UpdateDownloadCancel update_cancel_; // o Shutdown aborta o download na hora (antes esperava o download inteiro no join)
     std::string reconnect_target_link_;
     std::string reconnect_target_name_;
     uint32_t next_reconnect_ms_ = 0;
@@ -530,7 +570,7 @@ private:
     uint32_t voice_joined_at_ms_ = 0;
     uint64_t resume_voice_guild_id_ = 0;
     uint64_t resume_voice_channel_id_ = 0;
-    uint32_t watching_streamer_id_ = 0;
+    std::atomic<uint32_t> watching_streamer_id_{0}; // escrito sob state_mtx_, lido sem trava no caminho de cada pacote UDP
     uint32_t dismissed_streamer_id_ = 0;
     std::atomic<uint32_t> watch_gen_{0};
 
@@ -559,11 +599,13 @@ private:
     std::atomic<uint64_t> state_version_{1};
     std::atomic<HWND> wake_hwnd_{nullptr};
     std::atomic<uint32_t> wake_msg_{0};
-    std::atomic<bool> wake_posted_{false};
+    mutable std::atomic<bool> wake_posted_{false};
     mutable std::mutex snap_cache_mtx_;
     mutable uint64_t cached_snap_ver_ = 0;
     mutable std::shared_ptr<const ClientSnapshot> cached_snap_;
     mutable std::unordered_map<uint64_t, std::shared_ptr<const ChannelMessageSnapshot>> cached_channel_msgs_;
+    std::unordered_map<uint64_t, bool> history_has_more_;      // sob state_mtx_
+    std::unordered_set<uint64_t> history_older_pending_;       // página antiga já pedida, esperando resposta
     uint64_t channel_msg_ver_seq_ = 1;
 
     // Estado do cliente de autenticação e amigos
@@ -588,6 +630,8 @@ private:
     std::thread email_confirm_thread_;
     std::atomic<bool> cloud_friends_running_{false};
     std::atomic<bool> cloud_friends_poll_now_{false};
+    std::mutex cloud_friends_wake_mtx_;            // a thread de amigos dorme até o próximo prazo
+    std::condition_variable cloud_friends_wake_cv_;
     std::thread cloud_friends_thread_;
     std::atomic<bool> cloud_host_running_{false};
     std::atomic<bool> cloud_host_publish_now_{false};
@@ -665,9 +709,9 @@ private:
     std::atomic<uint32_t> last_tcp_rx_ms_{0};
     uint32_t last_ping_sent_ms_ = 0;
     bool last_reported_speaking_ = false;
-    bool prev_mute_key_ = false;
-    bool prev_deafen_key_ = false;
-    bool prev_leave_key_ = false;
+    HANDLE video_frame_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    void HotkeyToggleMute();   // ações dos atalhos globais (tabela no TickUi)
+    void HotkeyToggleDeafen();
     uint32_t last_mem_check_ms_ = 0;
     uint64_t prev_proc_cpu_100ns_ = 0;
     uint64_t prev_sys_time_100ns_ = 0;
@@ -686,6 +730,15 @@ private:
     std::atomic<uint32_t> last_video_rx_ms_{0};
     std::atomic<uint32_t> last_video_decoded_ms_{0};
     std::thread stream_thread_;
+    std::mutex stream_ctl_mtx_;
+    std::mutex stream_wake_mtx_;            // acorda a thread do stream ociosa (espectador chegou, prévia, parou)
+    std::condition_variable stream_wake_cv_;
+    void WakeStreamThread(); // liga/desliga do compartilhamento (interface e thread TCP podem chamar ao mesmo tempo)
+    void StopScreenShareLocked();
+    // Câmera/compartilhamento ligados quando a conexão caiu: religa sozinho depois de voltar à call
+    std::atomic<bool> resume_camera_{false};
+    std::atomic<bool> resume_stream_{false};
+    void RestoreMediaAfterReconnect();
 
     // Pipeline de decodificação de vídeo
     std::atomic<bool> decode_running_{false};
@@ -693,6 +746,9 @@ private:
     std::mutex decode_q_mtx_;
     std::condition_variable decode_q_cv_;
     std::deque<AssembledVideoFrame> decode_queue_;
+    bool decode_wait_keyframe_ = false;            // sob decode_q_mtx_: quadro jogado fora/quebrado, só volta no próximo quadro-chave
+    std::atomic<uint32_t> last_decode_pli_ms_{0};  // limita o pedido de quadro-chave a um a cada 600 ms
+    void RequestStreamKeyframeThrottled();
 
     std::mutex latest_frame_mtx_;
     DecodedNv12Frame latest_frame_;
@@ -729,6 +785,8 @@ private:
     uint64_t cam_view_key_ = 0; // canal de voz para o qual o "camera_view" ligado foi avisado (0 = desligado)
     std::mutex cam_frames_mtx_;
     std::unordered_map<uint32_t, DecodedNv12Frame> cam_frames_;
+    std::vector<DecodedNv12Frame> cam_free_frames_; // sob cam_frames_mtx_: quadros já mostrados, reaproveitados (sem alocar por quadro)
+    DecodedNv12Frame TakeFreeCamFrameLocked();
 
     void EnsureVideoCodecCapsProbed() const;
     mutable std::once_flag codec_caps_once_;

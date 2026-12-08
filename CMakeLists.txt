@@ -140,6 +140,7 @@ if(WIN32)
         src/common/supabase_client.cpp
         src/common/secure_channel.cpp
         src/common/chat_extras.cpp
+        src/common/global_keys.cpp
     )
     target_include_directories(velox_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(velox_common PUBLIC mbedtls mbedx509 mbedcrypto nlohmann_json::nlohmann_json ws2_32 iphlpapi advapi32 bcrypt winhttp secur32 crypt32 shell32 ole32)

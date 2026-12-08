@@ -1,4 +1,5 @@
 #include "audio/audio_dsp.hpp"
+#include "audio/jitter_buffer.hpp"
 #include "audio/sound_effects.hpp"
 #include "audio/voice_note.hpp"
 #include "audio/wasapi_audio.hpp"
@@ -14,6 +15,7 @@
 #include "common/protocol.hpp"
 #include "common/rudp_tunnel.hpp"
 #include "common/secure_channel.hpp"
+#include "common/global_keys.hpp"
 #include "common/app_version.hpp"
 #include "common/supabase_client.hpp"
 #include "server/velox_server.hpp"
@@ -26,6 +28,7 @@
 
 #include <windows.h>
 #include <d3d11.h>
+#include <opus.h>
 
 #include <algorithm>
 #include <map>
@@ -6036,6 +6039,160 @@ void TestRecursosServidor() {
 } // namespace
 
 int RunRecursosTests(); // tests/recursos_tests.cpp
+// Revisão do app (rev-app): jitter buffer, drenagem, FEC do Opus e o resto das correções do cliente
+void TestAppRevisionFixes() {
+    std::printf("\n=== Revisão do app: áudio, vídeo, config, reconexão ===\n");
+
+    // --- Jitter buffer em anel: sem alocação, sequências com volta do contador
+    {
+        JitterRing ring;
+        const uint8_t a[3] = {1, 2, 3};
+        const uint8_t b[2] = {9, 8};
+        CHECK(ring.Put(0xFFFFFFFEu, a, 3) && ring.Put(0xFFFFFFFFu, b, 2) && ring.Put(0u, a, 1) && ring.size() == 3,
+              "JitterRing guarda pacotes atravessando a volta do contador de sequência");
+        uint32_t oldest = 0;
+        CHECK(ring.Oldest(0xFFFFFFF0u, oldest) && oldest == 0xFFFFFFFEu, "JitterRing acha o mais antigo mesmo com a volta do contador");
+        size_t len = 0;
+        const uint8_t* p = ring.Find(0xFFFFFFFFu, len);
+        CHECK(p && len == 2 && p[0] == 9, "JitterRing devolve o pacote certo pela sequência");
+        CHECK(!ring.Contains(5u) && ring.Erase(0u) && ring.size() == 2 && !ring.Contains(0u), "JitterRing apaga e confere presença");
+        ring.clear();
+        CHECK(ring.empty(), "JitterRing esvazia");
+    }
+
+    // --- Drenagem: acima do alvo+2 por 1 s descarta (silêncio primeiro, forçado depois)
+    {
+        JitterDrainPolicy d;
+        CHECK(d.Check(4, 2, 1000, 1000) == JitterDrainPolicy::kNone, "Drenagem: fila no alvo+2 não descarta nada");
+        CHECK(d.Check(6, 2, 1000, 1000) == JitterDrainPolicy::kNone, "Drenagem: acabou de passar do alvo, ainda espera");
+        CHECK(d.Check(6, 2, 1900, 1000) == JitterDrainPolicy::kNone, "Drenagem: antes de 1 s acima do alvo não descarta");
+        CHECK(d.Check(6, 2, 2001, 1000) == JitterDrainPolicy::kDropIfQuiet, "Drenagem: depois de 1 s descarta se o quadro for silêncio");
+        CHECK(d.Check(6, 2, 3001, 1000) == JitterDrainPolicy::kDropNow, "Drenagem: sem silêncio por mais 1 s, descarta mesmo assim");
+        d.OnDropped(3001);
+        CHECK(d.Check(6, 2, 3100, 1000) == JitterDrainPolicy::kNone && d.Check(6, 2, 3202, 1000) == JitterDrainPolicy::kDropIfQuiet,
+              "Drenagem: depois de um descarte, o próximo só vem 200 ms depois");
+        CHECK(d.Check(3, 2, 3300, 1000) == JitterDrainPolicy::kNone && d.over_since_ms == 0, "Drenagem: voltou ao alvo, zera o contador");
+        std::vector<float> quiet(960, 0.001f), loud(960, 0.3f);
+        CHECK(JitterDrainPolicy::IsQuiet(quiet.data(), quiet.size()) && !JitterDrainPolicy::IsQuiet(loud.data(), loud.size()),
+              "Drenagem: detector de quadro baixo (silêncio) funciona");
+    }
+
+    // --- FEC do Opus a 96 kbps (item 14): com SIGNAL_VOICE e perda >= 3% o Opus fica no modo híbrido (SILK + CELT)
+    // e manda o LBRR (a cópia de baixa taxa do quadro anterior). Ou seja, o FEC já funciona em 96 kbps.
+    {
+        OpusCodec enc;
+        CHECK(enc.InitEncoder(1, 96000, false), "Opus: encoder de voz a 96 kbps");
+        enc.SetExpectedPacketLoss(3);
+        std::vector<float> pcm(kAudioFrameSamples);
+        std::vector<uint8_t> out(1500);
+        int hybrid = 0, lbrr = 0, total = 0;
+        uint32_t rng = 12345;
+        for (int f = 0; f < 60; ++f) {
+            for (int i = 0; i < kAudioFrameSamples; ++i) {
+                const double t = static_cast<double>(f * kAudioFrameSamples + i) / kAudioSampleRate;
+                rng = rng * 1664525u + 1013904223u;
+                const float noise = (static_cast<float>(rng >> 8) / 16777216.0f - 0.5f) * 0.02f;
+                // "voz" sintética: fundamental de 140 Hz com harmônicos e envelope de sílaba
+                const double env = 0.5 + 0.5 * std::sin(2.0 * 3.14159265 * 3.0 * t);
+                pcm[i] = static_cast<float>(env * (0.25 * std::sin(2 * 3.14159265 * 140 * t) +
+                                                   0.12 * std::sin(2 * 3.14159265 * 280 * t) +
+                                                   0.06 * std::sin(2 * 3.14159265 * 560 * t))) + noise;
+            }
+            const int n = enc.Encode(pcm.data(), kAudioFrameSamples, out.data(), static_cast<int>(out.size()));
+            if (n <= 0 || f < 10) continue;
+            ++total;
+            const int config = out[0] >> 3;
+            if (config >= 12 && config <= 15) ++hybrid;
+            if (opus_packet_has_lbrr(out.data(), n) > 0) ++lbrr;
+        }
+        std::printf("  Opus 96 kbps: %d/%d pacotes híbridos, %d com LBRR (FEC)\n", hybrid, total, lbrr);
+        CHECK(total > 0 && hybrid == total, "Opus 96 kbps voz: todos os pacotes no modo híbrido (camada SILK presente)");
+        // O SILK só manda LBRR em quadro com voz ativa (os vales do envelope sintético ficam sem)
+        CHECK(lbrr >= total * 6 / 10, "Opus 96 kbps voz: FEC (LBRR) presente nos quadros com voz, então não precisa baixar a taxa");
+    }
+
+    // --- Teclas globais por Raw Input: toque rápido entre dois ticks não se perde; Shift sem lado
+    {
+        namespace gk = velox::global_keys;
+        gk::SetActiveForTest(true);
+        gk::ConsumePress(0x77); // F8: zera
+        gk::InjectForTest(0x77, true);
+        gk::InjectForTest(0x77, false); // apertou e soltou antes do próximo TickUi
+        CHECK(!gk::IsDown(0x77) && gk::ConsumePress(0x77), "Atalho: toque rápido (desceu e subiu entre dois ticks) é contado");
+        CHECK(!gk::ConsumePress(0x77), "Atalho: o mesmo toque não dispara duas vezes");
+        gk::InjectForTest(0xA1, true); // Shift direito
+        CHECK(gk::IsDown(0x10) && gk::IsDown(0xA1) && !gk::IsDown(0xA0), "PTT em Shift: Shift direito conta como Shift");
+        gk::InjectForTest(0xA0, true);
+        gk::InjectForTest(0xA1, false);
+        CHECK(gk::IsDown(0x10), "PTT em Shift: soltar um lado com o outro apertado mantém o Shift apertado");
+        gk::InjectForTest(0xA0, false);
+        CHECK(!gk::IsDown(0x10), "PTT em Shift: soltando os dois lados o Shift solta");
+        gk::SetActiveForTest(false);
+    }
+
+    // --- Gravação atômica concorrente: cada escrita usa o seu .tmp (antes duas threads trocavam o arquivo uma da outra)
+    {
+        const std::string path = (std::filesystem::temp_directory_path() / "gabcord_rev_atomic_test.json").string();
+        std::atomic<int> fails{0};
+        std::vector<std::thread> ths;
+        for (int t = 0; t < 6; ++t) {
+            ths.emplace_back([&, t] {
+                const std::string body(4096 + t * 977, static_cast<char>('a' + t));
+                for (int i = 0; i < 40; ++i) {
+                    if (!velox::WriteFileAtomicUtf8(path, body)) fails.fetch_add(1);
+                }
+            });
+        }
+        for (auto& th : ths) th.join();
+        std::ifstream in(std::filesystem::path(path), std::ios::binary);
+        std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        bool uniform = !got.empty();
+        for (char c : got) if (c != got[0]) { uniform = false; break; }
+        const bool size_ok = !got.empty() && got.size() == static_cast<size_t>(4096 + (got[0] - 'a') * 977);
+        size_t leftovers = 0;
+        for (const auto& e : std::filesystem::directory_iterator(std::filesystem::temp_directory_path())) {
+            const std::string fn = e.path().filename().string();
+            if (fn.rfind("gabcord_rev_atomic_test.json.", 0) == 0) ++leftovers;
+        }
+        std::printf("  escrita atômica: %d falha(s) de gravação, %zu sobra(s) .tmp\n", fails.load(), leftovers);
+        CHECK(uniform && size_ok, "Gravação atômica concorrente: o arquivo final é inteiro de uma das escritas (nunca misturado)");
+        CHECK(leftovers == 0, "Gravação atômica concorrente: nenhum .tmp sobrando");
+        CHECK(fails.load() == 0, "Gravação atômica concorrente: nenhuma gravação perdida (troca do arquivo tenta de novo)");
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+
+    // --- Atualizador: não baixa de novo o que já está conferido; cancelamento não espera a rede
+    {
+        const std::filesystem::path f = std::filesystem::temp_directory_path() / "gabcord_rev_update_test.exe";
+        const std::string body = "conteudo de teste do exe novo";
+        { std::ofstream o(f, std::ios::binary); o << body; }
+        const std::string sha = velox::Sha256Hex(body);
+        std::string file_sha;
+        CHECK(velox::Sha256OfFile(f.wstring(), file_sha) && file_sha == sha, "Atualizador: SHA-256 do arquivo no disco confere");
+        std::atomic<int> prog{0};
+        std::string err;
+        const auto u8 = f.u8string();
+        const std::string dest(u8.begin(), u8.end());
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = velox::DownloadVerifiedUpdate(std::string(velox::kOfficialUpdateUrlPrefix) + "v0.0.0/naoexiste.exe",
+                                                      sha, dest, prog, err);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(ok && prog.load() == 100 && ms < 1000.0, "Atualizador: arquivo já baixado e conferido não é baixado de novo");
+        velox::UpdateDownloadCancel cancel;
+        cancel.Cancel();
+        err.clear();
+        const auto t1 = std::chrono::steady_clock::now();
+        const bool ok2 = velox::DownloadVerifiedUpdate(std::string(velox::kOfficialUpdateUrlPrefix) + "v0.0.0/naoexiste.exe",
+                                                       std::string(64, 'a'), dest + ".x", prog, err, &cancel);
+        const double ms2 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+        std::printf("  atualizador cancelado: %.0f ms, \"%s\"\n", ms2, err.c_str());
+        CHECK(!ok2 && ms2 < 3000.0 && err == "Atualização cancelada.", "Atualizador: cancelado antes de começar sai na hora com a mensagem certa");
+        std::error_code ec;
+        std::filesystem::remove(f, ec);
+    }
+}
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -6076,6 +6233,12 @@ int main(int argc, char** argv) {
         TestServerReviewHardening();
         CoUninitialize();
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "REVISÃO DO SERVIDOR OK" : "REVISÃO DO SERVIDOR COM FALHAS", g_failures);
+        return (g_failures == 0) ? 0 : 1;
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--rev-only") {
+        TestAppRevisionFixes();
+        CoUninitialize();
+        std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "REVISÃO DO APP OK" : "REVISÃO DO APP COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
     }
     if (argc >= 2 && std::string(argv[1]) == "--audio-only") {
@@ -6121,6 +6284,7 @@ int main(int argc, char** argv) {
     TestScreenShareCursor();
     g_failures += RunRecursosTests();
     TestRecursosServidor();
+    TestAppRevisionFixes();
 
     // Benchmarks reais de encode + decode + renderização em hardware na GPU!
     RunHardwarePipelineBench(VideoCodec::H264, 1920, 1080, 60, 9000);

@@ -3,6 +3,7 @@
 // Fica fora do client_core.cpp para não misturar com a parte de rede/stream.
 
 #include "client/client_core.hpp"
+#include "common/global_keys.hpp"
 #include "common/chat_extras.hpp"
 
 #include <windows.h>
@@ -185,6 +186,7 @@ void ClientCore::TickExtras(uint32_t now_ms) {
         connected = conn_state_ == ConnectionState::Connected;
         authed = authenticated_;
         vch = active_voice_channel_id_;
+        std::lock_guard<std::recursive_mutex> ck(config_mtx_);
         presence = config_.presence_status;
     }
     if (!connected) {
@@ -290,6 +292,7 @@ bool ClientCore::HandleExtrasMessage(const std::string& type, const nlohmann::js
         }
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
+            std::lock_guard<std::recursive_mutex> ck(config_mtx_);
             if (config_.presence_status != PresenceStatus::Dnd) {
                 pending_flash_title_ = "GABCORD — " + ci.from_name + " está chamando pra call";
                 pending_flash_body_ = "Canal " + ci.channel_name + (ci.guild_name.empty() ? "" : " (" + ci.guild_name + ")") +
@@ -351,10 +354,16 @@ void ClientCore::TickSoundboardHotkeys(bool authed) {
     }
     for (const auto& h : hks) {
         if (h.vk <= 0 || h.vk > 255) continue;
-        const bool down = (GetAsyncKeyState(h.vk) & 0x8000) != 0;
-        const bool was = extras_sb_prev_[static_cast<size_t>(h.vk)];
-        extras_sb_prev_[static_cast<size_t>(h.vk)] = down;
-        if (!down || was || !authed || voice_gid == 0) continue;
+        // Teclado pelo Raw Input (não perde toque rápido com o app na bandeja); botões do mouse pelo jeito antigo
+        bool pressed = false;
+        if (h.vk <= VK_XBUTTON2 && h.vk != VK_CANCEL) {
+            const bool down = (GetAsyncKeyState(h.vk) & 0x8000) != 0;
+            pressed = down && !extras_sb_prev_[static_cast<size_t>(h.vk)];
+            extras_sb_prev_[static_cast<size_t>(h.vk)] = down;
+        } else {
+            pressed = global_keys::ConsumePress(h.vk);
+        }
+        if (!pressed || !authed || voice_gid == 0) continue;
         // Som do grupo só toca na call daquele grupo; sons padrão servem em qualquer call
         if (h.guild_id != 0 && h.guild_id != voice_gid) continue;
         const std::string why = PlaySoundboard(voice_gid, h.sound_key);

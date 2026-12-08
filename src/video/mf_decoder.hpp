@@ -39,6 +39,10 @@ public:
     // Recebe uma access unit Annex-B; retorna o(s) quadro(s) NV12 decodificado(s) se estiverem prontos.
     bool Decode(const uint8_t* annexb_data, size_t len, uint64_t pts_100ns,
                 std::vector<DecodedNv12Frame>& out_frames);
+    // Versão sem alocação por quadro: 'pool' é reaproveitado entre chamadas (os planos Y/UV mantêm a capacidade);
+    // os quadros novos ficam em pool[0 .. out_count-1] e o resto do pool não é apagado.
+    bool DecodeInto(const uint8_t* annexb_data, size_t len, uint64_t pts_100ns,
+                    std::vector<DecodedNv12Frame>& pool, size_t& out_count);
 
     VideoCodec Codec() const { return codec_; }
     bool IsHardwareAccelerated() const { return d3d_accel_; }
@@ -70,6 +74,9 @@ private:
     IMFDXGIDeviceManager* dxgi_mgr_ = nullptr;
     UINT dxgi_reset_token_ = 0;
     IMFTransform* mft_ = nullptr;
+    IMFSample* sw_out_sample_ = nullptr; // amostra de saída reaproveitada no decodificador de CPU
+    DWORD sw_out_bytes_ = 0;
+    IMFSample* GetSoftwareOutputSample(DWORD need_bytes);
 
     std::string decoder_name_;
     std::string last_error_;

@@ -60,6 +60,7 @@ bool ClientCore::StartCameraThreadLocked(int mode) {
     CameraSettings settings;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
+        std::lock_guard<std::recursive_mutex> ck(config_mtx_);
         settings = config_.camera;
     }
     {
@@ -115,10 +116,28 @@ CameraStatus ClientCore::GetCameraStatus() const {
     return s;
 }
 
+DecodedNv12Frame ClientCore::TakeFreeCamFrameLocked() {
+    if (cam_free_frames_.empty()) return DecodedNv12Frame{};
+    DecodedNv12Frame f = std::move(cam_free_frames_.back());
+    cam_free_frames_.pop_back();
+    return f;
+}
+
 bool ClientCore::ConsumeCameraFrames(std::vector<std::pair<uint32_t, DecodedNv12Frame>>& out) {
-    out.clear();
     std::lock_guard<std::mutex> lk(cam_frames_mtx_);
-    if (cam_frames_.empty()) return false;
+    // Os quadros que a interface já mostrou voltam para o rodízio (no máximo 6 guardados)
+    for (auto& [id, f] : out) {
+        if (cam_free_frames_.size() < 6 && f.y_plane.capacity() > 0) cam_free_frames_.push_back(std::move(f));
+    }
+    out.clear();
+    if (cam_frames_.empty()) {
+        // Câmera desligada e ninguém decodificando: devolve a memória do rodízio
+        if (!cam_free_frames_.empty() && camera_mode_.load(std::memory_order_relaxed) == kCameraModeOff &&
+            !cam_rx_enabled_.load(std::memory_order_relaxed)) {
+            std::vector<DecodedNv12Frame>().swap(cam_free_frames_);
+        }
+        return false;
+    }
     out.reserve(cam_frames_.size());
     for (auto& [id, f] : cam_frames_) out.emplace_back(id, std::move(f));
     cam_frames_.clear();
@@ -225,7 +244,10 @@ void ClientCore::CameraCaptureLoop(int mode, CameraSettings settings) {
 
         // Prévia local só quando alguém está olhando (configurações ou tela da call)
         if (mode == kCameraModeTest || camera_preview_wanted_.load(std::memory_order_relaxed)) {
-            DecodedNv12Frame pf;
+            std::lock_guard<std::mutex> lk(cam_frames_mtx_);
+            auto it = cam_frames_.find(kLocalCameraKey);
+            if (it == cam_frames_.end()) it = cam_frames_.emplace(kLocalCameraKey, TakeFreeCamFrameLocked()).first;
+            DecodedNv12Frame& pf = it->second; // reaproveita os buffers (assign mantém a capacidade)
             pf.width = cw;
             pf.height = ch;
             pf.y_stride = cw;
@@ -233,8 +255,6 @@ void ClientCore::CameraCaptureLoop(int mode, CameraSettings settings) {
             pf.y_plane.assign(nv12.begin(), nv12.begin() + static_cast<ptrdiff_t>(cw) * ch);
             pf.uv_plane.assign(nv12.begin() + static_cast<ptrdiff_t>(cw) * ch,
                                nv12.begin() + static_cast<ptrdiff_t>(cw) * ch * 3 / 2);
-            std::lock_guard<std::mutex> lk(cam_frames_mtx_);
-            cam_frames_[kLocalCameraKey] = std::move(pf);
         }
         if (mode != kCameraModeCall) continue;
 
@@ -511,16 +531,18 @@ void ClientCore::CameraDecodeLoop() {
                 d.w = frame.width;
                 d.h = frame.height;
             }
-            decoded.clear();
-            if (!d.dec->Decode(frame.bitstream.data(), frame.bitstream.size(),
-                               static_cast<uint64_t>(frame.timestamp_ms) * 10000ULL, decoded)) {
+            size_t n_dec = 0;
+            if (!d.dec->DecodeInto(frame.bitstream.data(), frame.bitstream.size(),
+                                   static_cast<uint64_t>(frame.timestamp_ms) * 10000ULL, decoded, n_dec)) {
                 d.dec.reset();
                 request_pli(id, d);
                 continue;
             }
-            if (!decoded.empty()) {
+            if (n_dec > 0) {
                 std::lock_guard<std::mutex> lk(cam_frames_mtx_);
-                cam_frames_[id] = std::move(decoded.back());
+                auto it = cam_frames_.find(id);
+                if (it == cam_frames_.end()) it = cam_frames_.emplace(id, TakeFreeCamFrameLocked()).first;
+                std::swap(it->second, decoded[n_dec - 1]); // o quadro velho volta para o pool do decodificador
             }
         }
         work.clear();

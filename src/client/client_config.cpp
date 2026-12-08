@@ -247,6 +247,7 @@ bool ClientConfig::Load(const std::string& path) {
             audio.call_sounds_volume = std::clamp(a.value("call_sounds_volume", 0.85f), 0.0f, 1.5f);
             audio.soundboard_volume = std::clamp(a.value("soundboard_volume", 0.8f), 0.0f, 1.5f);
             audio.ptt_virtual_key = a.value("ptt_virtual_key", 0x56);
+            audio.echo_cancellation = a.value("echo_cancellation", false);
             audio.dsp.input_gain = std::clamp(a.value("input_gain", 1.0f), 0.0f, 3.0f);
             audio.dsp.high_pass_enabled = a.value("high_pass_enabled", true);
             audio.dsp.noise_suppression_enabled = a.value("noise_suppression_enabled", true);
@@ -348,6 +349,7 @@ bool ClientConfig::Save(const std::string& path) const {
             {"call_sounds_volume", audio.call_sounds_volume},
             {"soundboard_volume", audio.soundboard_volume},
             {"ptt_virtual_key", audio.ptt_virtual_key},
+            {"echo_cancellation", audio.echo_cancellation},
             {"input_gain", audio.dsp.input_gain},
             {"high_pass_enabled", audio.dsp.high_pass_enabled},
             {"noise_suppression_enabled", audio.dsp.noise_suppression_enabled},

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/audio_dsp.hpp"
+#include "audio/jitter_buffer.hpp"
 #include "audio/sound_effects.hpp"
 #include "audio/soundboard.hpp"
 
@@ -37,6 +38,9 @@ struct AudioEngineSettings {
     float call_sounds_volume = 0.85f; // 0.0 .. 1.5
     float soundboard_volume = 0.8f; // 0.0 .. 1.5 (volume dos efeitos do soundboard: o que você manda e o que ouve)
     int ptt_virtual_key = 0x56; // tecla 'V'
+    // Cancelamento de eco do Windows (categoria "Comunicações" no microfone): para quem usa caixa de som.
+    // Desligado por padrão: depende do driver, pode mudar o som do microfone e o Windows pode abaixar os outros sons.
+    bool echo_cancellation = false;
 };
 
 class AudioEngine {
@@ -135,22 +139,22 @@ public:
     bool IsLocalSpeaking() const { return local_speaking_.load(); }
     bool IsSpeakingWhileMuted() const { return speaking_while_muted_.load(); }
     uint32_t DeviceTopologyVersion() const { return device_topology_version_.load(); }
+    // true = o aparelho escolhido nas configurações não está conectado e o padrão do Windows está sendo usado
+    bool IsCaptureDeviceMissing() const { return capture_device_missing_.load(std::memory_order_relaxed); }
+    bool IsRenderDeviceMissing() const { return render_device_missing_.load(std::memory_order_relaxed); }
     bool IsPeerSpeaking(uint32_t peer_id) const;
 
     // Hooks de callback de hot-plug chamados pelo IMMNotificationClient COM
-    void NotifyDefaultDeviceChanged(bool is_capture);
+    void NotifyDefaultDeviceChanged(bool is_capture, const std::string& new_default_id = std::string());
     void NotifyDeviceStateChanged(const std::string& device_id);
     void NotifyDeviceListChanged();
 
 private:
-    struct JitterSlot {
-        std::vector<uint8_t> opus;
-    };
-
     struct PeerPlaybackState {
         OpusCodec decoder;
-        int channels = 1; // 2 = música estéreo do bot
-        std::map<uint32_t, JitterSlot> jitter_buf;
+        int channels = 1; // 2 = música estéreo do bot / áudio do stream
+        JitterRing jitter_buf; // anel fixo: chegar e tocar pacotes não aloca nada
+        JitterDrainPolicy drain;
         uint32_t next_seq = 0;
         bool seq_init = false;
         bool prebuffering = true;
@@ -163,6 +167,11 @@ private:
 
     void CaptureLoop();
     void RenderLoop();
+    void SetOpenedDevice(bool is_capture, const std::string& opened_id, bool fell_back);
+    // Decodifica o próximo quadro de 20 ms do jitter buffer (FEC/PLC quando falta pacote) e drena a fila
+    // se ela ficou acima do alvo por muito tempo. Retorna as amostras por canal decodificadas (0 = nada).
+    static int DecodeJitterFrame(PeerPlaybackState& st, float* out, size_t target, uint32_t force_drop_ms,
+                                 uint32_t now_ms);
     void LoopbackLoop();
 
     std::atomic<bool> running_{false};
@@ -189,8 +198,13 @@ private:
     std::atomic<bool> net_relay_mode_{false};
 
     mutable std::mutex settings_mtx_;
+    std::atomic<uint32_t> settings_version_{1}; // a captura só copia as configurações quando isto muda
     AudioEngineSettings settings_{};
     PacketCallback voice_cb_;
+    std::string opened_capture_id_; // aparelhos abertos agora (sob settings_mtx_): o hot-plug só reinicia o que importa
+    std::string opened_render_id_;
+    std::atomic<bool> capture_device_missing_{false};
+    std::atomic<bool> render_device_missing_{false};
 
     std::thread capture_thread_;
     std::thread render_thread_;

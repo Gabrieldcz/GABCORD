@@ -356,11 +356,16 @@ bool WriteFileAtomicUtf8(const std::string& utf8_path, const void* data, size_t 
     }
 #endif
 #ifdef _WIN32
-    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tmp.c_str());
-        return false;
+    // Antivírus/indexador (ou outra gravação trocando o mesmo arquivo) pode segurar o destino por instantes:
+    // tenta de novo algumas vezes antes de desistir
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+        const DWORD err = GetLastError();
+        if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION) break;
+        Sleep(20);
     }
-    return true;
+    DeleteFileW(tmp.c_str());
+    return false;
 #else
     if (std::rename(tmp.c_str(), dst.c_str()) != 0) {
         ::unlink(tmp.c_str());

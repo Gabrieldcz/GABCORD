@@ -1206,6 +1206,18 @@ int UdpSocket::RecvBatch(BatchRecvSlot* slots, int max_pkts, int timeout_ms) {
 #endif
 }
 
+void UdpSocket::WakeRecv() {
+    if (sock_ == INVALID_SOCKET) return;
+    const uint16_t port = BoundPort();
+    if (port == 0) return;
+    Endpoint self_ep;
+    const bool v6 = (family_ == AF_INET6);
+    if (!ResolveEndpoint(v6 ? "::1" : "127.0.0.1", port, self_ep, v6 ? AF_INET6 : AF_INET)) return;
+    const uint8_t b = 0;
+    sendto(sock_, reinterpret_cast<const char*>(&b), 1, 0, reinterpret_cast<const sockaddr*>(&self_ep.addr),
+           self_ep.addr_len);
+}
+
 void UdpSocket::Close() {
     if (sock_ != INVALID_SOCKET) {
         CloseSock(sock_);

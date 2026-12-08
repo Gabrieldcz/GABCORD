@@ -2884,7 +2884,7 @@ void AppUI::Render() {
         last_rendered_stream_key_ = cur_stream_key;
     }
 
-    DecodedNv12Frame new_frame;
+    static DecodedNv12Frame new_frame; // fica entre quadros: os buffers vão e voltam do decodificador por troca
     if (core_->ConsumeLatestVideoFrame(new_frame) && cur_stream_key != 0) {
         nv12_renderer_.UploadAndConvert(new_frame.y_plane.data(), new_frame.y_stride,
                                         new_frame.uv_plane.data(), new_frame.uv_stride,
@@ -3390,11 +3390,17 @@ void AppUI::RenderServerRail(const ClientSnapshot& snap) {
                 ImGui::Dummy(ImVec2(0, S(6.0f)));
             }
             if (!toggle_pin_link.empty()) {
-                core_->Config().TogglePinServer(toggle_pin_link);
+                {
+                    auto ck = core_->LockConfig(); // a lista de servidores também é lida pelas threads de fundo
+                    core_->Config().TogglePinServer(toggle_pin_link);
+                }
                 core_->SaveConfig();
             }
             if (!remove_bm_link.empty()) {
-                core_->Config().RemoveSavedServer(remove_bm_link);
+                {
+                    auto ck = core_->LockConfig();
+                    core_->Config().RemoveSavedServer(remove_bm_link);
+                }
                 core_->SaveConfig();
             }
         }
@@ -4062,6 +4068,7 @@ void AppUI::RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h) 
 
         const float vbsz = S(36.0f);
         ImGui::SetCursorPos(ImVec2(S(5.0f), cur_y + S(6.0f)));
+        const auto net_live = core_->LiveNetStats(); // ping ao vivo (fora do cache do snapshot)
         if (ImGui::InvisibleButton("##open_stage_dock", ImVec2(inner_w - S(134.0f), voice_h - S(14.0f)))) {
             viewing_voice_stage_ = true;
         }
@@ -4075,17 +4082,17 @@ void AppUI::RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h) 
             char tip_title[96], tip_sub[160];
             std::snprintf(tip_title, sizeof(tip_title), "Voz · %s", tmode);
             std::snprintf(tip_sub, sizeof(tip_sub), "Ping %u ms · Variação %u ms · Perda %u%%\nClique para abrir o palco da call",
-                          snap.rtt_ms, snap.jitter_ms, static_cast<unsigned>(snap.packet_loss_pct));
-            ImU32 scol = (snap.packet_loss_pct >= 8u || snap.rtt_ms >= 220u) ? kColRed
-                       : ((snap.packet_loss_pct >= 3u || snap.rtt_ms >= 130u) ? kColAmber : kColGreen);
+                          net_live.rtt_ms, net_live.jitter_ms, static_cast<unsigned>(net_live.loss_pct));
+            ImU32 scol = (net_live.loss_pct >= 8u || net_live.rtt_ms >= 220u) ? kColRed
+                       : ((net_live.loss_pct >= 3u || net_live.rtt_ms >= 130u) ? kColAmber : kColGreen);
             icons::ShowItemTooltip(tip_title, tip_sub, nullptr, scol, false);
         }
 
-        DrawSignalBars(dl, ImVec2(wp.x + S(13.0f), wp.y + cur_y + S(15.0f)), S(16.0f), snap.rtt_ms, snap.packet_loss_pct);
+        DrawSignalBars(dl, ImVec2(wp.x + S(13.0f), wp.y + cur_y + S(15.0f)), S(16.0f), net_live.rtt_ms, net_live.loss_pct);
 
         if (font_semibold_) ImGui::PushFont(font_semibold_);
-        ImU32 vcol = (snap.packet_loss_pct >= 8u || snap.rtt_ms >= 220u) ? kColRed
-                   : ((snap.packet_loss_pct >= 3u || snap.rtt_ms >= 130u) ? kColAmber : kColGreen);
+        ImU32 vcol = (net_live.loss_pct >= 8u || net_live.rtt_ms >= 220u) ? kColRed
+                   : ((net_live.loss_pct >= 3u || net_live.rtt_ms >= 130u) ? kColAmber : kColGreen);
         dl->AddText(ImVec2(wp.x + S(38.0f), wp.y + cur_y + S(13.0f)), vcol, "Voz conectada");
         if (font_semibold_) ImGui::PopFont();
 
@@ -4093,8 +4100,8 @@ void AppUI::RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h) 
                               ? FormatCallDuration(now_ms_dock - snap.voice_joined_at_ms)
                               : std::string{};
         char sub_v[160];
-        if (!dur.empty() && snap.rtt_ms > 0) {
-            std::snprintf(sub_v, sizeof(sub_v), "%s · %s · %u ms", vname.c_str(), dur.c_str(), snap.rtt_ms);
+        if (!dur.empty() && net_live.rtt_ms > 0) {
+            std::snprintf(sub_v, sizeof(sub_v), "%s · %s · %u ms", vname.c_str(), dur.c_str(), net_live.rtt_ms);
         } else if (!dur.empty()) {
             std::snprintf(sub_v, sizeof(sub_v), "%s · %s", vname.c_str(), dur.c_str());
         } else {
@@ -6602,6 +6609,13 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
     const float scroll_y = ImGui::GetScrollY();
     const float scroll_max_y = ImGui::GetScrollMaxY();
+    // Chegou ao topo rolando e o servidor tem mais antigas: pede a página anterior (uma por vez, só na chegada ao topo)
+    static float s_prev_chat_scroll_y = 0.0f;
+    if (scroll_max_y > 0.0f && scroll_y <= S(4.0f) && s_prev_chat_scroll_y > S(4.0f) &&
+        msg_snap->has_more_older && search_filter_low.empty()) {
+        core_->RequestOlderHistory(active_text_ch->guild_id, active_text_ch->id);
+    }
+    s_prev_chat_scroll_y = scroll_y;
     chat_at_bottom_ = (scroll_max_y <= S(16.0f)) || (scroll_y >= scroll_max_y - S(70.0f));
     if (chat_at_bottom_) chat_unread_below_ = 0;
     ImGui::EndChild();
@@ -8979,6 +8993,9 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             }
             ImGui::EndCombo();
         }
+        if (core_->Audio().IsCaptureDeviceMissing()) {
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "Microfone escolhido desconectado: usando o padrão do Windows.");
+        }
 
         ImGui::Dummy(ImVec2(0, S(4.0f)));
         if (font_small_) ImGui::PushFont(font_small_);
@@ -8993,6 +9010,9 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
                 if (ImGui::Selectable(d.name.c_str(), d.id == acfg.render_device_id)) { acfg.render_device_id = d.id; changed = true; }
             }
             ImGui::EndCombo();
+        }
+        if (core_->Audio().IsRenderDeviceMissing()) {
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "Saída escolhida desconectada: usando o padrão do Windows.");
         }
 
         ImGui::Dummy(ImVec2(0, S(8.0f)));
@@ -9172,6 +9192,12 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         if (ImGui::Checkbox("Equalizador vocal (clareza)", &acfg.dsp.voice_clarity_eq_enabled)) changed = true;
         ImGui::SameLine(0, S(20.0f));
         if (ImGui::Checkbox("Nivelamento automático (AGC)", &acfg.dsp.agc_enabled)) changed = true;
+        if (ImGui::Checkbox("Cancelamento de eco (para quem usa caixa de som)", &acfg.echo_cancellation)) changed = true;
+        if (ImGui::IsItemHovered()) {
+            icons::ShowItemTooltip("Cancelamento de eco do Windows",
+                                   "Use só se os outros ouvem o próprio eco saindo da sua caixa de som.\nDepende do driver; com fone deixe desligado (o Windows pode abaixar os outros sons).",
+                                   nullptr, kColTextMuted, false);
+        }
 
         ImGui::Dummy(ImVec2(0, S(8.0f)));
         if (font_small_) ImGui::PushFont(font_small_);
@@ -9809,11 +9835,12 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             const std::string tr = snap.transport_mode.empty()
                                        ? (snap.conn_state == ConnectionState::Connected ? "Direto" : "Desconectado")
                                        : FriendlyTransportLabel(snap.transport_mode);
+            const auto net_now = core_->LiveNetStats();
             char ram_buf[48], cpu_buf[48], net_buf[96], gpu_buf[64];
             std::snprintf(ram_buf, sizeof(ram_buf), "%.1f MB", mem_mb);
             std::snprintf(cpu_buf, sizeof(cpu_buf), "%.1f%%", cpu_pct);
             std::snprintf(net_buf, sizeof(net_buf), "%u ms · variação %u ms · perda %u%%",
-                          snap.rtt_ms, snap.jitter_ms, static_cast<unsigned>(snap.packet_loss_pct));
+                          net_now.rtt_ms, net_now.jitter_ms, static_cast<unsigned>(net_now.loss_pct));
             std::snprintf(gpu_buf, sizeof(gpu_buf), "%zu de %zu imagens", media_cache_.EntryCount(), media_cache_.MaxEntries());
 
             struct TelemRow { const char* label; std::string value; ImU32 color; };
@@ -9821,7 +9848,7 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
                 { "Memória RAM em uso", ram_buf, mem_mb < 90.0f ? kColGreen : (mem_mb < 150.0f ? kColAmber : kColRed) },
                 { "Uso de CPU (GABCORD)",      cpu_buf, cpu_pct < 3.0f ? kColGreen : (cpu_pct < 8.0f ? kColAmber : kColRed) },
                 { "Rota de conexão ativa",     tr,      snap.conn_state == ConnectionState::Connected ? kColGreen : kColTextSecondary },
-                { "Latência / Rede",           net_buf, (snap.rtt_ms < 70 && snap.packet_loss_pct == 0) ? kColGreen : kColAmber },
+                { "Latência / Rede",           net_buf, (net_now.rtt_ms < 70 && net_now.loss_pct == 0) ? kColGreen : kColAmber },
                 { "Imagens na placa de vídeo",        gpu_buf, kColTextSecondary },
                 { "Motor de áudio",            "Windows (WASAPI) + filtro de ruído", kColTextSecondary }
             };

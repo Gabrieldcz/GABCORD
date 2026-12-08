@@ -4,6 +4,7 @@
 #include "client/theme_icon_gen.hpp"
 #include "common/app_paths.hpp"
 #include "common/app_version.hpp"
+#include "common/global_keys.hpp"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -310,6 +311,10 @@ LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     switch (msg) {
+        case WM_INPUT:
+            // Teclas globais (atalhos e push-to-talk), mesmo com outro app em foco
+            velox::global_keys::HandleRawInput(lp);
+            return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_STATE_WAKE: {
             if (g_core_ptr) g_core_ptr->ClearUiWakePending();
             return 0;
@@ -497,10 +502,39 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     // Comportamento de instância única (igual ao Discord):
     // Se o GABCORD já está rodando (mesmo escondido na bandeja do sistema!), restaura a janela ou repassa o link de convite gabcord://!
     std::string startup_link = ExtractInviteArgFromCmdLine();
+    // Mutex nomeado: dois cliques rápidos no atalho (ou link + atalho) abriam duas instâncias, porque
+    // nenhuma das duas ainda tinha janela para o FindWindow achar. O mutex fica com esta instância até sair.
+    HANDLE single_instance_mtx = CreateMutexW(nullptr, FALSE, L"Local\\GABCORD-InstanciaUnica");
+    bool owns_instance = false;
+    auto try_own_instance = [&](DWORD wait_ms) {
+        if (!single_instance_mtx || owns_instance) return;
+        const DWORD w = WaitForSingleObject(single_instance_mtx, wait_ms);
+        owns_instance = (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED);
+    };
+    try_own_instance(0);
     {
         HWND existing = FindWindowW(kGabcordWndClass, nullptr);
-        if (existing && CloseOlderRunningInstance(existing)) existing = nullptr;
+        if (!owns_instance && single_instance_mtx) {
+            // Outra instância está abrindo: espera a janela dela aparecer (ou ela fechar), até ~8 s
+            for (int i = 0; i < 80 && !existing && !owns_instance; ++i) {
+                try_own_instance(100);
+                if (!owns_instance) existing = FindWindowW(kGabcordWndClass, nullptr);
+            }
+        }
+        if (existing && CloseOlderRunningInstance(existing)) {
+            existing = nullptr;
+            try_own_instance(5000);
+        }
+        if (!existing && !owns_instance && single_instance_mtx) {
+            // A outra segura o mutex mas não mostrou janela em 8 s: não abre uma segunda por cima
+            CloseHandle(single_instance_mtx);
+            return 0;
+        }
         if (existing) {
+            if (single_instance_mtx) {
+                if (owns_instance) ReleaseMutex(single_instance_mtx);
+                CloseHandle(single_instance_mtx);
+            }
             if (!startup_link.empty()) {
                 COPYDATASTRUCT cds{};
                 cds.dwData = kCopyDataInviteLink;
@@ -571,6 +605,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     g_core_ptr = &core;
     core.SetUiWakeWindow(hwnd, WM_STATE_WAKE);
     core.Initialize();
+    core.SetUiThread(); // daqui em diante só esta thread escreve no config (as de fundo enfileiram)
+    if (!velox::global_keys::Register(hwnd)) {
+        velox::AppendAppLog("[Atalhos] Raw Input indisponível: atalhos e push-to-talk usam GetAsyncKeyState.");
+    }
     InstallTrayIcon(hwnd, app_icon_small ? app_icon_small : app_icon_big);
     g_last_input_tick = GetTickCount();
 
@@ -635,15 +673,23 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     bool was_background = false;
     bool did_startup_dxgi_trim = false;
     const DWORD startup_tick = GetTickCount();
+    DWORD last_render_tick = 0;
+    bool woke_by_video = false;
+    DWORD d3d_retry_tick = 0; // device perdido e a recriação falhou: tenta de novo a cada ~1 s
 
     while (!done) {
         MSG msg;
+        bool only_raw_input = true; // acordou só por tecla de outro app (Raw Input)?
+        bool any_msg = false;
         while (PeekMessageW(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
+            any_msg = true;
+            if (msg.message != WM_INPUT) only_raw_input = false;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
             if (msg.message == WM_QUIT) done = true;
         }
         if (done) break;
+        if (!any_msg) only_raw_input = false;
 
         {
             std::string ext;
@@ -761,9 +807,36 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
                 ui.OnDeviceRestored(g_d3d_device, g_d3d_ctx);
                 g_resize_w = g_resize_h = 0;
                 g_swapchain_occluded = false;
+                d3d_retry_tick = 0;
                 velox::AppendAppLog("[D3D11] Device restaurado com sucesso.");
+            } else {
+                // Driver ainda reiniciando: antes ficava sem device para sempre (janela congelada). Tenta de novo em ~1 s
+                CleanupDeviceD3D();
+                d3d_retry_tick = GetTickCount() + 1000u;
+                velox::AppendAppLog("[D3D11] Recriação do device falhou — nova tentativa em 1 s.");
             }
         };
+
+        if (d3d_retry_tick != 0) {
+            if (static_cast<int32_t>(GetTickCount() - d3d_retry_tick) >= 0) {
+                if (CreateDeviceD3D(hwnd)) {
+                    ImGui_ImplDX11_Init(g_d3d_device, g_d3d_ctx);
+                    ui.OnDeviceRestored(g_d3d_device, g_d3d_ctx);
+                    g_resize_w = g_resize_h = 0;
+                    g_swapchain_occluded = false;
+                    d3d_retry_tick = 0;
+                    velox::AppendAppLog("[D3D11] Device restaurado na nova tentativa.");
+                } else {
+                    CleanupDeviceD3D();
+                    d3d_retry_tick = GetTickCount() + 1000u;
+                }
+            }
+            if (d3d_retry_tick != 0) {
+                core.TickUi();
+                MsgWaitForMultipleObjects(0, nullptr, FALSE, 100, QS_ALLINPUT);
+                continue;
+            }
+        }
 
         if (g_resize_w != 0 && g_resize_h != 0) {
             CleanupRenderTarget();
@@ -786,6 +859,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         }
 
         const uint64_t cur_state_ver = core.StateVersion();
+        // Janela visível mas outro app em foco (jogo): cada tecla do jogo chega aqui por Raw Input.
+        // Sem mudança de estado nem animação, não redesenha por causa dela (só processa os atalhos)
+        const DWORD since_render = GetTickCount() - last_render_tick;
+        if (only_raw_input && !ui.WantsHighFps() && !ui.WantsActiveAnimation() &&
+            cur_state_ver == last_rendered_state_ver && ImGui::GetFrameCount() >= 3 && since_render < 400u) {
+            core.TickUi();
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 400u - since_render, QS_ALLINPUT);
+            continue;
+        }
+        last_render_tick = GetTickCount();
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
@@ -808,11 +891,22 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         const bool high_fps = ui.WantsHighFps();
         const bool low_power = core.Config().low_power_mode;
         if (high_fps) {
-            if (g_allow_tearing) {
+            // Assistindo stream: quadro de vídeo novo sai na hora (sem esperar o vsync, menor atraso);
+            // o resto (mouse, animação) vai no vsync, que já limita à taxa do monitor
+            if (g_allow_tearing && woke_by_video) {
                 phr = g_swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING);
-                if (phr == S_OK) std::this_thread::sleep_for(std::chrono::milliseconds(4));
             } else {
                 phr = g_swap_chain->Present(1, 0);
+            }
+            woke_by_video = false;
+            if (phr == S_OK) {
+                // Antes redesenhava ~200 vezes por segundo sem parar. Agora dorme até chegar quadro novo do
+                // stream (no ritmo do stream), entrada do usuário, ou 100 ms (contadores da telemetria)
+                HANDLE vev = core.VideoFrameEvent();
+                const DWORD since_in = GetTickCount() - g_last_input_tick;
+                const DWORD wait_ms = (since_in < 150u) ? 16u : 100u;
+                const DWORD wr = MsgWaitForMultipleObjects(vev ? 1u : 0u, vev ? &vev : nullptr, FALSE, wait_ms, QS_ALLINPUT);
+                woke_by_video = (vev && wr == WAIT_OBJECT_0);
             }
         } else {
             phr = g_swap_chain->Present(1, 0);
@@ -845,6 +939,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     }
 
     core.SetUiWakeWindow(nullptr, 0);
+    velox::global_keys::Unregister();
     RemoveTrayIcon();
     ui.Shutdown();
     g_core_ptr = nullptr;
@@ -862,5 +957,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     if (app_icon_big) DestroyIcon(app_icon_big);
     if (app_icon_small) DestroyIcon(app_icon_small);
     CoUninitialize();
+    if (single_instance_mtx) {
+        if (owns_instance) ReleaseMutex(single_instance_mtx);
+        CloseHandle(single_instance_mtx);
+    }
     return 0;
 }

@@ -161,6 +161,9 @@ public:
     int RecvBatch(BatchRecvSlot* slots, int max_pkts, int timeout_ms = 20);
 
     void Close();
+    // Acorda um RecvFrom parado em outra thread (manda 1 byte para a própria porta pelo loopback).
+    // Fechar o socket nem sempre tira o select() da espera no Windows.
+    void WakeRecv();
 
 private:
     SOCKET sock_ = INVALID_SOCKET;
