@@ -47,6 +47,20 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(mbedtls)
 
+# Xiph libopus v1.5.2 (codec de latência ultrabaixa: voz/stream no cliente e o bot de música no servidor)
+set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
+set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    opus
+    GIT_REPOSITORY https://github.com/xiph/opus.git
+    GIT_TAG        v1.5.2
+    GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(opus)
+
 if(WIN32)
     # 1. Dear ImGui v1.91.9 (interface immediate-mode acelerada por GPU, sem o peso de Electron/Chromium)
     FetchContent_Declare(
@@ -70,20 +84,6 @@ if(WIN32)
         ${imgui_SOURCE_DIR}/backends
     )
     target_link_libraries(velox_imgui PUBLIC d3d11 dxgi dwmapi)
-
-    # 2. Xiph libopus v1.5.2 (codec de latência ultrabaixa para VOIP e áudio estéreo de stream)
-    set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
-    set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
-    set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
-    set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
-    set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
-    FetchContent_Declare(
-        opus
-        GIT_REPOSITORY https://github.com/xiph/opus.git
-        GIT_TAG        v1.5.2
-        GIT_SHALLOW    TRUE
-    )
-    FetchContent_MakeAvailable(opus)
 
     # 3. Xiph/Mozilla RNNoise v0.1.1 (supressão de ruído por rede neural GRU embutida e VAD neural)
     FetchContent_Declare(
@@ -163,9 +163,12 @@ gabcord_apply_warnings(velox_common)
 # Núcleo de servidor reutilizável (linkado tanto pelo gabcord_server QUANTO pelo GABCORD.exe do Windows)
 add_library(velox_server_core STATIC
     src/server/velox_server.cpp
+    src/server/velox_server_bot.cpp
+    src/server/velox_server_soundboard.cpp
+    src/server/music_bot.cpp
 )
 target_include_directories(velox_server_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(velox_server_core PUBLIC velox_common)
+target_link_libraries(velox_server_core PUBLIC velox_common opus)
 gabcord_apply_warnings(velox_server_core)
 
 # Executável de servidor headless independente (Windows + Linux ARM64/x86_64)
@@ -183,11 +186,12 @@ if(WIN32)
 add_library(velox_audio STATIC
     src/audio/audio_dsp.cpp
     src/audio/sound_effects.cpp
+    src/audio/soundboard.cpp
     src/audio/voice_note.cpp
     src/audio/wasapi_audio.cpp
 )
 target_include_directories(velox_audio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(velox_audio PUBLIC velox_common opus velox_rnnoise ole32 avrt mmdevapi winmm ksuser)
+target_link_libraries(velox_audio PUBLIC velox_common opus velox_rnnoise ole32 avrt mmdevapi winmm ksuser mfplat mfreadwrite mfuuid)
 gabcord_apply_warnings(velox_audio)
 
 # Motor de vídeo (DXGI Desktop Duplication + D3D11 VideoProcessor + H.264/HEVC por hardware via MF + transporte de vídeo UDP)
@@ -221,8 +225,10 @@ add_executable(GABCORD WIN32
     src/client/media_cache.cpp
     src/client/client_core.cpp
     src/client/client_camera.cpp
+    src/client/client_core_soundboard.cpp
     src/client/app_updater.cpp
     src/client/app_ui.cpp
+    src/client/app_ui_soundboard.cpp
     src/client/client_main.cpp
     src/client/gabcord.rc
 )
@@ -257,6 +263,7 @@ add_executable(gabcord_tests
     src/client/media_cache.cpp
     src/client/client_core.cpp
     src/client/client_camera.cpp
+    src/client/client_core_soundboard.cpp
     src/client/app_updater.cpp
 )
 target_include_directories(gabcord_tests PRIVATE

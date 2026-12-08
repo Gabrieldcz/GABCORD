@@ -289,6 +289,16 @@ public:
     size_t ActiveCameraDecoders() const { return cam_decoder_count_.load(); }
     bool CameraThreadRunning() const { return camera_thread_running_.load(); }
     static constexpr uint32_t kLocalCameraKey = 0;
+    // Soundboard do grupo: sons padrão (sintetizados) + sons personalizados guardados no servidor
+    void RequestSoundboard(uint64_t guild_id);                       // pede a lista (o servidor avisa mudanças depois)
+    bool HasSoundboardList(uint64_t guild_id) const;
+    std::vector<SoundboardSoundInfo> GetSoundboardSounds(uint64_t guild_id) const;
+    bool AddSoundboardSound(uint64_t guild_id, const std::string& file_utf8, const std::string& name,
+                            const std::string& emoji, std::string& out_error);
+    void DeleteSoundboardSound(uint64_t guild_id, const std::string& sound_id);
+    // key = "builtin:..." ou id de som do grupo. Devolve "" se tocou (ou vai tocar ao terminar de baixar) ou o motivo
+    std::string PlaySoundboard(uint64_t guild_id, const std::string& key);
+    bool ConsumeSoundboardNotice(std::string& out_msg, bool& out_is_error);
 
     AudioEngine& Audio() { return audio_; }
     const AudioEngine& Audio() const { return audio_; }
@@ -369,6 +379,7 @@ private:
     void RefreshCloudFriendsAsync();
 
     bool SendControl(const nlohmann::json& j);
+    void HandleSoundboardMessage(const std::string& type, const nlohmann::json& msg);
     void TcpRecvLoop();
     void UdpRecvLoop();
     void HandleControlMessage(const nlohmann::json& msg);
@@ -504,6 +515,16 @@ private:
     std::mutex published_codes_mtx_;
     bool FlushDirtyCloudWorkOnce(const AuthServerConfig& cfg, const std::string& tok, const std::string& uuid);
     void StopFailoverHostIfRunning();
+
+    // Soundboard (client_core_soundboard.cpp)
+    mutable std::mutex sb_mtx_;
+    std::unordered_map<uint64_t, std::vector<SoundboardSoundInfo>> sb_lists_;
+    std::unordered_map<std::string, SoundPcm> sb_pcm_cache_;       // id do som -> PCM já decodificado
+    std::unordered_map<std::string, SoundPcm> sb_pending_add_pcm_; // pedido de envio -> PCM (vira cache quando o servidor aceitar)
+    std::string sb_pending_play_id_;                                // som esperando download para tocar
+    uint32_t sb_pending_play_ms_ = 0;
+    std::deque<std::pair<std::string, bool>> sb_notices_;          // (mensagem, é erro)
+    uint32_t sb_req_seq_ = 0;
 
     // Cache de mídia de perfil (próprio e peers remotos, indexado por hash hex de 64 bits)
     mutable std::mutex media_mtx_;

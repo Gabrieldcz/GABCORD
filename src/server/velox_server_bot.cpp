@@ -1,0 +1,633 @@
+// Bot de música do servidor (GABBOT): entra na call de quem deu /play, toca do YouTube via yt-dlp + ffmpeg
+// e manda Opus ESTÉREO 96 kbps como VoiceAudio para todo mundo do mesmo canal de voz.
+// Uma thread por bot ativo (no máximo um por grupo); sem bot ativo não existe thread nem processo nenhum.
+
+#include "server/velox_server.hpp"
+#include "common/app_paths.hpp"
+
+#include <opus.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+
+namespace velox {
+
+struct VeloxServer::MusicBot {
+    struct Track {
+        std::string target;       // link do YouTube ou "ytsearch1:..."
+        std::string label;        // o que a pessoa digitou (até saber o título)
+        std::string requested_by;
+    };
+
+    uint64_t guild_id = 0;
+    uint64_t voice_channel_id = 0;
+    uint32_t peer_id = 0;
+    MusicBotBackend backend;
+
+    // Tudo abaixo é protegido por mtx
+    std::mutex mtx;
+    std::condition_variable cv;
+    uint64_t text_channel_id = 0;
+    std::deque<Track> queue;
+    bool has_current = false;
+    std::string current_title;
+    bool paused = false;
+    bool skip = false;
+    bool stop = false;
+    int volume_pct = 100;
+    bool speaking = false;
+
+    std::atomic<bool> finished{false};
+    std::thread th;
+};
+
+static PeerInfo BuildBotPeerInfo(uint32_t peer_id, uint64_t gid, uint64_t vcid, bool speaking, const std::string& title) {
+    PeerInfo p{};
+    p.id = peer_id;
+    p.account_id = 0;
+    p.handle = kMusicBotHandle;
+    p.username = kMusicBotName;
+    p.accent_color = kMusicBotColor;
+    p.banner_color = kMusicBotColor;
+    p.bio = "Bot de música do GABCORD. Digite /ajuda no chat para ver os comandos.";
+    p.custom_status = title.empty() ? std::string("Use /play <música>") : ("Tocando: " + title);
+    p.online = true;
+    p.voice_guild_id = gid;
+    p.voice_channel_id = vcid;
+    p.speaking = speaking;
+    return p;
+}
+
+void VeloxServer::SetMusicBotBackend(MusicBotBackend backend) {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    bot_backend_ = std::move(backend);
+    bot_backend_ready_ = true;
+}
+
+size_t VeloxServer::ActiveMusicBotCount() const {
+    std::lock_guard<std::mutex> lk(bots_mtx_);
+    return music_bots_.size();
+}
+
+void VeloxServer::AppendBotPeersLocked(std::vector<PeerInfo>& out) const {
+    std::lock_guard<std::mutex> blk(bots_mtx_);
+    for (const auto& [gid, b] : music_bots_) {
+        if (!b) continue;
+        std::lock_guard<std::mutex> lk(b->mtx);
+        if (b->stop) continue;
+        out.push_back(BuildBotPeerInfo(b->peer_id, b->guild_id, b->voice_channel_id, b->speaking, b->current_title));
+    }
+}
+
+void VeloxServer::PostBotChatLocked(uint64_t guild_id, uint64_t channel_id, const std::string& text) {
+    auto git = guilds_.find(guild_id);
+    if (git == guilds_.end() || text.empty()) return;
+    bool text_channel = false;
+    for (const auto& ch : git->second.info.channels) {
+        if (ch.id == channel_id && ch.type == ChannelType::Text) { text_channel = true; break; }
+    }
+    if (!text_channel) return;
+
+    ChatMessage cm;
+    cm.id = next_message_id_++;
+    cm.channel_id = channel_id;
+    cm.author_id = BotPeerIdForGuild(guild_id);
+    cm.author_account_id = 0;
+    cm.author_name = kMusicBotName;
+    cm.author_color = kMusicBotColor;
+    cm.content = text.size() > 2000 ? text.substr(0, 2000) : text;
+    cm.timestamp_ms = NowEpochMs();
+    cm.is_system = false;
+
+    channel_messages_[channel_id].push_back(cm);
+    EvictOverflowMessagesLocked(channel_id);
+    QueueCloudMessageDirtyLocked(guild_id, channel_id, cm, false);
+    MarkStateDirtyLocked();
+    BroadcastToGuildMembersLocked(guild_id, nlohmann::json{
+        {"type", "chat_message"},
+        {"guild_id", guild_id},
+        {"message", cm}
+    });
+}
+
+void VeloxServer::BotPostChat(const std::shared_ptr<MusicBot>& bot, const std::string& text) {
+    uint64_t cid = 0;
+    {
+        std::lock_guard<std::mutex> lk(bot->mtx);
+        cid = bot->text_channel_id;
+    }
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    if (!running_.load()) return;
+    PostBotChatLocked(bot->guild_id, cid, text);
+}
+
+void VeloxServer::BotBroadcastPeer(const std::shared_ptr<MusicBot>& bot) {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    if (!running_.load()) return;
+    PeerInfo p;
+    {
+        std::lock_guard<std::mutex> blk(bot->mtx);
+        if (bot->stop) return;
+        p = BuildBotPeerInfo(bot->peer_id, bot->guild_id, bot->voice_channel_id, bot->speaking, bot->current_title);
+    }
+    BroadcastPeerUpdateLocked(p);
+}
+
+void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSession>& session, uint64_t gid,
+                                              uint64_t cid, const ParsedBotCommand& cmd) {
+    auto reply = [&](const std::string& t) { PostBotChatLocked(gid, cid, t); };
+    if (!cmd.error.empty()) { reply(cmd.error); return; }
+    if (cmd.cmd == BotCmd::Help) { reply(MusicBotHelpText()); return; }
+
+    std::shared_ptr<MusicBot> bot;
+    {
+        std::lock_guard<std::mutex> blk(bots_mtx_);
+        auto it = music_bots_.find(gid);
+        if (it != music_bots_.end()) bot = it->second;
+    }
+    const bool in_voice = session->info.voice_guild_id == gid && session->info.voice_channel_id != 0;
+    const std::string who = session->info.username;
+
+    if (cmd.cmd == BotCmd::Queue) {
+        if (!bot) { reply("A fila está vazia. Use /play <música>."); return; }
+        std::string txt;
+        {
+            std::lock_guard<std::mutex> lk(bot->mtx);
+            if (bot->has_current) {
+                txt = std::string(bot->paused ? "Pausado: " : "Tocando agora: ") +
+                      (bot->current_title.empty() ? std::string("(carregando...)") : bot->current_title);
+            } else {
+                txt = "Nada tocando agora.";
+            }
+            if (bot->queue.empty()) {
+                txt += "\nFila vazia.";
+            } else {
+                txt += "\nNa fila:";
+                int n = 1;
+                for (const auto& t : bot->queue) {
+                    txt += "\n" + std::to_string(n++) + ". " + t.label + "  (pedido por " + t.requested_by + ")";
+                    if (n > 10 && bot->queue.size() > 10) {
+                        txt += "\n... e mais " + std::to_string(bot->queue.size() - 10);
+                        break;
+                    }
+                }
+            }
+            txt += "\nVolume: " + std::to_string(bot->volume_pct) + "%";
+        }
+        reply(txt);
+        return;
+    }
+
+    if (cmd.cmd == BotCmd::Play) {
+        if (!in_voice) {
+            reply("Entre num canal de voz deste grupo primeiro, pra eu saber onde tocar.");
+            return;
+        }
+        if (!bot_backend_ready_) {
+            std::string state_dir = ".";
+            const std::filesystem::path sp = PathFromUtf8(state_file_);
+            if (sp.has_parent_path()) {
+                const auto u8 = sp.parent_path().u8string();
+                state_dir.assign(u8.begin(), u8.end());
+            }
+            bot_backend_ = MakeDefaultMusicBotBackend(MusicBotConfig::FromEnvironment(state_dir));
+            bot_backend_ready_ = true;
+        }
+        if (bot_backend_.check) {
+            const std::string err = bot_backend_.check();
+            if (!err.empty()) { reply(err); return; }
+        }
+        std::string target, err;
+        if (!ResolvePlayTarget(cmd.arg, target, err)) { reply(err); return; }
+        MusicBot::Track tr;
+        tr.target = target;
+        tr.label = cmd.arg.size() > 120 ? cmd.arg.substr(0, 117) + "..." : cmd.arg;
+        tr.requested_by = who;
+
+        if (bot) {
+            std::lock_guard<std::mutex> lk(bot->mtx);
+            if (bot->stop) {
+                reply("Estou saindo da call, manda o /play de novo daqui a um segundo.");
+                return;
+            }
+            if (bot->voice_channel_id != session->info.voice_channel_id) {
+                reply("Já estou tocando em outro canal de voz deste grupo. Entre lá pra pedir músicas.");
+                return;
+            }
+            if (bot->queue.size() >= kMusicBotMaxQueue) {
+                reply("A fila está cheia (" + std::to_string(kMusicBotMaxQueue) + " músicas).");
+                return;
+            }
+            bot->text_channel_id = cid;
+            bot->queue.push_back(tr);
+            const size_t pos = bot->queue.size();
+            if (bot->has_current) reply("Adicionado à fila (#" + std::to_string(pos) + "): " + tr.label);
+            bot->cv.notify_all();
+            return;
+        }
+
+        auto nb = std::make_shared<MusicBot>();
+        nb->guild_id = gid;
+        nb->voice_channel_id = session->info.voice_channel_id;
+        nb->peer_id = BotPeerIdForGuild(gid);
+        nb->backend = bot_backend_;
+        nb->text_channel_id = cid;
+        nb->queue.push_back(tr);
+        {
+            std::lock_guard<std::mutex> blk(bots_mtx_);
+            // Junta as threads de bots que já terminaram (só as que já marcaram finished: join instantâneo, sem lock)
+            for (auto it = retired_bots_.begin(); it != retired_bots_.end();) {
+                if ((*it)->finished.load()) {
+                    if ((*it)->th.joinable()) (*it)->th.join();
+                    it = retired_bots_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            music_bots_[gid] = nb;
+        }
+        nb->th = std::thread(&VeloxServer::MusicBotThread, this, nb);
+        BroadcastStateSyncLocked(); // o bot aparece na call para todo mundo
+        Log("[Bot] GABBOT entrou na call (guild " + std::to_string(gid) + ", canal " +
+            std::to_string(nb->voice_channel_id) + ") a pedido de " + who);
+        return;
+    }
+
+    // Comandos de controle: precisa ter bot e estar no mesmo canal de voz dele
+    if (!bot) {
+        reply("Não tem nada tocando. Use /play <música>.");
+        return;
+    }
+    if (!in_voice || session->info.voice_channel_id != bot->voice_channel_id) {
+        reply("Entre no canal de voz do bot pra controlar a música.");
+        return;
+    }
+    std::string answer;
+    {
+        std::lock_guard<std::mutex> lk(bot->mtx);
+        switch (cmd.cmd) {
+        case BotCmd::Pause:
+            if (!bot->has_current) answer = "Não tem nada tocando.";
+            else if (bot->paused) answer = "Já está pausado. Use /continuar.";
+            else { bot->paused = true; answer = "Pausado. Use /continuar pra voltar."; }
+            break;
+        case BotCmd::Resume:
+            if (!bot->paused) answer = bot->has_current ? "Já está tocando." : "Não tem nada tocando.";
+            else { bot->paused = false; answer = "Voltando a tocar."; }
+            break;
+        case BotCmd::Skip:
+            if (!bot->has_current) answer = "Não tem nada tocando.";
+            else {
+                bot->skip = true;
+                bot->paused = false;
+                answer = "Pulando: " + (bot->current_title.empty() ? std::string("música atual") : bot->current_title);
+            }
+            break;
+        case BotCmd::Stop:
+            bot->stop = true;
+            bot->queue.clear();
+            answer = "Parei a música e saí da call. Até mais!";
+            break;
+        case BotCmd::Volume:
+            if (cmd.volume < 0) {
+                answer = "Volume atual do bot: " + std::to_string(bot->volume_pct) + "%. Use /volume <0 a 200>.";
+            } else {
+                bot->volume_pct = std::clamp(cmd.volume, 0, kMusicBotMaxVolume);
+                answer = "Volume do bot: " + std::to_string(bot->volume_pct) + "% (para todos na call).";
+            }
+            break;
+        default:
+            break;
+        }
+        bot->text_channel_id = cid;
+        bot->cv.notify_all();
+    }
+    if (!answer.empty()) reply(answer);
+    if (cmd.cmd == BotCmd::Stop) {
+        // Some da lista da call na hora (a thread termina sozinha em seguida)
+        BroadcastStateSyncLocked();
+        Log("[Bot] /parar por " + who + " (guild " + std::to_string(gid) + ")");
+    }
+}
+
+void VeloxServer::StopAllMusicBots() {
+    std::vector<std::shared_ptr<MusicBot>> all;
+    {
+        std::lock_guard<std::mutex> blk(bots_mtx_);
+        for (auto& [gid, b] : music_bots_) all.push_back(b);
+        for (auto& b : retired_bots_) all.push_back(b);
+    }
+    for (auto& b : all) {
+        {
+            std::lock_guard<std::mutex> lk(b->mtx);
+            b->stop = true;
+        }
+        b->cv.notify_all();
+    }
+    for (auto& b : all) {
+        if (b->th.joinable() && b->th.get_id() != std::this_thread::get_id()) b->th.join();
+    }
+    std::lock_guard<std::mutex> blk(bots_mtx_);
+    music_bots_.clear();
+    retired_bots_.clear();
+}
+
+void VeloxServer::MusicBotThread(std::shared_ptr<MusicBot> bot) {
+    using Clock = std::chrono::steady_clock;
+    using std::chrono::milliseconds;
+    constexpr int kFrame = 960;             // 20 ms a 48 kHz
+    constexpr size_t kFifoMax = 48000u * 2u; // 1 s de PCM estéreo guardado à frente
+
+    int oerr = 0;
+    OpusEncoder* enc = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &oerr);
+    if (enc) {
+        opus_encoder_ctl(enc, OPUS_SET_BITRATE(96000));
+        opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
+        opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(5)); // leve para a VM de 1/8 de OCPU
+        opus_encoder_ctl(enc, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_FULLBAND));
+        opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(1));
+        opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(5));
+    }
+
+    std::vector<int16_t> fifo;
+    fifo.reserve(kFifoMax + kFrame * 16);
+    std::vector<int16_t> rd(static_cast<size_t>(kFrame) * 2u * 8u);
+    std::vector<float> pcm(static_cast<size_t>(kFrame) * 2u);
+    uint8_t opus_out[1500];
+    uint8_t pkt[kMaxUdpDatagramBytes];
+    std::vector<std::pair<Endpoint, std::shared_ptr<UdpCipher>>> targets;
+
+    std::unique_ptr<BotAudioSource> src;
+    MusicBot::Track cur{};
+    bool announced = false;
+    bool eof = false;
+    uint64_t frames_sent = 0;
+    uint32_t seq = 1;
+    bool speaking = false;
+    auto now = Clock::now();
+    auto track_start = now;
+    auto idle_since = now;
+    auto paused_since = now;
+    bool was_paused = false;
+    auto last_sent = now - milliseconds(1000);
+    auto last_human_check = now - milliseconds(1000);
+    auto next_tick = now;
+    std::string exit_msg;
+
+    auto set_speaking = [&](bool v) {
+        if (speaking == v) return;
+        speaking = v;
+        {
+            std::lock_guard<std::mutex> lk(bot->mtx);
+            bot->speaking = v;
+        }
+        BotBroadcastPeer(bot);
+    };
+    auto end_track = [&]() {
+        if (src) src->Kill();
+        src.reset();
+        fifo.clear();
+        eof = false;
+        {
+            std::lock_guard<std::mutex> lk(bot->mtx);
+            bot->has_current = false;
+            bot->current_title.clear();
+            bot->paused = false;
+        }
+        idle_since = Clock::now();
+        set_speaking(false);
+    };
+
+    if (!enc) {
+        exit_msg = "Falha interna no codificador de áudio do bot.";
+        Log("[Bot] opus_encoder_create falhou: " + std::to_string(oerr));
+    }
+
+    while (enc && running_.load()) {
+        bool stop = false, skip = false, paused = false;
+        int vol = 100;
+        bool got_next = false;
+        MusicBot::Track next{};
+        {
+            std::lock_guard<std::mutex> lk(bot->mtx);
+            stop = bot->stop;
+            skip = bot->skip;
+            bot->skip = false;
+            paused = bot->paused;
+            vol = bot->volume_pct;
+            if (!stop && !src && !skip && !bot->queue.empty()) {
+                next = std::move(bot->queue.front());
+                bot->queue.pop_front();
+                bot->has_current = true;
+                bot->current_title.clear();
+                bot->paused = false;
+                paused = false;
+                got_next = true;
+            }
+        }
+        if (stop) break;
+        if (skip && src) {
+            end_track();
+            continue;
+        }
+        if (got_next) {
+            std::string err;
+            src = bot->backend.open ? bot->backend.open(next.target, err) : nullptr;
+            if (!src) {
+                {
+                    std::lock_guard<std::mutex> lk(bot->mtx);
+                    bot->has_current = false;
+                }
+                BotPostChat(bot, err.empty() ? std::string("Não consegui abrir essa música.") : err);
+                idle_since = Clock::now();
+                continue;
+            }
+            cur = std::move(next);
+            track_start = Clock::now();
+            frames_sent = 0;
+            announced = false;
+            eof = false;
+            fifo.clear();
+            Log("[Bot] Abrindo: " + cur.target);
+        }
+
+        now = Clock::now();
+        // A call ficou sem humanos? O bot sai junto
+        if (now - last_human_check >= milliseconds(500)) {
+            last_human_check = now;
+            size_t humans = 0;
+            {
+                std::lock_guard<std::mutex> slk(sfu_mtx_);
+                for (const auto& r : sfu_routes_) {
+                    if (r.alive && r.voice_channel_id == bot->voice_channel_id) ++humans;
+                }
+            }
+            if (humans == 0) {
+                exit_msg = "Todo mundo saiu da call, então eu saí também.";
+                break;
+            }
+        }
+
+        if (!src) {
+            set_speaking(false);
+            if (now - idle_since >= milliseconds(bot->backend.idle_timeout_ms)) {
+                exit_msg = "A fila acabou, então saí da call. É só usar /play de novo!";
+                break;
+            }
+            std::unique_lock<std::mutex> lk(bot->mtx);
+            bot->cv.wait_for(lk, milliseconds(200), [&] { return bot->stop || !bot->queue.empty(); });
+            continue;
+        }
+
+        if (paused) {
+            if (!was_paused) { was_paused = true; paused_since = now; }
+            set_speaking(false);
+            if (now - paused_since >= milliseconds(bot->backend.paused_timeout_ms)) {
+                exit_msg = "Fiquei pausado tempo demais, então saí da call.";
+                break;
+            }
+            std::unique_lock<std::mutex> lk(bot->mtx);
+            bot->cv.wait_for(lk, milliseconds(100), [&] { return bot->stop || !bot->paused || bot->skip; });
+            next_tick = Clock::now();
+            continue;
+        }
+        was_paused = false;
+
+        // Puxa o PCM disponível (não bloqueia) até ter ~1 s guardado
+        while (!eof && fifo.size() < kFifoMax) {
+            const int room = static_cast<int>(std::min<size_t>((kFifoMax - fifo.size()) / 2u, rd.size() / 2u));
+            if (room <= 0) break;
+            const int n = src->ReadAvailable(rd.data(), room);
+            if (n > 0) {
+                fifo.insert(fifo.end(), rd.begin(), rd.begin() + static_cast<std::ptrdiff_t>(n) * 2);
+            } else {
+                if (n < 0) eof = true;
+                break;
+            }
+        }
+
+        if (!announced) {
+            std::string title = src->Title();
+            const bool have_audio = fifo.size() >= static_cast<size_t>(kFrame) * 2u;
+            if (!title.empty() || (have_audio && Clock::now() - track_start > milliseconds(2500)) ||
+                (eof && have_audio)) {
+                if (title.empty()) title = cur.label;
+                {
+                    std::lock_guard<std::mutex> lk(bot->mtx);
+                    bot->current_title = title;
+                }
+                announced = true;
+                BotPostChat(bot, "Tocando agora: " + title + "  (pedido por " + cur.requested_by + ")");
+                BotBroadcastPeer(bot);
+            }
+        }
+
+        if (fifo.size() >= static_cast<size_t>(kFrame) * 2u) {
+            if (frames_sent == 0 || Clock::now() - last_sent > milliseconds(300)) next_tick = Clock::now();
+            std::this_thread::sleep_until(next_tick);
+
+            // Volume (0..200%) + limitador suave para 200% não estourar
+            const float gain = static_cast<float>(std::clamp(vol, 0, kMusicBotMaxVolume)) / 100.0f;
+            for (size_t i = 0; i < pcm.size(); ++i) {
+                float s = static_cast<float>(fifo[i]) * (gain / 32768.0f);
+                if (std::fabs(s) > 0.9f) s = 0.9f * std::tanh(s / 0.9f);
+                pcm[i] = s;
+            }
+            fifo.erase(fifo.begin(), fifo.begin() + static_cast<std::ptrdiff_t>(kFrame) * 2);
+
+            const int enc_len = opus_encode_float(enc, pcm.data(), kFrame, opus_out, static_cast<opus_int32>(sizeof(opus_out)));
+            if (enc_len > 0) {
+                UdpAudioPacketHeader hdr{};
+                hdr.type = UdpPacketType::VoiceAudio;
+                hdr.flags = kAudioFlagSpeaking | kAudioFlagStereo;
+                hdr.payload_len = static_cast<uint16_t>(enc_len);
+                hdr.sender_id = bot->peer_id;
+                hdr.udp_token = 0;
+                hdr.seq = seq++;
+                hdr.timestamp_ms = NowSteadyMs();
+                const size_t pn = SerializeUdpAudioInto(hdr, opus_out, static_cast<size_t>(enc_len), pkt, sizeof(pkt));
+                if (pn > 0) {
+                    targets.clear();
+                    {
+                        std::lock_guard<std::mutex> slk(sfu_mtx_);
+                        for (const auto& r : sfu_routes_) {
+                            // Quem está ensurdecido não recebe nada (igual à voz das pessoas)
+                            if (!r.alive || !r.udp_ep.valid || r.deafened) continue;
+                            if (r.voice_channel_id == bot->voice_channel_id) targets.emplace_back(r.udp_ep, r.cipher);
+                        }
+                    }
+                    for (const auto& [ep, c] : targets) SendSfuSealed(pkt, pn, ep, c);
+                    stat_voice_pkts_.fetch_add(targets.size(), std::memory_order_relaxed);
+                    stat_udp_bytes_.fetch_add(targets.size() * static_cast<uint64_t>(pn), std::memory_order_relaxed);
+                }
+            }
+            ++frames_sent;
+            last_sent = Clock::now();
+            next_tick += milliseconds(20);
+            if (Clock::now() - next_tick > milliseconds(200)) next_tick = Clock::now();
+            set_speaking(true);
+            continue;
+        }
+
+        if (eof) {
+            if (frames_sent == 0) {
+                std::string e = src->ErrorText();
+                if (e.empty()) {
+                    e = "Não consegui tocar \"" + cur.label +
+                        "\" (pode ser longo demais — o limite é 2 h —, ser uma live ou estar indisponível).";
+                }
+                BotPostChat(bot, e);
+                Log("[Bot] Música sem áudio: " + cur.target);
+            }
+            end_track();
+            continue;
+        }
+
+        if (frames_sent == 0 && Clock::now() - track_start > milliseconds(bot->backend.first_audio_timeout_ms)) {
+            BotPostChat(bot, "O YouTube demorou demais pra responder, pulei \"" + cur.label + "\".");
+            Log("[Bot] Tempo esgotado esperando áudio: " + cur.target);
+            end_track();
+            continue;
+        }
+
+        // Ainda carregando (yt-dlp) ou buffer vazio por um instante
+        if (speaking && Clock::now() - last_sent > milliseconds(400)) set_speaking(false);
+        std::this_thread::sleep_for(milliseconds(10));
+    }
+
+    if (src) src->Kill();
+    src.reset();
+    if (enc) opus_encoder_destroy(enc);
+
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        bool was_stopped = false;
+        uint64_t cid = 0;
+        {
+            std::lock_guard<std::mutex> blk(bots_mtx_);
+            auto it = music_bots_.find(bot->guild_id);
+            if (it != music_bots_.end() && it->second == bot) music_bots_.erase(it);
+            retired_bots_.push_back(bot);
+        }
+        {
+            std::lock_guard<std::mutex> blk(bot->mtx);
+            was_stopped = bot->stop;
+            bot->stop = true;
+            bot->speaking = false;
+            bot->queue.clear();
+            cid = bot->text_channel_id;
+        }
+        if (running_.load()) {
+            // Quem deu /parar já recebeu a resposta; nos outros casos avisa por que saiu
+            if (!was_stopped && !exit_msg.empty()) PostBotChatLocked(bot->guild_id, cid, exit_msg);
+            BroadcastStateSyncLocked();
+        }
+    }
+    Log("[Bot] GABBOT saiu da call (guild " + std::to_string(bot->guild_id) + ")");
+    bot->finished.store(true);
+}
+
+} // namespace velox

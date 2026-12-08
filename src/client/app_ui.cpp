@@ -2148,6 +2148,23 @@ void AppUI::ApplyThemeAndFonts(float dpi_scale) {
     } else {
         font_regular_ = io.Fonts->AddFontDefault();
     }
+    // Símbolos do soundboard (★ ♪ ⚡ ...): só os poucos glifos da paleta, mesclados na fonte normal (atlas quase não cresce)
+    {
+        static ImWchar sb_ranges[kSoundboardEmojiCount * 2 + 1] = {};
+        if (sb_ranges[0] == 0) {
+            for (size_t i = 0; i < kSoundboardEmojiCount; ++i) {
+                sb_ranges[i * 2] = static_cast<ImWchar>(kSoundboardEmojiCodepoints[i]);
+                sb_ranges[i * 2 + 1] = static_cast<ImWchar>(kSoundboardEmojiCodepoints[i]);
+            }
+        }
+        const char* sym_path = "C:/Windows/Fonts/seguisym.ttf";
+        if (font_regular_ && GetFileAttributesA(sym_path) != INVALID_FILE_ATTRIBUTES) {
+            ImFontConfig mcfg = fcfg;
+            mcfg.MergeMode = true;
+            mcfg.GlyphMinAdvanceX = base_sz;
+            io.Fonts->AddFontFromFileTTF(sym_path, base_sz, &mcfg, sb_ranges);
+        }
+    }
 
     const char* weight_path = (GetFileAttributesA(semi_path) != INVALID_FILE_ATTRIBUTES)
                                   ? semi_path
@@ -2981,6 +2998,7 @@ void AppUI::Render() {
         }
     }
 
+    PollSoundboardNotices();
     RenderToast(vp);
     RenderUpdateCard(snap, vp);
     RenderImageLightbox();
@@ -5511,6 +5529,20 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             }
             if (font_semibold_) ImGui::PopFont();
 
+            if (IsBotPeerId(m.author_id)) {
+                // Selo "BOT" ao lado do nome do GABBOT (bot de música do servidor)
+                ImGui::SameLine(0, S(6.0f));
+                if (font_small_) ImGui::PushFont(font_small_);
+                const ImVec2 bp = ImGui::GetCursorScreenPos();
+                const ImVec2 bts = ImGui::CalcTextSize("BOT");
+                const ImVec2 bsz(bts.x + S(10.0f), bts.y + S(2.0f));
+                ImGui::Dummy(bsz);
+                dl->AddRectFilled(ImVec2(bp.x, bp.y + S(2.0f)), ImVec2(bp.x + bsz.x, bp.y + S(2.0f) + bsz.y),
+                                  IM_COL32(88, 101, 242, 255), S(4.0f));
+                dl->AddText(ImVec2(bp.x + S(5.0f), bp.y + S(3.0f)), IM_COL32(255, 255, 255, 255), "BOT");
+                if (font_small_) ImGui::PopFont();
+            }
+
             ImGui::SameLine(0, S(8.0f));
             if (font_small_) ImGui::PushFont(font_small_);
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "%s", FormatTimeHHMM(m.timestamp_ms).c_str());
@@ -7432,6 +7464,9 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             viewing_voice_stage_ = false;
             stream_theatre_mode_ = false;
         }
+
+        // Soundboard: botão redondo à direita da pílula de controles
+        RenderSoundboardButton(ImVec2(p1.x + S(14.0f), sy), csz, snap);
         ImGui::EndChild();
     }
 
@@ -8922,6 +8957,19 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
                 core_->Audio().PlaySoundCue(SoundCue::CallJoin);
             }
             if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        }
+
+        ImGui::Dummy(ImVec2(0, S(6.0f)));
+        {
+            float sb_pct = acfg.soundboard_volume * 100.0f;
+            char sv[24];
+            std::snprintf(sv, sizeof(sv), "%.0f%%", sb_pct);
+            draw_slider_hdr("VOLUME DO SOUNDBOARD", sv);
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+            if (ImGui::SliderFloat("##sbv", &sb_pct, 0.0f, 150.0f, "")) {
+                acfg.soundboard_volume = sb_pct / 100.0f;
+                changed = true;
+            }
         }
 
         ImGui::Dummy(ImVec2(0, S(6.0f)));

@@ -93,6 +93,9 @@ private:
     void RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_guild, const ChannelInfo* active_text_ch);
     void RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active_guild, const VideoTelemetry& telem);
     void RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active_guild);
+    // Soundboard (app_ui_soundboard.cpp): botão redondo na barra da call + painel de sons
+    void RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSnapshot& snap);
+    void PollSoundboardNotices();
     void RenderPeerContextMenu(const PeerInfo& peer, const GuildInfo* active_guild, const ClientSnapshot& snap, bool is_self);
 
     // Modais estáticos limpos (todos aceitam fechar pelo X, pelo ESC e clicando no fundo fora)
@@ -166,6 +169,15 @@ private:
     ImFont* font_semibold_ = nullptr;
     ImFont* font_title_ = nullptr;
     ImFont* font_small_ = nullptr;
+
+    // Soundboard
+    bool sb_panel_open_ = false;
+    bool sb_add_mode_ = false;
+    uint64_t sb_list_requested_guild_ = 0;
+    std::string sb_add_file_;
+    char sb_add_name_[64] = {};
+    int sb_add_emoji_ = 0;
+    std::string sb_add_error_;
 
     uint64_t selected_guild_id_ = 0;
     uint64_t selected_text_channel_id_ = 0;

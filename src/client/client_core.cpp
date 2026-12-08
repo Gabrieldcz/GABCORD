@@ -88,7 +88,7 @@ void ClientCore::Initialize() {
 
         UdpAudioPacketHeader hdr{};
         hdr.type = UdpPacketType::VoiceAudio;
-        hdr.flags = speaking ? 1 : 0;
+        hdr.flags = speaking ? kAudioFlagSpeaking : 0;
         hdr.payload_len = static_cast<uint16_t>(len);
         hdr.sender_id = pid;
         hdr.udp_token = tok;
@@ -4127,6 +4127,10 @@ void ClientCore::TcpRecvLoop() {
 void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
     const std::string type = msg.value("type", std::string{});
     if (type == "keepalive_ack") return;
+    if (type.rfind("soundboard_", 0) == 0) {
+        HandleSoundboardMessage(type, msg);
+        return;
+    }
 
     if (type == "auth_result") {
         bool ok = msg.value("ok", false);
@@ -4924,7 +4928,8 @@ void ClientCore::UdpRecvLoop() {
             UdpAudioPacketHeader hdr;
             if (DeserializeUdpAudioHeader(data, n, hdr)) {
                 audio_.PushRemoteVoicePacket(hdr.sender_id, hdr.seq,
-                                             data + kUdpAudioHeaderSize, hdr.payload_len);
+                                             data + kUdpAudioHeaderSize, hdr.payload_len,
+                                             (hdr.flags & kAudioFlagStereo) != 0);
             }
             return;
         }

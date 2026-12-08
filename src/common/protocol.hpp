@@ -38,6 +38,18 @@ struct UdpNatPunchPacket {
 };
 constexpr size_t kUdpNatPunchPacketSize = 24;
 
+// Bits de flags do UdpAudioPacketHeader (VoiceAudio / StreamAudio)
+constexpr uint8_t kAudioFlagSpeaking = 0x01; // remetente está falando (VAD aberto)
+constexpr uint8_t kAudioFlagStereo   = 0x02; // payload Opus ESTÉREO (bot de música): o cliente usa decoder de 2 canais
+
+// IDs de peer reservados para os bots do servidor (um bot de música por grupo); nunca colidem com sessões reais
+constexpr uint32_t kBotPeerIdBase = 0xB0000000u;
+constexpr uint32_t kBotPeerIdMask = 0xFFF00000u;
+inline bool IsBotPeerId(uint32_t peer_id) { return (peer_id & kBotPeerIdMask) == kBotPeerIdBase; }
+inline uint32_t BotPeerIdForGuild(uint64_t guild_id) {
+    return kBotPeerIdBase | static_cast<uint32_t>(guild_id & 0x000FFFFFu);
+}
+
 constexpr uint8_t kVideoFlagKeyframe   = 0x01;
 constexpr uint8_t kVideoFlagEndOfFrame = 0x02;
 
