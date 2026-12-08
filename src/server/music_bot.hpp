@@ -69,9 +69,12 @@ struct MusicBotBackend {
     // Opcional: começa a resolver o link no YouTube em segundo plano (a próxima da fila já fica pronta).
     // Quando o open() for chamado para o mesmo alvo, ele aproveita o que já foi resolvido.
     std::function<void(const std::string& target)> prefetch;
+    // Opcional: no desligamento, mata os processos em segundo plano (yt-dlp resolvendo link) e espera a thread
+    std::function<void()> shutdown;
     uint32_t idle_timeout_ms = 60000;        // fila vazia por esse tempo -> o bot sai da call
     uint32_t paused_timeout_ms = 10u * 60000u; // pausado por esse tempo -> o bot sai
     uint32_t first_audio_timeout_ms = 60000; // sem nenhum áudio nesse tempo -> desiste da música
+    uint32_t stall_timeout_ms = 20000;       // já tocou e ficou sem dados esse tempo -> pula (música travada)
 };
 
 // Caminhos do yt-dlp/ffmpeg (variáveis de ambiente com os padrões da VM)

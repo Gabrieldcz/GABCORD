@@ -546,8 +546,11 @@ bool TlsSession::Write(const void* data, size_t len) {
     const auto* p = static_cast<const unsigned char*>(data);
     size_t off = 0;
     int stalls = 0;
+    // Prazo total: um cliente que aceita poucos bytes de cada vez não segura a trava da sessão para sempre
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (off < len) {
         if (impl_->sock == INVALID_SOCKET) return false;
+        if (std::chrono::steady_clock::now() >= deadline) return false;
         int r = mbedtls_ssl_write(&impl_->ssl, p + off, len - off);
         if (r > 0) {
             off += static_cast<size_t>(r);

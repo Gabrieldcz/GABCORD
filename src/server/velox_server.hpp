@@ -8,11 +8,13 @@
 #include "common/secure_channel.hpp"
 #include "common/types.hpp"
 #include "common/soundboard_format.hpp"
+#include "common/supabase_client.hpp"
 #include "server/music_bot.hpp"
 
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -152,6 +154,12 @@ private:
         uint32_t camera_viewers_sent = 0; // último número de quem vê a câmera avisado a esta sessão
         std::unordered_set<uint64_t> member_guilds;
         std::atomic<bool> alive{true};
+        std::atomic<bool> cleaned{false};        // HandleDisconnect já rodou (a limpeza acontece uma vez só)
+        // Usados só pela thread da própria sessão (ClientLoop/HandleControlMessage)
+        bool greeted = false;        // já mandou hello/login (senão cai em 20 s)
+        double rate_tokens = 400.0;  // balde de fichas (kRateBucketMax)
+        uint32_t rate_last_ms = 0;
+        uint32_t rate_warn_ms = 0;
         std::atomic<bool> update_blocked{false}; // versão antiga com atualização obrigatória: recebe o aviso e cai
         std::thread reader_thread;
         // Fila de saída com thread própria: um cliente com internet lenta só atrasa a si mesmo, nunca os outros
@@ -232,6 +240,8 @@ private:
     // Câmera: desliga a de quem saiu da call e avisa cada câmera ligada de quantos no canal estão vendo
     void UpdateCameraViewersLocked();
     bool CanAccessGuildLocked(const ClientSession& s, uint64_t gid);
+    // Acesso ao grupo (membro e não banido) + o canal existe nesse grupo e é do tipo pedido
+    bool CanUseChannelLocked(const ClientSession& s, uint64_t gid, uint64_t cid, ChannelType type);
     // Atualização automática: oferece a versão do arquivo update.json (pasta do estado) a quem estiver atrás
     void SendUpdateOfferLocked(const std::shared_ptr<ClientSession>& session);
     // Atualização obrigatória: se a versão do app é antiga, manda o aviso e marca para desconectar (antes de logar)
@@ -291,12 +301,17 @@ private:
     void EvictOverflowMessagesLocked(uint64_t channel_id);
     void ReapRetiredWorkersLocked();
     void LoadState();
+    bool ApplyStateJson(const nlohmann::json& root);
     std::string BuildStateJsonStringLocked() const;
+    // Pede a gravação do estado logo (feita fora da trava pela thread de manutenção)
     void SaveStateLocked();
+    void SaveStateNowLocked(); // síncrona: subida e desligamento
+    bool WriteStateFileToDisk(const std::string& path, const std::string& payload);
     void MarkStateDirtyLocked();
     void FlushDeferredStateIfNeeded(bool force = false);
     void StoreMediaBlobLocked(const std::string& hash, std::string data_b64);
     void LoadAccounts();
+    bool ApplyAccountsJson(const nlohmann::json& root);
     void SaveAccountsLocked();
     void MarkGuildCloudDirtyLocked(uint64_t guild_id);
     void QueueCloudMessageDirtyLocked(uint64_t guild_id, uint64_t channel_id,
@@ -311,6 +326,7 @@ private:
     void PostBotChatLocked(uint64_t guild_id, uint64_t channel_id, const std::string& text);
     void AppendBotPeersLocked(std::vector<PeerInfo>& out) const;
     void MusicBotThread(std::shared_ptr<MusicBot> bot);
+    std::string MusicBotLoop(const std::shared_ptr<MusicBot>& bot); // corpo da thread; devolve o motivo da saída
     void BotPostChat(const std::shared_ptr<MusicBot>& bot, const std::string& text);
     void BotBroadcastPeer(const std::shared_ptr<MusicBot>& bot);
     void StopAllMusicBots();
@@ -327,7 +343,23 @@ private:
     std::shared_ptr<TlsServerIdentity> tls_identity_;
     std::string tls_pin_;
     bool allow_guests_for_testing_ = false;
+    // Cache de tokens do Supabase já validados (chave: sha256 do token)
+    struct SbTokenCacheEntry {
+        SupabaseAuthResult result;
+        uint64_t verified_at_ms = 0;
+        uint64_t expires_at_ms = 0;
+    };
+    SupabaseAuthResult VerifySupabaseTokenCached(const AuthServerConfig& cfg, const std::string& token);
+    std::mutex sb_token_cache_mtx_;
+    std::unordered_map<std::string, SbTokenCacheEntry> sb_token_cache_;
     std::string update_manifest_path_;
+    // Cache do update.json (relido só quando o arquivo muda)
+    nlohmann::json LoadUpdateManifest();
+    std::mutex update_manifest_mtx_;
+    nlohmann::json update_manifest_cache_;
+    std::filesystem::file_time_type update_manifest_mtime_{};
+    uintmax_t update_manifest_size_ = 0;
+    bool update_manifest_loaded_ = false;
     std::mutex legacy_notice_mtx_;
     std::unordered_map<std::string, uint32_t> legacy_notice_ms_;
     std::atomic<bool> running_{false};
@@ -366,6 +398,7 @@ private:
     std::unordered_map<uint16_t, uint32_t> bridged_loopback_ports_; // porta -> NowSteadyMs() em que foi registrada
 
     std::thread accept_thread_;
+    std::thread pulse_thread_; // pulso de atividade no Supabase (o Stop espera)
     std::thread udp_thread_;
 
     mutable std::mutex state_mtx_;
@@ -386,6 +419,7 @@ private:
     std::unordered_map<uint64_t, std::deque<ChatMessage>> channel_messages_;
     std::unordered_map<std::string, StoredFileRecord> stored_files_;
     std::unordered_map<std::string, PendingFileTransfer> pending_transfers_;
+    uint64_t uploads_in_progress_bytes_ = 0; // envios de arquivo chegando agora (conta no espaço livre)
     std::unordered_map<std::string, std::string> media_blobs_; // hash -> bytes de imagem/GIF em base64
     std::deque<std::string> media_blob_order_;
     size_t media_blobs_bytes_ = 0;
@@ -398,7 +432,10 @@ private:
     // Persistência do estado fora do lock, com debounce
     std::mutex disk_io_mtx_;
     bool state_dirty_ = false;
+    bool state_flush_asap_ = false;           // alguém pediu gravação "já" (SaveStateLocked)
     uint32_t state_dirty_since_ms_ = 0;
+    uint32_t last_state_backup_ms_ = 0;       // protegido por disk_io_mtx_
+    uint32_t last_accounts_backup_ms_ = 0;    // protegido por disk_io_mtx_
 
     // Revisão da sincronização 24/7 com a nuvem e fila incremental de modificações (protegida por state_mtx_)
     std::unordered_map<std::string, int64_t> guild_cloud_revs_;
@@ -422,6 +459,7 @@ private:
     // Sons personalizados por grupo (índice em <estado>.soundboard.json, áudio em <estado>.soundboard/<id>.gsb).
     // Carregado só no primeiro pedido do soundboard; protegido por state_mtx_
     bool soundboard_loaded_ = false;
+    bool soundboard_index_dirty_ = false; // a última gravação do índice falhou: tenta de novo na manutenção
     std::unordered_map<uint64_t, std::vector<SoundboardSoundInfo>> soundboard_;
 };
 

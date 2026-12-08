@@ -28,6 +28,9 @@ void AppendAppLog(const std::string& line);
 
 // Sanitizador seguro de nome de arquivo de anexo (remove travessia de diretório, separadores de caminho e caracteres de controle)
 std::string SanitizeAttachmentFilename(const std::string& raw);
+// Corta o texto em no máximo max_bytes sem partir um caractere UTF-8 no meio
+// (o que sobrar de um caractere incompleto no fim também sai)
+std::string TruncateUtf8(const std::string& s, size_t max_bytes);
 // Formatador de bytes legível ("842 B", "14.2 KB", "128.4 MB", "12.40 GB")
 std::string FormatHumanBytes(uint64_t bytes);
 

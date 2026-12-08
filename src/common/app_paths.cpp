@@ -4,11 +4,15 @@
 #include <windows.h>
 #include <shlobj.h>
 #else
+#include <cerrno>
 #include <cstdlib>
 #include <ctime>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -236,6 +240,22 @@ void AppendAppLog(const std::string& line) {
     }
 }
 
+std::string TruncateUtf8(const std::string& s, size_t max_bytes) {
+    size_t cut = std::min(s.size(), max_bytes);
+    if (cut < s.size()) {
+        // Volta até o começo do caractere que ficaria partido
+        while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0u) == 0x80u) --cut;
+    } else if (cut > 0) {
+        // Texto inteiro cabe: ainda assim tira um caractere incompleto no fim (vindo de um corte antigo)
+        size_t start = cut - 1;
+        while (start > 0 && (static_cast<unsigned char>(s[start]) & 0xC0u) == 0x80u && cut - start < 4) --start;
+        const unsigned char lead = static_cast<unsigned char>(s[start]);
+        const size_t need = lead >= 0xF0u ? 4u : lead >= 0xE0u ? 3u : lead >= 0xC0u ? 2u : 1u;
+        if (lead >= 0x80u && cut - start < need) cut = start;
+    }
+    return s.substr(0, cut);
+}
+
 std::string SanitizeAttachmentFilename(const std::string& raw) {
     std::string base = raw;
     size_t slash = base.find_last_of("/\\");
@@ -258,9 +278,9 @@ std::string SanitizeAttachmentFilename(const std::string& raw) {
         size_t dot = out.rfind('.');
         if (dot != std::string::npos && dot > 0 && out.size() - dot <= 16) {
             std::string ext = out.substr(dot);
-            out = out.substr(0, 180 - ext.size()) + ext;
+            out = TruncateUtf8(out.substr(0, out.size() - ext.size()), 180 - ext.size()) + ext;
         } else {
-            out.resize(180);
+            out = TruncateUtf8(out, 180);
         }
     }
     if (out.empty()) out = "arquivo.bin";
@@ -289,8 +309,16 @@ bool WriteFileAtomicUtf8(const std::string& utf8_path, const void* data, size_t 
         std::error_code ec;
         std::filesystem::create_directories(dst.parent_path(), ec);
     }
+    // Nome temporário único (processo + contador): duas gravações ao mesmo tempo nunca usam o mesmo .tmp
+    static std::atomic<uint32_t> s_tmp_counter{0};
     std::filesystem::path tmp = dst;
-    tmp += ".tmp";
+#ifdef _WIN32
+    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+    tmp += ".tmp" + std::to_string(pid) + "_" + std::to_string(++s_tmp_counter);
+#ifdef _WIN32
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out.is_open()) return false;
@@ -305,6 +333,28 @@ bool WriteFileAtomicUtf8(const std::string& utf8_path, const void* data, size_t 
             return false;
         }
     }
+#else
+    {
+        // Grava, fsync e só então troca: depois de uma queda de energia o arquivo nunca fica vazio/pela metade
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd < 0) return false;
+        const char* p = static_cast<const char*>(data);
+        size_t off = 0;
+        bool ok = true;
+        while (ok && data && off < len) {
+            const ssize_t w = ::write(fd, p + off, len - off);
+            if (w > 0) off += static_cast<size_t>(w);
+            else if (w < 0 && errno == EINTR) continue;
+            else ok = false;
+        }
+        if (ok && ::fsync(fd) != 0) ok = false;
+        if (::close(fd) != 0) ok = false;
+        if (!ok) {
+            ::unlink(tmp.c_str());
+            return false;
+        }
+    }
+#endif
 #ifdef _WIN32
     if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(tmp.c_str());
@@ -315,6 +365,13 @@ bool WriteFileAtomicUtf8(const std::string& utf8_path, const void* data, size_t 
     if (std::rename(tmp.c_str(), dst.c_str()) != 0) {
         ::unlink(tmp.c_str());
         return false;
+    }
+    // fsync da pasta para a troca de nome também sobreviver a uma queda de energia
+    const std::filesystem::path dir = dst.has_parent_path() ? dst.parent_path() : std::filesystem::path(".");
+    const int dfd = ::open(dir.c_str(), O_RDONLY | O_CLOEXEC);
+    if (dfd >= 0) {
+        ::fsync(dfd);
+        ::close(dfd);
     }
     return true;
 #endif

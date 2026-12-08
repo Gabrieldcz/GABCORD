@@ -17,22 +17,101 @@
 #include <cstring>
 #include <fstream>
 #include <random>
+#include <stdexcept>
 
 namespace velox {
 
 namespace {
-constexpr size_t kMaxMessagesPerChannel = 100000;
+constexpr size_t kMaxMessagesPerChannel = 10000;
 constexpr size_t kHistoryChunkSize = 250;
+constexpr size_t kMaxHistoryPerRequest = 500; // fetch_history manda no máximo isso por pedido (o resto com before_id)
+constexpr size_t kMaxConnections = 64;          // conexões vindas da internet ao mesmo tempo (controle + arquivos)
+constexpr size_t kMaxConnectionsPerIp = 8;      // por IP (dá para uma casa com 2-3 pessoas baixando arquivos)
+constexpr size_t kMaxLoopbackConnections = 256; // 127.0.0.1: relay/ponte RUDP e testes (vários usuários no mesmo IP)
+constexpr uint32_t kLoginDeadlineMs = 20000;    // quem conecta e não se identifica (hello/login) em 20 s cai
+constexpr double kRateBucketMax = 400.0;        // balde de fichas por sessão (pico)
+constexpr double kRateBucketPerSec = 40.0;      // reposição contínua
 
+// Custo de cada pedido no balde de fichas da sessão (0 = não conta: voz, presença, keepalive etc.)
+double ControlMessageCost(const std::string& type) {
+    if (type == "send_message" || type == "edit_message" || type == "delete_message" || type == "pin_message" ||
+        type == "toggle_reaction" || type == "typing_start" || type == "fetch_history" || type == "get_peer_media") {
+        return 1.0;
+    }
+    if (type == "file_upload_init" || type == "file_download_init" || type == "friend_request" ||
+        type == "friend_respond" || type == "friend_remove") {
+        return 2.0;
+    }
+    if (type == "create_guild" || type == "join_guild" || type == "delete_guild" || type == "create_channel" ||
+        type == "update_channel" || type == "delete_channel" || type == "create_role" || type == "move_role" ||
+        type == "update_role" || type == "delete_role" || type == "assign_role" || type == "moderate_member") {
+        return 3.0;
+    }
+    if (type == "update_profile" || type == "set_profile_media") return 5.0;
+    if (type.rfind("soundboard_", 0) == 0) return 2.0;
+    return 0.0;
+}
+
+constexpr uint64_t kMaxUploadBytes = 100ULL * 1024ULL * 1024ULL;     // anexo: até 100 MB por arquivo
+constexpr uint64_t kUploadDiskReserve = 1024ULL * 1024ULL * 1024ULL; // sempre sobra 1 GB livre no disco
+constexpr uint32_t kBackupEveryMs = 10u * 60u * 1000u; // cópia .bak do último estado bom a cada 10 min
+
+// Lê um JSON do disco com cuidado: se o arquivo estiver corrompido, ele é renomeado para .corrupt-<ms>
+// (nunca é sobrescrito) e tenta-se o .bak (última cópia boa). Carregou o principal: ele vira o novo .bak.
+bool LoadJsonFileWithBackup(const std::string& path, const std::string& what,
+                            const std::function<bool(const nlohmann::json&)>& apply,
+                            const std::function<void(const std::string&)>& log) {
+    // 0 = não existe, 1 = carregou, -1 = inválido
+    auto try_file = [&](const std::string& p) -> int {
+        nlohmann::json root;
+        {
+            std::ifstream f(PathFromUtf8(p), std::ios::binary);
+            if (!f.is_open()) return 0;
+            try {
+                f >> root;
+            } catch (const std::exception& e) {
+                log("[Server] " + what + " ilegível (" + p + "): " + e.what());
+                return -1;
+            }
+        }
+        return apply(root) ? 1 : -1;
+    };
+    const std::string bak = path + ".bak";
+    const int main_r = try_file(path);
+    std::error_code ec;
+    if (main_r == 1) {
+        std::filesystem::copy_file(PathFromUtf8(path), PathFromUtf8(bak),
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        return true;
+    }
+    if (main_r < 0) {
+        const std::string dst = path + ".corrupt-" + std::to_string(NowEpochMs());
+        std::filesystem::rename(PathFromUtf8(path), PathFromUtf8(dst), ec);
+        if (ec) {
+            std::error_code ec2;
+            std::filesystem::copy_file(PathFromUtf8(path), PathFromUtf8(dst), ec2);
+        }
+        log("[Server] ATENÇÃO: " + what + " corrompido. O arquivo original foi guardado em " + dst);
+    }
+    if (try_file(bak) == 1) {
+        log("[Server] " + what + " restaurado da cópia de segurança " + bak);
+        return true;
+    }
+    if (main_r < 0) log("[Server] Sem cópia de segurança válida de " + what + "; começando vazio.");
+    return false;
+}
+
+// max_len é em bytes; o corte nunca parte um caractere UTF-8 no meio (JSON com UTF-8 inválido derruba o dump)
 std::string SanitizeName(const std::string& s, size_t max_len, const std::string& fallback) {
     std::string out;
-    out.reserve(std::min(s.size(), max_len));
+    out.reserve(std::min(s.size(), max_len + 4));
     for (unsigned char c : s) {
         if (c >= 0x20 && c != 0x7F) {
             out.push_back(static_cast<char>(c));
-            if (out.size() >= max_len) break;
+            if (out.size() >= max_len + 4) break;
         }
     }
+    out = TruncateUtf8(out, max_len);
     // Remove espaços no começo/fim
     while (!out.empty() && out.front() == ' ') out.erase(out.begin());
     while (!out.empty() && out.back() == ' ') out.pop_back();
@@ -41,15 +120,83 @@ std::string SanitizeName(const std::string& s, size_t max_len, const std::string
 
 std::string SanitizeMultiline(const std::string& s, size_t max_len) {
     std::string out;
-    out.reserve(std::min(s.size(), max_len));
+    out.reserve(std::min(s.size(), max_len + 4));
     for (unsigned char c : s) {
         if ((c >= 0x20 && c != 0x7F) || c == '\n') {
             out.push_back(static_cast<char>(c));
-            if (out.size() >= max_len) break;
+            if (out.size() >= max_len + 4) break;
         }
     }
+    out = TruncateUtf8(out, max_len);
     while (!out.empty() && (out.back() == ' ' || out.back() == '\n')) out.pop_back();
     return out;
+}
+
+// Autor de verdade: com conta, só a conta vale (o peer_id recomeça do 1 a cada reinício do servidor
+// e passaria a apontar para outra pessoa); sem conta (convidado nos testes), o peer_id da sessão
+template <typename Session>
+bool IsMessageAuthor(const ChatMessage& m, const Session& s) {
+    if (m.author_account_id != 0) return s.account_id != 0 && m.author_account_id == s.account_id;
+    return s.account_id == 0 && m.author_id != 0 && m.author_id == s.peer_id;
+}
+
+// allowed_usernames só guarda nomes de quem ainda é membro (antes crescia a cada troca de nome, para sempre)
+template <typename Guild>
+void PruneAllowedUsernames(Guild& sg) {
+    for (auto it = sg.allowed_usernames.begin(); it != sg.allowed_usernames.end();) {
+        const bool member = std::any_of(sg.info.members.begin(), sg.info.members.end(),
+                                        [&](const GuildMemberRecord& m) { return m.username == *it; });
+        if (member) ++it;
+        else it = sg.allowed_usernames.erase(it);
+    }
+}
+
+// Dono do grupo, dono do app ou quem tem Administrador: pode mexer em qualquer permissão e no @everyone
+bool IsGuildBoss(const GuildInfo& g, uint64_t account_id, bool is_app_owner) {
+    if (is_app_owner) return true;
+    if (account_id != 0 && g.owner_account_id != 0 && g.owner_account_id == account_id) return true;
+    return (ComputeGuildPermissions(g, account_id, false) & Perm_Administrator) != 0;
+}
+
+// Mesmo identificador de imagem que o app calcula (FNV-1a de 64 bits dos bytes, 16 hex): o servidor confere
+// o conteúdo em vez de confiar no hash que o cliente informa
+std::string MediaHashOfBase64(const std::string& data_b64, size_t max_bytes) {
+    std::string raw;
+    if (!SoundClipBase64Decode(data_b64, raw, max_bytes) || raw.empty()) return {};
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : raw) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return buf;
+}
+
+// Lê o "exp" (segundos) do payload de um JWT sem validar a assinatura (quem valida é o Supabase). 0 = não deu
+uint64_t JwtExpiryEpochMs(const std::string& jwt) {
+    const size_t a = jwt.find('.');
+    if (a == std::string::npos) return 0;
+    const size_t b = jwt.find('.', a + 1);
+    if (b == std::string::npos || b - a - 1 > 8192) return 0;
+    std::string p = jwt.substr(a + 1, b - a - 1);
+    for (char& c : p) {
+        if (c == '-') c = '+';
+        else if (c == '_') c = '/';
+    }
+    while (p.size() % 4 != 0) p.push_back('=');
+    std::string raw;
+    if (!SoundClipBase64Decode(p, raw, 8192)) return 0;
+    try {
+        const auto j = nlohmann::json::parse(raw);
+        const auto it = j.find("exp");
+        if (it == j.end() || !it->is_number()) return 0;
+        const double exp_s = it->get<double>();
+        if (exp_s <= 0) return 0;
+        return static_cast<uint64_t>(exp_s) * 1000ull;
+    } catch (...) {
+        return 0;
+    }
 }
 
 std::string SanitizeMediaHash(const std::string& s) {
@@ -215,12 +362,15 @@ std::string VeloxServer::MakeUniqueHandleLocked(const std::string& base) const {
 
 void VeloxServer::LoadAccounts() {
     if (accounts_file_.empty()) return;
-    std::ifstream f(PathFromUtf8(accounts_file_), std::ios::binary);
-    if (!f.is_open()) return;
+    LoadJsonFileWithBackup(accounts_file_, "Arquivo de contas",
+                           [this](const nlohmann::json& root) { return ApplyAccountsJson(root); },
+                           [this](const std::string& m) { Log(m); });
+}
+
+bool VeloxServer::ApplyAccountsJson(const nlohmann::json& root) {
+    std::lock_guard<std::mutex> lk(state_mtx_);
     try {
-        nlohmann::json root;
-        f >> root;
-        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (!root.is_object()) throw std::runtime_error("o conteúdo não é um objeto JSON");
         next_account_id_ = std::max<uint64_t>(1, root.value("next_account_id", uint64_t{1}));
         accounts_.clear();
         if (root.contains("accounts") && root["accounts"].is_array()) {
@@ -258,8 +408,12 @@ void VeloxServer::LoadAccounts() {
                 accounts_[a.id] = std::move(a);
             }
         }
-    } catch (...) {
-        Log("[Server] Aviso: falha ao carregar gabcord_accounts.json.");
+        return true;
+    } catch (const std::exception& e) {
+        accounts_.clear();
+        next_account_id_ = 1;
+        Log(std::string("[Server] Arquivo de contas inválido: ") + e.what());
+        return false;
     }
 }
 
@@ -296,8 +450,21 @@ void VeloxServer::SaveAccountsLocked() {
         }
         root["accounts"] = std::move(arr);
 
-        WriteFileAtomicUtf8(accounts_file_, root.dump(2));
-    } catch (...) {
+        const std::string payload = root.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+        std::lock_guard<std::mutex> dlk(disk_io_mtx_);
+        const uint32_t now_ms = NowSteadyMs();
+        if (now_ms - last_accounts_backup_ms_ >= kBackupEveryMs) {
+            // O arquivo atual foi gravado por nós (é bom): vira a cópia de segurança antes de ser trocado
+            last_accounts_backup_ms_ = now_ms;
+            std::error_code ec;
+            std::filesystem::copy_file(PathFromUtf8(accounts_file_), PathFromUtf8(accounts_file_ + ".bak"),
+                                       std::filesystem::copy_options::overwrite_existing, ec);
+        }
+        if (!WriteFileAtomicUtf8(accounts_file_, payload)) {
+            Log("[Server] ERRO: não consegui gravar o arquivo de contas (" + accounts_file_ + ").");
+        }
+    } catch (const std::exception& e) {
+        Log(std::string("[Server] ERRO ao montar o arquivo de contas: ") + e.what());
     }
 }
 
@@ -526,12 +693,15 @@ void VeloxServer::CreateDefaultGuildIfEmptyLocked(uint32_t accent_color, bool en
 
 void VeloxServer::LoadState() {
     if (state_file_.empty()) return;
-    std::ifstream f(PathFromUtf8(state_file_), std::ios::binary);
-    if (!f.is_open()) return;
+    LoadJsonFileWithBackup(state_file_, "Estado do servidor",
+                           [this](const nlohmann::json& root) { return ApplyStateJson(root); },
+                           [this](const std::string& m) { Log(m); });
+}
+
+bool VeloxServer::ApplyStateJson(const nlohmann::json& root) {
+    std::lock_guard<std::mutex> lk(state_mtx_);
     try {
-        nlohmann::json root;
-        f >> root;
-        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (!root.is_object()) throw std::runtime_error("o conteúdo não é um objeto JSON");
         next_guild_id_ = std::max<uint64_t>(1, root.value("next_guild_id", uint64_t{1}));
         next_channel_id_ = std::max<uint64_t>(1, root.value("next_channel_id", uint64_t{1}));
         next_role_id_ = std::max<uint64_t>(1, root.value("next_role_id", uint64_t{1}));
@@ -553,6 +723,7 @@ void VeloxServer::LoadState() {
                         sg.allowed_accounts.insert(a.get<uint64_t>());
                     }
                 }
+                PruneAllowedUsernames(sg);
                 next_guild_id_ = std::max(next_guild_id_, sg.info.id + 1);
                 for (const auto& ch : sg.info.channels) {
                     next_channel_id_ = std::max(next_channel_id_, ch.id + 1);
@@ -606,7 +777,6 @@ void VeloxServer::LoadState() {
                     ChatMessage m = mj.get<ChatMessage>();
                     next_message_id_ = std::max(next_message_id_, m.id + 1);
                     dq.push_back(std::move(m));
-                    if (dq.size() > kMaxMessagesPerChannel) dq.pop_front();
                 }
             }
         }
@@ -640,8 +810,18 @@ void VeloxServer::LoadState() {
                 }
             }
         }
-    } catch (...) {
-        Log("[Server] Aviso: nao foi possivel carregar estado salvo; iniciando limpo.");
+        // Teto de mensagens por canal (as mais antigas saem junto com os anexos delas)
+        for (auto& [cid, dq] : channel_messages_) {
+            if (dq.size() > kMaxMessagesPerChannel) EvictOverflowMessagesLocked(cid);
+        }
+        return true;
+    } catch (const std::exception& e) {
+        guilds_.clear();
+        channel_messages_.clear();
+        stored_files_.clear();
+        guild_cloud_revs_.clear();
+        Log(std::string("[Server] Estado salvo inválido: ") + e.what());
+        return false;
     }
 }
 
@@ -695,19 +875,46 @@ std::string VeloxServer::BuildStateJsonStringLocked() const {
         root["guild_cloud_revs"] = std::move(revs);
     }
 
-    // JSON compacto corta ~40% do tamanho do arquivo de estado e da CPU de serialização em relação a dump(2)
-    return root.dump();
+    // JSON compacto corta ~40% do tamanho do arquivo de estado e da CPU de serialização em relação a dump(2).
+    // UTF-8 inválido vira U+FFFD em vez de lançar exceção (senão o estado nunca mais seria salvo)
+    return root.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 void VeloxServer::SaveStateLocked() {
+    // Não grava aqui dentro da trava: pede a gravação logo (sem o atraso de 1,5 s); a thread de manutenção
+    // serializa rapidinho na trava e grava no disco fora dela (FlushDeferredStateIfNeeded)
+    if (state_file_.empty()) return;
+    MarkStateDirtyLocked();
+    state_flush_asap_ = true;
+}
+
+void VeloxServer::SaveStateNowLocked() {
+    // Gravação síncrona: só na subida e no desligamento
     if (state_file_.empty()) return;
     try {
         std::string payload = BuildStateJsonStringLocked();
         state_dirty_ = false;
-        std::lock_guard<std::mutex> dlk(disk_io_mtx_);
-        WriteFileAtomicUtf8(state_file_, payload);
-    } catch (...) {
+        state_flush_asap_ = false;
+        if (!WriteStateFileToDisk(state_file_, payload)) {
+            state_dirty_ = true;
+            Log("[Server] ERRO: não consegui gravar o estado em disco (" + state_file_ + ").");
+        }
+    } catch (const std::exception& e) {
+        Log(std::string("[Server] ERRO ao montar o estado: ") + e.what());
     }
+}
+
+bool VeloxServer::WriteStateFileToDisk(const std::string& path, const std::string& payload) {
+    std::lock_guard<std::mutex> dlk(disk_io_mtx_);
+    const uint32_t now_ms = NowSteadyMs();
+    if (now_ms - last_state_backup_ms_ >= kBackupEveryMs) {
+        // O arquivo atual foi gravado por nós (é bom): vira a cópia de segurança antes de ser trocado
+        last_state_backup_ms_ = now_ms;
+        std::error_code ec;
+        std::filesystem::copy_file(PathFromUtf8(path), PathFromUtf8(path + ".bak"),
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+    }
+    return WriteFileAtomicUtf8(path, payload);
 }
 
 void VeloxServer::MarkStateDirtyLocked() {
@@ -726,19 +933,27 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
         std::lock_guard<std::mutex> lk(state_mtx_);
         if (!state_dirty_) return;
         const uint32_t now_ms = NowSteadyMs();
-        if (!force && (now_ms - state_dirty_since_ms_) < 1500u) return;
+        if (!force && !state_flush_asap_ && (now_ms - state_dirty_since_ms_) < 1500u) return;
         try {
             payload = BuildStateJsonStringLocked();
             target_file = state_file_;
             state_dirty_ = false;
-        } catch (...) {
+            state_flush_asap_ = false;
+        } catch (const std::exception& e) {
+            state_dirty_since_ms_ = now_ms; // tenta de novo daqui a pouco, sem girar
+            if (ShouldNotifyLegacyClient("log:state-build", 60u * 1000u)) {
+                Log(std::string("[Server] ERRO ao montar o estado: ") + e.what());
+            }
             return;
         }
     }
     // Faz a gravação atômica em disco totalmente FORA de state_mtx_ para chat e controle nunca travarem!
-    if (!target_file.empty() && !payload.empty()) {
-        std::lock_guard<std::mutex> dlk(disk_io_mtx_);
-        WriteFileAtomicUtf8(target_file, payload);
+    if (!target_file.empty() && !payload.empty() && !WriteStateFileToDisk(target_file, payload)) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        MarkStateDirtyLocked(); // continua sujo: tenta de novo daqui a 1,5 s
+        if (ShouldNotifyLegacyClient("log:state-write", 60u * 1000u)) {
+            Log("[Server] ERRO: não consegui gravar o estado em disco (" + target_file + "); vou tentar de novo.");
+        }
     }
 }
 
@@ -778,6 +993,15 @@ bool VeloxServer::CanAccessGuildLocked(const ClientSession& s, uint64_t gid) {
     if (s.info.is_app_owner) return true;
     if (s.member_guilds.count(gid) == 0) return false;
     return !(s.account_id != 0 && IsAccountBannedLocked(git->second, s.account_id));
+}
+
+bool VeloxServer::CanUseChannelLocked(const ClientSession& s, uint64_t gid, uint64_t cid, ChannelType type) {
+    if (cid == 0 || !CanAccessGuildLocked(s, gid)) return false;
+    const auto git = guilds_.find(gid);
+    for (const auto& ch : git->second.info.channels) {
+        if (ch.id == cid) return ch.type == type;
+    }
+    return false;
 }
 
 uint64_t VeloxServer::GuildOfChannelLocked(uint64_t cid) const {
@@ -894,7 +1118,7 @@ bool VeloxServer::ExportGuildCloudSnapshot(const std::string& invite_code,
     st["next_role_id"] = next_role_id_;
     st["next_message_id"] = next_message_id_;
 
-    out_state_json = st.dump();
+    out_state_json = st.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     out_server_name = found->info.name;
     out_accent_color = found->info.accent_color;
     auto rit = guild_cloud_revs_.find(invite_code);
@@ -1186,7 +1410,7 @@ bool VeloxServer::Start(uint16_t port, const std::string& state_file, const std:
                 }
             }
         }
-        SaveStateLocked();
+        SaveStateNowLocked();
     } else {
         std::lock_guard<std::mutex> lk(state_mtx_);
         guilds_.clear();
@@ -1486,6 +1710,7 @@ void VeloxServer::Stop() {
     udp_socket_.Close();
 
     if (accept_thread_.joinable()) accept_thread_.join();
+    if (pulse_thread_.joinable()) pulse_thread_.join();
     if (udp_thread_.joinable()) udp_thread_.join();
 
     std::vector<std::shared_ptr<ClientSession>> to_join;
@@ -1512,7 +1737,7 @@ void VeloxServer::Stop() {
         }
         conn_workers_.clear();
         pending_transfers_.clear();
-        if (!guilds_.empty() || state_dirty_) SaveStateLocked();
+        if (!guilds_.empty() || state_dirty_) SaveStateNowLocked();
         if (!accounts_.empty()) SaveAccountsLocked();
     }
 
@@ -1548,7 +1773,8 @@ size_t VeloxServer::MediaBlobsBytes() const {
 }
 
 std::shared_ptr<const std::string> VeloxServer::MakeWireFrame(const nlohmann::json& j) {
-    std::string payload = j.dump();
+    // UTF-8 inválido vira U+FFFD: um texto ruim nunca derruba a thread que está mandando
+    std::string payload = j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     if (payload.size() > kMaxTcpFrameBytes) return nullptr;
     const uint32_t hdr[2] = {kTcpFrameMagic, static_cast<uint32_t>(payload.size())};
     auto wire = std::make_shared<std::string>(reinterpret_cast<const char*>(hdr), sizeof(hdr));
@@ -1568,11 +1794,12 @@ bool VeloxServer::SendWireToClient(const std::shared_ptr<ClientSession>& session
         std::lock_guard<std::mutex> lk(session->out_mtx);
         if (session->out_stop) return false;
         if (session->out_bytes + wire->size() > kMaxSessionOutBytes) {
-            // Cliente parado há muito tempo: derruba só ele (o app reconecta sozinho)
+            // Cliente parado há muito tempo: derruba só ele (o app reconecta sozinho). Só shutdown aqui:
+            // a thread de leitura vê o erro e faz a limpeza (HandleDisconnect) sem travar quem chamou
             session->out_stop = true;
             session->alive.store(false);
             session->out_cv.notify_all();
-            session->tcp.Close();
+            session->tcp.Shutdown();
             return false;
         }
         session->out_bytes += wire->size();
@@ -1609,7 +1836,7 @@ void VeloxServer::SessionWriterLoop(std::shared_ptr<ClientSession> session) {
             session->out_q.clear();
             session->out_bytes = 0;
             session->alive.store(false);
-            session->tcp.Close();
+            session->tcp.Shutdown();
             return;
         }
     }
@@ -1839,21 +2066,23 @@ void VeloxServer::AcceptLoop() {
                     cfg_copy = auth_config_;
                 }
                 if (cfg_copy.HasSupabaseConfigured() && !allow_guests_for_testing_) {
-                    std::thread([this, cfg_copy]() {
+                    // Uma thread só por vez e o Stop espera por ela (antes ficava solta e podia logar depois do fim)
+                    if (pulse_thread_.joinable()) pulse_thread_.join();
+                    pulse_thread_ = std::thread([this, cfg_copy]() {
                         int st = 0;
                         const bool ok = SupabaseKeepalivePing(cfg_copy, &st);
                         Log(std::string("[Supabase] Pulso de atividade: ") + (ok ? "ok" : "falhou") + " (HTTP " + std::to_string(st) + ")");
-                    }).detach();
+                    });
                 }
             }
             if (now_ms - last_reap_ms >= 1500u) {
                 last_reap_ms = now_ms;
-                {
-                    std::lock_guard<std::mutex> lk(state_mtx_);
-                    ReapRetiredWorkersLocked();
-                }
-                FlushDeferredStateIfNeeded(false);
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                ReapRetiredWorkersLocked();
+                if (soundboard_index_dirty_) SaveSoundboardIndexLocked();
             }
+            // Gravação do estado fora da trava (pedidos "já" saem em até ~100 ms; o resto com 1,5 s de atraso)
+            FlushDeferredStateIfNeeded(false);
             continue;
         }
         if (!running_.load()) break;
@@ -1875,6 +2104,25 @@ void VeloxServer::AcceptLoop() {
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
             ReapRetiredWorkersLocked();
+            // Teto de conexões: no total e por IP (127.0.0.1 tem teto próprio: relay e ponte chegam todos por ele)
+            const bool local_ip = (peer_ip == "127.0.0.1" || peer_ip == "::1" || peer_ip == "::ffff:127.0.0.1");
+            size_t total = 0, same_ip = 0;
+            for (const auto& w : conn_workers_) {
+                if (w->done.load()) continue;
+                const bool w_local = (w->peer_ip == "127.0.0.1" || w->peer_ip == "::1" || w->peer_ip == "::ffff:127.0.0.1");
+                if (w_local == local_ip) ++total;
+                if (w->peer_ip == peer_ip) ++same_ip;
+            }
+            const bool over = local_ip ? (total >= kMaxLoopbackConnections)
+                                       : (total >= kMaxConnections || same_ip >= kMaxConnectionsPerIp);
+            if (over) {
+                if (ShouldNotifyLegacyClient("log:conn-limit:" + peer_ip, 60u * 1000u)) {
+                    Log("[Server] Conexão recusada de " + peer_ip + ": limite de conexões (" + std::to_string(total) +
+                        " no total, " + std::to_string(same_ip) + " deste IP).");
+                }
+                cw->tcp.Close();
+                continue;
+            }
             conn_workers_.push_back(cw);
         }
 
@@ -1933,8 +2181,10 @@ void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
     }
 
     uint32_t magic = 0;
+    const uint32_t magic_deadline_ms = NowSteadyMs() + kLoginDeadlineMs;
     while (running_.load()) {
         int r = cw->tcp.PeekMagic(magic, 150);
+        if (r == 0 && static_cast<int32_t>(NowSteadyMs() - magic_deadline_ms) >= 0) r = -1; // abriu e ficou calado
         if (r == 0) continue;
         if (r < 0) {
             cw->tcp.Close();
@@ -1950,7 +2200,13 @@ void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
     }
 
     if (magic == kTcpFileMagic) {
-        HandleFileStreamConnection(cw->tcp);
+        try {
+            HandleFileStreamConnection(cw->tcp);
+        } catch (const std::exception& e) {
+            Log(std::string("[Server] Exceção na transferência de arquivo: ") + e.what());
+        } catch (...) {
+            Log("[Server] Exceção desconhecida na transferência de arquivo.");
+        }
         cw->tcp.Close();
         cw->done.store(true);
         return;
@@ -2051,6 +2307,20 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
             return;
         }
 
+        // Conta este envio como "chegando" (entra na conta de espaço livre dos próximos pedidos)
+        struct InProgressGuard {
+            VeloxServer* srv;
+            uint64_t bytes;
+            InProgressGuard(VeloxServer* s, uint64_t b) : srv(s), bytes(b) {
+                std::lock_guard<std::mutex> lk(srv->state_mtx_);
+                srv->uploads_in_progress_bytes_ += bytes;
+            }
+            ~InProgressGuard() {
+                std::lock_guard<std::mutex> lk(srv->state_mtx_);
+                srv->uploads_in_progress_bytes_ -= std::min(bytes, srv->uploads_in_progress_bytes_);
+            }
+        } in_progress(this, xfer.size_bytes);
+
         uint64_t remaining = xfer.size_bytes;
         bool ok = true;
         while (remaining > 0 && running_.load()) {
@@ -2120,24 +2390,36 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
         }
         std::string disk_utf8 = GetServerFilesDirUtf8() + "/" + xfer.file_id + ".bin";
 #endif
+        bool kept = false;
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
-            StoredFileRecord rec{};
-            rec.file_id = xfer.file_id;
-            rec.guild_id = xfer.guild_id;
-            rec.channel_id = xfer.channel_id;
-            rec.filename = xfer.filename;
-            rec.size_bytes = xfer.size_bytes;
-            rec.mime_type = xfer.mime_type;
-            rec.sha256 = sha_hex;
-            rec.is_image = xfer.is_image;
-            rec.is_gif = xfer.is_gif;
-            rec.thumb_hash = xfer.thumb_hash;
-            rec.disk_path = disk_utf8;
-            stored_files_[rec.file_id] = rec;
+            // O grupo ou o canal sumiram (ou a pessoa foi banida) durante o envio: o arquivo não fica órfão no disco
+            bool channel_ok = false;
+            auto cgit = guilds_.find(xfer.guild_id);
+            if (cgit != guilds_.end() && !IsAccountBannedLocked(cgit->second, xfer.account_id)) {
+                for (const auto& ch : cgit->second.info.channels) {
+                    if (ch.id == xfer.channel_id && ch.type == ChannelType::Text) { channel_ok = true; break; }
+                }
+            }
+            if (!channel_ok) DeleteFileUtf8(disk_utf8);
+            kept = channel_ok;
 
-            auto git = guilds_.find(xfer.guild_id);
+            auto git = channel_ok ? cgit : guilds_.end();
             if (git != guilds_.end()) {
+                StoredFileRecord rec{};
+                rec.file_id = xfer.file_id;
+                rec.guild_id = xfer.guild_id;
+                rec.channel_id = xfer.channel_id;
+                rec.filename = xfer.filename;
+                rec.size_bytes = xfer.size_bytes;
+                rec.mime_type = xfer.mime_type;
+                rec.sha256 = sha_hex;
+                rec.is_image = xfer.is_image;
+                rec.is_gif = xfer.is_gif;
+                rec.thumb_hash = xfer.thumb_hash;
+                rec.disk_path = disk_utf8;
+                stored_files_[rec.file_id] = rec;
+
                 std::string author_name = "Jogador";
                 uint32_t author_color = 0x5865F2u;
                 auto sit = sessions_.find(xfer.peer_id);
@@ -2180,6 +2462,11 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
                     {"message", cm}
                 });
             }
+        }
+        if (!kept) {
+            uint8_t fail = 0;
+            sock.SendAll(&fail, 1);
+            return;
         }
 
         uint8_t ack[65]{};
@@ -2274,10 +2561,16 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
 }
 
 void VeloxServer::ClientLoop(std::shared_ptr<ClientSession> session) {
+    const uint32_t login_deadline_ms = NowSteadyMs() + kLoginDeadlineMs;
+    session->rate_last_ms = NowSteadyMs();
     while (running_.load() && session->alive.load()) {
         nlohmann::json msg;
         int r = session->tcp.RecvJsonFrame(msg, 150);
-        if (r == 0) continue;
+        if (r == 0) {
+            // Conectou e não mandou hello/login em 20 s: cai (não segura vaga de conexão)
+            if (!session->greeted && static_cast<int32_t>(NowSteadyMs() - login_deadline_ms) >= 0) break;
+            continue;
+        }
         if (r < 0) break;
         if (!msg.is_object()) continue;
         try {
@@ -2303,7 +2596,10 @@ void VeloxServer::ClientLoop(std::shared_ptr<ClientSession> session) {
 }
 
 void VeloxServer::HandleDisconnect(const std::shared_ptr<ClientSession>& session) {
-    if (!session->alive.exchange(false)) return;
+    // A sessão pode já estar com alive=false (expulsa por login duplicado, fila cheia, falha no envio):
+    // a limpeza usa uma marca própria para rodar sempre, uma vez só
+    if (session->cleaned.exchange(true)) return;
+    session->alive.store(false);
     session->tcp.Close();
 
     std::lock_guard<std::mutex> lk(state_mtx_);
@@ -2571,12 +2867,34 @@ bool VeloxServer::ShouldNotifyLegacyClient(const std::string& ip, uint32_t inter
     return true;
 }
 
+nlohmann::json VeloxServer::LoadUpdateManifest() {
+    // update.json só é lido de novo quando muda (data de modificação/tamanho): antes era lido a cada login
+    if (update_manifest_path_.empty()) return {};
+    std::error_code ec;
+    const auto p = PathFromUtf8(update_manifest_path_);
+    const auto mtime = std::filesystem::last_write_time(p, ec);
+    if (ec) return {};
+    const auto size = std::filesystem::file_size(p, ec);
+    if (ec) return {};
+    std::lock_guard<std::mutex> lk(update_manifest_mtx_);
+    if (update_manifest_loaded_ && mtime == update_manifest_mtime_ && size == update_manifest_size_) {
+        return update_manifest_cache_;
+    }
+    nlohmann::json m;
+    std::ifstream f(p, std::ios::binary);
+    if (f.is_open()) {
+        try { f >> m; } catch (...) { m = nlohmann::json(); }
+    }
+    update_manifest_cache_ = m.is_object() ? m : nlohmann::json();
+    update_manifest_mtime_ = mtime;
+    update_manifest_size_ = size;
+    update_manifest_loaded_ = true;
+    return update_manifest_cache_;
+}
+
 bool VeloxServer::BlockOutdatedClient(const std::shared_ptr<ClientSession>& session, const nlohmann::json& hello) {
     if (update_manifest_path_.empty() || session->update_blocked.load()) return session->update_blocked.load();
-    std::ifstream f(PathFromUtf8(update_manifest_path_), std::ios::binary);
-    if (!f.is_open()) return false;
-    nlohmann::json m;
-    try { f >> m; } catch (...) { return false; }
+    const nlohmann::json m = LoadUpdateManifest();
     if (!m.is_object() || !m.value("required", false)) return false;
     const std::string ver = m.value("version", std::string{});
     const std::string url = m.value("url", std::string{});
@@ -2618,10 +2936,7 @@ bool VeloxServer::BlockOutdatedClient(const std::shared_ptr<ClientSession>& sess
 
 void VeloxServer::SendUpdateOfferLocked(const std::shared_ptr<ClientSession>& session) {
     if (update_manifest_path_.empty()) return;
-    std::ifstream f(PathFromUtf8(update_manifest_path_), std::ios::binary);
-    if (!f.is_open()) return;
-    nlohmann::json m;
-    try { f >> m; } catch (...) { return; }
+    const nlohmann::json m = LoadUpdateManifest();
     if (!m.is_object()) return;
     const std::string ver = m.value("version", std::string{});
     const std::string url = m.value("url", std::string{});
@@ -2648,6 +2963,63 @@ void VeloxServer::SendUpdateOfferLocked(const std::shared_ptr<ClientSession>& se
     });
 }
 
+SupabaseAuthResult VeloxServer::VerifySupabaseTokenCached(const AuthServerConfig& cfg, const std::string& token) {
+    // Cache por sha256(token): reconexões não consultam o Supabase de novo por até 10 min (ou até o token vencer).
+    // Se o Supabase estiver fora do ar, aceita o token que já foi validado e ainda não venceu
+    constexpr uint64_t kFreshMs = 10ull * 60ull * 1000ull;
+    constexpr uint64_t kFallbackLifeMs = 60ull * 60ull * 1000ull; // sem "exp" legível: vale 1 h desde a validação
+    const std::string key = Sha256Hex(token);
+    const uint64_t now = NowEpochMs();
+    SupabaseAuthResult cached{};
+    bool have = false;
+    uint64_t verified_at = 0, expires_at = 0;
+    {
+        std::lock_guard<std::mutex> lk(sb_token_cache_mtx_);
+        auto it = sb_token_cache_.find(key);
+        if (it != sb_token_cache_.end()) {
+            if (now >= it->second.expires_at_ms) {
+                sb_token_cache_.erase(it);
+            } else {
+                cached = it->second.result;
+                verified_at = it->second.verified_at_ms;
+                expires_at = it->second.expires_at_ms;
+                have = true;
+            }
+        }
+    }
+    if (have && now - verified_at < kFreshMs) return cached;
+
+    SupabaseAuthResult ver = SupabaseVerifyAccessToken(cfg, token);
+    if (ver.ok) {
+        SupabaseFetchOwnProfile(cfg, token, ver);
+        uint64_t exp_ms = JwtExpiryEpochMs(token);
+        if (exp_ms == 0) exp_ms = now + kFallbackLifeMs;
+        std::lock_guard<std::mutex> lk(sb_token_cache_mtx_);
+        if (sb_token_cache_.size() >= 2048) {
+            for (auto it = sb_token_cache_.begin(); it != sb_token_cache_.end();) {
+                if (now >= it->second.expires_at_ms || now - it->second.verified_at_ms >= kFreshMs) it = sb_token_cache_.erase(it);
+                else ++it;
+            }
+            if (sb_token_cache_.size() >= 2048) sb_token_cache_.clear();
+        }
+        sb_token_cache_[key] = SbTokenCacheEntry{ver, now, exp_ms};
+        return ver;
+    }
+    const bool outage = ver.http_status == 0 || ver.http_status >= 500;
+    if (have && outage && now < expires_at) {
+        if (ShouldNotifyLegacyClient("log:sb-outage", 60u * 1000u)) {
+            Log("[Supabase] Fora do ar (" + ver.error + "): aceitando tokens validados recentemente.");
+        }
+        return cached;
+    }
+    if (have) {
+        // O Supabase respondeu que o token não vale mais (ex.: sessão revogada): sai do cache
+        std::lock_guard<std::mutex> lk(sb_token_cache_mtx_);
+        sb_token_cache_.erase(key);
+    }
+    return ver;
+}
+
 void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
     // Se o cliente apresenta um JWT da nuvem do Supabase, verifica criptograficamente contra o HTTPS do Supabase FORA de state_mtx_!
     const std::string sb_token = msg.value("supabase_access_token", std::string{});
@@ -2659,10 +3031,7 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
             cfg_copy = auth_config_;
         }
         if (cfg_copy.HasSupabaseConfigured()) {
-            sb_ver = SupabaseVerifyAccessToken(cfg_copy, sb_token);
-            if (sb_ver.ok) {
-                SupabaseFetchOwnProfile(cfg_copy, sb_token, sb_ver);
-            }
+            sb_ver = VerifySupabaseTokenCached(cfg_copy, sb_token);
         }
     }
 
@@ -2705,7 +3074,7 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
             for (auto& [pid, existing] : sessions_) {
                 if (pid != session->peer_id && existing && existing->account_id == aid && existing->alive.load()) {
                     existing->alive.store(false);
-                    existing->tcp.Close();
+                    existing->tcp.Shutdown(); // a thread dela faz a limpeza (HandleDisconnect)
                     evicted = true;
                 }
             }
@@ -2761,6 +3130,7 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
             if (session->account_id != 0) sg.allowed_accounts.insert(session->account_id);
             sg.allowed_usernames.insert(session->info.username);
             if (UpsertGuildMemberLocked(sg, session->info)) roster_changed = true;
+            PruneAllowedUsernames(sg);
         } else if (!IsAccountBannedLocked(sg, session->account_id) &&
                    (single_guild_mode_ || sg.open_to_all ||
                     (session->account_id != 0 && sg.allowed_accounts.count(session->account_id) > 0))) {
@@ -2770,6 +3140,7 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
                 sg.allowed_usernames.insert(session->info.username);
             }
             if (UpsertGuildMemberLocked(sg, session->info)) roster_changed = true;
+            PruneAllowedUsernames(sg);
         }
     }
     if (roster_changed) SaveStateLocked();
@@ -2799,12 +3170,30 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         const auto vit = msg.find("app_version");
         if (vit != msg.end() && vit->is_string()) {
             std::lock_guard<std::mutex> vlk(state_mtx_);
-            session->app_version = vit->get<std::string>().substr(0, 24);
+            session->app_version = TruncateUtf8(vit->get<std::string>(), 24);
         }
         // Barra versão antiga antes de qualquer login (nem chega a consultar o Supabase)
         if (BlockOutdatedClient(session, msg)) return;
     }
     if (session->update_blocked.load()) return;
+    if (type == "hello" || type.rfind("auth_", 0) == 0) session->greeted = true;
+
+    // Balde de fichas por sessão: chat, reações, perfil, cargos etc. Quem passa do limite tem o pedido ignorado
+    if (const double cost = ControlMessageCost(type); cost > 0.0) {
+        const uint32_t now_ms = NowSteadyMs();
+        session->rate_tokens = std::min(kRateBucketMax, session->rate_tokens + (now_ms - session->rate_last_ms) *
+                                                                                 (kRateBucketPerSec / 1000.0));
+        session->rate_last_ms = now_ms;
+        if (session->rate_tokens < cost) {
+            if (now_ms - session->rate_warn_ms >= 2000u) {
+                session->rate_warn_ms = now_ms;
+                SendToClient(session, nlohmann::json{
+                    {"type", "error"}, {"message", "Calma! Você está fazendo isso rápido demais. Espere um pouco."}});
+            }
+            return;
+        }
+        session->rate_tokens -= cost;
+    }
 
     // Heartbeat leve de aplicação via TCP, sem lock (evita quedas de TCP ocioso por NAT/roteador durante calls longas)
     if (type == "keepalive") {
@@ -3019,7 +3408,12 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             if (cur == hash) return; // nada mudou: nem grava em disco nem avisa ninguém
             data_b64.clear();
         } else if (!hash.empty() && !data_b64.empty()) {
-            StoreMediaBlobLocked(hash, std::move(data_b64));
+            if (MediaHashOfBase64(data_b64, 3u * 1024u * 1024u + 3u) != hash) {
+                SendToClient(session, {{"type", "error"}, {"message", "Imagem inválida: o conteúdo não confere."}});
+                return;
+            }
+            // Mesmo hash = mesmos bytes: o que já está guardado nunca é trocado
+            if (media_blobs_.find(hash) == media_blobs_.end()) StoreMediaBlobLocked(hash, std::move(data_b64));
         } else {
             hash.clear();
         }
@@ -3218,6 +3612,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                 sg.allowed_usernames.insert(session->info.username);
                 if (session->account_id != 0) sg.allowed_accounts.insert(session->account_id);
                 UpsertGuildMemberLocked(sg, session->info);
+                PruneAllowedUsernames(sg);
                 session->member_guilds.insert(gid);
                 MarkGuildCloudDirtyLocked(gid);
                 SaveStateLocked();
@@ -3233,7 +3628,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         if (single_guild_mode_) return;
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         auto it = guilds_.find(gid);
-        if (it != guilds_.end() && guilds_.size() > 1) {
+        if (it != guilds_.end() && guilds_.size() > 1 && CanAccessGuildLocked(*session, gid)) {
             bool can_del = session->info.is_app_owner ||
                            (it->second.info.owner_account_id == 0) ||
                            (session->account_id != 0 && it->second.info.owner_account_id == session->account_id);
@@ -3265,7 +3660,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     if (type == "create_channel") {
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         auto it = guilds_.find(gid);
-        if (it == guilds_.end()) return;
+        if (it == guilds_.end() || !CanAccessGuildLocked(*session, gid)) return;
         if (session->authenticated &&
             !GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageChannels)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para criar canais."}});
@@ -3292,7 +3687,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         auto it = guilds_.find(gid);
-        if (it == guilds_.end()) return;
+        if (it == guilds_.end() || !CanAccessGuildLocked(*session, gid)) return;
         if (session->authenticated &&
             !GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageChannels)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para editar canais."}});
@@ -3318,7 +3713,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         auto it = guilds_.find(gid);
-        if (it == guilds_.end()) return;
+        if (it == guilds_.end() || !CanAccessGuildLocked(*session, gid)) return;
         if (session->authenticated &&
             !GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageChannels)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para excluir canais."}});
@@ -3349,7 +3744,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     if (type == "create_role") {
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         auto it = guilds_.find(gid);
-        if (it == guilds_.end()) return;
+        if (it == guilds_.end() || !CanAccessGuildLocked(*session, gid)) return;
         if (!GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageRoles)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para gerenciar cargos."}});
             return;
@@ -3358,7 +3753,10 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         r.id = next_role_id_++;
         r.name = SanitizeName(msg.value("name", std::string{}), 32, "Novo Cargo");
         r.color = msg.value("color", 0x5865F2u) & 0xFFFFFFu;
-        r.permissions = msg.value("permissions", kDefaultEveryonePerms) & kAllRolePerms;
+        // Ninguém cria cargo com permissão que não tem (senão criava "Administrador" e atribuía a si mesmo)
+        const uint32_t actor_perms =
+            ComputeGuildPermissions(it->second.info, session->account_id, session->info.is_app_owner);
+        r.permissions = msg.value("permissions", kDefaultEveryonePerms) & kAllRolePerms & actor_perms;
         r.hoist = msg.value("hoist", false);
         r.is_default = false;
         // Cargo novo entra no fim da fila (logo acima do @everyone), como no Discord; o gestor sobe depois
@@ -3379,7 +3777,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t rid = msg.value("role_id", uint64_t{0});
         const int dir = msg.value("direction", 0) > 0 ? 1 : -1; // +1 sobe, -1 desce
         auto it = guilds_.find(gid);
-        if (it == guilds_.end()) return;
+        if (it == guilds_.end() || !CanAccessGuildLocked(*session, gid)) return;
         GuildInfo& gi = it->second.info;
         if (!GuildMemberHasPermission(gi, session->account_id, session->info.is_app_owner, Perm_ManageRoles)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para reordenar cargos."}});
@@ -3415,7 +3813,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t rid = msg.value("role_id", uint64_t{0});
         auto it = guilds_.find(gid);
-        if (it == guilds_.end()) return;
+        if (it == guilds_.end() || !CanAccessGuildLocked(*session, gid)) return;
         if (!GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageRoles)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para editar cargos."}});
             return;
@@ -3427,6 +3825,11 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                 SendToClient(session, {{"type", "error"}, {"message", "Você não pode editar um cargo igual ou superior ao seu."}});
                 return;
             }
+            // O @everyone vale para todo mundo: só o dono do grupo (ou um Administrador) mexe nele
+            if (r.is_default && !IsGuildBoss(it->second.info, session->account_id, session->info.is_app_owner)) {
+                SendToClient(session, {{"type", "error"}, {"message", "Só o dono do servidor ou um administrador pode editar o @everyone."}});
+                return;
+            }
             if (!r.is_default) {
                 r.name = SanitizeName(msg.value("name", r.name), 32, r.name);
                 r.color = msg.value("color", r.color) & 0xFFFFFFu;
@@ -3436,7 +3839,11 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                     r.position = session->info.is_app_owner ? req_pos : std::min(req_pos, std::max<int32_t>(1, actor_pos - 1));
                 }
             }
-            r.permissions = msg.value("permissions", r.permissions) & kAllRolePerms;
+            // Só liga/desliga permissões que a própria pessoa tem; as outras ficam como estavam
+            const uint32_t actor_perms =
+                ComputeGuildPermissions(it->second.info, session->account_id, session->info.is_app_owner);
+            const uint32_t req_perms = msg.value("permissions", r.permissions) & kAllRolePerms;
+            r.permissions = (req_perms & actor_perms) | (r.permissions & ~actor_perms);
             EnsureDefaultRolesLocked(it->second.info);
             MarkGuildCloudDirtyLocked(gid);
             SaveStateLocked();
@@ -3450,7 +3857,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t rid = msg.value("role_id", uint64_t{0});
         auto it = guilds_.find(gid);
-        if (it == guilds_.end()) return;
+        if (it == guilds_.end() || !CanAccessGuildLocked(*session, gid)) return;
         if (!GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageRoles)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para excluir cargos."}});
             return;
@@ -3479,7 +3886,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t rid = msg.value("role_id", uint64_t{0});
         bool assign = msg.value("assign", true);
         auto it = guilds_.find(gid);
-        if (it == guilds_.end() || target_aid == 0) return;
+        if (it == guilds_.end() || target_aid == 0 || !CanAccessGuildLocked(*session, gid)) return;
 
         bool target_is_owner = IsAccountAppOwnerLocked(target_aid);
         if (target_is_owner && !session->info.is_app_owner) {
@@ -3500,6 +3907,12 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         int32_t actor_pos = GetHighestRolePosition(it->second.info, session->account_id, session->info.is_app_owner);
         if (!session->info.is_app_owner && role_ptr->position >= actor_pos) {
             SendToClient(session, {{"type", "error"}, {"message", "Você não pode atribuir um cargo igual ou superior ao seu."}});
+            return;
+        }
+        // Mexer nos cargos de outra pessoa só se ela estiver abaixo de você na hierarquia
+        if (!session->info.is_app_owner && target_aid != session->account_id &&
+            GetHighestRolePosition(it->second.info, target_aid, false) >= actor_pos) {
+            SendToClient(session, {{"type", "error"}, {"message", "Você não pode alterar os cargos de quem está igual ou acima de você."}});
             return;
         }
 
@@ -3528,7 +3941,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         std::string reason = SanitizeName(msg.value("reason", std::string{}), 120, "");
 
         auto git = guilds_.find(gid);
-        if (git == guilds_.end()) return;
+        if (git == guilds_.end() || !CanAccessGuildLocked(*session, gid)) return;
 
         std::shared_ptr<ClientSession> target_sess;
         if (target_pid != 0) {
@@ -3676,6 +4089,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         uint64_t mid = msg.value("message_id", uint64_t{0});
+        if (!CanUseChannelLocked(*session, gid, cid, ChannelType::Text)) return;
         auto git = guilds_.find(gid);
         auto cit = channel_messages_.find(cid);
         if (git == guilds_.end() || cit == channel_messages_.end()) return;
@@ -3683,8 +4097,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         auto& dq = cit->second;
         for (auto it = dq.begin(); it != dq.end(); ++it) {
             if (it->id != mid) continue;
-            bool is_author = (it->author_id == session->peer_id) ||
-                             (session->account_id != 0 && it->author_account_id == session->account_id);
+            const bool is_author = IsMessageAuthor(*it, *session);
             bool can_del = is_author || session->info.is_app_owner ||
                            GuildMemberHasPermission(git->second.info, session->account_id, session->info.is_app_owner, Perm_ManageMessages);
             if (!can_del) {
@@ -3730,28 +4143,41 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
 
         auto git = guilds_.find(gid);
         if (git == guilds_.end()) { fail("Servidor inválido."); return; }
+        if (!CanUseChannelLocked(*session, gid, cid, ChannelType::Text)) {
+            fail("Sem acesso a este canal.");
+            return;
+        }
         if (session->authenticated &&
             !GuildMemberHasPermission(git->second.info, session->account_id, session->info.is_app_owner, Perm_SendMessages)) {
             fail("Sem permissão para enviar arquivos neste servidor.");
             return;
         }
 
-        // Verifica o espaço livre em disco com segurança (sem teto arbitrário de tamanho — limitado só pelo espaço em disco do host!)
+        if (size_bytes > kMaxUploadBytes) {
+            fail("Arquivo grande demais: máximo 100 MB.");
+            return;
+        }
+        // Espaço livre: conta também os envios já autorizados e os que estão chegando agora, e deixa 1 GB de folga
+        uint64_t pending_bytes = uploads_in_progress_bytes_;
+        for (const auto& [tok, pt] : pending_transfers_) {
+            if (pt.is_upload && NowEpochMs() <= pt.expires_ms) pending_bytes += pt.size_bytes;
+        }
         std::filesystem::path fdir = PathFromUtf8(GetServerFilesDirUtf8());
         std::error_code sp_ec;
         auto si = std::filesystem::space(fdir, sp_ec);
         if (!sp_ec) {
-            constexpr uint64_t kHeadroom = 32ULL * 1024ULL * 1024ULL;
-            if (size_bytes > si.available || (si.available - size_bytes) < kHeadroom) {
+            const uint64_t needed = size_bytes + pending_bytes + kUploadDiskReserve;
+            if (si.available < needed) {
                 fail("Espaço em disco insuficiente no servidor para receber este arquivo.");
                 return;
             }
         }
 
         // Guarda em cache a miniatura opcional de imagem/GIF inline (<= 3 MiB em base64) no media_blobs_ limitado a 24 MiB
-        if (!thumb_hash.empty() && !thumb_b64.empty() && thumb_b64.size() <= 3u * 1024u * 1024u) {
-            StoreMediaBlobLocked(thumb_hash, std::move(thumb_b64));
-        } else {
+        if (!thumb_hash.empty() && !thumb_b64.empty() && thumb_b64.size() <= 3u * 1024u * 1024u &&
+            MediaHashOfBase64(thumb_b64, 3u * 1024u * 1024u) == thumb_hash) {
+            if (media_blobs_.find(thumb_hash) == media_blobs_.end()) StoreMediaBlobLocked(thumb_hash, std::move(thumb_b64));
+        } else if (media_blobs_.find(thumb_hash) == media_blobs_.end()) {
             thumb_hash.clear();
         }
 
@@ -3859,6 +4285,11 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         if (content.empty() || content.size() > 2000) return;
         auto git = guilds_.find(gid);
         if (git == guilds_.end()) return;
+        // Banido / fora do grupo / canal de outro grupo ou inventado: não entra nada (nem cria fila de mensagens)
+        if (!CanUseChannelLocked(*session, gid, cid, ChannelType::Text)) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sem acesso a este canal."}});
+            return;
+        }
         if (session->authenticated &&
             !GuildMemberHasPermission(git->second.info, session->account_id, session->info.is_app_owner, Perm_SendMessages)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para enviar mensagens neste servidor."}});
@@ -3890,7 +4321,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                     for (char& ch : prev) {
                         if (ch == '\r' || ch == '\n') ch = ' ';
                     }
-                    if (prev.size() > 90) prev = prev.substr(0, 87) + "...";
+                    if (prev.size() > 90) prev = TruncateUtf8(prev, 87) + "...";
                     cm.reply_preview = std::move(prev);
                     break;
                 }
@@ -3920,14 +4351,14 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t mid = msg.value("message_id", uint64_t{0});
         std::string content = msg.value("content", std::string{});
         if (content.empty() || content.size() > 2000) return;
+        if (!CanUseChannelLocked(*session, gid, cid, ChannelType::Text)) return;
         auto git = guilds_.find(gid);
         auto cit = channel_messages_.find(cid);
         if (git == guilds_.end() || cit == channel_messages_.end()) return;
 
         for (auto& m : cit->second) {
             if (m.id != mid) continue;
-            bool is_author = (m.author_id == session->peer_id) ||
-                             (session->account_id != 0 && m.author_account_id == session->account_id);
+            const bool is_author = IsMessageAuthor(m, *session);
             if (!is_author && !session->info.is_app_owner) {
                 SendToClient(session, {{"type", "error"}, {"message", "Você só pode editar suas próprias mensagens."}});
                 return;
@@ -3951,6 +4382,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         uint64_t mid = msg.value("message_id", uint64_t{0});
+        if (!CanUseChannelLocked(*session, gid, cid, ChannelType::Text)) return;
         auto git = guilds_.find(gid);
         auto cit = channel_messages_.find(cid);
         if (git == guilds_.end() || cit == channel_messages_.end()) return;
@@ -3986,7 +4418,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         uint64_t mid = msg.value("message_id", uint64_t{0});
-        if (GuildOfChannelLocked(cid) != gid || !CanAccessGuildLocked(*session, gid)) return;
+        if (!CanUseChannelLocked(*session, gid, cid, ChannelType::Text)) return;
         std::string raw_emoji = msg.value("emoji", std::string{});
         std::string emoji;
         for (char ch : raw_emoji) {
@@ -4044,7 +4476,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         if (gid == 0 || cid == 0) return;
-        if (GuildOfChannelLocked(cid) != gid || !CanAccessGuildLocked(*session, gid)) return;
+        if (!CanUseChannelLocked(*session, gid, cid, ChannelType::Text)) return;
         BroadcastToGuildMembersLocked(gid, nlohmann::json{
             {"type", "typing_indicator"},
             {"guild_id", gid},
@@ -4060,9 +4492,11 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         const bool fetch_all = msg.value("all", false) ||
                                (msg.contains("limit") && msg["limit"].is_number() && msg["limit"].get<size_t>() == 0);
+        // "all" manda as kMaxHistoryPerRequest mais recentes; o cliente pede as anteriores com before_id
         const size_t req_limit = fetch_all
-                                     ? kMaxMessagesPerChannel
-                                     : std::clamp<size_t>(msg.value("limit", kMaxMessagesPerChannel), 1u, kMaxMessagesPerChannel);
+                                     ? kMaxHistoryPerRequest
+                                     : std::clamp<size_t>(msg.value("limit", kMaxHistoryPerRequest), 1u, kMaxHistoryPerRequest);
+        const uint64_t before_id = msg.value("before_id", uint64_t{0});
 
         // Só membros do servidor dono do canal leem o histórico
         const uint64_t owner_gid = GuildOfChannelLocked(cid);
@@ -4085,16 +4519,29 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             return;
         }
 
-        const bool merge = msg.value("merge", false);
+        const bool merge = msg.value("merge", false) && before_id == 0;
         const auto& dq = it->second;
-        const size_t start = (!fetch_all && dq.size() > req_limit) ? (dq.size() - req_limit) : 0u;
-        const size_t total = dq.size() - start;
+        // Página: até req_limit mensagens antes de before_id (ou as mais recentes)
+        size_t stop = dq.size();
+        if (before_id != 0) {
+            while (stop > 0 && dq[stop - 1].id >= before_id) --stop;
+        }
+        const size_t start = stop > req_limit ? stop - req_limit : 0u;
+        const size_t total = stop - start;
+        if (total == 0) {
+            SendToClient(session, nlohmann::json{
+                {"type", "chat_history"}, {"guild_id", gid}, {"channel_id", cid}, {"append", before_id != 0},
+                {"merge", false}, {"chunk_index", 0}, {"total_count", 0}, {"done", true}, {"has_more", false},
+                {"messages", nlohmann::json::array()}
+            });
+            return;
+        }
 
-        // Transmite o histórico completo em quadros limitados de 250 mensagens, para que até 10.000+ mensagens históricas
-        // cheguem de forma confiável desde o primeiro dia sem nunca chegar perto de kMaxTcpFrameBytes (6 MiB).
+        // Quadros de até 250 mensagens (longe do teto de kMaxTcpFrameBytes). Página mais antiga (before_id) só
+        // acrescenta; "has_more" diz se ainda há mensagens antes de "oldest_id"
         size_t chunk_idx = 0;
-        for (size_t off = start; off < dq.size(); off += kHistoryChunkSize, ++chunk_idx) {
-            const size_t end = std::min(dq.size(), off + kHistoryChunkSize);
+        for (size_t off = start; off < stop; off += kHistoryChunkSize, ++chunk_idx) {
+            const size_t end = std::min(stop, off + kHistoryChunkSize);
             std::vector<ChatMessage> batch;
             batch.reserve(end - off);
             batch.assign(dq.begin() + static_cast<ptrdiff_t>(off), dq.begin() + static_cast<ptrdiff_t>(end));
@@ -4102,11 +4549,13 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                 {"type", "chat_history"},
                 {"guild_id", gid},
                 {"channel_id", cid},
-                {"append", chunk_idx > 0},
+                {"append", chunk_idx > 0 || before_id != 0},
                 {"merge", merge && chunk_idx == 0},
                 {"chunk_index", chunk_idx},
                 {"total_count", total},
-                {"done", end >= dq.size()},
+                {"done", end >= stop},
+                {"has_more", start > 0},
+                {"oldest_id", dq[start].id},
                 {"messages", std::move(batch)}
             });
         }
@@ -4118,6 +4567,10 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         auto git = guilds_.find(gid);
         if (git == guilds_.end()) return;
+        if (!CanUseChannelLocked(*session, gid, cid, ChannelType::Voice)) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sem acesso a este canal de voz."}});
+            return;
+        }
         if (session->authenticated &&
             !GuildMemberHasPermission(git->second.info, session->account_id, session->info.is_app_owner, Perm_ConnectVoice)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para entrar em canais de voz."}});

@@ -922,11 +922,18 @@ int TcpSocket::RecvJsonFrame(nlohmann::json& out, int timeout_ms) {
     }
 }
 
+void TcpSocket::Shutdown() {
+    const auto s = sock_;
+    if (s != INVALID_SOCKET) shutdown(s, kShutdownBoth);
+}
+
 void TcpSocket::Close() {
+    // Derruba a conexão ANTES de desligar o TLS: um envio travado em outra thread (cliente lento) sai na hora
+    // e solta a trava da sessão TLS, em vez de o Close ficar esperando por ela
+    if (sock_ != INVALID_SOCKET) shutdown(sock_, kShutdownBoth);
     // Não destrói a sessão TLS aqui: outra thread pode estar lendo; só a desliga do socket
     if (tls_) tls_->Detach();
     if (sock_ != INVALID_SOCKET) {
-        shutdown(sock_, kShutdownBoth);
         CloseSock(sock_);
         sock_ = INVALID_SOCKET;
     }

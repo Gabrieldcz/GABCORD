@@ -108,6 +108,9 @@ public:
     // Espia o primeiro byte bruto (antes do TLS): 1 = ok, 0 = timeout, -1 = fechado/erro
     int PeekRawByte(uint8_t& out_byte, int timeout_ms = 150);
 
+    // Só derruba a conexão (shutdown) sem fechar o handle nem pegar a trava do TLS: seguro de chamar de outra
+    // thread enquanto alguém está escrevendo; quem lê vê o erro e chama Close() depois
+    void Shutdown();
     void Close();
 
 private:
