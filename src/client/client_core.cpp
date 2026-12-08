@@ -2462,9 +2462,18 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
         std::string tls_err;
         if (!tcp_.StartTlsClient(tls_pin, 8000, &tls_err)) {
             AppendAppLog("[TLS] Falha na conexão segura: " + tls_err);
-            Disconnect(false);
+            // Na reconexão automática não perde a volta à call, e tenta de novo com a espera crescente
+            Disconnect(is_auto_reconnect);
             std::lock_guard<std::mutex> lk(state_mtx_);
             status_message_ = "Falha na conexão segura com o servidor (TLS). " + tls_err;
+            if (!raw_link.empty() && !auth_handshake_only) {
+                const std::string target_nm = display_name.empty() ? "servidor" : display_name;
+                reconnect_waiting_ = true;
+                reconnect_target_link_ = raw_link;
+                reconnect_target_name_ = target_nm;
+                next_reconnect_ms_ = NowSteadyMs() + NextReconnectDelayMsLocked();
+                status_message_ = "Falha na conexão segura (TLS) — tentando de novo em " + target_nm + "...";
+            }
             BumpStateVersion();
             return;
         }
@@ -2625,6 +2634,8 @@ void ClientCore::Disconnect(bool preserve_voice_resume) {
         if (!preserve_voice_resume) {
             resume_voice_guild_id_ = 0;
             resume_voice_channel_id_ = 0;
+            resume_stream_.store(false);
+            resume_camera_.store(false);
         }
         watching_streamer_id_ = 0;
         dismissed_streamer_id_ = 0;
@@ -3927,6 +3938,8 @@ void ClientCore::JoinVoiceChannel(uint64_t guild_id, uint64_t channel_id) {
 }
 
 void ClientCore::LeaveVoiceChannel() {
+    resume_stream_.store(false);
+    resume_camera_.store(false);
     StopAllCamera();
     StopScreenShare();
     WatchStream(0);
@@ -3978,7 +3991,8 @@ void ClientCore::SetDeafened(bool deafened) {
 }
 
 bool ClientCore::StartScreenShare(const StreamSettings& settings) {
-    StopScreenShare();
+    std::lock_guard<std::mutex> ctl(stream_ctl_mtx_);
+    StopScreenShareLocked();
 
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
@@ -4068,6 +4082,11 @@ bool ClientCore::StartScreenShare(const StreamSettings& settings) {
 }
 
 void ClientCore::StopScreenShare() {
+    std::lock_guard<std::mutex> ctl(stream_ctl_mtx_);
+    StopScreenShareLocked();
+}
+
+void ClientCore::StopScreenShareLocked() {
     bool was_streaming = streaming_active_.exchange(false);
     local_preview_enabled_.store(false);
     remote_stream_viewers_.store(0, std::memory_order_relaxed);
@@ -4213,6 +4232,9 @@ void ClientCore::TcpRecvLoop() {
     }
 
     if (net_running_.load()) {
+        // Lembra o que estava ligado para religar quando a reconexão devolver o usuário à call
+        const bool had_stream = streaming_active_.load();
+        const bool had_camera = (camera_mode_.load() == kCameraModeCall);
         streaming_active_.store(false);
         local_preview_enabled_.store(false);
         remote_stream_viewers_.store(0, std::memory_order_relaxed);
@@ -4229,6 +4251,8 @@ void ClientCore::TcpRecvLoop() {
                 dropped_from_call = true;
                 resume_voice_guild_id_ = active_voice_guild_id_;
                 resume_voice_channel_id_ = active_voice_channel_id_;
+                resume_stream_.store(had_stream);
+                resume_camera_.store(had_camera);
             }
             active_voice_guild_id_ = 0;
             active_voice_channel_id_ = 0;
@@ -5928,12 +5952,47 @@ void ClientCore::RunAutoResumeIfNeeded() {
     }
 }
 
+// Depois de uma queda: quando a reconexão devolve o usuário à call, religa câmera e compartilhamento.
+// Se a volta à call não deu certo (ou o usuário desconectou), esquece.
+void ClientCore::RestoreMediaAfterReconnect() {
+    if (!resume_stream_.load(std::memory_order_relaxed) && !resume_camera_.load(std::memory_order_relaxed)) return;
+    bool ready = false, give_up = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (conn_state_ == ConnectionState::Connected) {
+            if (active_voice_channel_id_ != 0) ready = true;
+            else if (resume_voice_channel_id_ == 0) give_up = true; // não voltou para a call
+        } else if (conn_state_ == ConnectionState::Disconnected && !reconnect_waiting_) {
+            give_up = true;
+        }
+    }
+    if (give_up) {
+        resume_stream_.store(false);
+        resume_camera_.store(false);
+        return;
+    }
+    if (!ready) return;
+    if (resume_stream_.exchange(false)) {
+        StreamSettings ss;
+        {
+            std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+            ss = config_.stream;
+        }
+        if (StartScreenShare(ss)) AppendAppLog("[Client] Compartilhamento de tela religado depois da reconexão.");
+    }
+    if (resume_camera_.exchange(false)) {
+        if (StartCamera()) AppendAppLog("[Client] Câmera religada depois da reconexão.");
+    }
+}
+
 void ClientCore::TickUi() {
     const uint32_t now_ms = NowSteadyMs();
 
     // Mudanças de config pedidas pelas threads de fundo + gravação pendente (fora de qualquer trava)
     ApplyPendingConfigEdits();
     if (config_dirty_.load(std::memory_order_acquire) && config_loaded_) WriteConfigNow();
+
+    RestoreMediaAfterReconnect();
 
     // Inicia sozinho o servidor local salvo e/ou reconecta ao último servidor de amigo logo depois da autenticação!
     RunAutoResumeIfNeeded();

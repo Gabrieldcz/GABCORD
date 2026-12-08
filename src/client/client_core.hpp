@@ -640,6 +640,12 @@ private:
     std::atomic<uint32_t> last_video_rx_ms_{0};
     std::atomic<uint32_t> last_video_decoded_ms_{0};
     std::thread stream_thread_;
+    std::mutex stream_ctl_mtx_; // liga/desliga do compartilhamento (interface e thread TCP podem chamar ao mesmo tempo)
+    void StopScreenShareLocked();
+    // Câmera/compartilhamento ligados quando a conexão caiu: religa sozinho depois de voltar à call
+    std::atomic<bool> resume_camera_{false};
+    std::atomic<bool> resume_stream_{false};
+    void RestoreMediaAfterReconnect();
 
     // Pipeline de decodificação de vídeo
     std::atomic<bool> decode_running_{false};
