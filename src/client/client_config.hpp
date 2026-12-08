@@ -30,7 +30,7 @@ struct CameraSettings {
 bool HasSavedLocalServerFile(const std::string& state_path = "");
 
 struct ClientConfig {
-    std::string username = "Player";
+    std::string username = "Jogador";
     uint32_t accent_color = 0x5865F2;
     uint32_t banner_color = 0x5865F2;
     std::string custom_status;
@@ -60,7 +60,7 @@ struct ClientConfig {
     bool low_power_mode = false;
     bool minimize_to_tray = true;
     PresenceStatus presence_status = PresenceStatus::Online;
-    int ui_theme = 0;                    // 0=Obsidian, 1=Midnight AMOLED, 2=Nordic Slate, 3=Crimson Dark
+    int ui_theme = 0;                    // 0=Obsidiana, 1=Meia-noite AMOLED, 2=Ardósia nórdica, 3=Carmesim escuro
     float ui_scale = 1.0f;               // 0.90f .. 1.20f multiplicador de zoom da interface escolhido pelo usuário
     bool chat_sounds_enabled = true;     // Som de notificação próprio para mensagens de chat recebidas
     bool sync_server_theme_colors = true; // Sincroniza os ícones de servidor sem foto e os fades com a cor de destaque do tema ativo

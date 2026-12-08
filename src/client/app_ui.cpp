@@ -77,10 +77,10 @@ struct ThemePreviewInfo {
 };
 
 constexpr ThemePreviewInfo kThemeCatalog[4] = {
-    { "Obsidian",        "Azul-grafite equilibrado (padrão)", IM_COL32(14, 16, 21, 255), IM_COL32(29, 33, 44, 255), IM_COL32(88, 101, 242, 255) },
-    { "Midnight AMOLED", "Preto profundo OLED de alto contraste", IM_COL32(5, 6, 8, 255), IM_COL32(17, 20, 27, 255), IM_COL32(99, 112, 247, 255) },
-    { "Nordic Slate",    "Ardósia ártica fria com azul ciano", IM_COL32(17, 22, 31, 255), IM_COL32(32, 41, 58, 255), IM_COL32(56, 152, 236, 255) },
-    { "Crimson Dark",    "Carbono escuro com destaque carmesim", IM_COL32(15, 12, 16, 255), IM_COL32(32, 26, 35, 255), IM_COL32(224, 69, 90, 255) }
+    { "Obsidiana",       "Azul-grafite equilibrado (padrão)", IM_COL32(14, 16, 21, 255), IM_COL32(29, 33, 44, 255), IM_COL32(88, 101, 242, 255) },
+    { "Meia-noite AMOLED", "Preto profundo OLED de alto contraste", IM_COL32(5, 6, 8, 255), IM_COL32(17, 20, 27, 255), IM_COL32(99, 112, 247, 255) },
+    { "Ardósia nórdica", "Ardósia ártica fria com azul ciano", IM_COL32(17, 22, 31, 255), IM_COL32(32, 41, 58, 255), IM_COL32(56, 152, 236, 255) },
+    { "Carmesim escuro", "Carbono escuro com destaque carmesim", IM_COL32(15, 12, 16, 255), IM_COL32(32, 26, 35, 255), IM_COL32(224, 69, 90, 255) }
 };
 
 void LoadThemePalette(int theme_id) {
@@ -271,11 +271,18 @@ void OpenFileWithShell(const std::string& utf8_path, bool reveal_in_folder) {
 
 std::string FileExtensionUpper(const std::string& filename) {
     size_t dot = filename.rfind('.');
-    if (dot == std::string::npos || dot + 1 >= filename.size()) return "FILE";
+    if (dot == std::string::npos || dot + 1 >= filename.size()) return "ARQUIVO";
     std::string ext = filename.substr(dot + 1);
     if (ext.size() > 5) ext.resize(5);
     for (char& ch : ext) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
     return ext;
+}
+
+// Nome amigável da rota de conexão (o termo técnico fica só na dica)
+std::string FriendlyTransportLabel(const std::string& mode) {
+    if (mode == "Relay TLS 443") return "Pela nuvem (relay)";
+    if (mode == "P2P") return "Direto entre PCs (P2P)";
+    return mode;
 }
 
 bool DrawAccentSwatchRow(const char* id_prefix, uint32_t& selected_rgb, float scale) {
@@ -637,7 +644,7 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
 
     // 4. Nome de exibição + @handle + selo dourado do dono do app + selo AO VIVO
     ImGui::SetCursorScreenPos(ImVec2(p0.x + pad_x, p0.y + banner_h + av_r + S(10.0f)));
-    std::string disp_name = peer.username.empty() ? "Player" : peer.username;
+    std::string disp_name = peer.username.empty() ? "Jogador" : peer.username;
     if (font_title_) ImGui::PushFont(font_title_);
     float max_nw = card_w - pad_x * 2.0f - (peer.streaming ? S(68.0f) : 0.0f);
     std::string trunc_name = TruncateToWidth(disp_name, max_nw);
@@ -1494,14 +1501,14 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
         if (font_title_) ImGui::PopFont();
         ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x);
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextSecondary),
-                           "Envie um pedido usando o @usuario ou o e-mail cadastrado no GABCORD.");
+                           "Envie um pedido usando o @usuário ou o e-mail cadastrado no GABCORD.");
         ImGui::PopTextWrapPos();
         ImGui::Dummy(ImVec2(0, S(8.0f)));
 
         const float btn_w = S(156.0f);
         const float cw_in = ImGui::GetContentRegionAvail().x;
         ImGui::SetNextItemWidth(std::max(S(140.0f), cw_in - btn_w - S(10.0f)));
-        bool enter_add = ImGui::InputTextWithHint("##add_fr_in", "Digite o @usuario ou e-mail...",
+        bool enter_add = ImGui::InputTextWithHint("##add_fr_in", "Digite o @usuário ou e-mail...",
                                                   buf_add_friend_, sizeof(buf_add_friend_),
                                                   ImGuiInputTextFlags_EnterReturnsTrue);
         DrawItemFocusBorder(S(8.0f));
@@ -3990,10 +3997,11 @@ void AppUI::RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h) 
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             dl->AddRectFilled(ImVec2(wp.x + S(5.0f), wp.y + cur_y + S(6.0f)),
                               ImVec2(wp.x + inner_w - S(130.0f), wp.y + cur_y + voice_h - S(8.0f)), kColHoverRow, S(8.0f));
-            const char* tmode = snap.transport_mode.empty() ? "Conectado" : snap.transport_mode.c_str();
+            const std::string tmode_s = snap.transport_mode.empty() ? std::string("Conectado") : FriendlyTransportLabel(snap.transport_mode);
+            const char* tmode = tmode_s.c_str();
             char tip_title[96], tip_sub[160];
             std::snprintf(tip_title, sizeof(tip_title), "Voz · %s", tmode);
-            std::snprintf(tip_sub, sizeof(tip_sub), "Ping %u ms · Jitter %u ms · Perda %u%%\nClique para abrir o palco da call",
+            std::snprintf(tip_sub, sizeof(tip_sub), "Ping %u ms · Variação %u ms · Perda %u%%\nClique para abrir o palco da call",
                           snap.rtt_ms, snap.jitter_ms, static_cast<unsigned>(snap.packet_loss_pct));
             ImU32 scol = (snap.packet_loss_pct >= 8u || snap.rtt_ms >= 220u) ? kColRed
                        : ((snap.packet_loss_pct >= 3u || snap.rtt_ms >= 130u) ? kColAmber : kColGreen);
@@ -4273,7 +4281,7 @@ void AppUI::RenderEmptyCanvas(const ClientSnapshot& snap) {
                ? "Entrando automaticamente no servidor dedicado 24/7 GABCORD Squad..."
                : "Tentando reconectar automaticamente ao servidor dedicado 24/7 GABCORD Squad...")
         : (connecting
-               ? "Conectando pela rota mais rápida (Direto / P2P / Relay TLS 443)..."
+               ? "Conectando pela rota mais rápida (direto, ponto a ponto ou pela nuvem)..."
                : (waiting_host
                       ? "O anfitrião parece estar offline no momento. O GABCORD conectará automaticamente assim que ele abrir o app."
                       : "Crie seu próprio servidor de voz e chat 4K 120 FPS ou entre usando o link de convite de um amigo."));
@@ -6747,7 +6755,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         if (ImGui::MenuItem("Negrito          **texto**")) append_snippet("**negrito**");
         if (ImGui::MenuItem("Código inline    `código`"))  append_snippet("`código`");
         if (ImGui::MenuItem("Citação          > frase"))   append_snippet("> ");
-        if (ImGui::MenuItem("Mencionar        @usuario"))  append_snippet("@");
+        if (ImGui::MenuItem("Mencionar        @usuário"))  append_snippet("@");
         if (ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
@@ -7012,7 +7020,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
         ImGui::SetCursorPosY(by);
         if (show_stream_stats_) PushPrimaryBtnStyle();
         if (font_small_) ImGui::PushFont(font_small_);
-        if (ImGui::Button("Stats##st_stats", ImVec2(S(62.0f), bsz))) {
+        if (ImGui::Button("Dados##st_stats", ImVec2(S(62.0f), bsz))) {
             show_stream_stats_ = !show_stream_stats_;
         }
         if (font_small_) ImGui::PopFont();
@@ -8129,7 +8137,7 @@ void AppUI::RenderInviteModal(const ClientSnapshot& snap, const GuildInfo* activ
             if (font_small_) ImGui::PushFont(font_small_);
             ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + avail_w - S(22.0f));
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColGreen),
-                               "Rota global automática ativa (Nuvem + NAT Punching P2P) — amigos conectam de qualquer internet.");
+                               "Rota automática ligada (nuvem + conexão direta entre PCs): amigos entram de qualquer internet.");
             ImGui::PopTextWrapPos();
             if (font_small_) ImGui::PopFont();
             ImGui::EndChild();
@@ -9110,7 +9118,7 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         ImGui::Dummy(ImVec2(0, S(2.0f)));
 
         PeerInfo draft_peer = BuildSelfPeerInfo(snap);
-        draft_peer.username = (buf_username_[0] != '\0') ? buf_username_ : "Player";
+        draft_peer.username = (buf_username_[0] != '\0') ? buf_username_ : "Jogador";
         draft_peer.custom_status = buf_custom_status_;
         draft_peer.bio = buf_bio_;
 
@@ -9531,7 +9539,7 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
 
         ImGui::Dummy(ImVec2(0, S(16.0f)));
         if (font_small_) ImGui::PushFont(font_small_);
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "TELEMETRIA EM TEMPO REAL");
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "DESEMPENHO DO APP AGORA");
         if (font_small_) ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, S(6.0f)));
 
@@ -9542,22 +9550,22 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             const float cpu_pct = core_->GetProcessCpuPercent();
             const std::string tr = snap.transport_mode.empty()
                                        ? (snap.conn_state == ConnectionState::Connected ? "Direto" : "Desconectado")
-                                       : snap.transport_mode;
+                                       : FriendlyTransportLabel(snap.transport_mode);
             char ram_buf[48], cpu_buf[48], net_buf[96], gpu_buf[64];
             std::snprintf(ram_buf, sizeof(ram_buf), "%.1f MB", mem_mb);
             std::snprintf(cpu_buf, sizeof(cpu_buf), "%.1f%%", cpu_pct);
-            std::snprintf(net_buf, sizeof(net_buf), "%u ms · Jitter %u ms · Perda %u%%",
+            std::snprintf(net_buf, sizeof(net_buf), "%u ms · variação %u ms · perda %u%%",
                           snap.rtt_ms, snap.jitter_ms, static_cast<unsigned>(snap.packet_loss_pct));
-            std::snprintf(gpu_buf, sizeof(gpu_buf), "%zu / %zu texturas (LRU)", media_cache_.EntryCount(), media_cache_.MaxEntries());
+            std::snprintf(gpu_buf, sizeof(gpu_buf), "%zu de %zu imagens", media_cache_.EntryCount(), media_cache_.MaxEntries());
 
             struct TelemRow { const char* label; std::string value; ImU32 color; };
             const TelemRow rows[6] = {
-                { "Memória RAM (Working Set)", ram_buf, mem_mb < 90.0f ? kColGreen : (mem_mb < 150.0f ? kColAmber : kColRed) },
+                { "Memória RAM em uso", ram_buf, mem_mb < 90.0f ? kColGreen : (mem_mb < 150.0f ? kColAmber : kColRed) },
                 { "Uso de CPU (GABCORD)",      cpu_buf, cpu_pct < 3.0f ? kColGreen : (cpu_pct < 8.0f ? kColAmber : kColRed) },
                 { "Rota de conexão ativa",     tr,      snap.conn_state == ConnectionState::Connected ? kColGreen : kColTextSecondary },
                 { "Latência / Rede",           net_buf, (snap.rtt_ms < 70 && snap.packet_loss_pct == 0) ? kColGreen : kColAmber },
-                { "Cache de mídia GPU",        gpu_buf, kColTextSecondary },
-                { "Motor de áudio",            "WASAPI Event-Driven + RNNoise", kColTextSecondary }
+                { "Imagens na placa de vídeo",        gpu_buf, kColTextSecondary },
+                { "Motor de áudio",            "Windows (WASAPI) + filtro de ruído", kColTextSecondary }
             };
 
             const float cw = ImGui::GetContentRegionAvail().x;

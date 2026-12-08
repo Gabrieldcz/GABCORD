@@ -155,7 +155,7 @@ void ClientCore::Initialize() {
             self_account_.cloud_uuid = config_.cached_cloud_uuid;
             self_account_.email = config_.saved_email;
             self_account_.handle = config_.cached_handle;
-            self_account_.display_name = config_.username.empty() ? "Player" : config_.username;
+            self_account_.display_name = config_.username.empty() ? "Jogador" : config_.username;
             self_account_.email_verified = true;
             self_account_.is_app_owner = config_.cached_is_app_owner;
             if (config_.auto_host_local || !config_.last_invite_link.empty()) {
@@ -925,7 +925,7 @@ void ClientCore::SaveConfig() {
 void ClientCore::UpdateProfile(const std::string& username, uint32_t accent_color,
                                uint32_t banner_color, const std::string& custom_status,
                                const std::string& bio) {
-    config_.username = username.empty() ? "Player" : username;
+    config_.username = username.empty() ? "Jogador" : username;
     config_.accent_color = accent_color & 0xFFFFFFu;
     config_.banner_color = banner_color & 0xFFFFFFu;
     config_.custom_status = custom_status;
@@ -1536,7 +1536,7 @@ bool ClientCore::JoinByInviteLink(const std::string& link_or_addr, bool is_auto_
     InviteLinkData data;
     if (!DecodeInviteLink(effective_link, data)) {
         std::lock_guard<std::mutex> lk(state_mtx_);
-        status_message_ = "Link de convite invalido. Cole um link gabcord://join/... ou IP:porta.";
+        status_message_ = "Link de convite inválido. Cole um link gabcord://join/... ou IP:porta.";
         return false;
     }
 
@@ -4284,8 +4284,8 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
             server_name_ = sname;
             conn_state_ = ConnectionState::Connected;
             status_message_ = using_cloud_relay_
-                ? ("Conectado via Relay (Nuvem) em " + sname)
-                : (using_rudp_tunnel_ ? ("Conectado via P2P em " + sname) : ("Conectado em " + sname));
+                ? ("Conectado pela nuvem em " + sname)
+                : (using_rudp_tunnel_ ? ("Conectado direto entre PCs em " + sname) : ("Conectado em " + sname));
             if (!using_rudp_tunnel_) {
                 ResolveEndpoint(connected_host_, uport, server_udp_ep_, AF_UNSPEC);
             }
