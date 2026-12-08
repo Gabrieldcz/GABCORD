@@ -94,14 +94,17 @@ bool VeloxServer::HandleExtrasMessageLocked(const std::shared_ptr<ClientSession>
             {"type", "call_invite"}, {"guild_id", gid}, {"channel_id", vcid}, {"channel_name", ch_name},
             {"guild_name", git->second.info.name}, {"from_name", session->info.username}, {"from_id", session->peer_id}};
         int sent = 0;
+        std::unordered_set<uint64_t> counted; // a mesma pessoa no PC e no celular conta uma vez só
         for (const auto& [pid, s] : sessions_) {
-            if (pid == session->peer_id || !s->alive.load()) continue;
+            if (pid == session->peer_id || !s->alive.load()) continue;
+            // O próprio dono do chamado no outro aparelho (PC/celular) não recebe o balão
+            if (session->account_id != 0 && s->account_id == session->account_id) continue;
             if (!s->authenticated && !allow_guests_for_testing_) continue;
             if (s->info.voice_channel_id == vcid) continue; // já está na call
             if (s->info.presence == PresenceStatus::Dnd || s->info.presence == PresenceStatus::Invisible) continue;
             if (!CanAccessGuildLocked(*s, gid)) continue;
             SendToClient(s, invite);
-            ++sent;
+            if (s->account_id == 0 || counted.insert(s->account_id).second) ++sent;
         }
         SendToClient(session, {{"type", "call_ping_result"}, {"ok", true}, {"count", sent},
                                {"message", sent > 0 ? "Chamei " + std::to_string(sent) + " pessoa(s) pra call."

@@ -210,6 +210,31 @@ std::string SanitizeMediaHash(const std::string& s) {
     }
     return out;
 }
+
+// Plataforma do aparelho ("android", "windows"...): minúsculas, [a-z0-9_-], até 16. "windows" vira vazio (padrão)
+std::string SanitizePlatform(const std::string& s) {
+    std::string out;
+    for (unsigned char c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            out.push_back(static_cast<char>(c));
+            if (out.size() >= 16) break;
+        }
+    }
+    return out == "windows" ? std::string{} : out;
+}
+
+// Id do aparelho: só ASCII visível, até 64 caracteres
+std::string SanitizeDeviceId(const std::string& s) {
+    std::string out;
+    for (unsigned char c : s) {
+        if (c > 0x20 && c < 0x7F) {
+            out.push_back(static_cast<char>(c));
+            if (out.size() >= 64) break;
+        }
+    }
+    return out;
+}
 } // namespace
 
 VeloxServer::VeloxServer() = default;
@@ -531,6 +556,69 @@ void VeloxServer::SendFriendsSyncLocked(const std::shared_ptr<ClientSession>& se
     });
 }
 
+bool VeloxServer::EvictSameDeviceSessionsLocked(const std::shared_ptr<ClientSession>& session) {
+    const uint64_t aid = session->account_id;
+    if (aid == 0) return false;
+    bool evicted = false;
+    for (auto& [pid, existing] : sessions_) {
+        if (pid == session->peer_id || !existing || existing->account_id != aid || !existing->alive.load()) continue;
+        const bool same_device = (!session->device_id.empty() && !existing->device_id.empty())
+                                     ? existing->device_id == session->device_id
+                                     : existing->info.platform == session->info.platform;
+        if (!same_device) continue; // PC e celular da mesma conta ficam conectados juntos
+        existing->alive.store(false);
+        existing->tcp.Shutdown(); // a thread dela faz a limpeza (HandleDisconnect)
+        evicted = true;
+    }
+    if (evicted) SyncSfuRoutesLocked();
+    return evicted;
+}
+
+std::vector<std::shared_ptr<VeloxServer::ClientSession>> VeloxServer::AccountSessionsLocked(uint64_t account_id) const {
+    std::vector<std::shared_ptr<ClientSession>> out;
+    if (account_id == 0) return out;
+    for (const auto& [pid, s] : sessions_) {
+        if (s && s->alive.load() && s->account_id == account_id) out.push_back(s);
+    }
+    return out;
+}
+
+void VeloxServer::KickOtherVoiceSessionsLocked(const std::shared_ptr<ClientSession>& session) {
+    if (session->account_id == 0) return;
+    for (const auto& other : AccountSessionsLocked(session->account_id)) {
+        if (other == session || other->info.voice_channel_id == 0) continue;
+        // O mute/ensurdecer do servidor acompanha a pessoa de um aparelho para o outro
+        session->info.server_muted = session->info.server_muted || other->info.server_muted;
+        session->info.server_deafened = session->info.server_deafened || other->info.server_deafened;
+        const uint32_t prev_watching = other->watching_streamer_id;
+        other->info.voice_guild_id = 0;
+        other->info.voice_channel_id = 0;
+        other->info.speaking = false;
+        other->info.streaming = false;
+        other->watching_streamer_id = 0;
+        SyncSfuRoutesLocked();
+        if (prev_watching != 0) NotifyStreamerViewerCountLocked(prev_watching);
+        SendToClient(other, {{"type", "force_voice_disconnect"},
+                             {"message", "Você entrou na call por outro aparelho."}});
+        BroadcastPeerUpdateLocked(other->info);
+    }
+}
+
+void VeloxServer::MirrorProfileToAccountSessionsLocked(const std::shared_ptr<ClientSession>& session) {
+    if (session->account_id == 0) return;
+    for (const auto& other : AccountSessionsLocked(session->account_id)) {
+        if (other == session) continue;
+        other->info.username = session->info.username;
+        other->info.accent_color = session->info.accent_color;
+        other->info.banner_color = session->info.banner_color;
+        other->info.custom_status = session->info.custom_status;
+        other->info.bio = session->info.bio;
+        other->info.avatar_hash = session->info.avatar_hash;
+        other->info.banner_hash = session->info.banner_hash;
+        BroadcastPeerUpdateLocked(other->info);
+    }
+}
+
 void VeloxServer::PushFriendsSyncForAccountLocked(uint64_t account_id) {
     if (account_id == 0) return;
     for (const auto& [pid, s] : sessions_) {
@@ -546,6 +634,8 @@ void VeloxServer::CompleteAuthenticatedLoginLocked(const std::shared_ptr<ClientS
     session->authenticated = true;
     session->account_id = acc.id;
     session->info.account_id = acc.id;
+    // Sessão antiga do mesmo aparelho cai (reconexão); a do outro aparelho (PC + celular) continua
+    EvictSameDeviceSessionsLocked(session);
     session->info.handle = acc.handle;
     session->info.username = acc.display_name;
     session->info.accent_color = acc.accent_color;
@@ -2614,7 +2704,8 @@ void VeloxServer::HandleDisconnect(const std::shared_ptr<ClientSession>& session
         sessions_.erase(it);
     }
     // Limpa quem está assistindo este peer e marca last_seen_ms para a lista de offline
-    if (aid != 0) {
+    // (só quando a conta saiu de todos os aparelhos: o celular pode continuar online depois de o PC fechar)
+    if (aid != 0 && !IsAccountOnlineLocked(aid)) {
         const int64_t now_ms = NowEpochMs();
         for (uint64_t gid : session->member_guilds) {
             auto git = guilds_.find(gid);
@@ -2894,6 +2985,41 @@ nlohmann::json VeloxServer::LoadUpdateManifest() {
 
 bool VeloxServer::BlockOutdatedClient(const std::shared_ptr<ClientSession>& session, const nlohmann::json& hello) {
     if (update_manifest_path_.empty() || session->update_blocked.load()) return session->update_blocked.load();
+    std::string platform;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        platform = session->info.platform;
+    }
+    if (!platform.empty()) {
+        // Celular (e outros aparelhos que não são o PC): nunca usa a versão do instalador do Windows.
+        // Só bloqueia se o update.json tiver a versão mínima própria ("android_min_version"); sem ela, nunca bloqueia
+        if (platform != "android") return false;
+        const nlohmann::json am = LoadUpdateManifest();
+        if (!am.is_object()) return false;
+        const auto mit = am.find("android_min_version");
+        const std::string min_ver = (mit != am.end() && mit->is_string()) ? mit->get<std::string>() : std::string{};
+        if (min_ver.empty()) return false;
+        std::string app_ver;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            app_ver = session->app_version;
+        }
+        if (CompareVersions(app_ver, min_ver) >= 0) return false;
+        const auto uit = am.find("android_url");
+        const auto nit = am.find("android_notes");
+        SendToClient(session, nlohmann::json{
+            {"type", "update_required"},
+            {"version", min_ver},
+            {"url", (uit != am.end() && uit->is_string()) ? uit->get<std::string>() : std::string{}},
+            {"notes", (nit != am.end() && nit->is_string()) ? nit->get<std::string>() : std::string{}}});
+        session->update_blocked.store(true);
+        const std::string who = hello.value("username", std::string{});
+        if (ShouldNotifyLegacyClient("blk-android:" + app_ver + ":" + who)) {
+            Log("[Server] App Android antigo bloqueado (" + (app_ver.empty() ? std::string("sem versão") : app_ver) +
+                "), mínimo " + min_ver + (who.empty() ? std::string{} : ": " + who));
+        }
+        return true;
+    }
     const nlohmann::json m = LoadUpdateManifest();
     if (!m.is_object() || !m.value("required", false)) return false;
     const std::string ver = m.value("version", std::string{});
@@ -2936,6 +3062,8 @@ bool VeloxServer::BlockOutdatedClient(const std::shared_ptr<ClientSession>& sess
 
 void VeloxServer::SendUpdateOfferLocked(const std::shared_ptr<ClientSession>& session) {
     if (update_manifest_path_.empty()) return;
+    // O instalador do update.json é o do Windows: o celular nunca recebe essa oferta
+    if (!session->info.platform.empty()) return;
     const nlohmann::json m = LoadUpdateManifest();
     if (!m.is_object()) return;
     const std::string ver = m.value("version", std::string{});
@@ -3068,18 +3196,9 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
             session->info.server_deafened = false;
             SyncSfuRoutesLocked();
         }
-        // Expulsa qualquer sessão antiga desatualizada do mesmo account_id, para peers que reconectam nunca aparecerem duplicados
-        if (aid != 0) {
-            bool evicted = false;
-            for (auto& [pid, existing] : sessions_) {
-                if (pid != session->peer_id && existing && existing->account_id == aid && existing->alive.load()) {
-                    existing->alive.store(false);
-                    existing->tcp.Shutdown(); // a thread dela faz a limpeza (HandleDisconnect)
-                    evicted = true;
-                }
-            }
-            if (evicted) SyncSfuRoutesLocked();
-        }
+        // Expulsa a sessão antiga do MESMO aparelho (quem reconecta nunca aparece duplicado). Outro aparelho
+        // da mesma conta (PC + celular) continua conectado, como no Discord
+        EvictSameDeviceSessionsLocked(session);
         // O dono do host local reivindica automaticamente a posse de qualquer guild local sem dono
         // criada nesta máquina (pulado no modo de host de failover 24/7, para amigos nunca roubarem a posse!)
         if (session->is_loopback && !is_failover_host_ && aid != 0) {
@@ -3171,6 +3290,14 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         if (vit != msg.end() && vit->is_string()) {
             std::lock_guard<std::mutex> vlk(state_mtx_);
             session->app_version = TruncateUtf8(vit->get<std::string>(), 24);
+        }
+        // Aparelho (opcional): "platform" ("android", "windows"...; ausente = windows) e "device_id"
+        const auto pit = msg.find("platform");
+        const auto dit = msg.find("device_id");
+        if ((pit != msg.end() && pit->is_string()) || (dit != msg.end() && dit->is_string())) {
+            std::lock_guard<std::mutex> plk(state_mtx_);
+            if (pit != msg.end() && pit->is_string()) session->info.platform = SanitizePlatform(pit->get<std::string>());
+            if (dit != msg.end() && dit->is_string()) session->device_id = SanitizeDeviceId(dit->get<std::string>());
         }
         // Barra versão antiga antes de qualquer login (nem chega a consultar o Supabase)
         if (BlockOutdatedClient(session, msg)) return;
@@ -3382,6 +3509,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             SaveStateLocked();
         }
         BroadcastPeerUpdateLocked(session->info);
+        MirrorProfileToAccountSessionsLocked(session);
         return;
     }
 
@@ -3437,6 +3565,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         }
 
         BroadcastPeerUpdateLocked(session->info);
+        MirrorProfileToAccountSessionsLocked(session);
         return;
     }
 
@@ -3950,14 +4079,15 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             auto sit = sessions_.find(target_pid);
             if (sit != sessions_.end() && sit->second->alive.load()) target_sess = sit->second;
         }
-        if (!target_sess && target_aid != 0) {
-            for (auto& [pid, s] : sessions_) {
-                if (s->alive.load() && s->account_id == target_aid) { target_sess = s; break; }
-            }
-        }
-        if (target_aid == 0 && target_sess) target_aid = target_sess->account_id;
+        // A conta do peer apontado vale mais que a informada (não dá para misturar o peer de um com a conta de outro)
+        if (target_sess && target_sess->account_id != 0) target_aid = target_sess->account_id;
+        // A ação vale para TODAS as sessões da conta (PC e celular ao mesmo tempo)
+        std::vector<std::shared_ptr<ClientSession>> targets = AccountSessionsLocked(target_aid);
+        if (targets.empty() && target_sess) targets.push_back(target_sess);
+        if (!target_sess && !targets.empty()) target_sess = targets.front();
 
-        bool target_is_owner = (target_sess && target_sess->info.is_app_owner) || IsAccountAppOwnerLocked(target_aid);
+        bool target_is_owner = IsAccountAppOwnerLocked(target_aid);
+        for (const auto& t : targets) target_is_owner = target_is_owner || t->info.is_app_owner;
 
         // IMUNIDADE ABSOLUTA: ninguém pode JAMAIS mutar, ensurdecer, desconectar, expulsar ou banir o dono do app!
         if (target_is_owner && !session->info.is_app_owner) {
@@ -3996,37 +4126,48 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         }
 
         if (action == "server_mute" || action == "server_unmute") {
-            if (!target_sess) return;
-            target_sess->info.server_muted = (action == "server_mute");
-            if (target_sess->info.server_muted) target_sess->info.speaking = false;
+            if (targets.empty()) return;
+            const bool on = (action == "server_mute");
+            for (const auto& t : targets) {
+                t->info.server_muted = on;
+                if (on) t->info.speaking = false;
+            }
             SyncSfuRoutesLocked();
-            BroadcastPeerUpdateLocked(target_sess->info);
-            SendToClient(target_sess, {{"type", "error"},
-                {"message", target_sess->info.server_muted ? "Você foi silenciado pelo servidor." : "Seu microfone foi liberado pelo servidor."}});
+            for (const auto& t : targets) {
+                BroadcastPeerUpdateLocked(t->info);
+                SendToClient(t, {{"type", "error"},
+                    {"message", on ? "Você foi silenciado pelo servidor." : "Seu microfone foi liberado pelo servidor."}});
+            }
             return;
         }
 
         if (action == "server_deafen" || action == "server_undeafen") {
-            if (!target_sess) return;
-            target_sess->info.server_deafened = (action == "server_deafen");
+            if (targets.empty()) return;
+            const bool on = (action == "server_deafen");
+            for (const auto& t : targets) t->info.server_deafened = on;
             SyncSfuRoutesLocked();
-            BroadcastPeerUpdateLocked(target_sess->info);
-            SendToClient(target_sess, {{"type", "error"},
-                {"message", target_sess->info.server_deafened ? "Você foi ensurdecido pelo servidor." : "Seu áudio foi liberado pelo servidor."}});
+            for (const auto& t : targets) {
+                BroadcastPeerUpdateLocked(t->info);
+                SendToClient(t, {{"type", "error"},
+                    {"message", on ? "Você foi ensurdecido pelo servidor." : "Seu áudio foi liberado pelo servidor."}});
+            }
             return;
         }
 
         if (action == "kick_voice") {
-            if (!target_sess) return;
-            target_sess->info.voice_guild_id = 0;
-            target_sess->info.voice_channel_id = 0;
-            target_sess->info.speaking = false;
-            target_sess->info.streaming = false;
-            target_sess->watching_streamer_id = 0;
-            SyncSfuRoutesLocked();
-            SendToClient(target_sess, {{"type", "force_voice_disconnect"},
-                {"message", "Você foi desconectado da call por um moderador."}});
-            BroadcastPeerUpdateLocked(target_sess->info);
+            if (targets.empty()) return;
+            for (const auto& t : targets) {
+                if (t->info.voice_channel_id == 0 && t != target_sess) continue;
+                t->info.voice_guild_id = 0;
+                t->info.voice_channel_id = 0;
+                t->info.speaking = false;
+                t->info.streaming = false;
+                t->watching_streamer_id = 0;
+                SyncSfuRoutesLocked();
+                SendToClient(t, {{"type", "force_voice_disconnect"},
+                    {"message", "Você foi desconectado da call por um moderador."}});
+                BroadcastPeerUpdateLocked(t->info);
+            }
             return;
         }
 
@@ -4061,20 +4202,20 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                            mems.end());
                 PruneMemberRoles(git->second.info); // quem sai não leva cargo guardado se voltar
             }
-            if (target_sess) {
-                git->second.allowed_usernames.erase(target_sess->info.username);
-                target_sess->member_guilds.erase(gid);
-                if (target_sess->info.voice_guild_id == gid) {
-                    target_sess->info.voice_guild_id = 0;
-                    target_sess->info.voice_channel_id = 0;
-                    target_sess->info.speaking = false;
-                    target_sess->info.streaming = false;
-                    target_sess->watching_streamer_id = 0;
+            for (const auto& t : targets) {
+                git->second.allowed_usernames.erase(t->info.username);
+                t->member_guilds.erase(gid);
+                if (t->info.voice_guild_id == gid) {
+                    t->info.voice_guild_id = 0;
+                    t->info.voice_channel_id = 0;
+                    t->info.speaking = false;
+                    t->info.streaming = false;
+                    t->watching_streamer_id = 0;
                     SyncSfuRoutesLocked();
-                    SendToClient(target_sess, {{"type", "force_voice_disconnect"},
+                    SendToClient(t, {{"type", "force_voice_disconnect"},
                         {"message", action == "ban_guild" ? "Você foi banido do servidor." : "Você foi expulso do servidor."}});
                 } else {
-                    SendToClient(target_sess, {{"type", "error"},
+                    SendToClient(t, {{"type", "error"},
                         {"message", action == "ban_guild" ? "Você foi banido de " + git->second.info.name + "."
                                                           : "Você foi expulso de " + git->second.info.name + "."}});
                 }
@@ -4579,6 +4720,8 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             return;
         }
 
+        // Um aparelho por vez na voz: o outro (PC ou celular) da mesma conta sai da call, sem eco
+        KickOtherVoiceSessionsLocked(session);
         session->info.voice_guild_id = gid;
         session->info.voice_channel_id = cid;
         SyncSfuRoutesLocked();

@@ -142,6 +142,7 @@ private:
         uint32_t udp_token = 0;
         std::string udp_key_hex;                 // chave AES-256-GCM da voz/vídeo desta sessão (vai só pelo TLS)
         std::string app_version;                 // versão do app informada no hello (atualização automática)
+        std::string device_id;                   // id do aparelho (opcional, até 64); a plataforma fica em info.platform
         std::shared_ptr<UdpCipher> udp_cipher;
         uint64_t account_id = 0;
         bool authenticated = false;
@@ -282,6 +283,15 @@ private:
     void CompleteAuthenticatedLoginLocked(const std::shared_ptr<ClientSession>& session,
                                           StoredAccount& acc,
                                           const std::string& raw_session_token);
+    // Sessão dupla (PC + celular na mesma conta): só derruba a sessão antiga do MESMO aparelho
+    // (mesmo device_id quando as duas têm um; senão a mesma plataforma). true = derrubou alguma.
+    bool EvictSameDeviceSessionsLocked(const std::shared_ptr<ClientSession>& session);
+    // Todas as sessões vivas de uma conta (PC, celular...); vazio se account_id == 0
+    std::vector<std::shared_ptr<ClientSession>> AccountSessionsLocked(uint64_t account_id) const;
+    // Voz em um aparelho por vez: tira da call as outras sessões da mesma conta
+    void KickOtherVoiceSessionsLocked(const std::shared_ptr<ClientSession>& session);
+    // Perfil mudou num aparelho: copia nome, cores, status, bio e imagens para as outras sessões da conta
+    void MirrorProfileToAccountSessionsLocked(const std::shared_ptr<ClientSession>& session);
     void SendFriendsSyncLocked(const std::shared_ptr<ClientSession>& session);
     void PushFriendsSyncForAccountLocked(uint64_t account_id);
     bool IsAccountOnlineLocked(uint64_t account_id) const;
