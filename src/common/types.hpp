@@ -260,6 +260,11 @@ struct PeerInfo {
 
 // A sessão está num celular (Android ou iOS)
 inline bool PeerOnMobile(const PeerInfo& p) { return p.platform == "android" || p.platform == "ios"; }
+// Junta numa linha só os peers da mesma conta (PC + celular). Fica o que está em voz, senão o do PC;
+// a conta do próprio usuário fica sempre com o peer desta sessão (self_peer_id). Mantém a ordem original.
+std::vector<const PeerInfo*> MergeAccountPeers(const std::vector<PeerInfo>& peers, uint32_t self_peer_id);
+// A conta tem alguma sessão no celular, fora o peer exclude_peer_id
+bool AccountHasMobileSession(const std::vector<PeerInfo>& peers, uint64_t account_id, uint32_t exclude_peer_id = 0);
 
 void ResolvePresetDimensions(ResolutionPreset preset, uint32_t native_w, uint32_t native_h,
                              uint32_t& out_w, uint32_t& out_h);

@@ -6249,6 +6249,24 @@ void TestMobileDualSession() {
               "Celular: PeerInfo leva \"platform\" só quando não é windows e volta igual");
     }
 
+    // Lista do app do PC: PC + celular da mesma conta viram uma linha (prefere quem está em voz, senão o PC)
+    {
+        std::vector<PeerInfo> ps(5);
+        ps[0].id = 1; ps[0].account_id = 10;                                             // eu, no PC
+        ps[1].id = 2; ps[1].account_id = 10; ps[1].platform = "android"; ps[1].voice_channel_id = 7; // eu, no celular
+        ps[2].id = 3; ps[2].account_id = 20; ps[2].platform = "android";                // Bia no celular
+        ps[3].id = 4; ps[3].account_id = 20;                                             // Bia no PC
+        ps[4].id = 5; ps[4].account_id = 30; ps[4].platform = "android";                // Caio só no celular
+        auto merged = MergeAccountPeers(ps, 1);
+        bool ok = merged.size() == 3 && merged[0]->id == 1 && merged[1]->id == 4 && merged[2]->id == 5;
+        ps[2].voice_channel_id = 7; // Bia entrou na call pelo celular
+        merged = MergeAccountPeers(ps, 1);
+        ok = ok && merged.size() == 3 && merged[1]->id == 3;
+        CHECK(ok && AccountHasMobileSession(ps, 10, 1) && !AccountHasMobileSession(ps, 20, 3) &&
+                  AccountHasMobileSession(ps, 20, 4),
+              "Celular: a lista do PC junta PC + celular da mesma conta (em voz > PC; eu fico com a minha sessão)");
+    }
+
     WinsockGuard wsa;
     const std::filesystem::path dir = std::filesystem::absolute("velox_test_mobile");
     std::error_code ec;

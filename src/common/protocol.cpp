@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <unordered_map>
 
 namespace velox {
 
@@ -613,6 +614,39 @@ void from_json(const nlohmann::json& j, PeerInfo& p) {
         p.np_volume = std::clamp(n.value("volume", 100), 0, 200);
         p.np_queue = std::clamp(n.value("queue", 0), 0, 999);
     }
+}
+
+std::vector<const PeerInfo*> MergeAccountPeers(const std::vector<PeerInfo>& peers, uint32_t self_peer_id) {
+    std::vector<const PeerInfo*> out;
+    out.reserve(peers.size());
+    std::unordered_map<uint64_t, size_t> slot; // account_id -> posição em out
+    uint64_t self_aid = 0;
+    for (const auto& p : peers) {
+        if (self_peer_id != 0 && p.id == self_peer_id) { self_aid = p.account_id; break; }
+    }
+    auto score = [&](const PeerInfo& p) {
+        if (self_aid != 0 && p.id == self_peer_id) return 100; // eu: sempre a sessão deste PC
+        return (p.voice_channel_id != 0 ? 4 : 0) + (PeerOnMobile(p) ? 0 : 1);
+    };
+    for (const auto& p : peers) {
+        if (p.account_id == 0) { out.push_back(&p); continue; }
+        auto it = slot.find(p.account_id);
+        if (it == slot.end()) {
+            slot.emplace(p.account_id, out.size());
+            out.push_back(&p);
+        } else if (score(p) > score(*out[it->second])) {
+            out[it->second] = &p;
+        }
+    }
+    return out;
+}
+
+bool AccountHasMobileSession(const std::vector<PeerInfo>& peers, uint64_t account_id, uint32_t exclude_peer_id) {
+    if (account_id == 0) return false;
+    for (const auto& p : peers) {
+        if (p.account_id == account_id && p.id != exclude_peer_id && PeerOnMobile(p)) return true;
+    }
+    return false;
 }
 
 void SerializeUdpControl(const UdpControlPacket& pkt, uint8_t out[kUdpControlPacketSize]) {

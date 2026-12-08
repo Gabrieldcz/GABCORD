@@ -320,6 +320,19 @@ bool DrawAccentSwatchRow(const char* id_prefix, uint32_t& selected_rgb, float sc
     return changed;
 }
 
+// Celular desenhado na hora (a fonte de emoji é monocromática e não tem 📱): corpo arredondado com a tela
+// recortada na cor do fundo e o botão embaixo. c = centro, h = altura total.
+void DrawPhoneGlyph(ImDrawList* dl, ImVec2 c, float h, ImU32 col, ImU32 bg) {
+    const float w = std::round(h * 0.62f);
+    const ImVec2 a(std::round(c.x - w * 0.5f), std::round(c.y - h * 0.5f));
+    const ImVec2 b(a.x + w, a.y + std::round(h));
+    dl->AddRectFilled(a, b, col, std::max(1.0f, w * 0.24f));
+    const float m = std::max(1.0f, std::round(w * 0.17f));
+    const float bottom = std::max(2.0f, std::round(h * 0.2f));
+    dl->AddRectFilled(ImVec2(a.x + m, a.y + m * 1.3f), ImVec2(b.x - m, b.y - bottom), bg, 0.0f);
+    dl->AddCircleFilled(ImVec2(c.x, b.y - bottom * 0.5f), std::max(0.8f, bottom * 0.24f), bg, 8);
+}
+
 } // namespace
 
 namespace ui {
@@ -629,7 +642,13 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
 
     ImVec2 dot_c(av_c.x + av_r * 0.72f, av_c.y + av_r * 0.72f);
     dl->AddCircleFilled(dot_c, S(8.5f), card_bg, 24);
-    if (!peer.online || peer.presence == PresenceStatus::Invisible) {
+    if (peer.online && PeerOnMobile(peer) && peer.presence != PresenceStatus::Invisible) {
+        // No celular: o status aparece como um celular (como no Discord)
+        ImU32 pcol = kColGreen;
+        if (peer.presence == PresenceStatus::Idle) pcol = kColAmber;
+        else if (peer.presence == PresenceStatus::Dnd) pcol = kColRed;
+        DrawPhoneGlyph(dl, dot_c, S(12.0f), pcol, card_bg);
+    } else if (!peer.online || peer.presence == PresenceStatus::Invisible) {
         dl->AddCircleFilled(dot_c, S(5.6f), kColTextSubtle, 24);
         dl->AddCircleFilled(dot_c, S(2.8f), card_bg, 16);
     } else {
@@ -737,6 +756,23 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "%s", sub_line.c_str());
     ImGui::PopTextWrapPos();
     if (font_small_) ImGui::PopFont();
+
+    // Aparelho: a mesma conta pode estar no PC e no celular ao mesmo tempo
+    if (!is_preview && peer.online) {
+        const bool on_mobile = PeerOnMobile(peer);
+        const bool also_mobile = !on_mobile && AccountHasMobileSession(snap.peers, peer.account_id, peer.id);
+        if (on_mobile || also_mobile) {
+            const char* dev_lbl = on_mobile ? "No celular" : "Também conectado no celular";
+            if (font_small_) ImGui::PushFont(font_small_);
+            const float lh = ImGui::GetTextLineHeight();
+            ImVec2 dp(p0.x + pad_x, ImGui::GetCursorScreenPos().y + S(2.0f));
+            DrawPhoneGlyph(dl, ImVec2(dp.x + S(5.0f), dp.y + lh * 0.5f), S(11.0f), kColTextMuted, card_bg);
+            dl->AddText(ImVec2(dp.x + S(15.0f), dp.y), kColTextMuted, dev_lbl);
+            ImGui::SetCursorScreenPos(dp);
+            ImGui::Dummy(ImVec2(S(15.0f) + ImGui::CalcTextSize(dev_lbl).x, lh));
+            if (font_small_) ImGui::PopFont();
+        }
+    }
 
     ImGui::Dummy(ImVec2(0, S(8.0f)));
 
@@ -3469,12 +3505,12 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
         if (font_semibold_) ImGui::PopFont();
 
         // Linha de estatísticas ao vivo do servidor (online / total / em voz)
-        size_t srv_online = snap.peers.size();
+        size_t srv_online = 0; // por pessoa: PC + celular da mesma conta contam uma vez só
         size_t srv_in_voice = 0;
         std::unordered_set<uint64_t> seen_ids;
         for (const auto& p : snap.peers) {
             if (p.voice_channel_id != 0) ++srv_in_voice;
-            if (p.account_id != 0) seen_ids.insert(p.account_id);
+            if (p.account_id == 0 || seen_ids.insert(p.account_id).second) ++srv_online;
         }
         size_t srv_total = srv_online;
         for (const auto& m : active_guild->members) {
@@ -3966,6 +4002,14 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                     rx -= S(6.0f);
                 }
 
+                if (PeerOnMobile(peer)) {
+                    rx -= S(12.0f);
+                    DrawPhoneGlyph(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(13.0f), kColTextMuted, kColSidebarBg);
+                    if (ImGui::IsMouseHoveringRect(ImVec2(rx - S(7.0f), pp.y), ImVec2(rx + S(7.0f), pp.y + peer_h))) {
+                        ImGui::SetTooltip("Na call pelo celular");
+                    }
+                    rx -= S(8.0f);
+                }
                 {
                     // Ping de cada pessoa na call (o servidor repassa só quando muda bastante)
                     const uint32_t pms = is_self ? snap.rtt_ms : peer.ping_ms;
@@ -7537,6 +7581,16 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             dl->AddCircleFilled(ic, S(13.0f), WithAlpha(kColRailBg, 230), 24);
             icons::DrawCamera(dl, ic, S(15.0f), kColTextSecondary);
         }
+        if (PeerOnMobile(*peer)) {
+            // Na call pelo celular: selo no canto de cima (à esquerda da câmera, se ela estiver lá)
+            const float off = (cam_on && !cam_srv) ? S(52.0f) : S(22.0f);
+            ImVec2 ic(wp.x + card_w - off, wp.y + S(22.0f));
+            dl->AddCircleFilled(ic, S(13.0f), WithAlpha(kColRailBg, 230), 24);
+            DrawPhoneGlyph(dl, ic, S(15.0f), kColTextSecondary, WithAlpha(kColRailBg, 255));
+            if (ImGui::IsMouseHoveringRect(ImVec2(ic.x - S(13.0f), ic.y - S(13.0f)), ImVec2(ic.x + S(13.0f), ic.y + S(13.0f)))) {
+                ImGui::SetTooltip("Na call pelo celular");
+            }
+        }
 
         bool tile_hov = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
         if (tile_hov && !speaking) {
@@ -7741,7 +7795,9 @@ void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active
     std::unordered_set<uint64_t> online_aids;
     std::vector<PeerInfo> offline_peers;
 
-    for (const auto& p : snap.peers) {
+    // PC + celular da mesma conta viram uma linha só (prefere quem está em voz, senão o PC)
+    for (const PeerInfo* pp : MergeAccountPeers(snap.peers, snap.self_peer_id)) {
+        const PeerInfo& p = *pp;
         bool is_self = (p.id == snap.self_peer_id);
         bool hidden_invis = (!is_self && p.presence == PresenceStatus::Invisible && p.voice_channel_id == 0);
         if (hidden_invis) {
@@ -7943,7 +7999,17 @@ void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active
             // Bolinha indicadora de status de presença
             ImVec2 dc(av.x + S(12.5f), av.y + S(12.5f));
             mdl->AddCircleFilled(dc, S(5.8f), hov ? kColHoverRow : kColSidebarBg, 18);
-            if (is_offline || peer->presence == PresenceStatus::Invisible) {
+            const bool row_mobile = !is_offline && PeerOnMobile(*peer) && peer->presence != PresenceStatus::Invisible;
+            if (row_mobile) {
+                // Só no celular (ou na call pelo celular): o status aparece como um celular
+                ImU32 pcol = kColGreen;
+                if (peer->streaming) pcol = kColLiveRed;
+                else if (peer->presence == PresenceStatus::Idle) pcol = kColAmber;
+                else if (peer->presence == PresenceStatus::Dnd) pcol = kColRed;
+                mdl->AddRectFilled(ImVec2(dc.x - S(4.6f), dc.y - S(6.6f)), ImVec2(dc.x + S(4.6f), dc.y + S(6.6f)),
+                                   hov ? kColHoverRow : kColSidebarBg, S(2.5f));
+                DrawPhoneGlyph(mdl, dc, S(10.5f), pcol, hov ? kColHoverRow : kColSidebarBg);
+            } else if (is_offline || peer->presence == PresenceStatus::Invisible) {
                 mdl->AddCircleFilled(dc, S(4.0f), kColTextSubtle, 18);
                 mdl->AddCircleFilled(dc, S(2.0f), hov ? kColHoverRow : kColSidebarBg, 14);
             } else {
@@ -8010,6 +8076,8 @@ void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active
                 sub_str = "Não Perturbe";
             } else if (peer->presence == PresenceStatus::Invisible) {
                 sub_str = "Invisível";
+            } else if (PeerOnMobile(*peer)) {
+                sub_str = "No celular";
             } else {
                 sub_str = "Online";
             }
@@ -10437,7 +10505,8 @@ void AppUI::RenderQuickSwitcherModal(const ClientSnapshot& snap) {
         }
     }
     std::unordered_set<uint64_t> seen_aids;
-    for (const auto& p : snap.peers) {
+    for (const PeerInfo* pp : MergeAccountPeers(snap.peers, snap.self_peer_id)) {
+        const PeerInfo& p = *pp;
         if (p.account_id != 0) seen_aids.insert(p.account_id);
         if (matches(p.username) || matches(p.handle)) {
             QuickItem qi{};
