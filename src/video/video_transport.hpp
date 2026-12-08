@@ -23,7 +23,8 @@ public:
     static bool Packetize(uint32_t sender_id, uint32_t udp_token, uint32_t frame_id,
                           VideoCodec codec, bool keyframe, uint16_t width, uint16_t height,
                           uint32_t timestamp_ms, const uint8_t* data, size_t len,
-                          std::vector<std::vector<uint8_t>>& out_packets);
+                          std::vector<std::vector<uint8_t>>& out_packets,
+                          uint8_t kind = kVideoKindScreen);
 };
 
 class VideoReassembler {

@@ -790,7 +790,31 @@ uint64_t VeloxServer::GuildOfChannelLocked(uint64_t cid) const {
     return 0;
 }
 
+void VeloxServer::UpdateCameraViewersLocked() {
+    for (const auto& [pid, s] : sessions_) {
+        if (!s) continue;
+        if (s->info.voice_channel_id == 0 || !s->alive.load()) s->info.camera_on = false;
+    }
+    for (const auto& [pid, s] : sessions_) {
+        if (!s || !s->alive.load()) continue;
+        if (!s->info.camera_on) {
+            s->camera_viewers_sent = 0;
+            continue;
+        }
+        uint32_t count = 0;
+        for (const auto& [oid, o] : sessions_) {
+            if (oid == pid || !o || !o->alive.load()) continue;
+            if (o->camera_view && o->info.voice_channel_id == s->info.voice_channel_id) ++count;
+        }
+        if (count != s->camera_viewers_sent) {
+            s->camera_viewers_sent = count;
+            SendToClient(s, nlohmann::json{{"type", "camera_viewers"}, {"count", count}});
+        }
+    }
+}
+
 void VeloxServer::SyncSfuRoutesLocked() {
+    UpdateCameraViewersLocked();
     std::lock_guard<std::mutex> slk(sfu_mtx_);
     std::vector<SfuPeerRoute> next;
     next.reserve(sessions_.size());
@@ -806,6 +830,8 @@ void VeloxServer::SyncSfuRoutesLocked() {
         r.streaming = s->info.streaming;
         r.server_muted = s->info.server_muted;
         r.deafened = (s->info.deafened || s->info.server_deafened);
+        r.camera_on = s->info.camera_on;
+        r.camera_view = s->camera_view;
         // Preserva o endpoint UDP ativo já aprendido da tabela de roteamento atual
         for (const auto& prev : sfu_routes_) {
             if (prev.peer_id == r.peer_id) {
@@ -4134,6 +4160,33 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         return;
     }
 
+    if (type == "camera_state") {
+        const bool want_on = msg.value("on", false);
+        if (want_on) {
+            if (session->info.voice_channel_id == 0) return;
+            auto git = guilds_.find(session->info.voice_guild_id);
+            if (git != guilds_.end() && session->authenticated &&
+                !GuildMemberHasPermission(git->second.info, session->account_id, session->info.is_app_owner, Perm_StreamVideo)) {
+                SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para ligar a câmera."}});
+                SendToClient(session, {{"type", "camera_denied"}});
+                return;
+            }
+        }
+        if (session->info.camera_on == want_on) return;
+        session->info.camera_on = want_on;
+        SyncSfuRoutesLocked();
+        BroadcastPeerUpdateLocked(session->info);
+        return;
+    }
+
+    if (type == "camera_view") {
+        const bool enabled = msg.value("enabled", false);
+        if (session->camera_view == enabled) return;
+        session->camera_view = enabled;
+        SyncSfuRoutesLocked();
+        return;
+    }
+
     if (type == "stop_stream") {
         session->info.streaming = false;
         uint32_t sid = session->peer_id;
@@ -4372,8 +4425,12 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
                 reply.type = UdpPacketType::Pong;
                 should_reply = true;
             } else if (ptype == UdpPacketType::VideoPli) {
+                const bool cam = (ctrl.flags & kPliFlagCamera) != 0;
                 for (const auto& r : sfu_routes_) {
                     if (r.peer_id == ctrl.target_id && r.udp_ep.valid) {
+                        // Pedido de quadro-chave da câmera: só entre quem está no mesmo canal de voz e com a câmera ligada
+                        if (cam && (!r.camera_on || r.voice_channel_id == 0 ||
+                                    r.voice_channel_id != sender->voice_channel_id)) break;
                         pli_target = r.udp_ep;
                         pli_cipher = r.cipher;
                         break;
@@ -4448,12 +4505,22 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
             }
             if (!sender || sender->udp_token != hdr.udp_token) return;
             sender->udp_ep = from;
-            if (!sender->streaming) return;
 
             targets.reserve(16);
-            for (const auto& peer : sfu_routes_) {
-                if (peer.peer_id == hdr.sender_id || !peer.alive || !peer.udp_ep.valid) continue;
-                if (peer.watching_streamer_id == hdr.sender_id) targets.emplace_back(peer.udp_ep, peer.cipher);
+            if (hdr.kind == kVideoKindCamera) {
+                // Câmera: vai para todos do mesmo canal de voz que estão com a tela da call aberta
+                const uint64_t ch_id = sender->voice_channel_id;
+                if (!sender->camera_on || ch_id == 0) return;
+                for (const auto& peer : sfu_routes_) {
+                    if (peer.peer_id == hdr.sender_id || !peer.alive || !peer.udp_ep.valid) continue;
+                    if (peer.voice_channel_id == ch_id && peer.camera_view) targets.emplace_back(peer.udp_ep, peer.cipher);
+                }
+            } else {
+                if (!sender->streaming) return;
+                for (const auto& peer : sfu_routes_) {
+                    if (peer.peer_id == hdr.sender_id || !peer.alive || !peer.udp_ep.valid) continue;
+                    if (peer.watching_streamer_id == hdr.sender_id) targets.emplace_back(peer.udp_ep, peer.cipher);
+                }
             }
         }
 

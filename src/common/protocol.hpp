@@ -41,12 +41,20 @@ constexpr size_t kUdpNatPunchPacketSize = 24;
 constexpr uint8_t kVideoFlagKeyframe   = 0x01;
 constexpr uint8_t kVideoFlagEndOfFrame = 0x02;
 
+// Tipo de vídeo no byte 3 do fragmento (era reservado e sempre 0: clientes antigos só mandam tela)
+constexpr uint8_t kVideoKindScreen = 0;
+constexpr uint8_t kVideoKindCamera = 1;
+
+// Flags do pacote de controle (byte 1 no fio, antes sempre 0): no VideoPli, pede quadro-chave da câmera e não da tela
+constexpr uint8_t kPliFlagCamera = 0x01;
+
 struct UdpControlPacket {
     UdpPacketType type = UdpPacketType::Hello;
     uint32_t peer_id = 0;
     uint32_t udp_token = 0;
     uint32_t target_id = 0;
     uint64_t timestamp_us = 0;
+    uint8_t flags = 0; // fica no fim da struct para não mudar quem monta o pacote por posição; no fio é o byte 1
 };
 
 struct UdpAudioPacketHeader {
@@ -63,7 +71,7 @@ struct UdpVideoFragmentHeader {
     UdpPacketType type = UdpPacketType::VideoFragment;
     VideoCodec codec = VideoCodec::H264;
     uint8_t flags = 0;
-    uint8_t reserved = 0;
+    uint8_t kind = kVideoKindScreen; // 0 = tela, 1 = câmera
     uint32_t sender_id = 0;
     uint32_t udp_token = 0;
     uint32_t frame_id = 0;

@@ -553,6 +553,7 @@ void to_json(nlohmann::json& j, const PeerInfo& p) {
         {"server_deafened", p.server_deafened},
         {"speaking", p.speaking},
         {"streaming", p.streaming},
+        {"camera_on", p.camera_on},
         {"stream_info", p.stream_info}
     };
 }
@@ -580,6 +581,7 @@ void from_json(const nlohmann::json& j, PeerInfo& p) {
     p.server_deafened = j.value("server_deafened", false);
     p.speaking = j.value("speaking", false);
     p.streaming = j.value("streaming", false);
+    p.camera_on = j.value("camera_on", false);
     if (j.contains("stream_info") && j["stream_info"].is_object()) {
         p.stream_info = j["stream_info"].get<StreamSettings>();
     }
@@ -588,6 +590,7 @@ void from_json(const nlohmann::json& j, PeerInfo& p) {
 void SerializeUdpControl(const UdpControlPacket& pkt, uint8_t out[kUdpControlPacketSize]) {
     std::memset(out, 0, kUdpControlPacketSize);
     out[0] = static_cast<uint8_t>(pkt.type);
+    out[1] = pkt.flags;
     WriteLE<uint32_t>(out + 4, pkt.peer_id);
     WriteLE<uint32_t>(out + 8, pkt.udp_token);
     WriteLE<uint32_t>(out + 12, pkt.target_id);
@@ -597,6 +600,7 @@ void SerializeUdpControl(const UdpControlPacket& pkt, uint8_t out[kUdpControlPac
 bool DeserializeUdpControl(const uint8_t* data, size_t len, UdpControlPacket& out) {
     if (!data || len < kUdpControlPacketSize) return false;
     out.type = static_cast<UdpPacketType>(data[0]);
+    out.flags = data[1];
     out.peer_id = ReadLE<uint32_t>(data + 4);
     out.udp_token = ReadLE<uint32_t>(data + 8);
     out.target_id = ReadLE<uint32_t>(data + 12);
@@ -704,7 +708,7 @@ bool SerializeUdpVideoFragment(const UdpVideoFragmentHeader& hdr, const uint8_t*
     out[0] = static_cast<uint8_t>(UdpPacketType::VideoFragment);
     out[1] = static_cast<uint8_t>(hdr.codec);
     out[2] = hdr.flags;
-    out[3] = hdr.reserved;
+    out[3] = hdr.kind;
     WriteLE<uint32_t>(out.data() + 4, hdr.sender_id);
     WriteLE<uint32_t>(out.data() + 8, hdr.udp_token);
     WriteLE<uint32_t>(out.data() + 12, hdr.frame_id);
@@ -723,7 +727,7 @@ bool DeserializeUdpVideoFragmentHeader(const uint8_t* data, size_t len, UdpVideo
     if (out.type != UdpPacketType::VideoFragment) return false;
     out.codec = (data[1] == static_cast<uint8_t>(VideoCodec::HEVC)) ? VideoCodec::HEVC : VideoCodec::H264;
     out.flags = data[2];
-    out.reserved = data[3];
+    out.kind = data[3];
     out.sender_id = ReadLE<uint32_t>(data + 4);
     out.udp_token = ReadLE<uint32_t>(data + 8);
     out.frame_id = ReadLE<uint32_t>(data + 12);

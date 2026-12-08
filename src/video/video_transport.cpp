@@ -8,7 +8,8 @@ namespace velox {
 bool VideoPacketizer::Packetize(uint32_t sender_id, uint32_t udp_token, uint32_t frame_id,
                                 VideoCodec codec, bool keyframe, uint16_t width, uint16_t height,
                                 uint32_t timestamp_ms, const uint8_t* data, size_t len,
-                                std::vector<std::vector<uint8_t>>& out_packets) {
+                                std::vector<std::vector<uint8_t>>& out_packets,
+                                uint8_t kind) {
     if (!data || len == 0) {
         out_packets.clear();
         return false;
@@ -29,6 +30,7 @@ bool VideoPacketizer::Packetize(uint32_t sender_id, uint32_t udp_token, uint32_t
         UdpVideoFragmentHeader hdr{};
         hdr.type = UdpPacketType::VideoFragment;
         hdr.codec = codec;
+        hdr.kind = kind;
         hdr.flags = (keyframe ? kVideoFlagKeyframe : 0) | ((i + 1 == total_frags) ? kVideoFlagEndOfFrame : 0);
         hdr.sender_id = sender_id;
         hdr.udp_token = udp_token;
