@@ -124,6 +124,28 @@ void PruneAllowedUsernames(Guild& sg) {
     }
 }
 
+// Dono do grupo, dono do app ou quem tem Administrador: pode mexer em qualquer permissão e no @everyone
+bool IsGuildBoss(const GuildInfo& g, uint64_t account_id, bool is_app_owner) {
+    if (is_app_owner) return true;
+    if (account_id != 0 && g.owner_account_id != 0 && g.owner_account_id == account_id) return true;
+    return (ComputeGuildPermissions(g, account_id, false) & Perm_Administrator) != 0;
+}
+
+// Mesmo identificador de imagem que o app calcula (FNV-1a de 64 bits dos bytes, 16 hex): o servidor confere
+// o conteúdo em vez de confiar no hash que o cliente informa
+std::string MediaHashOfBase64(const std::string& data_b64, size_t max_bytes) {
+    std::string raw;
+    if (!SoundClipBase64Decode(data_b64, raw, max_bytes) || raw.empty()) return {};
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : raw) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return buf;
+}
+
 std::string SanitizeMediaHash(const std::string& s) {
     std::string out;
     out.reserve(std::min<size_t>(s.size(), 32));
@@ -3212,7 +3234,12 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             if (cur == hash) return; // nada mudou: nem grava em disco nem avisa ninguém
             data_b64.clear();
         } else if (!hash.empty() && !data_b64.empty()) {
-            StoreMediaBlobLocked(hash, std::move(data_b64));
+            if (MediaHashOfBase64(data_b64, 3u * 1024u * 1024u + 3u) != hash) {
+                SendToClient(session, {{"type", "error"}, {"message", "Imagem inválida: o conteúdo não confere."}});
+                return;
+            }
+            // Mesmo hash = mesmos bytes: o que já está guardado nunca é trocado
+            if (media_blobs_.find(hash) == media_blobs_.end()) StoreMediaBlobLocked(hash, std::move(data_b64));
         } else {
             hash.clear();
         }
@@ -3955,9 +3982,10 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         }
 
         // Guarda em cache a miniatura opcional de imagem/GIF inline (<= 3 MiB em base64) no media_blobs_ limitado a 24 MiB
-        if (!thumb_hash.empty() && !thumb_b64.empty() && thumb_b64.size() <= 3u * 1024u * 1024u) {
-            StoreMediaBlobLocked(thumb_hash, std::move(thumb_b64));
-        } else {
+        if (!thumb_hash.empty() && !thumb_b64.empty() && thumb_b64.size() <= 3u * 1024u * 1024u &&
+            MediaHashOfBase64(thumb_b64, 3u * 1024u * 1024u) == thumb_hash) {
+            if (media_blobs_.find(thumb_hash) == media_blobs_.end()) StoreMediaBlobLocked(thumb_hash, std::move(thumb_b64));
+        } else if (media_blobs_.find(thumb_hash) == media_blobs_.end()) {
             thumb_hash.clear();
         }
 

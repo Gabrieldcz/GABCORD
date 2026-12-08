@@ -3408,11 +3408,14 @@ void TestV27RamCpuStandbyAndSfuOptimization() {
         CHECK(uc.RecvFrom(rc, sizeof(rc), fc, 200) == static_cast<int>(vlen), "Charlie still receives VoiceAudio while Bravo is deafened");
 
         // Impõe o orçamento estrito de 24 MiB de RAM em media_blobs_ (empurra 12 x 2.5 MiB = 30 MiB)
+        // (o servidor confere o hash pelo conteúdo: cada blob tem bytes diferentes e o hash certo)
         std::string big_b64(2560u * 1024u, 'A');
         for (int i = 0; i < 12; ++i) {
-            char hbuf[24];
-            std::snprintf(hbuf, sizeof(hbuf), "deadbeef%08x", static_cast<unsigned>(i));
-            ta.SendJsonFrame({{"type", "set_profile_media"}, {"kind", "avatar"}, {"hash", hbuf}, {"data_b64", big_b64}});
+            big_b64[0] = static_cast<char>('B' + i);
+            std::vector<uint8_t> raw;
+            MediaBase64Decode(big_b64, raw);
+            const std::string h = ComputeMediaHashHex(raw.data(), raw.size());
+            ta.SendJsonFrame({{"type", "set_profile_media"}, {"kind", "avatar"}, {"hash", h}, {"data_b64", big_b64}});
         }
         // Persistência adiada do chat -> descarregada de forma limpa e compacta no Stop()
         ta.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "PersistCompactV27"}});
