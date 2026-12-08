@@ -208,10 +208,12 @@ public final class VoiceEngine {
                 streams.put(key, s);
             }
             s.lastRxMs = now;
-            // pacote atrasado (já passou): descarta
+            // pacote atrasado (já passou): descarta. Muito para trás (mais de 10 quadros) é quem reiniciou o envio
+            // (o PC recomeça o seq em 1 ao reabrir o microfone ou a transmissão): aceita, igual ao PC faz.
             if (s.lastSeq >= 0) {
                 long d = (seq - s.lastSeq) & 0xFFFFFFFFL;
-                if (d == 0 || d > 0x7FFFFFFFL) continue;
+                if (d == 0) continue;
+                if (d > 0x7FFFFFFFL && ((s.lastSeq - seq) & 0xFFFFFFFFL) <= 10) continue;
             }
             s.lastSeq = seq;
             try {
@@ -357,6 +359,10 @@ public final class VoiceEngine {
             int got = 0;
             while (got < FRAME && running) {
                 int n = rec.read(pcm, got, FRAME - got);
+                if (n < 0) {
+                    // erro do microfone: não gira a CPU a 100% tentando de novo
+                    try { Thread.sleep(20); } catch (InterruptedException ignored) {}
+                }
                 if (n <= 0) break;
                 got += n;
             }

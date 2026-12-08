@@ -138,8 +138,17 @@ public final class VideoHub {
             boolean last = (flags & Packets.VIDEO_FLAG_LAST) != 0;
             if (cnt == 0 || cnt > 4096 || idx >= cnt) return;
             if (!last && plen != Packets.VIDEO_FRAG) return;
+            if (plen > Packets.VIDEO_FRAG) return; // não estoura o buffer (a exceção mataria a thread do UDP)
             if (last && idx != cnt - 1) return;
-            if (lastDone >= 0 && ((fid - lastDone) & 0xFFFFFFFFL) > 0x7FFFFFFFL) return; // velho
+            if (lastDone >= 0 && ((fid - lastDone) & 0xFFFFFFFFL) > 0x7FFFFFFFL) {
+                // velho. Mas keyframe bem para trás é quem religou a câmera/transmissão (frame_id volta a 1):
+                // recomeça a montagem, senão o vídeo dessa pessoa nunca mais aparece.
+                if ((flags & Packets.VIDEO_FLAG_KEY) == 0 || ((lastDone - fid) & 0xFFFFFFFFL) <= 30) return;
+                lastDone = -1;
+                curId = -1;
+                buf = null;
+                needKey = true;
+            }
             if (fid == lastDone) return;
             long now = System.currentTimeMillis();
             if (fid != curId) {

@@ -31,7 +31,17 @@ public final class CallService extends Service {
         }
     }
 
-    public static void stop(Context c) { c.stopService(new Intent(c, CallService.class)); }
+    /** Para pelo próprio serviço (ele chama startForeground antes de sair): parar direto logo depois de
+     *  startForegroundService fecha o app em alguns Androids. */
+    public static void stop(Context c) {
+        try {
+            Intent i = new Intent(c, CallService.class);
+            i.setAction("parar");
+            c.startService(i);
+        } catch (Exception e) {
+            c.stopService(new Intent(c, CallService.class));
+        }
+    }
 
     @Override
     public IBinder onBind(Intent i) { return null; }

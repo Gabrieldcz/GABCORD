@@ -65,7 +65,7 @@ public final class CameraSender {
     private int texId, prog, aPos, aTex, uSt, uScale;
     private final float[] st = new float[16];
     private FloatBuffer quad;
-    private long lastFrameNs;
+    private long nextFrameNs;
 
     public CameraSender(Hub hub, boolean front) {
         this.hub = hub;
@@ -79,7 +79,7 @@ public final class CameraSender {
         thread = new HandlerThread("gabcord-camera");
         thread.start();
         handler = new Handler(thread.getLooper());
-        final boolean[] ok = {false};
+        final boolean[] ok = {false, false}; // [resultado, terminou]
         final Object lock = new Object();
         handler.post(() -> {
             boolean r;
@@ -91,13 +91,21 @@ public final class CameraSender {
             }
             synchronized (lock) {
                 ok[0] = r;
+                ok[1] = true;
                 lock.notifyAll();
             }
         });
+        // espera com condição: se o setup acabar antes do wait, o notify não se perde (e a tela não trava 4 s à toa)
         synchronized (lock) {
-            try {
-                lock.wait(4000);
-            } catch (InterruptedException ignored) {}
+            long end = System.currentTimeMillis() + 4000;
+            long left;
+            while (!ok[1] && (left = end - System.currentTimeMillis()) > 0) {
+                try {
+                    lock.wait(left);
+                } catch (InterruptedException e) {
+                    break;
+                }
+            }
         }
         if (!ok[0]) stop();
         return ok[0];
@@ -194,11 +202,20 @@ public final class CameraSender {
         cm.openCamera(id, new CameraDevice.StateCallback() {
             @Override
             public void onOpened(CameraDevice d) {
+                if (!running) {
+                    // desligaram (ou trocaram de câmera) antes de ela terminar de abrir: fecha, senão fica presa
+                    d.close();
+                    return;
+                }
                 device = d;
                 try {
                     d.createCaptureSession(Arrays.asList(camSurface), new CameraCaptureSession.StateCallback() {
                         @Override
                         public void onConfigured(CameraCaptureSession s) {
+                            if (!running) {
+                                s.close();
+                                return;
+                            }
                             session = s;
                             try {
                                 CaptureRequest.Builder b = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
@@ -290,8 +307,11 @@ public final class CameraSender {
             camTex.updateTexImage();
             camTex.getTransformMatrix(st);
             long ts = camTex.getTimestamp();
-            if (ts - lastFrameNs < 1_000_000_000L / (FPS + 4)) return; // segura em ~24 fps
-            lastFrameNs = ts;
+            // segura em ~24 fps. Com a câmera a 30 fps, comparar só com o quadro anterior (33 ms < 36 ms)
+            // descartava um sim, um não e caía para 15 fps; com a "agenda" descarta só 1 em cada 5.
+            final long period = 1_000_000_000L / FPS;
+            if (ts < nextFrameNs) return;
+            nextFrameNs = Math.max(nextFrameNs + period, ts - period / 2);
             // a textura já vem em pé e espelhada (frontal): para quem recebe, desfaz o espelho
             draw(W, H, front ? -1f : 1f, 1f);
             EGLExt.eglPresentationTimeANDROID(dpy, eglEnc, ts);
@@ -400,6 +420,7 @@ public final class CameraSender {
         Handler h = handler;
         if (h != null) {
             final Object lock = new Object();
+            final boolean[] done = {false};
             h.post(() -> {
                 try {
                     if (session != null) session.close();
@@ -420,12 +441,21 @@ public final class CameraSender {
                 if (camTex != null) camTex.release();
                 if (camSurface != null) camSurface.release();
                 camTex = null;
-                synchronized (lock) { lock.notifyAll(); }
+                synchronized (lock) {
+                    done[0] = true;
+                    lock.notifyAll();
+                }
             });
             synchronized (lock) {
-                try {
-                    lock.wait(2000);
-                } catch (InterruptedException ignored) {}
+                long end = System.currentTimeMillis() + 2000;
+                long left;
+                while (!done[0] && (left = end - System.currentTimeMillis()) > 0) {
+                    try {
+                        lock.wait(left);
+                    } catch (InterruptedException e) {
+                        break;
+                    }
+                }
             }
         }
         if (drainThread != null) {

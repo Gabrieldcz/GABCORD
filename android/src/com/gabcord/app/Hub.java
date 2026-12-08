@@ -303,10 +303,9 @@ public final class Hub implements GabcordClient.Listener, GabcordClient.TokenSou
             if (voice != null && ch != 0) {
                 GabcordClient c = client;
                 if (c != null) {
-                    joiningVoice = true;
-                    main.postDelayed(() -> joiningVoice = false, 5000);
-                    c.joinVoice(g, ch);
-                    c.voiceState(muted, deafened, false);
+                    joiningUntil = System.currentTimeMillis() + 5000;
+                                        c.joinVoice(g, ch);
+                    c.voiceState(muted || !canTalk(), deafened, false); // igual ao joinCall: Android 9 ou menos não fala
                     if (camera != null) c.cameraState(true);
                     if (callScreenVisible) c.cameraView(true);
                     if (watchingStreamer != 0) c.watchStream(watchingStreamer);
@@ -332,7 +331,7 @@ public final class Hub implements GabcordClient.Listener, GabcordClient.TokenSou
             for (Model.Peer p : c.peers()) wantMedia(p.avatarHash);
             rememberMyMedia(c);
             // a call caiu pelo servidor (expulso, entrou por outro aparelho...)
-            if (voice != null && c.voiceChannelId() == 0 && conn == GabcordClient.Conn.CONNECTED && !joiningVoice) {
+            if (voice != null && c.voiceChannelId() == 0 && conn == GabcordClient.Conn.CONNECTED && System.currentTimeMillis() > joiningUntil) {
                 main.post(() -> stopCall(false));
             }
         }
@@ -347,7 +346,7 @@ public final class Hub implements GabcordClient.Listener, GabcordClient.TokenSou
         GabcordClient c = client;
         switch (type) {
             case "welcome":
-                joiningVoice = false;
+                joiningUntil = 0;
                 break;
             case "chat_message": {
                 Map<String, Object> mm = Json.map(m, "message");
@@ -676,7 +675,7 @@ public final class Hub implements GabcordClient.Listener, GabcordClient.TokenSou
     // Call
     // =====================================================================================
     private volatile long rejoinGuild, rejoinChannel;
-    private volatile boolean joiningVoice;
+    private volatile long joiningUntil;
 
     public long voiceChannel() { return voice != null ? rejoinChannel : 0; }
 
@@ -695,15 +694,14 @@ public final class Hub implements GabcordClient.Listener, GabcordClient.TokenSou
         if (voice != null) stopCall(true);
         rejoinGuild = guildId;
         rejoinChannel = channelId;
-        joiningVoice = true;
+        joiningUntil = System.currentTimeMillis() + 5000;
         VoiceEngine v = new VoiceEngine(this);
         voice = v;
         v.start();
         c.joinVoice(guildId, channelId);
         c.voiceState(muted || !canTalk(), deafened, false);
         CallService.start(ctx);
-        main.postDelayed(() -> joiningVoice = false, 4000);
-        Notifier.cancelInvite(ctx);
+                Notifier.cancelInvite(ctx);
         post("call", null);
     }
 

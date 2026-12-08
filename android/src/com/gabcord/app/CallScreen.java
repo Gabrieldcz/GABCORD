@@ -424,6 +424,7 @@ public final class CallScreen extends Screen {
         TextureView video;
         Surface surface;
         boolean selfPreview;
+        CameraSender previewFor;
         int lastAvatarPx;
         String lastAvatarKey = "";
 
@@ -471,6 +472,13 @@ public final class CallScreen extends Screen {
             boolean wantVideo = self ? hub.camera != null : p.cameraOn;
             if (wantVideo && video == null) addVideo(self);
             else if (!wantVideo && video != null) removeVideo();
+            // trocou de câmera (frontal/traseira): a área de vídeo continua a mesma, mas o CameraSender é novo
+            // e ainda não sabe onde desenhar a prévia
+            CameraSender cs = hub.camera;
+            if (self && selfPreview && video != null && surface != null && cs != null && cs != previewFor) {
+                previewFor = cs;
+                cs.setPreview(surface, video.getWidth(), video.getHeight());
+            }
             // botão de assistir quem compartilha a tela
             if (p.streaming && !self) {
                 if (watchBtn == null) {
@@ -497,6 +505,7 @@ public final class CallScreen extends Screen {
                     surface = new Surface(st);
                     if (selfPreview) {
                         CameraSender cs = hub.camera;
+                        previewFor = cs;
                         if (cs != null) cs.setPreview(surface, w, h);
                     } else {
                         hub.video.attach(peerId, Packets.KIND_CAMERA, surface);
