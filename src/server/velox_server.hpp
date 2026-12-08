@@ -294,12 +294,17 @@ private:
     void EvictOverflowMessagesLocked(uint64_t channel_id);
     void ReapRetiredWorkersLocked();
     void LoadState();
+    bool ApplyStateJson(const nlohmann::json& root);
     std::string BuildStateJsonStringLocked() const;
+    // Pede a gravação do estado logo (feita fora da trava pela thread de manutenção)
     void SaveStateLocked();
+    void SaveStateNowLocked(); // síncrona: subida e desligamento
+    bool WriteStateFileToDisk(const std::string& path, const std::string& payload);
     void MarkStateDirtyLocked();
     void FlushDeferredStateIfNeeded(bool force = false);
     void StoreMediaBlobLocked(const std::string& hash, std::string data_b64);
     void LoadAccounts();
+    bool ApplyAccountsJson(const nlohmann::json& root);
     void SaveAccountsLocked();
     void MarkGuildCloudDirtyLocked(uint64_t guild_id);
     void QueueCloudMessageDirtyLocked(uint64_t guild_id, uint64_t channel_id,
@@ -402,7 +407,10 @@ private:
     // Persistência do estado fora do lock, com debounce
     std::mutex disk_io_mtx_;
     bool state_dirty_ = false;
+    bool state_flush_asap_ = false;           // alguém pediu gravação "já" (SaveStateLocked)
     uint32_t state_dirty_since_ms_ = 0;
+    uint32_t last_state_backup_ms_ = 0;       // protegido por disk_io_mtx_
+    uint32_t last_accounts_backup_ms_ = 0;    // protegido por disk_io_mtx_
 
     // Revisão da sincronização 24/7 com a nuvem e fila incremental de modificações (protegida por state_mtx_)
     std::unordered_map<std::string, int64_t> guild_cloud_revs_;
@@ -426,8 +434,8 @@ private:
     // Sons personalizados por grupo (índice em <estado>.soundboard.json, áudio em <estado>.soundboard/<id>.gsb).
     // Carregado só no primeiro pedido do soundboard; protegido por state_mtx_
     bool soundboard_loaded_ = false;
+    bool soundboard_index_dirty_ = false; // a última gravação do índice falhou: tenta de novo na manutenção
     std::unordered_map<uint64_t, std::vector<SoundboardSoundInfo>> soundboard_;
 };
 
 } // namespace velox
-    bool soundboard_index_dirty_ = false; // a última gravação do índice falhou: tenta de novo na manutenção

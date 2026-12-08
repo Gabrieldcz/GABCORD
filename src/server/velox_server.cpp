@@ -17,12 +17,60 @@
 #include <cstring>
 #include <fstream>
 #include <random>
+#include <stdexcept>
 
 namespace velox {
 
 namespace {
-constexpr size_t kMaxMessagesPerChannel = 100000;
+constexpr size_t kMaxMessagesPerChannel = 10000;
 constexpr size_t kHistoryChunkSize = 250;
+constexpr size_t kMaxHistoryPerRequest = 500; // fetch_history manda no máximo isso por pedido (o resto com before_id)
+constexpr uint32_t kBackupEveryMs = 10u * 60u * 1000u; // cópia .bak do último estado bom a cada 10 min
+
+// Lê um JSON do disco com cuidado: se o arquivo estiver corrompido, ele é renomeado para .corrupt-<ms>
+// (nunca é sobrescrito) e tenta-se o .bak (última cópia boa). Carregou o principal: ele vira o novo .bak.
+bool LoadJsonFileWithBackup(const std::string& path, const std::string& what,
+                            const std::function<bool(const nlohmann::json&)>& apply,
+                            const std::function<void(const std::string&)>& log) {
+    // 0 = não existe, 1 = carregou, -1 = inválido
+    auto try_file = [&](const std::string& p) -> int {
+        nlohmann::json root;
+        {
+            std::ifstream f(PathFromUtf8(p), std::ios::binary);
+            if (!f.is_open()) return 0;
+            try {
+                f >> root;
+            } catch (const std::exception& e) {
+                log("[Server] " + what + " ilegível (" + p + "): " + e.what());
+                return -1;
+            }
+        }
+        return apply(root) ? 1 : -1;
+    };
+    const std::string bak = path + ".bak";
+    const int main_r = try_file(path);
+    std::error_code ec;
+    if (main_r == 1) {
+        std::filesystem::copy_file(PathFromUtf8(path), PathFromUtf8(bak),
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        return true;
+    }
+    if (main_r < 0) {
+        const std::string dst = path + ".corrupt-" + std::to_string(NowEpochMs());
+        std::filesystem::rename(PathFromUtf8(path), PathFromUtf8(dst), ec);
+        if (ec) {
+            std::error_code ec2;
+            std::filesystem::copy_file(PathFromUtf8(path), PathFromUtf8(dst), ec2);
+        }
+        log("[Server] ATENÇÃO: " + what + " corrompido. O arquivo original foi guardado em " + dst);
+    }
+    if (try_file(bak) == 1) {
+        log("[Server] " + what + " restaurado da cópia de segurança " + bak);
+        return true;
+    }
+    if (main_r < 0) log("[Server] Sem cópia de segurança válida de " + what + "; começando vazio.");
+    return false;
+}
 
 // max_len é em bytes; o corte nunca parte um caractere UTF-8 no meio (JSON com UTF-8 inválido derruba o dump)
 std::string SanitizeName(const std::string& s, size_t max_len, const std::string& fallback) {
@@ -226,12 +274,15 @@ std::string VeloxServer::MakeUniqueHandleLocked(const std::string& base) const {
 
 void VeloxServer::LoadAccounts() {
     if (accounts_file_.empty()) return;
-    std::ifstream f(PathFromUtf8(accounts_file_), std::ios::binary);
-    if (!f.is_open()) return;
+    LoadJsonFileWithBackup(accounts_file_, "Arquivo de contas",
+                           [this](const nlohmann::json& root) { return ApplyAccountsJson(root); },
+                           [this](const std::string& m) { Log(m); });
+}
+
+bool VeloxServer::ApplyAccountsJson(const nlohmann::json& root) {
+    std::lock_guard<std::mutex> lk(state_mtx_);
     try {
-        nlohmann::json root;
-        f >> root;
-        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (!root.is_object()) throw std::runtime_error("o conteúdo não é um objeto JSON");
         next_account_id_ = std::max<uint64_t>(1, root.value("next_account_id", uint64_t{1}));
         accounts_.clear();
         if (root.contains("accounts") && root["accounts"].is_array()) {
@@ -269,8 +320,12 @@ void VeloxServer::LoadAccounts() {
                 accounts_[a.id] = std::move(a);
             }
         }
-    } catch (...) {
-        Log("[Server] Aviso: falha ao carregar gabcord_accounts.json.");
+        return true;
+    } catch (const std::exception& e) {
+        accounts_.clear();
+        next_account_id_ = 1;
+        Log(std::string("[Server] Arquivo de contas inválido: ") + e.what());
+        return false;
     }
 }
 
@@ -307,8 +362,21 @@ void VeloxServer::SaveAccountsLocked() {
         }
         root["accounts"] = std::move(arr);
 
-        WriteFileAtomicUtf8(accounts_file_, root.dump(2, ' ', false, nlohmann::json::error_handler_t::replace));
-    } catch (...) {
+        const std::string payload = root.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+        std::lock_guard<std::mutex> dlk(disk_io_mtx_);
+        const uint32_t now_ms = NowSteadyMs();
+        if (now_ms - last_accounts_backup_ms_ >= kBackupEveryMs) {
+            // O arquivo atual foi gravado por nós (é bom): vira a cópia de segurança antes de ser trocado
+            last_accounts_backup_ms_ = now_ms;
+            std::error_code ec;
+            std::filesystem::copy_file(PathFromUtf8(accounts_file_), PathFromUtf8(accounts_file_ + ".bak"),
+                                       std::filesystem::copy_options::overwrite_existing, ec);
+        }
+        if (!WriteFileAtomicUtf8(accounts_file_, payload)) {
+            Log("[Server] ERRO: não consegui gravar o arquivo de contas (" + accounts_file_ + ").");
+        }
+    } catch (const std::exception& e) {
+        Log(std::string("[Server] ERRO ao montar o arquivo de contas: ") + e.what());
     }
 }
 
@@ -537,12 +605,15 @@ void VeloxServer::CreateDefaultGuildIfEmptyLocked(uint32_t accent_color, bool en
 
 void VeloxServer::LoadState() {
     if (state_file_.empty()) return;
-    std::ifstream f(PathFromUtf8(state_file_), std::ios::binary);
-    if (!f.is_open()) return;
+    LoadJsonFileWithBackup(state_file_, "Estado do servidor",
+                           [this](const nlohmann::json& root) { return ApplyStateJson(root); },
+                           [this](const std::string& m) { Log(m); });
+}
+
+bool VeloxServer::ApplyStateJson(const nlohmann::json& root) {
+    std::lock_guard<std::mutex> lk(state_mtx_);
     try {
-        nlohmann::json root;
-        f >> root;
-        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (!root.is_object()) throw std::runtime_error("o conteúdo não é um objeto JSON");
         next_guild_id_ = std::max<uint64_t>(1, root.value("next_guild_id", uint64_t{1}));
         next_channel_id_ = std::max<uint64_t>(1, root.value("next_channel_id", uint64_t{1}));
         next_role_id_ = std::max<uint64_t>(1, root.value("next_role_id", uint64_t{1}));
@@ -617,7 +688,6 @@ void VeloxServer::LoadState() {
                     ChatMessage m = mj.get<ChatMessage>();
                     next_message_id_ = std::max(next_message_id_, m.id + 1);
                     dq.push_back(std::move(m));
-                    if (dq.size() > kMaxMessagesPerChannel) dq.pop_front();
                 }
             }
         }
@@ -651,8 +721,18 @@ void VeloxServer::LoadState() {
                 }
             }
         }
-    } catch (...) {
-        Log("[Server] Aviso: não foi possível carregar o estado salvo; iniciando limpo.");
+        // Teto de mensagens por canal (as mais antigas saem junto com os anexos delas)
+        for (auto& [cid, dq] : channel_messages_) {
+            if (dq.size() > kMaxMessagesPerChannel) EvictOverflowMessagesLocked(cid);
+        }
+        return true;
+    } catch (const std::exception& e) {
+        guilds_.clear();
+        channel_messages_.clear();
+        stored_files_.clear();
+        guild_cloud_revs_.clear();
+        Log(std::string("[Server] Estado salvo inválido: ") + e.what());
+        return false;
     }
 }
 
@@ -712,14 +792,40 @@ std::string VeloxServer::BuildStateJsonStringLocked() const {
 }
 
 void VeloxServer::SaveStateLocked() {
+    // Não grava aqui dentro da trava: pede a gravação logo (sem o atraso de 1,5 s); a thread de manutenção
+    // serializa rapidinho na trava e grava no disco fora dela (FlushDeferredStateIfNeeded)
+    if (state_file_.empty()) return;
+    MarkStateDirtyLocked();
+    state_flush_asap_ = true;
+}
+
+void VeloxServer::SaveStateNowLocked() {
+    // Gravação síncrona: só na subida e no desligamento
     if (state_file_.empty()) return;
     try {
         std::string payload = BuildStateJsonStringLocked();
         state_dirty_ = false;
-        std::lock_guard<std::mutex> dlk(disk_io_mtx_);
-        WriteFileAtomicUtf8(state_file_, payload);
-    } catch (...) {
+        state_flush_asap_ = false;
+        if (!WriteStateFileToDisk(state_file_, payload)) {
+            state_dirty_ = true;
+            Log("[Server] ERRO: não consegui gravar o estado em disco (" + state_file_ + ").");
+        }
+    } catch (const std::exception& e) {
+        Log(std::string("[Server] ERRO ao montar o estado: ") + e.what());
     }
+}
+
+bool VeloxServer::WriteStateFileToDisk(const std::string& path, const std::string& payload) {
+    std::lock_guard<std::mutex> dlk(disk_io_mtx_);
+    const uint32_t now_ms = NowSteadyMs();
+    if (now_ms - last_state_backup_ms_ >= kBackupEveryMs) {
+        // O arquivo atual foi gravado por nós (é bom): vira a cópia de segurança antes de ser trocado
+        last_state_backup_ms_ = now_ms;
+        std::error_code ec;
+        std::filesystem::copy_file(PathFromUtf8(path), PathFromUtf8(path + ".bak"),
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+    }
+    return WriteFileAtomicUtf8(path, payload);
 }
 
 void VeloxServer::MarkStateDirtyLocked() {
@@ -738,19 +844,27 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
         std::lock_guard<std::mutex> lk(state_mtx_);
         if (!state_dirty_) return;
         const uint32_t now_ms = NowSteadyMs();
-        if (!force && (now_ms - state_dirty_since_ms_) < 1500u) return;
+        if (!force && !state_flush_asap_ && (now_ms - state_dirty_since_ms_) < 1500u) return;
         try {
             payload = BuildStateJsonStringLocked();
             target_file = state_file_;
             state_dirty_ = false;
-        } catch (...) {
+            state_flush_asap_ = false;
+        } catch (const std::exception& e) {
+            state_dirty_since_ms_ = now_ms; // tenta de novo daqui a pouco, sem girar
+            if (ShouldNotifyLegacyClient("log:state-build", 60u * 1000u)) {
+                Log(std::string("[Server] ERRO ao montar o estado: ") + e.what());
+            }
             return;
         }
     }
     // Faz a gravação atômica em disco totalmente FORA de state_mtx_ para chat e controle nunca travarem!
-    if (!target_file.empty() && !payload.empty()) {
-        std::lock_guard<std::mutex> dlk(disk_io_mtx_);
-        WriteFileAtomicUtf8(target_file, payload);
+    if (!target_file.empty() && !payload.empty() && !WriteStateFileToDisk(target_file, payload)) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        MarkStateDirtyLocked(); // continua sujo: tenta de novo daqui a 1,5 s
+        if (ShouldNotifyLegacyClient("log:state-write", 60u * 1000u)) {
+            Log("[Server] ERRO: não consegui gravar o estado em disco (" + target_file + "); vou tentar de novo.");
+        }
     }
 }
 
@@ -1207,7 +1321,7 @@ bool VeloxServer::Start(uint16_t port, const std::string& state_file, const std:
                 }
             }
         }
-        SaveStateLocked();
+        SaveStateNowLocked();
     } else {
         std::lock_guard<std::mutex> lk(state_mtx_);
         guilds_.clear();
@@ -1533,7 +1647,7 @@ void VeloxServer::Stop() {
         }
         conn_workers_.clear();
         pending_transfers_.clear();
-        if (!guilds_.empty() || state_dirty_) SaveStateLocked();
+        if (!guilds_.empty() || state_dirty_) SaveStateNowLocked();
         if (!accounts_.empty()) SaveAccountsLocked();
     }
 
@@ -1875,6 +1989,8 @@ void VeloxServer::AcceptLoop() {
                 ReapRetiredWorkersLocked();
                 if (soundboard_index_dirty_) SaveSoundboardIndexLocked();
             }
+            // Gravação do estado fora da trava (pedidos "já" saem em até ~100 ms; o resto com 1,5 s de atraso)
+            FlushDeferredStateIfNeeded(false);
             continue;
         }
         if (!running_.load()) break;
@@ -4100,9 +4216,11 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         const bool fetch_all = msg.value("all", false) ||
                                (msg.contains("limit") && msg["limit"].is_number() && msg["limit"].get<size_t>() == 0);
+        // "all" manda as kMaxHistoryPerRequest mais recentes; o cliente pede as anteriores com before_id
         const size_t req_limit = fetch_all
-                                     ? kMaxMessagesPerChannel
-                                     : std::clamp<size_t>(msg.value("limit", kMaxMessagesPerChannel), 1u, kMaxMessagesPerChannel);
+                                     ? kMaxHistoryPerRequest
+                                     : std::clamp<size_t>(msg.value("limit", kMaxHistoryPerRequest), 1u, kMaxHistoryPerRequest);
+        const uint64_t before_id = msg.value("before_id", uint64_t{0});
 
         // Só membros do servidor dono do canal leem o histórico
         const uint64_t owner_gid = GuildOfChannelLocked(cid);
@@ -4125,16 +4243,29 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             return;
         }
 
-        const bool merge = msg.value("merge", false);
+        const bool merge = msg.value("merge", false) && before_id == 0;
         const auto& dq = it->second;
-        const size_t start = (!fetch_all && dq.size() > req_limit) ? (dq.size() - req_limit) : 0u;
-        const size_t total = dq.size() - start;
+        // Página: até req_limit mensagens antes de before_id (ou as mais recentes)
+        size_t stop = dq.size();
+        if (before_id != 0) {
+            while (stop > 0 && dq[stop - 1].id >= before_id) --stop;
+        }
+        const size_t start = stop > req_limit ? stop - req_limit : 0u;
+        const size_t total = stop - start;
+        if (total == 0) {
+            SendToClient(session, nlohmann::json{
+                {"type", "chat_history"}, {"guild_id", gid}, {"channel_id", cid}, {"append", before_id != 0},
+                {"merge", false}, {"chunk_index", 0}, {"total_count", 0}, {"done", true}, {"has_more", false},
+                {"messages", nlohmann::json::array()}
+            });
+            return;
+        }
 
-        // Transmite o histórico completo em quadros limitados de 250 mensagens, para que até 10.000+ mensagens históricas
-        // cheguem de forma confiável desde o primeiro dia sem nunca chegar perto de kMaxTcpFrameBytes (6 MiB).
+        // Quadros de até 250 mensagens (longe do teto de kMaxTcpFrameBytes). Página mais antiga (before_id) só
+        // acrescenta; "has_more" diz se ainda há mensagens antes de "oldest_id"
         size_t chunk_idx = 0;
-        for (size_t off = start; off < dq.size(); off += kHistoryChunkSize, ++chunk_idx) {
-            const size_t end = std::min(dq.size(), off + kHistoryChunkSize);
+        for (size_t off = start; off < stop; off += kHistoryChunkSize, ++chunk_idx) {
+            const size_t end = std::min(stop, off + kHistoryChunkSize);
             std::vector<ChatMessage> batch;
             batch.reserve(end - off);
             batch.assign(dq.begin() + static_cast<ptrdiff_t>(off), dq.begin() + static_cast<ptrdiff_t>(end));
@@ -4142,11 +4273,13 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                 {"type", "chat_history"},
                 {"guild_id", gid},
                 {"channel_id", cid},
-                {"append", chunk_idx > 0},
+                {"append", chunk_idx > 0 || before_id != 0},
                 {"merge", merge && chunk_idx == 0},
                 {"chunk_index", chunk_idx},
                 {"total_count", total},
-                {"done", end >= dq.size()},
+                {"done", end >= stop},
+                {"has_more", start > 0},
+                {"oldest_id", dq[start].id},
                 {"messages", std::move(batch)}
             });
         }
