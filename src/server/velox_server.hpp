@@ -152,6 +152,7 @@ private:
         uint32_t camera_viewers_sent = 0; // último número de quem vê a câmera avisado a esta sessão
         std::unordered_set<uint64_t> member_guilds;
         std::atomic<bool> alive{true};
+        std::atomic<bool> cleaned{false};        // HandleDisconnect já rodou (a limpeza acontece uma vez só)
         std::atomic<bool> update_blocked{false}; // versão antiga com atualização obrigatória: recebe o aviso e cai
         std::thread reader_thread;
         // Fila de saída com thread própria: um cliente com internet lenta só atrasa a si mesmo, nunca os outros

@@ -1585,7 +1585,7 @@ bool VeloxServer::SendWireToClient(const std::shared_ptr<ClientSession>& session
             session->out_stop = true;
             session->alive.store(false);
             session->out_cv.notify_all();
-            session->tcp.Close();
+            session->tcp.Shutdown();
             return false;
         }
         session->out_bytes += wire->size();
@@ -1622,7 +1622,7 @@ void VeloxServer::SessionWriterLoop(std::shared_ptr<ClientSession> session) {
             session->out_q.clear();
             session->out_bytes = 0;
             session->alive.store(false);
-            session->tcp.Close();
+            session->tcp.Shutdown();
             return;
         }
     }
@@ -2322,7 +2322,10 @@ void VeloxServer::ClientLoop(std::shared_ptr<ClientSession> session) {
 }
 
 void VeloxServer::HandleDisconnect(const std::shared_ptr<ClientSession>& session) {
-    if (!session->alive.exchange(false)) return;
+    // A sessão pode já estar com alive=false (expulsa por login duplicado, fila cheia, falha no envio):
+    // a limpeza usa uma marca própria para rodar sempre, uma vez só
+    if (session->cleaned.exchange(true)) return;
+    session->alive.store(false);
     session->tcp.Close();
 
     std::lock_guard<std::mutex> lk(state_mtx_);
@@ -2724,7 +2727,7 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
             for (auto& [pid, existing] : sessions_) {
                 if (pid != session->peer_id && existing && existing->account_id == aid && existing->alive.load()) {
                     existing->alive.store(false);
-                    existing->tcp.Close();
+                    existing->tcp.Shutdown(); // a thread dela faz a limpeza (HandleDisconnect)
                     evicted = true;
                 }
             }
