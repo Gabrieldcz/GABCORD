@@ -6202,6 +6202,223 @@ void TestAppRevisionFixes() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Celular + PC na mesma conta (sessão dupla, como no Discord): --mobile-only
+// ---------------------------------------------------------------------------------------------
+// Espera a conexão cair (o servidor derrubou a sessão). Guarda no backlog o que chegar antes.
+static bool WaitClosed(AudioTestClient& c, int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        nlohmann::json m;
+        const int r = c.tcp.RecvJsonFrame(m, 50);
+        if (r < 0) return true;
+        if (r == 1) c.backlog.push_back(std::move(m));
+    }
+    return false;
+}
+
+// Entra numa conta local já registrada, mandando os campos do aparelho (platform, device_id, app_version)
+static bool LoginTestDevice(AudioTestClient& c, uint16_t tcp_port, const std::string& email, const nlohmann::json& device) {
+    if (!ConnectTls(c.tcp, "127.0.0.1", tcp_port, 2000)) return false;
+    nlohmann::json m{{"type", "auth_login"}, {"email", email}, {"password", "SenhaBoa123!"}};
+    for (const auto& [k, v] : device.items()) m[k] = v;
+    c.tcp.SendJsonFrame(m);
+    nlohmann::json r;
+    if (!c.WaitType("auth_result", 4000, &r) || !r.value("ok", false)) return false;
+    if (!c.WaitType("welcome", 4000, &c.welcome)) return false;
+    c.pid = c.welcome.value("peer_id", 0u);
+    return c.pid != 0;
+}
+
+void TestMobileDualSession() {
+    std::printf("\n=== Celular + PC na mesma conta (sessão dupla) ===\n");
+
+    // PeerInfo: "platform" só vai no JSON quando não é o PC
+    {
+        PeerInfo pc{}, cel{};
+        pc.id = 1;
+        cel.id = 2;
+        cel.platform = "android";
+        const nlohmann::json jpc = pc, jcel = cel;
+        const PeerInfo back = jcel.get<PeerInfo>();
+        PeerInfo win{};
+        win.platform = "windows";
+        const nlohmann::json jwin = win;
+        CHECK(!jpc.contains("platform") && !jwin.contains("platform") && jcel.value("platform", std::string{}) == "android" &&
+                  back.platform == "android" && PeerOnMobile(back) && !PeerOnMobile(pc),
+              "Celular: PeerInfo leva \"platform\" só quando não é windows e volta igual");
+    }
+
+    WinsockGuard wsa;
+    const std::filesystem::path dir = std::filesystem::absolute("velox_test_mobile");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    const std::string st_file = (dir / "state.json").string();
+    const std::string outbox = (dir / "outbox.json").string();
+    const std::filesystem::path upd = dir / "update.json";
+
+    AuthServerConfig acfg{};
+    acfg.owner_email = "dono@mob.test";
+    acfg.dev_local_outbox_path = outbox;
+    {
+        VeloxServer server;
+        server.SetAuthConfig(acfg);
+        CHECK(server.Start(0, st_file, "MobHub"), "Celular: servidor de teste sobe");
+        const uint16_t port = server.TcpPort();
+
+        AudioTestClient own, pc;
+        uint64_t own_aid = 0, bia_aid = 0;
+        const bool reg = RegisterAudioTestAccount(own, port, outbox, "dono@mob.test", "dono_mob", "Dono", own_aid) &&
+                         RegisterAudioTestAccount(pc, port, outbox, "bia@mob.test", "bia_mob", "Bia", bia_aid);
+        CHECK(reg, "Celular: duas contas registradas (a da Bia entra pelo PC)");
+
+        // 1. Mesma conta no PC (windows, sem device_id) e no celular (android): as duas ficam conectadas
+        AudioTestClient cel;
+        const bool cel_ok = LoginTestDevice(cel, port, "bia@mob.test",
+                                            {{"platform", "android"}, {"device_id", "cel-bia-1"}, {"app_version", "1.0.0"}});
+        uint64_t gid = 0, vcid = 0;
+        nlohmann::json ss;
+        const bool both_listed = own.WaitFor([&](const nlohmann::json& m) {
+            if (m.value("type", std::string{}) != "state_sync" || !m.contains("peers")) return false;
+            int n = 0, n_android = 0, n_plain = 0;
+            for (const auto& p : m["peers"]) {
+                if (p.value("account_id", uint64_t{0}) != bia_aid) continue;
+                ++n;
+                if (p.value("platform", std::string{}) == "android") ++n_android;
+                if (!p.contains("platform")) ++n_plain;
+            }
+            if (n == 2 && n_android == 1 && n_plain == 1) { ss = m; return true; }
+            return false;
+        }, 4000);
+        if (both_listed) {
+            const auto guilds = ss["guilds"].get<std::vector<GuildInfo>>();
+            if (!guilds.empty()) {
+                gid = guilds.front().id;
+                for (const auto& ch : guilds.front().channels) if (ch.type == ChannelType::Voice) { vcid = ch.id; break; }
+            }
+        }
+        CHECK(cel_ok && both_listed && !WaitClosed(pc, 500) && !WaitClosed(cel, 100),
+              "Celular: PC (windows) e celular (android) da mesma conta ficam conectados juntos");
+        CHECK(gid != 0 && vcid != 0, "Celular: grupo e canal de voz encontrados");
+
+        // 2. Outra sessão windows da mesma conta: a mais nova derruba a antiga do PC (o celular continua)
+        AudioTestClient pc2;
+        const bool pc2_ok = LoginTestDevice(pc2, port, "bia@mob.test", nlohmann::json::object());
+        CHECK(pc2_ok && WaitClosed(pc, 3000) && !WaitClosed(cel, 300),
+              "Celular: a sessão windows nova derruba a antiga do PC, e o celular continua conectado");
+
+        // 3. Voz em um aparelho por vez: o celular entra na call e o PC sai com force_voice_disconnect
+        pc2.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+        const bool pc_in_voice = own.WaitFor([&](const nlohmann::json& m) {
+            return m.value("type", std::string{}) == "peer_update" && m["peer"].value("id", 0u) == pc2.pid &&
+                   m["peer"].value("voice_channel_id", uint64_t{0}) == vcid;
+        }, 3000);
+        pc2.DropBacklog();
+        cel.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+        nlohmann::json fvd;
+        const bool kicked = pc2.WaitType("force_voice_disconnect", 3000, &fvd);
+        const bool pc_left = own.WaitFor([&](const nlohmann::json& m) {
+            return m.value("type", std::string{}) == "peer_update" && m["peer"].value("id", 0u) == pc2.pid &&
+                   m["peer"].value("voice_channel_id", uint64_t{0}) == 0;
+        }, 3000);
+        const bool cel_in = own.WaitFor([&](const nlohmann::json& m) {
+            return m.value("type", std::string{}) == "peer_update" && m["peer"].value("id", 0u) == cel.pid &&
+                   m["peer"].value("voice_channel_id", uint64_t{0}) == vcid &&
+                   m["peer"].value("platform", std::string{}) == "android";
+        }, 3000);
+        CHECK(pc_in_voice && kicked && fvd.value("message", std::string{}) == "Você entrou na call por outro aparelho." &&
+                  pc_left && cel_in,
+              "Celular: entrar na call pelo celular tira o PC da call (force_voice_disconnect)");
+
+        // 4. Chamar a galera: o balão não volta para o próprio dono no outro aparelho
+        pc2.DropBacklog();
+        own.DropBacklog();
+        cel.tcp.SendJsonFrame({{"type", "call_ping"}});
+        nlohmann::json cpr;
+        const bool ping_ok = cel.WaitType("call_ping_result", 3000, &cpr) && cpr.value("ok", false) && cpr.value("count", 0) == 1;
+        CHECK(ping_ok && own.WaitType("call_invite", 2000) && !pc2.WaitType("call_invite", 600),
+              "Celular: \"chamar a galera\" não manda o balão para o próprio dono no PC");
+
+        // 5. Expulsar do grupo vale para as duas sessões da conta
+        own.tcp.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", gid}, {"target_peer_id", cel.pid},
+                               {"target_account_id", bia_aid}, {"action", "kick_guild"}});
+        auto expelled = [](const nlohmann::json& m) {
+            const std::string t = m.value("type", std::string{});
+            return (t == "error" || t == "force_voice_disconnect") &&
+                   m.value("message", std::string{}).find("expulso") != std::string::npos;
+        };
+        const bool cel_out = cel.WaitFor(expelled, 3000);
+        const bool pc_out = pc2.WaitFor(expelled, 3000);
+        own.DropBacklog();
+        pc2.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+        CHECK(cel_out && pc_out && pc2.WaitType("error", 2000),
+              "Celular: kick_guild derruba a conta do grupo no PC e no celular");
+
+        // 6. Versão: o android não usa o update.json do PC; só a "android_min_version", quando existe
+        const std::string sha(64, 'a');
+        auto write_manifest = [&](bool with_android) {
+            nlohmann::json m{{"version", "9.9.9"}, {"url", std::string(kOfficialUpdateUrlPrefix) + "v9.9.9/GABCORD.exe"},
+                             {"sha256", sha}, {"notes", "teste"}, {"required", true}};
+            if (with_android) {
+                m["android_min_version"] = "2.0.0";
+                m["android_url"] = "https://example.test/gabcord.apk";
+                m["android_notes"] = "Nova versão do app";
+            }
+            std::ofstream f(upd, std::ios::binary | std::ios::trunc);
+            f << m.dump();
+        };
+        auto try_android = [&](const std::string& ver, const std::string& dev, std::vector<nlohmann::json>& got, bool& closed) {
+            got.clear();
+            closed = false;
+            TcpSocket c;
+            if (!ConnectTls(c, "127.0.0.1", port, 2000)) return;
+            c.SendJsonFrame({{"type", "auth_login"}, {"email", "dono@mob.test"}, {"password", "SenhaBoa123!"},
+                             {"platform", "android"}, {"device_id", dev}, {"app_version", ver}});
+            for (int i = 0; i < 30; ++i) {
+                nlohmann::json m;
+                const int r = c.RecvJsonFrame(m, 100);
+                if (r < 0) { closed = true; break; }
+                if (r > 0 && m.is_object()) got.push_back(m);
+            }
+        };
+        auto has = [](const std::vector<nlohmann::json>& v, const char* t, nlohmann::json* out = nullptr) {
+            for (const auto& m : v) {
+                if (m.value("type", std::string{}) == t) {
+                    if (out) *out = m;
+                    return true;
+                }
+            }
+            return false;
+        };
+        std::vector<nlohmann::json> g1, g2, g3;
+        bool c1 = false, c2 = false, c3 = false;
+        write_manifest(false);
+        try_android("1.0.0", "cel-dono-1", g1, c1);
+        CHECK(!c1 && has(g1, "auth_result") && !has(g1, "update_required") && !has(g1, "update_available"),
+              "Celular: android antigo não é bloqueado pela versão do PC (sem android_min_version)");
+        write_manifest(true);
+        nlohmann::json ur;
+        try_android("1.0.0", "cel-dono-2", g2, c2);
+        CHECK(c2 && has(g2, "update_required", &ur) && !has(g2, "auth_result") &&
+                  ur.value("version", std::string{}) == "2.0.0" && ur.value("url", std::string{}) == "https://example.test/gabcord.apk" &&
+                  ur.value("notes", std::string{}) == "Nova versão do app",
+              "Celular: android abaixo da android_min_version recebe update_required e cai");
+        try_android("2.0.0", "cel-dono-3", g3, c3);
+        CHECK(!c3 && has(g3, "auth_result") && !has(g3, "update_required"),
+              "Celular: android na versão mínima entra normalmente");
+
+        // 7. Mesmo device_id: o celular que reconecta derruba a sessão antiga dele mesmo
+        AudioTestClient cel2;
+        const bool cel2_ok = LoginTestDevice(cel2, port, "bia@mob.test",
+                                             {{"platform", "android"}, {"device_id", "cel-bia-1"}, {"app_version", "2.0.0"}});
+        CHECK(cel2_ok && WaitClosed(cel, 3000) && !WaitClosed(pc2, 300),
+              "Celular: o mesmo aparelho (device_id) reconectando derruba a sessão antiga, e o PC continua");
+        server.Stop();
+    }
+    std::filesystem::remove_all(dir, ec);
+}
+
 // O servidor restaura o estado do .bak quando o arquivo principal some: apaga as cópias de segurança
 // deixadas por rodadas anteriores, senão um teste que "começa limpo" herdaria contas e mensagens antigas
 static void RemoveLeftoverTestBackups() {
@@ -6254,6 +6471,12 @@ int main(int argc, char** argv) {
         TestSoundboard();
         CoUninitialize();
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "BOT/SOUNDBOARD OK" : "BOT/SOUNDBOARD COM FALHAS", g_failures);
+        return (g_failures == 0) ? 0 : 1;
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--mobile-only") {
+        TestMobileDualSession();
+        CoUninitialize();
+        std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "CELULAR OK" : "CELULAR COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
     }
     if (argc >= 2 && std::string(argv[1]) == "--server-review-only") {
@@ -6313,6 +6536,7 @@ int main(int argc, char** argv) {
     TestMusicBotServer();
     TestSoundboard();
     TestServerReviewHardening();
+    TestMobileDualSession();
     TestScreenShareCursor();
     g_failures += RunRecursosTests();
     TestRecursosServidor();
