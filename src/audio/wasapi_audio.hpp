@@ -96,7 +96,8 @@ public:
     VoiceNotePlaybackState GetVoiceNotePlaybackState() const;
 
     // Recebe os pacotes de áudio remoto que chegam
-    void PushRemoteVoicePacket(uint32_t peer_id, uint32_t seq, const uint8_t* opus_data, size_t len);
+    // stereo = true para pacotes com kAudioFlagStereo (bot de música): decoder Opus de 2 canais para esse peer
+    void PushRemoteVoicePacket(uint32_t peer_id, uint32_t seq, const uint8_t* opus_data, size_t len, bool stereo = false);
     void PushRemoteStreamAudioPacket(uint32_t seq, const uint8_t* opus_data, size_t len);
     void ClearRemoteStreamAudio();
 
@@ -133,6 +134,7 @@ private:
 
     struct PeerPlaybackState {
         OpusCodec decoder;
+        int channels = 1; // 2 = música estéreo do bot
         std::map<uint32_t, JitterSlot> jitter_buf;
         uint32_t next_seq = 0;
         bool seq_init = false;

@@ -601,15 +601,24 @@ void AudioEngine::StopLoopbackCapture() {
     if (loopback_thread_.joinable()) loopback_thread_.join();
 }
 
-void AudioEngine::PushRemoteVoicePacket(uint32_t peer_id, uint32_t seq, const uint8_t* opus_data, size_t len) {
+void AudioEngine::PushRemoteVoicePacket(uint32_t peer_id, uint32_t seq, const uint8_t* opus_data, size_t len, bool stereo) {
     if (!opus_data || len == 0 || len > 1200 || deafened_.load()) return;
     {
         std::lock_guard<std::mutex> lk(playback_mtx_);
         const uint32_t now_ms = NowSteadyMs();
         auto& st = peer_streams_[peer_id];
+        const int want_ch = stereo ? 2 : 1;
         if (!st) {
             st = std::make_unique<PeerPlaybackState>();
-            st->decoder.InitDecoder(1);
+            st->channels = want_ch;
+            st->decoder.InitDecoder(want_ch);
+        } else if (st->channels != want_ch) {
+            // O peer mudou de mono para estéreo (ou o contrário): decoder novo, mantendo volume/mute locais
+            st->channels = want_ch;
+            st->decoder.InitDecoder(want_ch);
+            st->jitter_buf.clear();
+            st->seq_init = false;
+            st->consecutive_missing = 0;
         }
         const bool new_talkspurt = !st->seq_init || (st->jitter_buf.empty() && (now_ms - st->last_rx_ms) > 160u);
         if (!st->seq_init) {
@@ -1530,10 +1539,12 @@ void AudioEngine::RenderLoop() {
                     }
 
                     int decoded = 0;
+                    const bool peer_stereo = (st->channels == 2);
+                    float* dec_buf = peer_stereo ? decode_stereo.data() : decode_mono.data();
                     auto it = st->jitter_buf.find(st->next_seq);
                     if (it != st->jitter_buf.end()) {
                         decoded = st->decoder.Decode(it->second.opus.data(), static_cast<int>(it->second.opus.size()),
-                                                     decode_mono.data(), kAudioFrameSamples, false);
+                                                     dec_buf, kAudioFrameSamples, false);
                         st->jitter_buf.erase(it);
                         st->next_seq++;
                         st->consecutive_missing = 0;
@@ -1543,9 +1554,9 @@ void AudioEngine::RenderLoop() {
                         if (next_it != st->jitter_buf.end()) {
                             decoded = st->decoder.Decode(next_it->second.opus.data(),
                                                          static_cast<int>(next_it->second.opus.size()),
-                                                         decode_mono.data(), kAudioFrameSamples, true);
+                                                         dec_buf, kAudioFrameSamples, true);
                         } else {
-                            decoded = st->decoder.Decode(nullptr, 0, decode_mono.data(), kAudioFrameSamples, false);
+                            decoded = st->decoder.Decode(nullptr, 0, dec_buf, kAudioFrameSamples, false);
                         }
                         st->next_seq++;
                         if (++st->consecutive_missing > 3 && !st->jitter_buf.empty()) {
@@ -1554,17 +1565,21 @@ void AudioEngine::RenderLoop() {
                         }
                     } else if (st->consecutive_missing < 2 && (now_ms - st->last_rx_ms) < 120) {
                         // Ponte curta de PLC durante uma pequena lacuna de jitter
-                        decoded = st->decoder.Decode(nullptr, 0, decode_mono.data(), kAudioFrameSamples, false);
+                        decoded = st->decoder.Decode(nullptr, 0, dec_buf, kAudioFrameSamples, false);
                         st->consecutive_missing++;
                     }
 
                     if (decoded == kAudioFrameSamples) {
                         frame_had_audio = true;
                         const float v = st->volume;
-                        for (int i = 0; i < kAudioFrameSamples; ++i) {
-                            float s = decode_mono[i] * v;
-                            mix_stereo[i * 2] += s;
-                            mix_stereo[i * 2 + 1] += s;
+                        if (peer_stereo) {
+                            for (int i = 0; i < kAudioFrameSamples * 2; ++i) mix_stereo[i] += decode_stereo[i] * v;
+                        } else {
+                            for (int i = 0; i < kAudioFrameSamples; ++i) {
+                                float s = decode_mono[i] * v;
+                                mix_stereo[i * 2] += s;
+                                mix_stereo[i * 2 + 1] += s;
+                            }
                         }
                     }
                 }

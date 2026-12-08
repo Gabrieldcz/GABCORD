@@ -5469,6 +5469,20 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             }
             if (font_semibold_) ImGui::PopFont();
 
+            if (IsBotPeerId(m.author_id)) {
+                // Selo "BOT" ao lado do nome do GABBOT (bot de música do servidor)
+                ImGui::SameLine(0, S(6.0f));
+                if (font_small_) ImGui::PushFont(font_small_);
+                const ImVec2 bp = ImGui::GetCursorScreenPos();
+                const ImVec2 bts = ImGui::CalcTextSize("BOT");
+                const ImVec2 bsz(bts.x + S(10.0f), bts.y + S(2.0f));
+                ImGui::Dummy(bsz);
+                dl->AddRectFilled(ImVec2(bp.x, bp.y + S(2.0f)), ImVec2(bp.x + bsz.x, bp.y + S(2.0f) + bsz.y),
+                                  IM_COL32(88, 101, 242, 255), S(4.0f));
+                dl->AddText(ImVec2(bp.x + S(5.0f), bp.y + S(3.0f)), IM_COL32(255, 255, 255, 255), "BOT");
+                if (font_small_) ImGui::PopFont();
+            }
+
             ImGui::SameLine(0, S(8.0f));
             if (font_small_) ImGui::PushFont(font_small_);
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "%s", FormatTimeHHMM(m.timestamp_ms).c_str());
