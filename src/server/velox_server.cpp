@@ -25,6 +25,33 @@ namespace {
 constexpr size_t kMaxMessagesPerChannel = 10000;
 constexpr size_t kHistoryChunkSize = 250;
 constexpr size_t kMaxHistoryPerRequest = 500; // fetch_history manda no máximo isso por pedido (o resto com before_id)
+constexpr size_t kMaxConnections = 64;          // conexões vindas da internet ao mesmo tempo (controle + arquivos)
+constexpr size_t kMaxConnectionsPerIp = 8;      // por IP (dá para uma casa com 2-3 pessoas baixando arquivos)
+constexpr size_t kMaxLoopbackConnections = 256; // 127.0.0.1: relay/ponte RUDP e testes (vários usuários no mesmo IP)
+constexpr uint32_t kLoginDeadlineMs = 20000;    // quem conecta e não se identifica (hello/login) em 20 s cai
+constexpr double kRateBucketMax = 400.0;        // balde de fichas por sessão (pico)
+constexpr double kRateBucketPerSec = 40.0;      // reposição contínua
+
+// Custo de cada pedido no balde de fichas da sessão (0 = não conta: voz, presença, keepalive etc.)
+double ControlMessageCost(const std::string& type) {
+    if (type == "send_message" || type == "edit_message" || type == "delete_message" || type == "pin_message" ||
+        type == "toggle_reaction" || type == "typing_start" || type == "fetch_history" || type == "get_peer_media") {
+        return 1.0;
+    }
+    if (type == "file_upload_init" || type == "file_download_init" || type == "friend_request" ||
+        type == "friend_respond" || type == "friend_remove") {
+        return 2.0;
+    }
+    if (type == "create_guild" || type == "join_guild" || type == "delete_guild" || type == "create_channel" ||
+        type == "update_channel" || type == "delete_channel" || type == "create_role" || type == "move_role" ||
+        type == "update_role" || type == "delete_role" || type == "assign_role" || type == "moderate_member") {
+        return 3.0;
+    }
+    if (type == "update_profile" || type == "set_profile_media") return 5.0;
+    if (type.rfind("soundboard_", 0) == 0) return 2.0;
+    return 0.0;
+}
+
 constexpr uint64_t kMaxUploadBytes = 100ULL * 1024ULL * 1024ULL;     // anexo: até 100 MB por arquivo
 constexpr uint64_t kUploadDiskReserve = 1024ULL * 1024ULL * 1024ULL; // sempre sobra 1 GB livre no disco
 constexpr uint32_t kBackupEveryMs = 10u * 60u * 1000u; // cópia .bak do último estado bom a cada 10 min
@@ -146,6 +173,32 @@ std::string MediaHashOfBase64(const std::string& data_b64, size_t max_bytes) {
     return buf;
 }
 
+// Lê o "exp" (segundos) do payload de um JWT sem validar a assinatura (quem valida é o Supabase). 0 = não deu
+uint64_t JwtExpiryEpochMs(const std::string& jwt) {
+    const size_t a = jwt.find('.');
+    if (a == std::string::npos) return 0;
+    const size_t b = jwt.find('.', a + 1);
+    if (b == std::string::npos || b - a - 1 > 8192) return 0;
+    std::string p = jwt.substr(a + 1, b - a - 1);
+    for (char& c : p) {
+        if (c == '-') c = '+';
+        else if (c == '_') c = '/';
+    }
+    while (p.size() % 4 != 0) p.push_back('=');
+    std::string raw;
+    if (!SoundClipBase64Decode(p, raw, 8192)) return 0;
+    try {
+        const auto j = nlohmann::json::parse(raw);
+        const auto it = j.find("exp");
+        if (it == j.end() || !it->is_number()) return 0;
+        const double exp_s = it->get<double>();
+        if (exp_s <= 0) return 0;
+        return static_cast<uint64_t>(exp_s) * 1000ull;
+    } catch (...) {
+        return 0;
+    }
+}
+
 std::string SanitizeMediaHash(const std::string& s) {
     std::string out;
     out.reserve(std::min<size_t>(s.size(), 32));
@@ -173,32 +226,6 @@ void VeloxServer::SetLogCallback(std::function<void(const std::string&)> cb) {
 void VeloxServer::SetAuthConfig(const AuthServerConfig& cfg) {
     std::lock_guard<std::mutex> lk(state_mtx_);
     auth_config_ = cfg;
-// Lê o "exp" (segundos) do payload de um JWT sem validar a assinatura (quem valida é o Supabase). 0 = não deu
-uint64_t JwtExpiryEpochMs(const std::string& jwt) {
-    const size_t a = jwt.find('.');
-    if (a == std::string::npos) return 0;
-    const size_t b = jwt.find('.', a + 1);
-    if (b == std::string::npos || b - a - 1 > 8192) return 0;
-    std::string p = jwt.substr(a + 1, b - a - 1);
-    for (char& c : p) {
-        if (c == '-') c = '+';
-        else if (c == '_') c = '/';
-    }
-    while (p.size() % 4 != 0) p.push_back('=');
-    std::string raw;
-    if (!SoundClipBase64Decode(p, raw, 8192)) return 0;
-    try {
-        const auto j = nlohmann::json::parse(raw);
-        const auto it = j.find("exp");
-        if (it == j.end() || !it->is_number()) return 0;
-        const double exp_s = it->get<double>();
-        if (exp_s <= 0) return 0;
-        return static_cast<uint64_t>(exp_s) * 1000ull;
-    } catch (...) {
-        return 0;
-    }
-}
-
     auth_config_explicit_ = true;
     // Reavalia na hora o status de dono do app para todas as sessões autenticadas conectadas
     for (auto& [pid, s] : sessions_) {
@@ -2077,6 +2104,25 @@ void VeloxServer::AcceptLoop() {
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
             ReapRetiredWorkersLocked();
+            // Teto de conexões: no total e por IP (127.0.0.1 tem teto próprio: relay e ponte chegam todos por ele)
+            const bool local_ip = (peer_ip == "127.0.0.1" || peer_ip == "::1" || peer_ip == "::ffff:127.0.0.1");
+            size_t total = 0, same_ip = 0;
+            for (const auto& w : conn_workers_) {
+                if (w->done.load()) continue;
+                const bool w_local = (w->peer_ip == "127.0.0.1" || w->peer_ip == "::1" || w->peer_ip == "::ffff:127.0.0.1");
+                if (w_local == local_ip) ++total;
+                if (w->peer_ip == peer_ip) ++same_ip;
+            }
+            const bool over = local_ip ? (total >= kMaxLoopbackConnections)
+                                       : (total >= kMaxConnections || same_ip >= kMaxConnectionsPerIp);
+            if (over) {
+                if (ShouldNotifyLegacyClient("log:conn-limit:" + peer_ip, 60u * 1000u)) {
+                    Log("[Server] Conexão recusada de " + peer_ip + ": limite de conexões (" + std::to_string(total) +
+                        " no total, " + std::to_string(same_ip) + " deste IP).");
+                }
+                cw->tcp.Close();
+                continue;
+            }
             conn_workers_.push_back(cw);
         }
 
@@ -2135,8 +2181,10 @@ void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
     }
 
     uint32_t magic = 0;
+    const uint32_t magic_deadline_ms = NowSteadyMs() + kLoginDeadlineMs;
     while (running_.load()) {
         int r = cw->tcp.PeekMagic(magic, 150);
+        if (r == 0 && static_cast<int32_t>(NowSteadyMs() - magic_deadline_ms) >= 0) r = -1; // abriu e ficou calado
         if (r == 0) continue;
         if (r < 0) {
             cw->tcp.Close();
@@ -2513,10 +2561,16 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
 }
 
 void VeloxServer::ClientLoop(std::shared_ptr<ClientSession> session) {
+    const uint32_t login_deadline_ms = NowSteadyMs() + kLoginDeadlineMs;
+    session->rate_last_ms = NowSteadyMs();
     while (running_.load() && session->alive.load()) {
         nlohmann::json msg;
         int r = session->tcp.RecvJsonFrame(msg, 150);
-        if (r == 0) continue;
+        if (r == 0) {
+            // Conectou e não mandou hello/login em 20 s: cai (não segura vaga de conexão)
+            if (!session->greeted && static_cast<int32_t>(NowSteadyMs() - login_deadline_ms) >= 0) break;
+            continue;
+        }
         if (r < 0) break;
         if (!msg.is_object()) continue;
         try {
@@ -2909,57 +2963,6 @@ void VeloxServer::SendUpdateOfferLocked(const std::shared_ptr<ClientSession>& se
     });
 }
 
-void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
-    // Se o cliente apresenta um JWT da nuvem do Supabase, verifica criptograficamente contra o HTTPS do Supabase FORA de state_mtx_!
-    const std::string sb_token = msg.value("supabase_access_token", std::string{});
-    SupabaseAuthResult sb_ver{};
-    if (!sb_token.empty()) {
-        AuthServerConfig cfg_copy;
-        {
-            std::lock_guard<std::mutex> lk(state_mtx_);
-            cfg_copy = auth_config_;
-        }
-        if (cfg_copy.HasSupabaseConfigured()) {
-            sb_ver = VerifySupabaseTokenCached(cfg_copy, sb_token);
-        }
-    }
-
-    std::lock_guard<std::mutex> lk(state_mtx_);
-
-    // Upgrade opcional do session_token local se o cliente já tem uma sessão válida no servidor local
-    std::string raw_tok = msg.value("session_token", std::string{});
-    if (!raw_tok.empty() && !sb_ver.ok) {
-        std::string tok_hash = Sha256Hex(raw_tok);
-        for (auto& [id, acc] : accounts_) {
-            if (acc.email_verified && !acc.session_token_hash.empty() &&
-                acc.session_token_hash.size() == tok_hash.size() &&
-                ConstantTimeEquals(reinterpret_cast<const uint8_t*>(acc.session_token_hash.data()),
-                                   reinterpret_cast<const uint8_t*>(tok_hash.data()),
-                                   tok_hash.size())) {
-                CompleteAuthenticatedLoginLocked(session, acc, raw_tok);
-                return;
-            }
-        }
-    }
-
-    if (sb_ver.ok && sb_ver.email_verified) {
-        uint64_t aid = UuidToAccountId(sb_ver.user_uuid);
-        // Dono do app vem do perfil no Supabase (is_app_owner, calculado no banco), nunca de e-mail no código
-        bool is_owner = sb_ver.is_app_owner;
-        session->authenticated = true;
-        session->account_id = aid;
-        session->info.account_id = aid;
-        session->info.handle = !sb_ver.handle.empty() ? sb_ver.handle : NormalizeHandle(msg.value("handle", std::string{}));
-        session->info.is_app_owner = is_owner;
-        if (is_owner) {
-            verified_cloud_owner_ids_.insert(aid);
-            session->info.server_muted = false;
-            session->info.server_deafened = false;
-            SyncSfuRoutesLocked();
-        }
-        // Expulsa qualquer sessão antiga desatualizada do mesmo account_id, para peers que reconectam nunca aparecerem duplicados
-        if (aid != 0) {
-            bool evicted = false;
 SupabaseAuthResult VeloxServer::VerifySupabaseTokenCached(const AuthServerConfig& cfg, const std::string& token) {
     // Cache por sha256(token): reconexões não consultam o Supabase de novo por até 10 min (ou até o token vencer).
     // Se o Supabase estiver fora do ar, aceita o token que já foi validado e ainda não venceu
@@ -3017,6 +3020,57 @@ SupabaseAuthResult VeloxServer::VerifySupabaseTokenCached(const AuthServerConfig
     return ver;
 }
 
+void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
+    // Se o cliente apresenta um JWT da nuvem do Supabase, verifica criptograficamente contra o HTTPS do Supabase FORA de state_mtx_!
+    const std::string sb_token = msg.value("supabase_access_token", std::string{});
+    SupabaseAuthResult sb_ver{};
+    if (!sb_token.empty()) {
+        AuthServerConfig cfg_copy;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            cfg_copy = auth_config_;
+        }
+        if (cfg_copy.HasSupabaseConfigured()) {
+            sb_ver = VerifySupabaseTokenCached(cfg_copy, sb_token);
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(state_mtx_);
+
+    // Upgrade opcional do session_token local se o cliente já tem uma sessão válida no servidor local
+    std::string raw_tok = msg.value("session_token", std::string{});
+    if (!raw_tok.empty() && !sb_ver.ok) {
+        std::string tok_hash = Sha256Hex(raw_tok);
+        for (auto& [id, acc] : accounts_) {
+            if (acc.email_verified && !acc.session_token_hash.empty() &&
+                acc.session_token_hash.size() == tok_hash.size() &&
+                ConstantTimeEquals(reinterpret_cast<const uint8_t*>(acc.session_token_hash.data()),
+                                   reinterpret_cast<const uint8_t*>(tok_hash.data()),
+                                   tok_hash.size())) {
+                CompleteAuthenticatedLoginLocked(session, acc, raw_tok);
+                return;
+            }
+        }
+    }
+
+    if (sb_ver.ok && sb_ver.email_verified) {
+        uint64_t aid = UuidToAccountId(sb_ver.user_uuid);
+        // Dono do app vem do perfil no Supabase (is_app_owner, calculado no banco), nunca de e-mail no código
+        bool is_owner = sb_ver.is_app_owner;
+        session->authenticated = true;
+        session->account_id = aid;
+        session->info.account_id = aid;
+        session->info.handle = !sb_ver.handle.empty() ? sb_ver.handle : NormalizeHandle(msg.value("handle", std::string{}));
+        session->info.is_app_owner = is_owner;
+        if (is_owner) {
+            verified_cloud_owner_ids_.insert(aid);
+            session->info.server_muted = false;
+            session->info.server_deafened = false;
+            SyncSfuRoutesLocked();
+        }
+        // Expulsa qualquer sessão antiga desatualizada do mesmo account_id, para peers que reconectam nunca aparecerem duplicados
+        if (aid != 0) {
+            bool evicted = false;
             for (auto& [pid, existing] : sessions_) {
                 if (pid != session->peer_id && existing && existing->account_id == aid && existing->alive.load()) {
                     existing->alive.store(false);
@@ -3122,6 +3176,24 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         if (BlockOutdatedClient(session, msg)) return;
     }
     if (session->update_blocked.load()) return;
+    if (type == "hello" || type.rfind("auth_", 0) == 0) session->greeted = true;
+
+    // Balde de fichas por sessão: chat, reações, perfil, cargos etc. Quem passa do limite tem o pedido ignorado
+    if (const double cost = ControlMessageCost(type); cost > 0.0) {
+        const uint32_t now_ms = NowSteadyMs();
+        session->rate_tokens = std::min(kRateBucketMax, session->rate_tokens + (now_ms - session->rate_last_ms) *
+                                                                                 (kRateBucketPerSec / 1000.0));
+        session->rate_last_ms = now_ms;
+        if (session->rate_tokens < cost) {
+            if (now_ms - session->rate_warn_ms >= 2000u) {
+                session->rate_warn_ms = now_ms;
+                SendToClient(session, nlohmann::json{
+                    {"type", "error"}, {"message", "Calma! Você está fazendo isso rápido demais. Espere um pouco."}});
+            }
+            return;
+        }
+        session->rate_tokens -= cost;
+    }
 
     // Heartbeat leve de aplicação via TCP, sem lock (evita quedas de TCP ocioso por NAT/roteador durante calls longas)
     if (type == "keepalive") {

@@ -155,6 +155,11 @@ private:
         std::unordered_set<uint64_t> member_guilds;
         std::atomic<bool> alive{true};
         std::atomic<bool> cleaned{false};        // HandleDisconnect já rodou (a limpeza acontece uma vez só)
+        // Usados só pela thread da própria sessão (ClientLoop/HandleControlMessage)
+        bool greeted = false;        // já mandou hello/login (senão cai em 20 s)
+        double rate_tokens = 400.0;  // balde de fichas (kRateBucketMax)
+        uint32_t rate_last_ms = 0;
+        uint32_t rate_warn_ms = 0;
         std::atomic<bool> update_blocked{false}; // versão antiga com atualização obrigatória: recebe o aviso e cai
         std::thread reader_thread;
         // Fila de saída com thread própria: um cliente com internet lenta só atrasa a si mesmo, nunca os outros
@@ -338,11 +343,6 @@ private:
     std::shared_ptr<TlsServerIdentity> tls_identity_;
     std::string tls_pin_;
     bool allow_guests_for_testing_ = false;
-    std::string update_manifest_path_;
-    // Cache do update.json (relido só quando o arquivo muda)
-    nlohmann::json LoadUpdateManifest();
-    std::mutex update_manifest_mtx_;
-    nlohmann::json update_manifest_cache_;
     // Cache de tokens do Supabase já validados (chave: sha256 do token)
     struct SbTokenCacheEntry {
         SupabaseAuthResult result;
@@ -352,6 +352,11 @@ private:
     SupabaseAuthResult VerifySupabaseTokenCached(const AuthServerConfig& cfg, const std::string& token);
     std::mutex sb_token_cache_mtx_;
     std::unordered_map<std::string, SbTokenCacheEntry> sb_token_cache_;
+    std::string update_manifest_path_;
+    // Cache do update.json (relido só quando o arquivo muda)
+    nlohmann::json LoadUpdateManifest();
+    std::mutex update_manifest_mtx_;
+    nlohmann::json update_manifest_cache_;
     std::filesystem::file_time_type update_manifest_mtime_{};
     uintmax_t update_manifest_size_ = 0;
     bool update_manifest_loaded_ = false;
