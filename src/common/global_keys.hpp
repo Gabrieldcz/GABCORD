@@ -14,9 +14,11 @@
 // Como acrescentar um atalho global novo (ex.: "ligar/desligar câmera"):
 //   1. Em ClientConfig (src/client/client_config.hpp/.cpp) crie o campo do código da tecla, por
 //      exemplo `int hotkey_camera_vk = 0;`, e leia/grave no JSON como os outros hotkey_*_vk.
-//   2. Em ClientCore::GlobalHotkeyTable (src/client/client_core.cpp) acrescente uma linha
-//      { config_.hotkey_camera_vk, [this] { ... ação ... } }.
-//      A tabela é lida no TickUi com global_keys::ConsumePress, que conta toques mesmo rápidos.
+//   2. Em ClientCore::TickUi (src/client/client_core.cpp), copie o valor para uma variável junto
+//      com hk_mute/hk_deafen/hk_leave e acrescente uma linha na tabela `table[]`:
+//      {hk_camera, &ClientCore::HotkeyToggleCamera}  (a ação é um método sem argumentos;
+//      declare-o em client_core.hpp ao lado de HotkeyToggleMute).
+//      A tabela é lida com global_keys::ConsumePress, que conta toques mesmo rápidos.
 //   3. Na tela de Configurações (app_ui.cpp), copie o bloco de captura de tecla de um atalho
 //      existente (o capturador usa o mesmo código de tecla virtual VK_*).
 // Nada mais: o registro do Raw Input já recebe todas as teclas do teclado.
