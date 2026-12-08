@@ -3445,6 +3445,13 @@ std::string ClientCore::UploadChatFile(uint64_t guild_id, uint64_t channel_id,
         return {};
     }
     const uint64_t size_bytes = static_cast<uint64_t>(li.QuadPart);
+    // Mesmo limite do servidor (100 MB): avisa na hora, sem ler o arquivo nem pedir o envio
+    if (size_bytes > 100ULL * 1024ULL * 1024ULL) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        pending_notifications_.push_back("Arquivo grande demais: máximo 100 MB.");
+        BumpStateVersion();
+        return {};
+    }
     const std::string filename = SanitizeAttachmentFilename(local_path);
 
     std::string ext;
