@@ -200,6 +200,7 @@ bool ClientCore::HasHevcDecoder() const {
 }
 
 void ClientCore::Shutdown() {
+    update_cancel_.Cancel();
     if (update_thread_.joinable()) update_thread_.join();
     AuthCancelGoogleLogin();
     StopEmailConfirmListener();
@@ -6428,6 +6429,7 @@ void ClientCore::StartAppUpdate() {
         BumpStateVersion();
     }
     if (update_thread_.joinable()) update_thread_.join();
+    update_cancel_.Reset();
     update_thread_ = std::thread([this, url, sha, ver]() {
         std::error_code ec;
         const std::filesystem::path dir = PathFromUtf8(GetAppDataDirUtf8()) / "update";
@@ -6436,7 +6438,7 @@ void ClientCore::StartAppUpdate() {
         const std::string dest(u8.begin(), u8.end());
         std::string err;
         std::atomic<int>& prog = update_progress_;
-        const bool ok = DownloadVerifiedUpdate(url, sha, dest, prog, err);
+        const bool ok = DownloadVerifiedUpdate(url, sha, dest, prog, err, &update_cancel_);
         AppendAppLog(ok ? "[Update] Versão " + ver + " baixada e conferida (SHA-256)."
                         : "[Update] Falha ao baixar a versão " + ver + ": " + err);
         std::lock_guard<std::mutex> lk(state_mtx_);

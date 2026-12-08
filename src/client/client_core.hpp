@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/wasapi_audio.hpp"
+#include "client/app_updater.hpp"
 #include "client/client_config.hpp"
 #include "common/auth_crypto.hpp"
 #include "common/cloud_relay.hpp"
@@ -469,6 +470,7 @@ private:
     std::atomic<int> update_state_{0};
     std::atomic<int> update_progress_{0};
     std::thread update_thread_;
+    UpdateDownloadCancel update_cancel_; // o Shutdown aborta o download na hora (antes esperava o download inteiro no join)
     std::string reconnect_target_link_;
     std::string reconnect_target_name_;
     uint32_t next_reconnect_ms_ = 0;

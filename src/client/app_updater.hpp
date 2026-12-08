@@ -6,16 +6,39 @@
 //  3. troca o exe em uso (renomeia o atual para .old), abre a versão nova e fecha a antiga.
 
 #include <atomic>
+#include <mutex>
 #include <string>
 
 namespace velox {
 
+// Cancela um download em andamento de outra thread (ex.: o app fechando no meio do download).
+// Fecha a requisição HTTP na hora, então a thread do download não fica presa no tempo limite da rede.
+class UpdateDownloadCancel {
+public:
+    void Cancel();
+    bool Cancelled() const { return cancelled_.load(std::memory_order_acquire); }
+    void Reset() { cancelled_.store(false, std::memory_order_release); }
+    // Uso interno do download
+    bool Attach(void* request_handle);  // false se já cancelado
+    bool Detach();                      // true se a requisição ainda é nossa (não foi fechada pelo Cancel)
+private:
+    std::mutex mtx_;
+    void* req_ = nullptr;
+    std::atomic<bool> cancelled_{false};
+};
+
 // Baixa 'url' para 'dest_path_utf8' conferindo o SHA-256. progress_pct vai de 0 a 100.
+// Se o arquivo já está lá com o SHA-256 certo (ex.: "Tentar de novo" depois de falha ao instalar), não baixa de novo.
 bool DownloadVerifiedUpdate(const std::string& url, const std::string& expected_sha256,
                             const std::string& dest_path_utf8, std::atomic<int>& progress_pct,
-                            std::string& err);
+                            std::string& err, UpdateDownloadCancel* cancel = nullptr);
+
+// SHA-256 (hex minúsculo) de um arquivo do disco. false se não abriu.
+bool Sha256OfFile(const std::wstring& path, std::string& out_hex);
 
 // Coloca o exe baixado no lugar do atual e abre a versão nova (que espera esta fechar).
+// Se a pasta do GABCORD não deixa gravar (ex.: Arquivos de Programas), pede ao Windows para fazer a troca
+// como administrador (aparece o aviso do UAC); o app novo continua abrindo como usuário normal.
 // Depois de retornar true, o app deve encerrar.
 bool InstallUpdateAndRelaunch(const std::string& new_exe_utf8, std::string& err);
 

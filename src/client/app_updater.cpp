@@ -3,6 +3,7 @@
 #include "common/auth_crypto.hpp"
 
 #include <windows.h>
+#include <shellapi.h>
 #include <winhttp.h>
 
 #include <cstdint>
@@ -29,15 +30,133 @@ std::wstring CurrentExePath() {
 
 constexpr uint64_t kMaxUpdateBytes = 96ull * 1024ull * 1024ull;
 
+// Antivírus/indexador costumam segurar o exe recém-baixado por instantes: tenta de novo antes de desistir
+bool MoveWithRetry(const std::wstring& from, const std::wstring& to, DWORD flags, DWORD* last_err = nullptr) {
+    DWORD err = 0;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (MoveFileExW(from.c_str(), to.c_str(), flags)) return true;
+        err = GetLastError();
+        if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION) break;
+        Sleep(300);
+    }
+    if (last_err) *last_err = err;
+    return false;
+}
+
+std::string NetErrorText(DWORD e) {
+    switch (e) {
+        case ERROR_WINHTTP_NAME_NOT_RESOLVED:
+            return "Sem internet (não achei o GitHub). Confira a conexão e tente de novo.";
+        case ERROR_WINHTTP_CANNOT_CONNECT:
+        case ERROR_WINHTTP_CONNECTION_ERROR:
+            return "Não consegui conectar ao GitHub para baixar a atualização (firewall ou rede bloqueando?).";
+        case ERROR_WINHTTP_TIMEOUT:
+            return "O GitHub demorou demais para responder. Tente de novo.";
+        case ERROR_WINHTTP_SECURE_FAILURE:
+            return "A conexão segura com o GitHub falhou (antivírus ou proxy interceptando HTTPS?).";
+        case ERROR_WINHTTP_OPERATION_CANCELLED:
+            return "Atualização cancelada.";
+        default:
+            return "Falha de rede ao baixar a atualização (erro " + std::to_string(e) + ").";
+    }
+}
+
+// Troca o exe como administrador por um cmd escondido (UAC). O processo atual espera terminar e
+// abre a versão nova normalmente, então o GABCORD não passa a rodar como administrador.
+bool ElevatedSwap(const std::wstring& cur, const std::wstring& old, const std::wstring& neu, std::string& err) {
+    // cmd /c "move /y "cur" "old" && (move /y "neu" "cur" || move /y "old" "cur")"
+    std::wstring params = L"/c \"move /y \"" + cur + L"\" \"" + old + L"\" && (move /y \"" + neu + L"\" \"" + cur +
+                          L"\" || move /y \"" + old + L"\" \"" + cur + L"\")\"";
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NO_CONSOLE | SEE_MASK_FLAG_NO_UI;
+    sei.lpVerb = L"runas";
+    sei.lpFile = L"cmd.exe";
+    sei.lpParameters = params.c_str();
+    sei.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&sei) || !sei.hProcess) {
+        if (GetLastError() == ERROR_CANCELLED) {
+            err = "A pasta do GABCORD precisa de permissão de administrador para atualizar e o pedido foi recusado. "
+                  "Clique em Tentar de novo e aceite o aviso do Windows, ou baixe pelo site.";
+        } else {
+            err = "Sem permissão para trocar o GABCORD.exe nesta pasta. Baixe pelo site ou mova o GABCORD para outra pasta.";
+        }
+        return false;
+    }
+    WaitForSingleObject(sei.hProcess, 60000);
+    CloseHandle(sei.hProcess);
+    // Deu certo se o antigo virou .old e o novo saiu da pasta de download
+    if (GetFileAttributesW(old.c_str()) != INVALID_FILE_ATTRIBUTES &&
+        GetFileAttributesW(neu.c_str()) == INVALID_FILE_ATTRIBUTES &&
+        GetFileAttributesW(cur.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return true;
+    }
+    err = "A troca do GABCORD.exe como administrador não terminou. Feche o app e baixe pelo site.";
+    return false;
+}
+
 } // namespace
+
+void UpdateDownloadCancel::Cancel() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    cancelled_.store(true, std::memory_order_release);
+    if (req_) {
+        // Fechar a requisição de outra thread é o jeito documentado de abortar uma leitura síncrona do WinHTTP
+        WinHttpCloseHandle(static_cast<HINTERNET>(req_));
+        req_ = nullptr;
+    }
+}
+
+bool UpdateDownloadCancel::Attach(void* request_handle) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (cancelled_.load(std::memory_order_acquire)) return false;
+    req_ = request_handle;
+    return true;
+}
+
+bool UpdateDownloadCancel::Detach() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    const bool still_ours = (req_ != nullptr);
+    req_ = nullptr;
+    return still_ours;
+}
+
+bool Sha256OfFile(const std::wstring& path, std::string& out_hex) {
+    HANDLE fh = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) return false;
+    StreamingSha256 sha;
+    sha.Init();
+    std::vector<uint8_t> buf(256 * 1024);
+    bool ok = true;
+    uint64_t total = 0;
+    for (;;) {
+        DWORD rn = 0;
+        if (!ReadFile(fh, buf.data(), static_cast<DWORD>(buf.size()), &rn, nullptr)) { ok = false; break; }
+        if (rn == 0) break;
+        total += rn;
+        if (total > kMaxUpdateBytes) { ok = false; break; }
+        sha.Update(buf.data(), rn);
+    }
+    CloseHandle(fh);
+    return ok && sha.FinalHex(out_hex);
+}
 
 bool DownloadVerifiedUpdate(const std::string& url, const std::string& expected_sha256,
                             const std::string& dest_path_utf8, std::atomic<int>& progress_pct,
-                            std::string& err) {
+                            std::string& err, UpdateDownloadCancel* cancel) {
     progress_pct.store(0);
     if (url.rfind(kOfficialUpdateUrlPrefix, 0) != 0 || !IsSha256Hex(expected_sha256)) {
         err = "Endereço de atualização não oficial.";
         return false;
+    }
+    {
+        // Já baixado e conferido numa tentativa anterior: não baixa de novo
+        std::string have;
+        if (Sha256OfFile(Utf8ToWide(dest_path_utf8), have) && have == expected_sha256) {
+            progress_pct.store(100);
+            return true;
+        }
     }
     std::wstring wurl = Utf8ToWide(url);
     URL_COMPONENTS uc{};
@@ -63,14 +182,22 @@ bool DownloadVerifiedUpdate(const std::string& url, const std::string& expected_
     HINTERNET con = WinHttpConnect(ses, host, uc.nPort, 0);
     HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", path, nullptr, WINHTTP_NO_REFERER,
                                              WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
+    if (req && cancel && !cancel->Attach(req)) {
+        WinHttpCloseHandle(req);
+        req = nullptr;
+    }
     auto close_all = [&]() {
-        if (req) WinHttpCloseHandle(req);
+        // Se o Cancel já fechou a requisição, não fecha de novo
+        if (req && (!cancel || cancel->Detach())) WinHttpCloseHandle(req);
+        req = nullptr;
         if (con) WinHttpCloseHandle(con);
         WinHttpCloseHandle(ses);
     };
+    auto cancelled = [&]() { return cancel && cancel->Cancelled(); };
     if (!req || !WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(req, nullptr)) {
-        err = "Sem conexão com o GitHub para baixar a atualização.";
+        const DWORD e = GetLastError();
+        err = cancelled() ? "Atualização cancelada." : (req ? NetErrorText(e) : "Falha ao iniciar o download.");
         close_all();
         return false;
     }
@@ -78,7 +205,8 @@ bool DownloadVerifiedUpdate(const std::string& url, const std::string& expected_
     WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
                         &status, &ssz, WINHTTP_NO_HEADER_INDEX);
     if (status != 200) {
-        err = "O GitHub respondeu " + std::to_string(status) + " ao baixar a atualização.";
+        err = (status == 404) ? "O arquivo da versão nova ainda não está no GitHub. Tente de novo em alguns minutos."
+                              : "O GitHub respondeu " + std::to_string(status) + " ao baixar a atualização.";
         close_all();
         return false;
     }
@@ -94,30 +222,51 @@ bool DownloadVerifiedUpdate(const std::string& url, const std::string& expected_
     const std::wstring wdest = Utf8ToWide(dest_path_utf8);
     const std::wstring wtmp = wdest + L".part";
     HANDLE fh = CreateFileW(wtmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (fh == INVALID_HANDLE_VALUE) { err = "Não foi possível salvar a atualização."; close_all(); return false; }
+    if (fh == INVALID_HANDLE_VALUE) {
+        const DWORD e = GetLastError();
+        err = (e == ERROR_DISK_FULL) ? "Disco cheio: libere espaço para baixar a atualização."
+                                     : "Não foi possível salvar a atualização na pasta de dados do GABCORD (erro " +
+                                           std::to_string(e) + ").";
+        close_all();
+        return false;
+    }
 
     StreamingSha256 sha;
     sha.Init();
     std::vector<uint8_t> buf(256 * 1024);
     uint64_t got = 0;
     bool ok = true;
+    std::string fail_msg;
     for (;;) {
+        if (cancelled()) { ok = false; fail_msg = "Atualização cancelada."; break; }
         DWORD rn = 0;
-        if (!WinHttpReadData(req, buf.data(), static_cast<DWORD>(buf.size()), &rn)) { ok = false; break; }
+        if (!WinHttpReadData(req, buf.data(), static_cast<DWORD>(buf.size()), &rn)) {
+            ok = false;
+            fail_msg = cancelled() ? "Atualização cancelada."
+                                   : "A conexão caiu no meio do download da atualização. Tente de novo.";
+            break;
+        }
         if (rn == 0) break;
         got += rn;
-        if (got > kMaxUpdateBytes) { ok = false; break; }
+        if (got > kMaxUpdateBytes) { ok = false; fail_msg = "Arquivo de atualização grande demais."; break; }
         sha.Update(buf.data(), rn);
         DWORD wn = 0;
-        if (!WriteFile(fh, buf.data(), rn, &wn, nullptr) || wn != rn) { ok = false; break; }
+        if (!WriteFile(fh, buf.data(), rn, &wn, nullptr) || wn != rn) {
+            const DWORD e = GetLastError();
+            ok = false;
+            fail_msg = (e == ERROR_DISK_FULL) ? "Disco cheio: libere espaço para baixar a atualização."
+                                              : "Falha ao gravar a atualização no disco.";
+            break;
+        }
         if (total > 0) progress_pct.store(static_cast<int>(got * 99 / total));
     }
     CloseHandle(fh);
     close_all();
+    if (ok && total > 0 && got != total) { ok = false; fail_msg = "O download da atualização veio incompleto. Tente de novo."; }
     std::string got_sha;
     if (!ok || !sha.FinalHex(got_sha)) {
         DeleteFileW(wtmp.c_str());
-        err = "O download da atualização foi interrompido.";
+        err = fail_msg.empty() ? "O download da atualização foi interrompido." : fail_msg;
         return false;
     }
     if (got_sha != expected_sha256) {
@@ -125,9 +274,9 @@ bool DownloadVerifiedUpdate(const std::string& url, const std::string& expected_
         err = "A atualização baixada não confere (SHA-256 diferente) e foi descartada.";
         return false;
     }
-    if (!MoveFileExW(wtmp.c_str(), wdest.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    if (!MoveWithRetry(wtmp, wdest, MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileW(wtmp.c_str());
-        err = "Não foi possível preparar a atualização.";
+        err = "Não foi possível preparar a atualização (o antivírus pode estar segurando o arquivo).";
         return false;
     }
     progress_pct.store(100);
@@ -139,15 +288,25 @@ bool InstallUpdateAndRelaunch(const std::string& new_exe_utf8, std::string& err)
     if (cur.empty()) { err = "Não achei o GABCORD.exe atual."; return false; }
     const std::wstring old = cur + L".old";
     const std::wstring neu = Utf8ToWide(new_exe_utf8);
-    DeleteFileW(old.c_str());
-    // O Windows deixa renomear o exe em uso; o novo entra no mesmo lugar (atalhos continuam funcionando)
-    if (!MoveFileExW(cur.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        err = "Sem permissão para trocar o GABCORD.exe nesta pasta.";
+    if (GetFileAttributesW(neu.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        err = "O arquivo da atualização sumiu (antivírus?). Clique em Tentar de novo.";
         return false;
     }
-    if (!MoveFileExW(neu.c_str(), cur.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
-        MoveFileExW(old.c_str(), cur.c_str(), MOVEFILE_REPLACE_EXISTING);
-        err = "Não foi possível colocar a versão nova no lugar.";
+    DeleteFileW(old.c_str());
+    // O Windows deixa renomear o exe em uso; o novo entra no mesmo lugar (atalhos continuam funcionando)
+    DWORD move_err = 0;
+    if (!MoveWithRetry(cur, old, MOVEFILE_REPLACE_EXISTING, &move_err)) {
+        if (move_err == ERROR_ACCESS_DENIED || move_err == ERROR_PRIVILEGE_NOT_HELD) {
+            // Pasta protegida (ex.: Arquivos de Programas): pede ao Windows para trocar como administrador
+            if (!ElevatedSwap(cur, old, neu, err)) return false;
+        } else {
+            err = "Não foi possível trocar o GABCORD.exe (erro " + std::to_string(move_err) + "). Feche outras cópias do app e tente de novo.";
+            return false;
+        }
+    } else if (!MoveWithRetry(neu, cur, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED, &move_err)) {
+        MoveWithRetry(old, cur, MOVEFILE_REPLACE_EXISTING);
+        err = (move_err == ERROR_DISK_FULL) ? "Disco cheio: não coube a versão nova na pasta do GABCORD."
+                                            : "Não foi possível colocar a versão nova no lugar (erro " + std::to_string(move_err) + ").";
         return false;
     }
     std::wstring cmd = L"\"" + cur + L"\" --gabcord-updated=" + std::to_wstring(GetCurrentProcessId());

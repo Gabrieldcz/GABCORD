@@ -5810,6 +5810,36 @@ void TestAppRevisionFixes() {
         std::error_code ec;
         std::filesystem::remove(path, ec);
     }
+
+    // --- Atualizador: não baixa de novo o que já está conferido; cancelamento não espera a rede
+    {
+        const std::filesystem::path f = std::filesystem::temp_directory_path() / "gabcord_rev_update_test.exe";
+        const std::string body = "conteudo de teste do exe novo";
+        { std::ofstream o(f, std::ios::binary); o << body; }
+        const std::string sha = velox::Sha256Hex(body);
+        std::string file_sha;
+        CHECK(velox::Sha256OfFile(f.wstring(), file_sha) && file_sha == sha, "Atualizador: SHA-256 do arquivo no disco confere");
+        std::atomic<int> prog{0};
+        std::string err;
+        const auto u8 = f.u8string();
+        const std::string dest(u8.begin(), u8.end());
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = velox::DownloadVerifiedUpdate(std::string(velox::kOfficialUpdateUrlPrefix) + "v0.0.0/naoexiste.exe",
+                                                      sha, dest, prog, err);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(ok && prog.load() == 100 && ms < 1000.0, "Atualizador: arquivo já baixado e conferido não é baixado de novo");
+        velox::UpdateDownloadCancel cancel;
+        cancel.Cancel();
+        err.clear();
+        const auto t1 = std::chrono::steady_clock::now();
+        const bool ok2 = velox::DownloadVerifiedUpdate(std::string(velox::kOfficialUpdateUrlPrefix) + "v0.0.0/naoexiste.exe",
+                                                       std::string(64, 'a'), dest + ".x", prog, err, &cancel);
+        const double ms2 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+        std::printf("  atualizador cancelado: %.0f ms, \"%s\"\n", ms2, err.c_str());
+        CHECK(!ok2 && ms2 < 3000.0 && err == "Atualização cancelada.", "Atualizador: cancelado antes de começar sai na hora com a mensagem certa");
+        std::error_code ec;
+        std::filesystem::remove(f, ec);
+    }
 }
 
 int main(int argc, char** argv) {
