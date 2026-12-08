@@ -4091,6 +4091,7 @@ void ClientCore::StopScreenShareLocked() {
     local_preview_enabled_.store(false);
     remote_stream_viewers_.store(0, std::memory_order_relaxed);
     audio_.StopLoopbackCapture();
+    WakeStreamThread();
     if (stream_thread_.joinable()) {
         stream_thread_.join();
     }
@@ -4118,6 +4119,7 @@ void ClientCore::WatchStream(uint32_t streamer_id) {
             watching_streamer_id_ = 0;
             dismissed_streamer_id_ = 0;
             force_keyframe_.store(true);
+            WakeStreamThread();
             return;
         }
         if (streamer_id == 0) {
@@ -4185,7 +4187,13 @@ void ClientCore::SetWindowVisible(bool visible) {
     if (!visible) SetCameraGridVisible(false); // janela escondida: não recebe nem decodifica câmeras
     if (!prev && visible && streaming_active_.load() && local_preview_enabled_.load()) {
         force_keyframe_.store(true);
+        WakeStreamThread();
     }
+}
+
+void ClientCore::WakeStreamThread() {
+    std::lock_guard<std::mutex> lk(stream_wake_mtx_);
+    stream_wake_cv_.notify_all();
 }
 
 void ClientCore::SendVideoPli(uint32_t streamer_id) {
@@ -4970,6 +4978,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         if (cnt > prev) {
             force_keyframe_.store(true);
         }
+        if (cnt != prev) WakeStreamThread();
         return;
     }
 
@@ -5354,7 +5363,10 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     // Prioridade menor que a dos jogos (ex.: CS2) para o compartilhamento de tela NUNCA roubar quadros de CPU do jogo ativo!
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    timeBeginPeriod(1);
+    // Timer de 1 ms do Windows só enquanto codifica (ele deixa o sistema inteiro acordando mais vezes)
+    bool timer_1ms = false;
+    auto period_on = [&]() { if (!timer_1ms) { timeBeginPeriod(1); timer_1ms = true; } };
+    auto period_off = [&]() { if (timer_1ms) { timeEndPeriod(1); timer_1ms = false; } };
 
     // Timer esperável de alta resolução do Windows elimina 100% do gasto de CPU com spin-wait num núcleo durante o pacing!
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
@@ -5403,7 +5415,6 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
     if (!capture.Init(settings.monitor_index)) {
         report_err("Captura DXGI falhou: " + capture.LastError());
         if (pace_timer) CloseHandle(pace_timer);
-        timeEndPeriod(1);
         CoUninitialize();
         return;
     }
@@ -5416,7 +5427,6 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
     if (!vproc.Init(capture.Device(), capture.Context(), vproc_in_w, vproc_in_h, out_w, out_h)) {
         report_err("VideoProcessor GPU falhou: " + vproc.LastError());
         if (pace_timer) CloseHandle(pace_timer);
-        timeEndPeriod(1);
         CoUninitialize();
         return;
     }
@@ -5436,7 +5446,6 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
     if (!encoder.Init(settings.codec, out_w, out_h, effective_max_fps, cur_bitrate_kbps, capture.Device())) {
         report_err("Encoder MF falhou: " + encoder.EncoderName() + " " + encoder.LastError());
         if (pace_timer) CloseHandle(pace_timer);
-        timeEndPeriod(1);
         CoUninitialize();
         return;
     }
@@ -5501,7 +5510,17 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
         // Modo ocioso com zero espectadores + janela escondida/minimizada/em jogo:
         // ZERO acquire no DXGI, ZERO conversão NV12 na GPU, ZERO encode NVENC e ZERO upload!
         if (!has_viewers && !want_preview) {
-            sleep_precise_us(35000);
+            // Sem ninguém assistindo: dorme até alguém chegar (antes acordava ~28x/s)
+            period_off();
+            {
+                std::unique_lock<std::mutex> wlk(stream_wake_mtx_);
+                stream_wake_cv_.wait_for(wlk, std::chrono::milliseconds(1000), [&] {
+                    return !streaming_active_.load() ||
+                           remote_stream_viewers_.load(std::memory_order_relaxed) > 0 ||
+                           (local_preview_enabled_.load(std::memory_order_relaxed) &&
+                            window_visible_.load(std::memory_order_relaxed));
+                });
+            }
             next_tick = std::chrono::steady_clock::now();
             auto stat_now = next_tick;
             if (std::chrono::duration<double>(stat_now - stat_t0).count() >= 0.5) {
@@ -5515,6 +5534,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
             continue;
         }
 
+        period_on();
         // Modo só com prévia local (0 espectadores remotos) limita suavemente a 30 FPS, para deixar a GPU de jogo bem leve
         const uint32_t active_fps = has_viewers ? cur_target_fps : std::min<uint32_t>(cur_target_fps, 30u);
         const uint64_t eff_interval_us = 1000000ULL / std::max<uint32_t>(15u, active_fps);
@@ -5738,7 +5758,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
     vproc.Shutdown();
     capture.Shutdown();
     if (pace_timer) CloseHandle(pace_timer);
-    timeEndPeriod(1);
+    period_off();
     CoUninitialize();
 }
 
