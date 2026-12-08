@@ -241,6 +241,7 @@ struct PeerInfo {
     bool server_deafened = false;
     bool speaking = false;
     bool streaming = false;
+    bool camera_on = false; // câmera ligada na call (o servidor só repassa o vídeo da câmera com isso ligado)
     StreamSettings stream_info{};
 };
 

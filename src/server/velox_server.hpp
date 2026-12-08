@@ -142,6 +142,8 @@ private:
         Endpoint udp_ep{};
         PeerInfo info{};
         uint32_t watching_streamer_id = 0;
+        bool camera_view = false;        // está com a tela da call aberta: recebe as câmeras do canal de voz
+        uint32_t camera_viewers_sent = 0; // último número de quem vê a câmera avisado a esta sessão
         std::unordered_set<uint64_t> member_guilds;
         std::atomic<bool> alive{true};
         std::atomic<bool> update_blocked{false}; // versão antiga com atualização obrigatória: recebe o aviso e cai
@@ -214,11 +216,15 @@ private:
         bool streaming = false;
         bool server_muted = false;
         bool deafened = false;
+        bool camera_on = false;
+        bool camera_view = false;
     };
 
     void AcceptLoop();
     void UdpLoop();
     void SyncSfuRoutesLocked();
+    // Câmera: desliga a de quem saiu da call e avisa cada câmera ligada de quantos no canal estão vendo
+    void UpdateCameraViewersLocked();
     bool CanAccessGuildLocked(const ClientSession& s, uint64_t gid);
     // Atualização automática: oferece a versão do arquivo update.json (pasta do estado) a quem estiver atrás
     void SendUpdateOfferLocked(const std::shared_ptr<ClientSession>& session);

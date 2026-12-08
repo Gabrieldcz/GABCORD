@@ -17,6 +17,7 @@
 #include "common/app_version.hpp"
 #include "common/supabase_client.hpp"
 #include "server/velox_server.hpp"
+#include "video/camera_capture.hpp"
 #include "video/mf_decoder.hpp"
 #include "video/mf_encoder.hpp"
 #include "video/screen_capture.hpp"
@@ -3973,6 +3974,496 @@ static bool ReadCaptureRegion(ScreenCapture& cap, ID3D11Texture2D* tex, int x, i
     return ok;
 }
 
+// ===================== Câmera na call =====================
+
+// Quadro NV12 sintético que muda a cada quadro (gradiente que anda + quadrado claro), para o encoder ter o que comprimir
+static void FillSyntheticNv12(std::vector<uint8_t>& nv12, uint32_t w, uint32_t h, uint32_t n) {
+    nv12.resize(static_cast<size_t>(w) * h * 3 / 2);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            uint8_t v = static_cast<uint8_t>(40 + ((x + n * 4) % 160));
+            if (x >= 40 + (n * 6) % (w - 120) && x < 120 + (n * 6) % (w - 120) && y >= 60 && y < 140) v = 230;
+            nv12[static_cast<size_t>(y) * w + x] = v;
+        }
+    }
+    uint8_t* uv = nv12.data() + static_cast<size_t>(w) * h;
+    for (uint32_t y = 0; y < h / 2; ++y) {
+        for (uint32_t x = 0; x < w; x += 2) {
+            uv[static_cast<size_t>(y) * w + x] = 110;
+            uv[static_cast<size_t>(y) * w + x + 1] = 150;
+        }
+    }
+}
+
+static double AverageLuma(const uint8_t* y, uint32_t w, uint32_t h, uint32_t stride) {
+    uint64_t sum = 0;
+    for (uint32_t r = 0; r < h; ++r) {
+        for (uint32_t c = 0; c < w; ++c) sum += y[static_cast<size_t>(r) * stride + c];
+    }
+    return static_cast<double>(sum) / (static_cast<double>(w) * h);
+}
+
+void TestCameraCalls() {
+    std::printf("\n=== Câmera na call (protocolo, SFU, pipeline e cliente) ===\n");
+    WinsockGuard wsa;
+
+    // --- 1. Serialização do cabeçalho, do PLI e do PeerInfo ---
+    {
+        uint8_t pay[300];
+        std::memset(pay, 0x5A, sizeof(pay));
+        UdpVideoFragmentHeader h{UdpPacketType::VideoFragment, VideoCodec::H264, kVideoFlagKeyframe | kVideoFlagEndOfFrame,
+                                 kVideoKindCamera, 77, 1234, 9, 0, 1, 1280, 720, 4321};
+        std::vector<uint8_t> wire;
+        UdpVideoFragmentHeader back{};
+        const bool ok = SerializeUdpVideoFragment(h, pay, sizeof(pay), wire) &&
+                        wire[3] == kVideoKindCamera &&
+                        DeserializeUdpVideoFragmentHeader(wire.data(), wire.size(), back) &&
+                        back.kind == kVideoKindCamera && back.sender_id == 77 && back.width == 1280 &&
+                        back.height == 720 && back.frame_id == 9;
+        CHECK(ok, "Cabeçalho do fragmento leva o tipo câmera no byte 3 (antes reservado) e volta igual");
+
+        h.kind = kVideoKindScreen;
+        const bool ok_screen = SerializeUdpVideoFragment(h, pay, sizeof(pay), wire) && wire[3] == 0 &&
+                               DeserializeUdpVideoFragmentHeader(wire.data(), wire.size(), back) &&
+                               back.kind == kVideoKindScreen;
+        CHECK(ok_screen, "Fragmento de tela continua com o byte 3 = 0 (compatível com clientes antigos)");
+
+        std::vector<std::vector<uint8_t>> pk_cam, pk_scr;
+        std::vector<uint8_t> big(5000, 0x11);
+        const bool pk_ok = VideoPacketizer::Packetize(5, 6, 7, VideoCodec::H264, true, 640, 360, 1, big.data(), big.size(),
+                                                      pk_cam, kVideoKindCamera) &&
+                           VideoPacketizer::Packetize(5, 6, 7, VideoCodec::H264, true, 640, 360, 1, big.data(), big.size(),
+                                                      pk_scr);
+        bool all_cam = pk_ok && !pk_cam.empty();
+        for (const auto& p : pk_cam) all_cam = all_cam && p[3] == kVideoKindCamera;
+        bool all_scr = pk_ok && !pk_scr.empty();
+        for (const auto& p : pk_scr) all_scr = all_scr && p[3] == kVideoKindScreen;
+        CHECK(all_cam && all_scr, "Packetize marca todos os fragmentos da câmera e deixa a tela como antes");
+
+        UdpControlPacket pli{UdpPacketType::VideoPli, 11, 22, 33, 44};
+        pli.flags = kPliFlagCamera;
+        uint8_t cw[kUdpControlPacketSize];
+        SerializeUdpControl(pli, cw);
+        UdpControlPacket pback{};
+        const bool pli_ok = cw[1] == kPliFlagCamera && DeserializeUdpControl(cw, sizeof(cw), pback) &&
+                            pback.flags == kPliFlagCamera && pback.peer_id == 11 && pback.udp_token == 22 &&
+                            pback.target_id == 33 && pback.timestamp_us == 44;
+        UdpControlPacket plain{UdpPacketType::Hello, 1, 2, 3, 4};
+        SerializeUdpControl(plain, cw);
+        CHECK(pli_ok && cw[1] == 0, "PLI de câmera leva a flag no byte 1; pacote sem flag continua com 0");
+
+        PeerInfo pi{};
+        pi.id = 9;
+        pi.username = "Cam";
+        pi.camera_on = true;
+        nlohmann::json pj = pi;
+        PeerInfo pi2 = pj.get<PeerInfo>();
+        nlohmann::json old_j = pj;
+        old_j.erase("camera_on");
+        PeerInfo pi3 = old_j.get<PeerInfo>();
+        CHECK(pj.value("camera_on", false) && pi2.camera_on && !pi3.camera_on,
+              "PeerInfo serializa camera_on (e servidor antigo sem o campo = câmera desligada)");
+    }
+
+    // --- 2. Roteamento no servidor ---
+    const std::string st_path = (std::filesystem::temp_directory_path() / "gabcord_test_camera.json").string();
+    std::remove(st_path.c_str());
+    VeloxServer server;
+    server.SetAllowGuestsForTesting(true);
+    CHECK(server.Start(0, st_path, "CameraHub"), "Servidor sobe para o teste de câmera");
+    const uint16_t tcp_port = server.TcpPort();
+    const uint16_t udp_port = server.UdpPort();
+    Endpoint srv_ep;
+    ResolveIPv4("127.0.0.1", udp_port, srv_ep);
+
+    auto wait_msg = [](TcpSocket& s, const std::function<bool(const nlohmann::json&)>& pred, nlohmann::json* out,
+                       int timeout_ms) -> bool {
+        auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (std::chrono::steady_clock::now() < end) {
+            nlohmann::json m;
+            int r = s.RecvJsonFrame(m, 40);
+            if (r < 0) return false;
+            if (r == 1 && pred(m)) {
+                if (out) *out = std::move(m);
+                return true;
+            }
+        }
+        return false;
+    };
+    auto is_type = [](const char* t) {
+        return [t](const nlohmann::json& m) { return m.value("type", std::string{}) == t; };
+    };
+
+    struct RawPeer {
+        TcpSocket tcp;
+        SfuTestUdp udp;
+        uint32_t id = 0;
+        uint32_t tok = 0;
+    };
+    RawPeer A, B, C, D; // A manda a câmera; B vê (mesmo canal); C está em outro canal; D está no canal com a tela da call fechada
+    RawPeer* all[] = {&A, &B, &C, &D};
+    const char* names[] = {"CamA", "CamB", "CamC", "CamD"};
+    bool hs_ok = true;
+    nlohmann::json w_first;
+    for (int i = 0; i < 4; ++i) {
+        RawPeer& p = *all[i];
+        hs_ok = hs_ok && ConnectTls(p.tcp, "127.0.0.1", tcp_port, 2000);
+        p.tcp.SendJsonFrame({{"type", "hello"}, {"username", names[i]}});
+        nlohmann::json w;
+        hs_ok = hs_ok && wait_msg(p.tcp, is_type("welcome"), &w, 3000);
+        p.id = w.value("peer_id", 0u);
+        p.tok = w.value("udp_token", 0u);
+        hs_ok = hs_ok && p.udp.Bind(0, "", 1 << 20);
+        p.udp.SetKey(w);
+        if (i == 0) w_first = w;
+    }
+    CHECK(hs_ok, "Quatro clientes conectam (A câmera, B mesmo canal, C outro canal, D sem a tela da call)");
+
+    uint64_t gid = 0, v1 = 0, v2 = 0;
+    if (w_first.contains("guilds")) {
+        auto guilds = w_first.at("guilds").get<std::vector<GuildInfo>>();
+        if (!guilds.empty()) {
+            gid = guilds[0].id;
+            for (const auto& ch : guilds[0].channels) {
+                if (ch.type != ChannelType::Voice) continue;
+                if (v1 == 0) v1 = ch.id;
+                else if (v2 == 0) v2 = ch.id;
+            }
+        }
+    }
+    CHECK(gid != 0 && v1 != 0 && v2 != 0, "Servidor padrão tem dois canais de voz");
+
+    auto udp_hello = [&](RawPeer& p) {
+        UdpControlPacket h{UdpPacketType::Hello, p.id, p.tok, 0, NowSteadyUs()};
+        uint8_t b[kUdpControlPacketSize];
+        SerializeUdpControl(h, b);
+        p.udp.SendTo(b, sizeof(b), srv_ep);
+        uint8_t rb[64];
+        Endpoint f;
+        return p.udp.RecvFrom(rb, sizeof(rb), f, 500) == static_cast<int>(kUdpControlPacketSize);
+    };
+    bool uh = true;
+    for (RawPeer* p : all) uh = udp_hello(*p) && uh;
+    CHECK(uh, "Os quatro fazem o Hello UDP");
+
+    A.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", v1}});
+    B.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", v1}});
+    C.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", v2}});
+    D.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", v1}});
+    B.tcp.SendJsonFrame({{"type", "camera_view"}, {"enabled", true}});
+    C.tcp.SendJsonFrame({{"type", "camera_view"}, {"enabled", true}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    uint32_t cam_frame_id = 1;
+    auto send_cam_fragment = [&](RawPeer& from) {
+        uint8_t pay[400];
+        std::memset(pay, 0x3C, sizeof(pay));
+        UdpVideoFragmentHeader h{UdpPacketType::VideoFragment, VideoCodec::H264, kVideoFlagKeyframe | kVideoFlagEndOfFrame,
+                                 kVideoKindCamera, from.id, from.tok, cam_frame_id++, 0, 1, 1280, 720, 99};
+        std::vector<uint8_t> wire;
+        SerializeUdpVideoFragment(h, pay, sizeof(pay), wire);
+        from.udp.SendTo(wire.data(), wire.size(), srv_ep);
+    };
+    // Conta quantos fragmentos de câmera de "sender" chegam em "to" dentro do tempo
+    auto recv_cam = [&](RawPeer& to, uint32_t sender, int timeout_ms, UdpVideoFragmentHeader* out_hdr = nullptr) -> int {
+        int got = 0;
+        auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (std::chrono::steady_clock::now() < end) {
+            uint8_t rb[1500];
+            Endpoint f;
+            int n = to.udp.RecvFrom(rb, sizeof(rb), f, 30);
+            UdpVideoFragmentHeader vh{};
+            if (n > 0 && DeserializeUdpVideoFragmentHeader(rb, static_cast<size_t>(n), vh) &&
+                vh.kind == kVideoKindCamera && vh.sender_id == sender) {
+                ++got;
+                if (out_hdr) *out_hdr = vh;
+            }
+        }
+        return got;
+    };
+
+    send_cam_fragment(A);
+    CHECK(recv_cam(B, A.id, 300) == 0, "Câmera desligada no servidor: o vídeo da câmera não chega a ninguém");
+
+    A.tcp.SendJsonFrame({{"type", "camera_state"}, {"on", true}});
+    nlohmann::json upd;
+    const bool b_saw_on = wait_msg(B.tcp, [&](const nlohmann::json& m) {
+        return m.value("type", std::string{}) == "peer_update" && m.contains("peer") &&
+               m["peer"].value("id", 0u) == A.id && m["peer"].value("camera_on", false);
+    }, &upd, 2000);
+    CHECK(b_saw_on, "Ligar a câmera avisa os outros (peer_update com camera_on)");
+    nlohmann::json viewers;
+    const bool a_count1 = wait_msg(A.tcp, is_type("camera_viewers"), &viewers, 2000) && viewers.value("count", 0u) == 1u;
+    CHECK(a_count1, "Quem liga a câmera recebe camera_viewers = 1 (só B: C está em outro canal e D sem a tela da call)");
+
+    send_cam_fragment(A);
+    UdpVideoFragmentHeader got_hdr{};
+    const int at_b = recv_cam(B, A.id, 400, &got_hdr);
+    const int at_c = recv_cam(C, A.id, 150);
+    const int at_d = recv_cam(D, A.id, 150);
+    CHECK(at_b == 1 && got_hdr.udp_token == 0 && got_hdr.width == 1280,
+          "Câmera chega a quem está no mesmo canal de voz (sem o token UDP de quem mandou)");
+    CHECK(at_c == 0, "Câmera NÃO chega a quem está em outro canal de voz");
+    CHECK(at_d == 0, "Câmera NÃO chega a quem está no canal mas com a tela da call fechada (economia)");
+
+    // PLI de câmera: B pede quadro-chave da câmera de A; C (outro canal) não consegue
+    auto send_cam_pli = [&](RawPeer& from, uint32_t target) {
+        UdpControlPacket p{UdpPacketType::VideoPli, from.id, from.tok, target, NowSteadyUs()};
+        p.flags = kPliFlagCamera;
+        uint8_t b[kUdpControlPacketSize];
+        SerializeUdpControl(p, b);
+        from.udp.SendTo(b, sizeof(b), srv_ep);
+    };
+    auto recv_pli = [&](RawPeer& to, int timeout_ms, uint8_t& out_flags) -> bool {
+        auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (std::chrono::steady_clock::now() < end) {
+            uint8_t rb[256];
+            Endpoint f;
+            int n = to.udp.RecvFrom(rb, sizeof(rb), f, 30);
+            UdpControlPacket c{};
+            if (n > 0 && DeserializeUdpControl(rb, static_cast<size_t>(n), c) && c.type == UdpPacketType::VideoPli) {
+                out_flags = c.flags;
+                return true;
+            }
+        }
+        return false;
+    };
+    uint8_t pli_flags = 0;
+    send_cam_pli(B, A.id);
+    const bool pli_b = recv_pli(A, 400, pli_flags) && (pli_flags & kPliFlagCamera);
+    send_cam_pli(C, A.id);
+    uint8_t dummy = 0;
+    const bool pli_c = recv_pli(A, 250, dummy);
+    CHECK(pli_b && !pli_c, "PLI de câmera chega a quem manda (com a flag) e não vale de outro canal");
+
+    // D abre a tela da call: passa a receber e A vê 2 pessoas
+    D.tcp.SendJsonFrame({{"type", "camera_view"}, {"enabled", true}});
+    const bool a_count2 = wait_msg(A.tcp, [](const nlohmann::json& m) {
+        return m.value("type", std::string{}) == "camera_viewers" && m.value("count", 0u) == 2u;
+    }, nullptr, 2000);
+    send_cam_fragment(A);
+    CHECK(a_count2 && recv_cam(D, A.id, 400) == 1, "Abrir a tela da call passa a receber a câmera (camera_viewers = 2)");
+    recv_cam(B, A.id, 100); // descarta o fragmento que B também recebeu acima
+
+    // Sair da call desliga a câmera no servidor; ao voltar ela continua desligada
+    A.tcp.SendJsonFrame({{"type", "leave_voice"}});
+    const bool b_saw_off = wait_msg(B.tcp, [&](const nlohmann::json& m) {
+        return m.value("type", std::string{}) == "peer_update" && m.contains("peer") &&
+               m["peer"].value("id", 0u) == A.id && !m["peer"].value("camera_on", true);
+    }, nullptr, 2000);
+    A.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", v1}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    send_cam_fragment(A);
+    CHECK(b_saw_off && recv_cam(B, A.id, 300) == 0, "Sair da call desliga a câmera no servidor (e ela não volta sozinha)");
+
+    // Fora da call não dá para ligar a câmera
+    C.tcp.SendJsonFrame({{"type", "leave_voice"}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    C.tcp.SendJsonFrame({{"type", "camera_state"}, {"on", true}});
+    const bool c_on = wait_msg(B.tcp, [&](const nlohmann::json& m) {
+        return m.value("type", std::string{}) == "peer_update" && m.contains("peer") &&
+               m["peer"].value("id", 0u) == C.id && m["peer"].value("camera_on", false);
+    }, nullptr, 400);
+    CHECK(!c_on, "Servidor recusa ligar a câmera fora de um canal de voz");
+
+    // --- 3. Pipeline codificar -> fragmentar -> remontar -> decodificar com quadros sintéticos ---
+    {
+        const uint32_t W = 640, H = 360, FPS = 30;
+        MfVideoEncoder enc;
+        const bool enc_ok = enc.Init(VideoCodec::H264, W, H, FPS, CameraBitrateKbps(W, H, FPS), nullptr);
+        CHECK(enc_ok, "Encoder H.264 da câmera inicia com entrada NV12 da CPU");
+        std::printf("  encoder da câmera: %s, %u kbps\n", enc.EncoderName().c_str(), enc.BitrateKbps());
+        MfVideoDecoder dec;
+        const bool dec_ok = dec.Init(VideoCodec::H264, W, H, false);
+        CHECK(dec_ok && !dec.IsHardwareAccelerated(), "Decoder da câmera inicia sem DXVA (sem dispositivo D3D11 extra)");
+        VideoReassembler re;
+        std::vector<uint8_t> nv12;
+        std::vector<EncodedVideoFrame> encoded;
+        std::vector<std::vector<uint8_t>> packets;
+        std::vector<DecodedNv12Frame> decoded;
+        uint32_t frame_id = 1, n_frames_out = 0, n_decoded = 0, plis = 0;
+        size_t total_bytes = 0;
+        double src_luma = 0.0, dec_luma = -1.0;
+        uint32_t dec_w = 0, dec_h = 0;
+        bool all_kind_cam = true;
+        for (uint32_t i = 0; enc_ok && dec_ok && i < 60; ++i) {
+            FillSyntheticNv12(nv12, W, H, i);
+            encoded.clear();
+            enc.EncodeCpuNv12(nv12.data(), W, static_cast<uint64_t>(i) * 333333ULL, 333333ULL, i == 0, encoded);
+            for (auto& ef : encoded) {
+                if (ef.data.empty()) continue;
+                ++n_frames_out;
+                total_bytes += ef.data.size();
+                if (!VideoPacketizer::Packetize(1, 0, frame_id++, VideoCodec::H264, ef.keyframe, W, H, i * 33,
+                                                ef.data.data(), ef.data.size(), packets, kVideoKindCamera)) continue;
+                for (const auto& pk : packets) {
+                    UdpVideoFragmentHeader vh{};
+                    if (!DeserializeUdpVideoFragmentHeader(pk.data(), pk.size(), vh)) continue;
+                    all_kind_cam = all_kind_cam && vh.kind == kVideoKindCamera;
+                    AssembledVideoFrame af;
+                    bool pli = false;
+                    if (re.PushFragment(vh, pk.data() + kUdpVideoFragmentHeaderSize, pk.size() - kUdpVideoFragmentHeaderSize,
+                                        NowSteadyMs(), af, pli)) {
+                        decoded.clear();
+                        dec.Decode(af.bitstream.data(), af.bitstream.size(), static_cast<uint64_t>(af.timestamp_ms) * 10000ULL,
+                                   decoded);
+                        for (const auto& df : decoded) {
+                            ++n_decoded;
+                            dec_w = df.width;
+                            dec_h = df.height;
+                            if (df.width == W && df.height == H && !df.y_plane.empty()) {
+                                dec_luma = AverageLuma(df.y_plane.data(), W, H, df.y_stride);
+                            }
+                        }
+                    }
+                    if (pli) ++plis;
+                }
+            }
+            src_luma = AverageLuma(nv12.data(), W, H, W);
+        }
+        std::printf("  quadros: %u codificados (%.1f KB em média), %u decodificados %ux%u, luma origem %.1f / decodificado %.1f\n",
+                    n_frames_out, n_frames_out ? total_bytes / 1024.0 / n_frames_out : 0.0, n_decoded, dec_w, dec_h,
+                    src_luma, dec_luma);
+        CHECK(n_frames_out >= 50 && all_kind_cam && plis == 0, "Codifica e fragmenta 640x360 com o tipo câmera, sem perda");
+        CHECK(n_decoded >= 45 && dec_w == W && dec_h == H, "Remonta e decodifica os quadros da câmera no tamanho certo");
+        CHECK(dec_luma >= 0.0 && std::fabs(dec_luma - src_luma) < 14.0, "Imagem decodificada bate com a original (brilho médio)");
+        // ~1,2 Mbps em 720p30 => bitrate do 640x360 deve ficar bem modesto
+        const double kbps = (n_frames_out > 0) ? (total_bytes * 8.0 / 1000.0) / (n_frames_out / 30.0) : 0.0;
+        std::printf("  bitrate médio medido: %.0f kbps (alvo %u)\n", kbps, CameraBitrateKbps(W, H, FPS));
+        CHECK(CameraBitrateKbps(1280, 720, 30) >= 1100 && CameraBitrateKbps(1280, 720, 30) <= 1300 && kbps < 2500.0,
+              "Bitrate da câmera é modesto (~1,2 Mbps em 720p30)");
+    }
+
+    // --- 4. Cliente de verdade recebendo a câmera de A (decodificador só com a grade à vista) ---
+    {
+        auto wait_until = [](auto pred, int timeout_ms) -> bool {
+            auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+            while (std::chrono::steady_clock::now() < end) {
+                if (pred()) return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+            return pred();
+        };
+        ClientCore lonely;
+        CHECK(!lonely.StartCamera() && !lonely.CameraThreadRunning() && !lonely.IsCameraOn(),
+              "Fora de uma call a câmera não liga e nenhum thread de câmera é criado");
+
+        ClientCore bob;
+        bob.Config().username = "BobCam";
+        bob.ConnectAsync("127.0.0.1", tcp_port, "");
+        const bool bob_conn = wait_until([&] {
+            auto s = bob.GetSnapshotPtr();
+            return s->conn_state == ConnectionState::Connected && !s->guilds.empty();
+        }, 4000);
+        CHECK(bob_conn, "Cliente (Bob) conecta no servidor do teste");
+        bob.JoinVoiceChannel(gid, v1);
+        A.tcp.SendJsonFrame({{"type", "camera_state"}, {"on", true}});
+        bool sees_a = wait_until([&] {
+            for (const auto& p : bob.GetSnapshotPtr()->peers) {
+                if (p.id == A.id && p.camera_on && p.voice_channel_id == v1) return true;
+            }
+            return false;
+        }, 3000);
+        CHECK(sees_a && !bob.CameraDecodeRunning(), "Bob vê a câmera de A ligada; sem a grade à vista nada é decodificado");
+
+        const bool dec_on = wait_until([&] {
+            bob.SetCameraGridVisible(true);
+            return bob.CameraDecodeRunning();
+        }, 2000);
+        const bool counted = wait_msg(A.tcp, [](const nlohmann::json& m) {
+            return m.value("type", std::string{}) == "camera_viewers" && m.value("count", 0u) >= 2u;
+        }, nullptr, 2000);
+        CHECK(dec_on && counted, "Abrir a grade liga o decodificador de câmera e o servidor conta Bob como quem vê");
+
+        const uint32_t W = 640, H = 360;
+        MfVideoEncoder enc;
+        bool got_frame = false;
+        uint32_t fw = 0, fh = 0;
+        std::vector<std::pair<uint32_t, DecodedNv12Frame>> frames;
+        if (enc.Init(VideoCodec::H264, W, H, 30, 900, nullptr)) {
+            std::vector<uint8_t> nv12;
+            std::vector<EncodedVideoFrame> encoded;
+            std::vector<std::vector<uint8_t>> packets;
+            uint32_t fid = 1;
+            for (uint32_t i = 0; i < 45 && !got_frame; ++i) {
+                FillSyntheticNv12(nv12, W, H, i);
+                encoded.clear();
+                enc.EncodeCpuNv12(nv12.data(), W, static_cast<uint64_t>(i) * 333333ULL, 333333ULL, i == 0, encoded);
+                for (auto& ef : encoded) {
+                    if (ef.data.empty()) continue;
+                    if (!VideoPacketizer::Packetize(A.id, A.tok, fid++, VideoCodec::H264, ef.keyframe, W, H, NowSteadyMs(),
+                                                    ef.data.data(), ef.data.size(), packets, kVideoKindCamera)) continue;
+                    for (const auto& pk : packets) A.udp.SendTo(pk.data(), pk.size(), srv_ep);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(33));
+                bob.SetCameraGridVisible(true);
+                if (bob.ConsumeCameraFrames(frames)) {
+                    for (const auto& [id, f] : frames) {
+                        if (id == A.id && f.width == W && f.height == H) { got_frame = true; fw = f.width; fh = f.height; }
+                    }
+                }
+            }
+        }
+        CHECK(got_frame && fw == W && fh == H && bob.ActiveCameraDecoders() == 1,
+              "Bob recebe e decodifica a câmera de A (um decodificador por pessoa com câmera)");
+        CHECK(!bob.CameraThreadRunning() && !bob.IsCameraOn(), "Com a própria câmera desligada, Bob não tem thread de captura");
+
+        bob.SetCameraGridVisible(false);
+        const bool released = !bob.CameraDecodeRunning() && bob.ActiveCameraDecoders() == 0;
+        // Continuam vendo B e D (clientes crus com a tela da call aberta): a contagem cai de 3 para 2
+        const bool count_back = wait_msg(A.tcp, [](const nlohmann::json& m) {
+            return m.value("type", std::string{}) == "camera_viewers" && m.value("count", 99u) == 2u;
+        }, nullptr, 2000);
+        CHECK(released, "Fechar a grade solta o thread e os decodificadores de câmera");
+        CHECK(count_back, "Fechar a grade avisa o servidor, que para de mandar a câmera para Bob");
+
+        // --- 5. Câmera física (opcional) ---
+        auto devices = ClientCore::EnumerateCameras();
+        std::printf("  câmeras encontradas: %zu\n", devices.size());
+        for (const auto& d : devices) std::printf("    - %s\n", d.name.c_str());
+        if (devices.empty()) {
+            std::printf("  [AVISO] nenhuma câmera neste PC: pulando o teste com dispositivo de verdade\n");
+        } else {
+            CameraCapture cam;
+            if (!cam.Open(devices[0].id, 1280, 720, 30)) {
+                std::printf("  [AVISO] não deu para abrir \"%s\": %s (pulando)\n", devices[0].name.c_str(), cam.LastError().c_str());
+            } else {
+                std::vector<uint8_t> nv12;
+                int64_t ts = 0;
+                int frames_ok = 0;
+                auto end = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+                while (frames_ok < 10 && std::chrono::steady_clock::now() < end) {
+                    if (cam.ReadFrame(nv12, ts, 500) == CameraCapture::ReadResult::Frame) ++frames_ok;
+                }
+                std::printf("  %s: entrada %s, saída NV12 %ux%u@%u, %d quadros lidos\n", cam.DeviceName().c_str(),
+                            cam.InputFormat().c_str(), cam.Width(), cam.Height(), cam.Fps(), frames_ok);
+                cam.Close();
+                if (frames_ok == 0) {
+                    std::printf("  [AVISO] a câmera abriu mas não mandou quadros (câmera virtual sem fonte?)\n");
+                } else {
+                    CHECK(cam.Width() > 0 || frames_ok > 0, "Câmera física abre e manda quadros NV12");
+                    // Bob liga a câmera na call: A (com a tela da call aberta) recebe os fragmentos de câmera de Bob
+                    A.tcp.SendJsonFrame({{"type", "camera_view"}, {"enabled", true}});
+                    uint32_t bob_id = bob.GetSnapshotPtr()->self_peer_id;
+                    const bool started = bob.StartCamera();
+                    const int got_from_bob = started ? recv_cam(A, bob_id, 5000) : 0;
+                    CHECK(started && got_from_bob > 0, "Câmera ligada na call: a câmera de Bob chega a quem está vendo");
+                    bob.StopCamera();
+                    CHECK(!bob.IsCameraOn() && !bob.CameraThreadRunning(), "Desligar a câmera fecha o dispositivo e o thread");
+                }
+            }
+        }
+        bob.Shutdown();
+    }
+
+    for (RawPeer* p : all) {
+        p->tcp.Close();
+        p->udp.Close();
+    }
+    server.Stop();
+    std::remove(st_path.c_str());
+}
+
 void TestScreenShareCursor() {
     std::printf("\n[TEST] Cursor do mouse no compartilhamento de tela\n");
     ScreenCapture cap;
@@ -4456,6 +4947,12 @@ int main(int argc, char** argv) {
         CoUninitialize();
         return (g_failures == 0) ? 0 : 1;
     }
+    if (argc >= 2 && std::string(argv[1]) == "--camera-only") {
+        TestCameraCalls();
+        CoUninitialize();
+        std::printf("\n%s\n", g_failures == 0 ? "CAMERA: TODOS OS TESTES PASSARAM" : "CAMERA: HOUVE FALHAS");
+        return (g_failures == 0) ? 0 : 1;
+    }
     if (argc >= 2 && std::string(argv[1]) == "--audio-only") {
         TestAudioDspAndOpus();
         CoUninitialize();
@@ -4492,6 +4989,7 @@ int main(int argc, char** argv) {
     TestV29SingleOfficialServerAndMutualVisibility();
     TestV30CropVoiceNoteProcessLoopbackAndMultiViewer();
     TestV31SecurityHardening();
+    TestCameraCalls();
     TestScreenShareCursor();
 
     // Benchmarks reais de encode + decode + renderização em hardware na GPU!

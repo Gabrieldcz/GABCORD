@@ -91,7 +91,7 @@ bool MfVideoEncoder::Init(VideoCodec codec, uint32_t width, uint32_t height, uin
     width_ = width & ~1u;
     height_ = height & ~1u;
     fps_ = std::clamp(fps, 15u, 120u);
-    bitrate_kbps_ = std::clamp(bitrate_kbps, 1000u, 100000u);
+    bitrate_kbps_ = std::clamp(bitrate_kbps, 300u, 100000u); // a câmera usa bitrate baixo (480p ~0,5 Mbps)
     cached_param_sets_.clear();
 
     // 1. Tenta primeiro o MFT de encoder de hardware (NVENC / AMF / QuickSync)
@@ -418,7 +418,7 @@ bool MfVideoEncoder::EncodeCpuNv12(const uint8_t* nv12_data, uint32_t stride, ui
 
 bool MfVideoEncoder::SetBitrate(uint32_t bitrate_kbps) {
     if (!mft_ || !codec_api_) return false;
-    const uint32_t clamped = std::clamp(bitrate_kbps, 600u, 100000u);
+    const uint32_t clamped = std::clamp(bitrate_kbps, 300u, 100000u);
     if (clamped == bitrate_kbps_) return true;
     if (SetCodecApiU32(codec_api_, kGuidAvEncMeanBitRate, clamped * 1000u)) {
         bitrate_kbps_ = clamped;

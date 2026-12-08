@@ -51,7 +51,7 @@ bool MfVideoDecoder::IsCodecSupported(VideoCodec codec) {
     return found;
 }
 
-bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t initial_height) {
+bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t initial_height, bool allow_dxva) {
     Shutdown();
     if (FAILED(MFStartup(MF_VERSION))) {
         last_error_ = "MFStartup falhou no decoder.";
@@ -65,7 +65,7 @@ bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t ini
     // Cria um dispositivo D3D11 dedicado para a decodificação acelerada por hardware via DXVA
     D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
     D3D_FEATURE_LEVEL chosen{};
-    if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+    if (allow_dxva && SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
                                     D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                     levels, 2, D3D11_SDK_VERSION, &d3d_device_, &chosen, &d3d_ctx_))) {
         ID3D10Multithread* mt = nullptr;

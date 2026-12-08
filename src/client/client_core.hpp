@@ -12,6 +12,7 @@
 #include "common/secure_channel.hpp"
 #include "common/types.hpp"
 #include "server/velox_server.hpp"
+#include "video/camera_capture.hpp"
 #include "video/mf_decoder.hpp"
 #include "video/mf_encoder.hpp"
 #include "video/screen_capture.hpp"
@@ -57,6 +58,23 @@ struct VideoTelemetry {
     std::string stream_error;
 };
 
+// Estado da câmera local (ligada na call ou em teste nas configurações)
+struct CameraStatus {
+    bool on = false;      // ligada na call (enviando para quem está vendo)
+    bool testing = false; // só a prévia das configurações, sem enviar nada
+    bool capturing = false; // o dispositivo já está aberto e mandando quadros
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t fps = 0;
+    uint32_t viewers = 0;
+    uint32_t bitrate_kbps = 0;
+    float send_fps = 0.0f;
+    std::string device_name;
+    std::string input_format;
+    std::string encoder_name;
+    std::string error;
+};
+
 struct ChannelMessageSnapshot {
     uint64_t version = 0;
     int pinned_count = 0;
@@ -81,6 +99,7 @@ struct ClientSnapshot {
     PresenceStatus presence_status = PresenceStatus::Online;
     uint32_t watching_streamer_id = 0;
     bool local_streaming = false;
+    bool local_camera_on = false;
     bool local_preview = false;
     bool host_running = false;
     bool host_is_failover = false;
@@ -252,6 +271,25 @@ public:
     void SetWindowVisible(bool visible);
     uint32_t RemoteStreamViewers() const { return remote_stream_viewers_.load(std::memory_order_relaxed); }
 
+    // Câmera na call (webcam ou qualquer câmera). Só liga dentro de um canal de voz; pode ficar junto com a tela.
+    static std::vector<CameraDeviceInfo> EnumerateCameras();
+    bool StartCamera();
+    void StopCamera();
+    bool IsCameraOn() const { return camera_mode_.load() == kCameraModeCall; }
+    // Prévia nas configurações, sem estar na call e sem enviar nada
+    void StartCameraTest();
+    void StopCameraTest();
+    // A interface avisa a cada quadro se a tela da call (grade de câmeras) está à vista.
+    // Fora dela o servidor não manda as câmeras e nenhum decodificador fica ligado.
+    void SetCameraGridVisible(bool visible);
+    // Quadros novos desde a última chamada (id do peer -> quadro). A própria câmera vem com id kLocalCameraKey.
+    bool ConsumeCameraFrames(std::vector<std::pair<uint32_t, DecodedNv12Frame>>& out);
+    CameraStatus GetCameraStatus() const;
+    bool CameraDecodeRunning() const { return cam_rx_enabled_.load(); }
+    size_t ActiveCameraDecoders() const { return cam_decoder_count_.load(); }
+    bool CameraThreadRunning() const { return camera_thread_running_.load(); }
+    static constexpr uint32_t kLocalCameraKey = 0;
+
     AudioEngine& Audio() { return audio_; }
     const AudioEngine& Audio() const { return audio_; }
 
@@ -339,6 +377,20 @@ private:
     void VideoDecodeLoop();
     void EnqueueVideoForDecode(AssembledVideoFrame&& frame);
     void SendVideoPli(uint32_t streamer_id);
+
+    // Câmera (implementação em client_camera.cpp)
+    static constexpr int kCameraModeOff = 0;
+    static constexpr int kCameraModeTest = 1;
+    static constexpr int kCameraModeCall = 2;
+    bool StartCameraThreadLocked(int mode);
+    void StopCameraThreadLocked();
+    void CameraCaptureLoop(int mode, CameraSettings settings);
+    void CameraDecodeLoop();
+    void HandleCameraFragment(const UdpVideoFragmentHeader& hdr, const uint8_t* payload, size_t payload_len);
+    void HandleCameraPli();
+    void SendCameraPli(uint32_t sender_id);
+    void StopCameraDecodeLocked(); // com cam_view_mtx_ travado
+    void StopAllCamera(bool include_test = false); // sai da call / desconecta / fecha o app
 
     WinsockGuard wsa_;
     ClientConfig config_;
@@ -543,6 +595,35 @@ private:
 
     mutable std::mutex telem_mtx_;
     VideoTelemetry telem_{};
+
+    // Câmera local: thread só existe com a câmera ligada (ou em teste)
+    std::mutex camera_ctl_mtx_;
+    std::atomic<int> camera_mode_{0};
+    std::atomic<bool> camera_thread_running_{false};
+    std::thread camera_thread_;
+    std::atomic<uint32_t> camera_viewers_{0};
+    std::atomic<bool> camera_force_kf_{false};
+    std::atomic<uint32_t> camera_pli_count_{0};
+    std::atomic<bool> camera_preview_wanted_{false};
+    mutable std::mutex camera_status_mtx_;
+    CameraStatus camera_status_{};
+
+    // Câmeras recebidas: remontagem no thread de UDP, decodificação num thread só, ligado só com a grade à vista
+    struct CameraRxPeer {
+        VideoReassembler reassembler;
+        std::deque<AssembledVideoFrame> queue;
+        bool wait_keyframe = false; // fila transbordou: descarta até o próximo quadro-chave
+    };
+    std::mutex cam_rx_mtx_;
+    std::condition_variable cam_rx_cv_;
+    std::unordered_map<uint32_t, CameraRxPeer> cam_rx_;
+    std::atomic<bool> cam_rx_enabled_{false};
+    std::atomic<size_t> cam_decoder_count_{0};
+    std::thread cam_decode_thread_;
+    std::mutex cam_view_mtx_;
+    uint64_t cam_view_key_ = 0; // canal de voz para o qual o "camera_view" ligado foi avisado (0 = desligado)
+    std::mutex cam_frames_mtx_;
+    std::unordered_map<uint32_t, DecodedNv12Frame> cam_frames_;
 
     void EnsureVideoCodecCapsProbed() const;
     mutable std::once_flag codec_caps_once_;
