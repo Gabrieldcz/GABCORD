@@ -82,18 +82,15 @@ void VeloxServer::SaveSoundboardIndexLocked() {
         guilds[std::to_string(gid)] = vec;
     }
     const std::string path = state_file_ + ".soundboard.json";
-    const std::string tmp = path + ".tmp";
-    {
-        std::ofstream f(PathFromUtf8(tmp), std::ios::binary | std::ios::trunc);
-        if (!f.is_open()) {
-            Log("[Soundboard] Não consegui gravar o índice.");
-            return;
-        }
-        f << nlohmann::json{{"version", 1}, {"guilds", guilds}}.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    const std::string payload =
+        nlohmann::json{{"version", 1}, {"guilds", guilds}}.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    if (WriteFileAtomicUtf8(path, payload)) {
+        soundboard_index_dirty_ = false;
+        return;
     }
-    std::error_code ec;
-    std::filesystem::rename(PathFromUtf8(tmp), PathFromUtf8(path), ec);
-    if (ec) Log("[Soundboard] Falha ao trocar o índice: " + ec.message());
+    // Fica marcado e a thread de manutenção tenta de novo (o som já está na memória e no disco)
+    if (!soundboard_index_dirty_) Log("[Soundboard] ERRO: não consegui gravar o índice; vou tentar de novo.");
+    soundboard_index_dirty_ = true;
 }
 
 void VeloxServer::DeleteSoundboardForGuildLocked(uint64_t guild_id) {

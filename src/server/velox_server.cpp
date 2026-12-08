@@ -1871,11 +1871,9 @@ void VeloxServer::AcceptLoop() {
             }
             if (now_ms - last_reap_ms >= 1500u) {
                 last_reap_ms = now_ms;
-                {
-                    std::lock_guard<std::mutex> lk(state_mtx_);
-                    ReapRetiredWorkersLocked();
-                }
-                FlushDeferredStateIfNeeded(false);
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                ReapRetiredWorkersLocked();
+                if (soundboard_index_dirty_) SaveSoundboardIndexLocked();
             }
             continue;
         }

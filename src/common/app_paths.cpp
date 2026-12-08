@@ -4,12 +4,15 @@
 #include <windows.h>
 #include <shlobj.h>
 #else
+#include <cerrno>
 #include <cstdlib>
 #include <ctime>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -306,8 +309,16 @@ bool WriteFileAtomicUtf8(const std::string& utf8_path, const void* data, size_t 
         std::error_code ec;
         std::filesystem::create_directories(dst.parent_path(), ec);
     }
+    // Nome temporário único (processo + contador): duas gravações ao mesmo tempo nunca usam o mesmo .tmp
+    static std::atomic<uint32_t> s_tmp_counter{0};
     std::filesystem::path tmp = dst;
-    tmp += ".tmp";
+#ifdef _WIN32
+    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+    tmp += ".tmp" + std::to_string(pid) + "_" + std::to_string(++s_tmp_counter);
+#ifdef _WIN32
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out.is_open()) return false;
@@ -322,6 +333,28 @@ bool WriteFileAtomicUtf8(const std::string& utf8_path, const void* data, size_t 
             return false;
         }
     }
+#else
+    {
+        // Grava, fsync e só então troca: depois de uma queda de energia o arquivo nunca fica vazio/pela metade
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd < 0) return false;
+        const char* p = static_cast<const char*>(data);
+        size_t off = 0;
+        bool ok = true;
+        while (ok && data && off < len) {
+            const ssize_t w = ::write(fd, p + off, len - off);
+            if (w > 0) off += static_cast<size_t>(w);
+            else if (w < 0 && errno == EINTR) continue;
+            else ok = false;
+        }
+        if (ok && ::fsync(fd) != 0) ok = false;
+        if (::close(fd) != 0) ok = false;
+        if (!ok) {
+            ::unlink(tmp.c_str());
+            return false;
+        }
+    }
+#endif
 #ifdef _WIN32
     if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(tmp.c_str());
@@ -332,6 +365,13 @@ bool WriteFileAtomicUtf8(const std::string& utf8_path, const void* data, size_t 
     if (std::rename(tmp.c_str(), dst.c_str()) != 0) {
         ::unlink(tmp.c_str());
         return false;
+    }
+    // fsync da pasta para a troca de nome também sobreviver a uma queda de energia
+    const std::filesystem::path dir = dst.has_parent_path() ? dst.parent_path() : std::filesystem::path(".");
+    const int dfd = ::open(dir.c_str(), O_RDONLY | O_CLOEXEC);
+    if (dfd >= 0) {
+        ::fsync(dfd);
+        ::close(dfd);
     }
     return true;
 #endif

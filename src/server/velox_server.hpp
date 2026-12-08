@@ -430,3 +430,4 @@ private:
 };
 
 } // namespace velox
+    bool soundboard_index_dirty_ = false; // a última gravação do índice falhou: tenta de novo na manutenção
