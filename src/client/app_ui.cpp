@@ -8914,6 +8914,12 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         if (ImGui::Checkbox("Equalizador vocal (clareza)", &acfg.dsp.voice_clarity_eq_enabled)) changed = true;
         ImGui::SameLine(0, S(20.0f));
         if (ImGui::Checkbox("Nivelamento automático (AGC)", &acfg.dsp.agc_enabled)) changed = true;
+        if (ImGui::Checkbox("Cancelamento de eco (para quem usa caixa de som)", &acfg.echo_cancellation)) changed = true;
+        if (ImGui::IsItemHovered()) {
+            icons::ShowItemTooltip("Cancelamento de eco do Windows",
+                                   "Use só se os outros ouvem o próprio eco saindo da sua caixa de som.\nDepende do driver; com fone deixe desligado (o Windows pode abaixar os outros sons).",
+                                   nullptr, kColTextMuted, false);
+        }
 
         ImGui::Dummy(ImVec2(0, S(8.0f)));
         if (font_small_) ImGui::PushFont(font_small_);

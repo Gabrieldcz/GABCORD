@@ -38,6 +38,9 @@ struct AudioEngineSettings {
     float call_sounds_volume = 0.85f; // 0.0 .. 1.5
     float soundboard_volume = 0.8f; // 0.0 .. 1.5 (volume dos efeitos do soundboard: o que você manda e o que ouve)
     int ptt_virtual_key = 0x56; // tecla 'V'
+    // Cancelamento de eco do Windows (categoria "Comunicações" no microfone): para quem usa caixa de som.
+    // Desligado por padrão: depende do driver, pode mudar o som do microfone e o Windows pode abaixar os outros sons.
+    bool echo_cancellation = false;
 };
 
 class AudioEngine {

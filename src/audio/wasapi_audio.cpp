@@ -233,6 +233,22 @@ std::string EndpointIdOf(IMMDevice* dev) {
 
 // Abre o aparelho escolhido; se ele não existir mais ou estiver desconectado (NOTPRESENT/UNPLUGGED/DISABLED),
 // cai no padrão do Windows para o papel usado e marca *fell_back (a interface mostra um aviso curto).
+// Marca o microfone como "Comunicações" antes do Initialize: o Windows liga o cancelamento de eco
+// (e a supressão do driver, se houver) usando o que sai nas caixas como referência.
+void ApplyCaptureCategory(IAudioClient* client, bool echo_cancellation) {
+    if (!client || !echo_cancellation) return;
+    IAudioClient2* c2 = nullptr;
+    if (SUCCEEDED(client->QueryInterface(__uuidof(IAudioClient2), reinterpret_cast<void**>(&c2))) && c2) {
+        AudioClientProperties props{};
+        props.cbSize = sizeof(props);
+        props.bIsOffload = FALSE;
+        props.eCategory = AudioCategory_Communications;
+        props.Options = AUDCLNT_STREAMOPTIONS_NONE;
+        c2->SetClientProperties(&props);
+        c2->Release();
+    }
+}
+
 bool OpenEndpointDevice(IMMDeviceEnumerator* enumerator, EDataFlow flow, const std::string& device_id,
                         IMMDevice** out_dev, bool* fell_back = nullptr) {
     if (fell_back) *fell_back = false;
@@ -627,7 +643,8 @@ void AudioEngine::NotifyDeviceListChanged() {
 
 void AudioEngine::UpdateSettings(const AudioEngineSettings& settings) {
     std::lock_guard<std::mutex> lk(settings_mtx_);
-    if (settings.capture_device_id != settings_.capture_device_id) {
+    if (settings.capture_device_id != settings_.capture_device_id ||
+        settings.echo_cancellation != settings_.echo_cancellation) {
         restart_capture_.store(true);
     }
     if (settings.render_device_id != settings_.render_device_id) {
@@ -1037,9 +1054,11 @@ void AudioEngine::CaptureLoop() {
 
         restart_capture_.store(false);
         std::string dev_id;
+        bool echo_cancel = false;
         {
             std::lock_guard<std::mutex> lk(settings_mtx_);
             dev_id = settings_.capture_device_id;
+            echo_cancel = settings_.echo_cancellation;
         }
 
         ComPtr<IMMDeviceEnumerator> enumerator;
@@ -1057,6 +1076,7 @@ void AudioEngine::CaptureLoop() {
             continue;
         }
         SetOpenedDevice(true, EndpointIdOf(device.ptr), cap_fell_back);
+        ApplyCaptureCategory(client.ptr, echo_cancel);
 
         WAVEFORMATEXTENSIBLE desired = MakeFloatFormat(kAudioSampleRate, 1);
         WAVEFORMATEX* actual_fmt = nullptr;
@@ -1080,6 +1100,7 @@ void AudioEngine::CaptureLoop() {
                     std::this_thread::sleep_for(std::chrono::milliseconds(400));
                     continue;
                 }
+                ApplyCaptureCategory(client.ptr, echo_cancel);
                 hr = E_FAIL;
             }
         }
@@ -1098,6 +1119,7 @@ void AudioEngine::CaptureLoop() {
                     } else {
                         client.Reset();
                         if (SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.Addr())))) {
+                            ApplyCaptureCategory(client.ptr, echo_cancel);
                             hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 400000, 0, actual_fmt, nullptr);
                         }
                     }
