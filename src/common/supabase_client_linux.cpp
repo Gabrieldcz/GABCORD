@@ -176,6 +176,7 @@ SupabaseAuthResult SupabaseVerifyAccessToken(const AuthServerConfig& cfg, const 
         return out;
     }
     SbCurlResp hr = SupabaseGetCurl(cfg, "/auth/v1/user", access_token);
+    out.http_status = hr.ok ? static_cast<int>(hr.status) : 0; // 0 = sem resposta (Supabase fora do ar)
     if (!hr.ok || hr.status != 200) {
         out.error = hr.ok ? ("HTTP " + std::to_string(hr.status)) : hr.error;
         return out;

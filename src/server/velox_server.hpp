@@ -8,6 +8,7 @@
 #include "common/secure_channel.hpp"
 #include "common/types.hpp"
 #include "common/soundboard_format.hpp"
+#include "common/supabase_client.hpp"
 #include "server/music_bot.hpp"
 
 #include <atomic>
@@ -342,6 +343,15 @@ private:
     nlohmann::json LoadUpdateManifest();
     std::mutex update_manifest_mtx_;
     nlohmann::json update_manifest_cache_;
+    // Cache de tokens do Supabase já validados (chave: sha256 do token)
+    struct SbTokenCacheEntry {
+        SupabaseAuthResult result;
+        uint64_t verified_at_ms = 0;
+        uint64_t expires_at_ms = 0;
+    };
+    SupabaseAuthResult VerifySupabaseTokenCached(const AuthServerConfig& cfg, const std::string& token);
+    std::mutex sb_token_cache_mtx_;
+    std::unordered_map<std::string, SbTokenCacheEntry> sb_token_cache_;
     std::filesystem::file_time_type update_manifest_mtime_{};
     uintmax_t update_manifest_size_ = 0;
     bool update_manifest_loaded_ = false;

@@ -173,6 +173,32 @@ void VeloxServer::SetLogCallback(std::function<void(const std::string&)> cb) {
 void VeloxServer::SetAuthConfig(const AuthServerConfig& cfg) {
     std::lock_guard<std::mutex> lk(state_mtx_);
     auth_config_ = cfg;
+// Lê o "exp" (segundos) do payload de um JWT sem validar a assinatura (quem valida é o Supabase). 0 = não deu
+uint64_t JwtExpiryEpochMs(const std::string& jwt) {
+    const size_t a = jwt.find('.');
+    if (a == std::string::npos) return 0;
+    const size_t b = jwt.find('.', a + 1);
+    if (b == std::string::npos || b - a - 1 > 8192) return 0;
+    std::string p = jwt.substr(a + 1, b - a - 1);
+    for (char& c : p) {
+        if (c == '-') c = '+';
+        else if (c == '_') c = '/';
+    }
+    while (p.size() % 4 != 0) p.push_back('=');
+    std::string raw;
+    if (!SoundClipBase64Decode(p, raw, 8192)) return 0;
+    try {
+        const auto j = nlohmann::json::parse(raw);
+        const auto it = j.find("exp");
+        if (it == j.end() || !it->is_number()) return 0;
+        const double exp_s = it->get<double>();
+        if (exp_s <= 0) return 0;
+        return static_cast<uint64_t>(exp_s) * 1000ull;
+    } catch (...) {
+        return 0;
+    }
+}
+
     auth_config_explicit_ = true;
     // Reavalia na hora o status de dono do app para todas as sessões autenticadas conectadas
     for (auto& [pid, s] : sessions_) {
@@ -2894,10 +2920,7 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
             cfg_copy = auth_config_;
         }
         if (cfg_copy.HasSupabaseConfigured()) {
-            sb_ver = SupabaseVerifyAccessToken(cfg_copy, sb_token);
-            if (sb_ver.ok) {
-                SupabaseFetchOwnProfile(cfg_copy, sb_token, sb_ver);
-            }
+            sb_ver = VerifySupabaseTokenCached(cfg_copy, sb_token);
         }
     }
 
@@ -2937,6 +2960,63 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
         // Expulsa qualquer sessão antiga desatualizada do mesmo account_id, para peers que reconectam nunca aparecerem duplicados
         if (aid != 0) {
             bool evicted = false;
+SupabaseAuthResult VeloxServer::VerifySupabaseTokenCached(const AuthServerConfig& cfg, const std::string& token) {
+    // Cache por sha256(token): reconexões não consultam o Supabase de novo por até 10 min (ou até o token vencer).
+    // Se o Supabase estiver fora do ar, aceita o token que já foi validado e ainda não venceu
+    constexpr uint64_t kFreshMs = 10ull * 60ull * 1000ull;
+    constexpr uint64_t kFallbackLifeMs = 60ull * 60ull * 1000ull; // sem "exp" legível: vale 1 h desde a validação
+    const std::string key = Sha256Hex(token);
+    const uint64_t now = NowEpochMs();
+    SupabaseAuthResult cached{};
+    bool have = false;
+    uint64_t verified_at = 0, expires_at = 0;
+    {
+        std::lock_guard<std::mutex> lk(sb_token_cache_mtx_);
+        auto it = sb_token_cache_.find(key);
+        if (it != sb_token_cache_.end()) {
+            if (now >= it->second.expires_at_ms) {
+                sb_token_cache_.erase(it);
+            } else {
+                cached = it->second.result;
+                verified_at = it->second.verified_at_ms;
+                expires_at = it->second.expires_at_ms;
+                have = true;
+            }
+        }
+    }
+    if (have && now - verified_at < kFreshMs) return cached;
+
+    SupabaseAuthResult ver = SupabaseVerifyAccessToken(cfg, token);
+    if (ver.ok) {
+        SupabaseFetchOwnProfile(cfg, token, ver);
+        uint64_t exp_ms = JwtExpiryEpochMs(token);
+        if (exp_ms == 0) exp_ms = now + kFallbackLifeMs;
+        std::lock_guard<std::mutex> lk(sb_token_cache_mtx_);
+        if (sb_token_cache_.size() >= 2048) {
+            for (auto it = sb_token_cache_.begin(); it != sb_token_cache_.end();) {
+                if (now >= it->second.expires_at_ms || now - it->second.verified_at_ms >= kFreshMs) it = sb_token_cache_.erase(it);
+                else ++it;
+            }
+            if (sb_token_cache_.size() >= 2048) sb_token_cache_.clear();
+        }
+        sb_token_cache_[key] = SbTokenCacheEntry{ver, now, exp_ms};
+        return ver;
+    }
+    const bool outage = ver.http_status == 0 || ver.http_status >= 500;
+    if (have && outage && now < expires_at) {
+        if (ShouldNotifyLegacyClient("log:sb-outage", 60u * 1000u)) {
+            Log("[Supabase] Fora do ar (" + ver.error + "): aceitando tokens validados recentemente.");
+        }
+        return cached;
+    }
+    if (have) {
+        // O Supabase respondeu que o token não vale mais (ex.: sessão revogada): sai do cache
+        std::lock_guard<std::mutex> lk(sb_token_cache_mtx_);
+        sb_token_cache_.erase(key);
+    }
+    return ver;
+}
+
             for (auto& [pid, existing] : sessions_) {
                 if (pid != session->peer_id && existing && existing->account_id == aid && existing->alive.load()) {
                     existing->alive.store(false);
