@@ -10,6 +10,7 @@
 #include "common/soundboard_format.hpp"
 #include "common/supabase_client.hpp"
 #include "server/music_bot.hpp"
+#include "common/chat_extras.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -330,6 +331,34 @@ private:
     void BotPostChat(const std::shared_ptr<MusicBot>& bot, const std::string& text);
     void BotBroadcastPeer(const std::shared_ptr<MusicBot>& bot);
     void StopAllMusicBots();
+    void BroadcastBotPeerLocked(uint64_t gid);         // card "Tocando agora" (state_mtx_ travado)
+    uint64_t MusicBotTextChannelLocked(uint64_t gid);  // canal de texto onde o bot responde (0 = nenhum)
+
+public:
+    // Dados do card "Tocando agora" (usado só dentro de velox_server_bot.cpp)
+    struct MusicBotView {
+        bool has_current = false;
+        bool paused = false;
+        int volume = 100;
+        size_t queue = 0;
+        const std::string& title;
+        const std::string& by;
+    };
+
+private:
+    // ---- Recursos extras (velox_server_extras.cpp) ----
+    // Atividade, ping da call, chamar a galera, voto em enquete e botões do GABBOT. true = mensagem tratada.
+    bool HandleExtrasMessageLocked(const std::shared_ptr<ClientSession>& session, const std::string& type,
+                                   const nlohmann::json& msg);
+    struct ExtrasSessionState {
+        SlidingRateLimit activity_rl{6, 60000};
+        SlidingRateLimit vote_rl{10, 10000};
+        SlidingRateLimit bot_rl{8, 10000};
+        uint32_t last_ping_broadcast_ms = 0;
+    };
+    ExtrasSessionState& ExtrasStateLocked(uint32_t peer_id);
+    std::unordered_map<uint32_t, ExtrasSessionState> extras_sessions_;
+    std::unordered_map<uint64_t, uint32_t> call_ping_last_ms_; // conta -> último "chamar a galera"
 
     // ---- Soundboard do grupo (velox_server_soundboard.cpp) ----
     void HandleSoundboardMessageLocked(const std::shared_ptr<ClientSession>& session, const std::string& type,

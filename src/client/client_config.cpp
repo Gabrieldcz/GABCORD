@@ -174,7 +174,7 @@ bool ClientConfig::Load(const std::string& path) {
         minimize_to_tray = (loaded_ver < 24) ? true : j.value("minimize_to_tray", true);
         presence_status = static_cast<PresenceStatus>(std::clamp(j.value("presence_status", 0), 0, 3));
         ui_theme = std::clamp(j.value("ui_theme", 0), 0, 3);
-        ui_scale = std::clamp(j.value("ui_scale", 1.0f), 0.90f, 1.20f);
+        ui_scale = std::clamp(j.value("ui_scale", 1.0f), 0.90f, 1.50f);
         chat_sounds_enabled = j.value("chat_sounds_enabled", true);
         sync_server_theme_colors = j.value("sync_server_theme_colors", true);
 
@@ -307,7 +307,7 @@ bool ClientConfig::Save(const std::string& path) const {
         j["minimize_to_tray"] = minimize_to_tray;
         j["presence_status"] = static_cast<int>(presence_status);
         j["ui_theme"] = std::clamp(ui_theme, 0, 3);
-        j["ui_scale"] = std::clamp(ui_scale, 0.90f, 1.20f);
+        j["ui_scale"] = std::clamp(ui_scale, 0.90f, 1.50f);
         j["chat_sounds_enabled"] = chat_sounds_enabled;
         j["sync_server_theme_colors"] = sync_server_theme_colors;
         j["auto_host_local"] = auto_host_local;

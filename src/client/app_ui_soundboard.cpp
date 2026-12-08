@@ -244,7 +244,48 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
 
     const float tile_w = (panel_w - S(28.0f) - S(8.0f) * 2.0f) / 3.0f;
     const float tile_h = S(38.0f);
+    const std::vector<SoundboardHotkey> hotkeys = core_->ExtrasSnapshot().sb_hotkeys;
+
+    // Gravando atalho: a próxima tecla apertada vira o atalho global do som (Esc cancela)
+    if (!sb_capture_key_.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kSbText));
+        ImGui::TextWrapped("Aperte a tecla do atalho para \"%s\" (Esc cancela). Dica: F5 a F12 ou teclas do teclado numérico.",
+                           sb_capture_label_.c_str());
+        ImGui::PopStyleColor();
+        const uint32_t now_ui = static_cast<uint32_t>(ImGui::GetTime() * 1000.0);
+        if (now_ui >= sb_capture_ignore_until_) {
+            if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
+                sb_capture_key_.clear();
+            } else {
+                for (int vk = 0x04; vk <= 0xFE; ++vk) {
+                    if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_ESCAPE || vk == VK_SHIFT || vk == VK_CONTROL ||
+                        vk == VK_MENU || vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+                        vk == VK_LMENU || vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN) continue;
+                    if (GetAsyncKeyState(vk) & 0x8000) {
+                        SoundboardHotkey hk;
+                        hk.vk = vk;
+                        hk.guild_id = sb_capture_gid_;
+                        hk.sound_key = sb_capture_key_;
+                        hk.label = sb_capture_label_;
+                        core_->UpdateExtras([&](ExtrasConfig& e) {
+                            // Uma tecla = um som; um som = uma tecla
+                            e.sb_hotkeys.erase(std::remove_if(e.sb_hotkeys.begin(), e.sb_hotkeys.end(),
+                                                              [&](const SoundboardHotkey& h) {
+                                                                  return h.vk == vk || h.sound_key == hk.sound_key;
+                                                              }),
+                                               e.sb_hotkeys.end());
+                            if (e.sb_hotkeys.size() < 32) e.sb_hotkeys.push_back(hk);
+                        });
+                        ShowToast("Atalho " + VirtualKeyName(vk) + " toca \"" + sb_capture_label_ + "\" (funciona com o app em segundo plano).");
+                        sb_capture_key_.clear();
+                        break;
+                    }
+                }
+            }
+        }
+    }
     std::string pending_delete;
+    std::string pending_delete_label;
     auto draw_grid = [&](const std::vector<SbTile>& tiles, const char* idp) {
         for (size_t i = 0; i < tiles.size(); ++i) {
             const SbTile& t = tiles[i];
@@ -261,16 +302,53 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
             text = TruncateToWidth(text, tile_w - S(14.0f));
             const ImVec2 ts = ImGui::CalcTextSize(text.c_str());
             d->AddText(ImVec2(p.x + S(7.0f), p.y + (tile_h - ts.y) * 0.5f), usable ? kSbText : kSbTextMuted, text.c_str());
+            int hk_vk = 0;
+            for (const auto& h : hotkeys) {
+                if (h.sound_key == t.key) { hk_vk = h.vk; break; }
+            }
+            if (hk_vk > 0) {
+                const std::string kl = VirtualKeyName(hk_vk);
+                const ImVec2 ks = ImGui::CalcTextSize(kl.c_str());
+                if (ks.x < tile_w * 0.45f) {
+                    d->AddText(ImVec2(p.x + tile_w - ks.x - S(6.0f), p.y + S(2.0f)), kSbTextMuted, kl.c_str());
+                }
+            }
             if (hov) {
                 ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                ImGui::SetTooltip("%s%s%s", t.label.c_str(), t.tooltip.empty() ? "" : "\n", t.tooltip.c_str());
+                const std::string hk_line = hk_vk > 0 ? ("\nAtalho: " + VirtualKeyName(hk_vk)) : std::string{};
+                ImGui::SetTooltip("%s%s%s%s\nClique direito: ouvir só pra você ou criar atalho", t.label.c_str(),
+                                  t.tooltip.empty() ? "" : "\n", t.tooltip.c_str(), hk_line.c_str());
             }
             if (clicked) {
                 const std::string why = core_->PlaySoundboard(gid, t.key);
                 if (!why.empty()) ShowToast(why, ToastKind::Error);
             }
-            if (t.can_delete && ImGui::BeginPopupContextItem("##ctx")) {
-                if (ImGui::MenuItem("Apagar som do grupo")) pending_delete = t.key;
+            if (ImGui::BeginPopupContextItem("##ctx")) {
+                if (ImGui::MenuItem("Ouvir só pra mim")) {
+                    const std::string why = core_->PreviewSoundboard(gid, t.key);
+                    if (!why.empty()) ShowToast(why, ToastKind::Info);
+                }
+                if (ImGui::MenuItem(hk_vk > 0 ? "Trocar atalho de teclado" : "Criar atalho de teclado")) {
+                    sb_capture_key_ = t.key;
+                    sb_capture_label_ = t.label;
+                    sb_capture_gid_ = t.key.rfind("builtin:", 0) == 0 ? 0 : gid;
+                    sb_capture_ignore_until_ = static_cast<uint32_t>(ImGui::GetTime() * 1000.0) + 250;
+                }
+                if (hk_vk > 0 && ImGui::MenuItem("Tirar atalho")) {
+                    const std::string k = t.key;
+                    core_->UpdateExtras([&](ExtrasConfig& e) {
+                        e.sb_hotkeys.erase(std::remove_if(e.sb_hotkeys.begin(), e.sb_hotkeys.end(),
+                                                          [&](const SoundboardHotkey& h) { return h.sound_key == k; }),
+                                           e.sb_hotkeys.end());
+                    });
+                }
+                if (t.can_delete) {
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Apagar som do grupo")) {
+                        pending_delete = t.key;
+                        pending_delete_label = t.label;
+                    }
+                }
                 ImGui::EndPopup();
             }
             ImGui::PopID();
@@ -300,7 +378,11 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
     }
     ImGui::EndChild();
 
-    if (!pending_delete.empty()) core_->DeleteSoundboardSound(gid, pending_delete);
+    if (!pending_delete.empty()) {
+        const std::string sid = pending_delete;
+        RequestConfirm("Apagar som", "Apagar o som \"" + pending_delete_label + "\" do grupo? Ele some para todo mundo.",
+                       "Apagar", [this, gid, sid]() { core_->DeleteSoundboardSound(gid, sid); }, kConfirmSoundboard);
+    }
 
     ImGui::Dummy(ImVec2(0, S(2.0f)));
     ImGui::BeginDisabled(custom.size() >= kSoundboardMaxPerGuild);
@@ -309,6 +391,7 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
         sb_add_error_.clear();
     }
     ImGui::EndDisabled();
+    RenderConfirmModal(kConfirmSoundboard);
     ImGui::EndPopup();
 }
 

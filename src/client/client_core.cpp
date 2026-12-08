@@ -50,6 +50,7 @@ void ClientCore::Initialize() {
     config_.Load();
     auth_config_.Load();
     config_loaded_ = true;
+    InitExtras();
     protocol_registered_ = RegisterGabcordUrlProtocol();
 
     // Carrega o avatar e o banner locais salvos (PNG/JPG/GIF) de %LOCALAPPDATA%\GABCORD\media
@@ -155,7 +156,7 @@ void ClientCore::Initialize() {
             self_account_.cloud_uuid = config_.cached_cloud_uuid;
             self_account_.email = config_.saved_email;
             self_account_.handle = config_.cached_handle;
-            self_account_.display_name = config_.username.empty() ? "Player" : config_.username;
+            self_account_.display_name = config_.username.empty() ? "Jogador" : config_.username;
             self_account_.email_verified = true;
             self_account_.is_app_owner = config_.cached_is_app_owner;
             if (config_.auto_host_local || !config_.last_invite_link.empty()) {
@@ -218,6 +219,7 @@ void ClientCore::Shutdown() {
         if (decode_thread_.joinable()) decode_thread_.join();
     }
     audio_.Stop();
+    ShutdownExtras();
     SaveConfigIfLoaded();
 }
 
@@ -925,7 +927,7 @@ void ClientCore::SaveConfig() {
 void ClientCore::UpdateProfile(const std::string& username, uint32_t accent_color,
                                uint32_t banner_color, const std::string& custom_status,
                                const std::string& bio) {
-    config_.username = username.empty() ? "Player" : username;
+    config_.username = username.empty() ? "Jogador" : username;
     config_.accent_color = accent_color & 0xFFFFFFu;
     config_.banner_color = banner_color & 0xFFFFFFu;
     config_.custom_status = custom_status;
@@ -1536,7 +1538,7 @@ bool ClientCore::JoinByInviteLink(const std::string& link_or_addr, bool is_auto_
     InviteLinkData data;
     if (!DecodeInviteLink(effective_link, data)) {
         std::lock_guard<std::mutex> lk(state_mtx_);
-        status_message_ = "Link de convite invalido. Cole um link gabcord://join/... ou IP:porta.";
+        status_message_ = "Link de convite inválido. Cole um link gabcord://join/... ou IP:porta.";
         return false;
     }
 
@@ -3134,7 +3136,7 @@ void ClientCore::SendChatMessage(uint64_t guild_id, uint64_t channel_id, const s
     if (reply_to_id != 0) {
         payload["reply_to_id"] = reply_to_id;
     }
-    SendControl(payload);
+    if (!SendControl(payload)) NoteFailedSend(guild_id, channel_id, content, reply_to_id); // client_core_extras.cpp
 }
 
 void ClientCore::EditChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& new_content) {
@@ -4131,6 +4133,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         HandleSoundboardMessage(type, msg);
         return;
     }
+    if (HandleExtrasMessage(type, msg)) return; // client_core_extras.cpp
 
     if (type == "auth_result") {
         bool ok = msg.value("ok", false);
@@ -4284,8 +4287,8 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
             server_name_ = sname;
             conn_state_ = ConnectionState::Connected;
             status_message_ = using_cloud_relay_
-                ? ("Conectado via Relay (Nuvem) em " + sname)
-                : (using_rudp_tunnel_ ? ("Conectado via P2P em " + sname) : ("Conectado em " + sname));
+                ? ("Conectado pela nuvem em " + sname)
+                : (using_rudp_tunnel_ ? ("Conectado direto entre PCs em " + sname) : ("Conectado em " + sname));
             if (!using_rudp_tunnel_) {
                 ResolveEndpoint(connected_host_, uport, server_udp_ep_, AF_UNSPEC);
             }
@@ -4574,25 +4577,15 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
                          tl.end());
             }
             if (cm.author_id != self_peer_id_) {
-                unread_channels_[cm.channel_id] = true;
-                const bool dnd = (config_.presence_status == PresenceStatus::Dnd);
-                if (!cm.is_system && !dnd && config_.chat_sounds_enabled) play_msg_snd = true;
-                // Detecta @menção (@handle, @username, @everyone) para piscar a barra de tarefas do Windows + notificação na bandeja
-                if (!cm.is_system && !dnd && !cm.content.empty()) {
-                    std::string low = cm.content;
-                    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                    std::string my_h = self_account_.handle;
-                    for (char& c : my_h) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                    std::string my_u = config_.username;
-                    for (char& c : my_u) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                    bool mentioned = (low.find("@everyone") != std::string::npos) ||
-                                     (!my_h.empty() && low.find("@" + my_h) != std::string::npos) ||
-                                     (!my_u.empty() && low.find("@" + my_u) != std::string::npos);
-                    if (mentioned) {
-                        pending_flash_title_ = "GABCORD — " + cm.author_name + " mencionou você";
-                        pending_flash_body_ = (cm.content.size() > 140) ? (cm.content.substr(0, 137) + "...") : cm.content;
-                        has_pending_flash_ = true;
-                    }
+                // Som/balão: menção por palavra inteira, canal silenciado, canal aberto em foco e modo partida
+                bool mentioned = false;
+                const ChatNotifyResult nr = DecideIncomingChatNotifyLocked(cm, mentioned);
+                if (nr.mark_unread) unread_channels_[cm.channel_id] = true;
+                play_msg_snd = nr.play_sound;
+                if (nr.flash) {
+                    pending_flash_title_ = "GABCORD — " + cm.author_name + " mencionou você";
+                    pending_flash_body_ = NotificationBodyFor(cm);
+                    has_pending_flash_ = true;
                 }
             }
             BumpStateVersion();
@@ -5849,6 +5842,8 @@ void ClientCore::TickUi() {
             }
         }
     }
+
+    TickExtras(now_ms); // client_core_extras.cpp
 
     if (window_visible_.load(std::memory_order_relaxed) && (now_ms - last_mem_check_ms_ >= 1000)) {
         last_mem_check_ms_ = now_ms;

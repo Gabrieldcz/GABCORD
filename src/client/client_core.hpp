@@ -2,6 +2,8 @@
 
 #include "audio/wasapi_audio.hpp"
 #include "client/client_config.hpp"
+#include "client/client_extras_config.hpp"
+#include "common/chat_extras.hpp"
 #include "common/auth_crypto.hpp"
 #include "common/cloud_relay.hpp"
 #include "common/nat_traversal.hpp"
@@ -22,7 +24,9 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <array>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -326,7 +330,87 @@ public:
     bool HasHevcDecoder() const;
     bool ProtocolRegistered() const { return protocol_registered_; }
 
+    // ---- Recursos extras (client_core_extras.cpp) ----
+    ExtrasConfig ExtrasSnapshot() const;
+    // Muda as preferências extras; save_now = false só marca para salvar depois (FlushExtrasIfDirty)
+    void UpdateExtras(const std::function<void(ExtrasConfig&)>& fn, bool save_now = true);
+    void FlushExtrasIfDirty();
+    int ChannelNotifyMode(uint64_t channel_id) const;
+    void SetChannelNotifyMode(uint64_t channel_id, int mode);
+    // Canal de texto aberto na tela (0 = nenhum): mensagem dele com a janela em foco não toca som
+    void SetViewedChannel(uint64_t channel_id);
+    bool IsMatchModeActive() const;
+    bool IsStreamerMode() const;
+    // Jogo aberto agora ("" = nenhum) e o texto de atividade mandado para os outros
+    std::string CurrentGameName() const;
+    std::string CurrentActivity() const;
+    // "Chamar a galera pra call" (servidor limita a 1 a cada 2 min)
+    void SendCallPing();
+    // Convite recebido de alguém chamando pra call (UI mostra uma faixa com "Entrar")
+    struct CallInvite {
+        uint64_t guild_id = 0;
+        uint64_t channel_id = 0;
+        std::string channel_name;
+        std::string guild_name;
+        std::string from_name;
+        uint32_t until_ms = 0;
+    };
+    bool GetCallInvite(CallInvite& out) const;
+    void DismissCallInvite();
+    // Voto na enquete (option = índice da opção)
+    void VotePoll(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, int option);
+    // Botões do card "Tocando agora" do GABBOT: "pause", "resume", "skip", "stop" ou "volume"
+    void SendBotControl(uint64_t guild_id, const std::string& action, int volume = -1);
+    // Soundboard: ouvir o som só no seu PC; "" = tocou, senão o motivo
+    std::string PreviewSoundboard(uint64_t guild_id, const std::string& key);
+    // "Iniciar com o Windows" (HKCU\...\Run); minimized = abre escondido na bandeja
+    // Última mensagem lida por canal (linha "Novas mensagens"), guardada em recursos.json
+    uint64_t LastReadId(uint64_t channel_id) const;
+    void SetLastReadId(uint64_t channel_id, uint64_t message_id);
+    // Mensagem que não saiu (sem conexão): a UI mostra "Tentar de novo"
+    struct FailedSend {
+        uint64_t guild_id = 0;
+        uint64_t channel_id = 0;
+        uint64_t reply_to_id = 0;
+        std::string content;
+    };
+    bool PeekFailedSend(FailedSend& out) const;
+    void DropFailedSend();
+    void RetryFailedSend();
+    static bool IsStartWithWindows();
+    static bool SetStartWithWindows(bool enable, bool minimized);
+
 private:
+    void InitExtras();
+    void ShutdownExtras();
+    ChatNotifyResult DecideIncomingChatNotifyLocked(const ChatMessage& cm, bool& out_mentioned);
+    std::string NotificationBodyFor(const ChatMessage& cm) const;
+    // Roda a cada quadro no TickUi, mas só trabalha de tempos em tempos (jogo aberto, ping, ausente...)
+    void TickExtras(uint32_t now_ms);
+    void NoteFailedSend(uint64_t guild_id, uint64_t channel_id, const std::string& content, uint64_t reply_to_id);
+    // Mensagens novas do servidor (call_invite, call_ping_result); true = tratou
+    bool HandleExtrasMessage(const std::string& type, const nlohmann::json& msg);
+    uint32_t extras_next_game_check_ms_ = 0;
+    uint32_t extras_next_ping_ms_ = 0;
+    uint32_t extras_next_idle_check_ms_ = 0;
+    uint32_t extras_next_flush_ms_ = 0;
+    uint32_t extras_last_ping_sent_ = 0;
+    bool extras_auto_away_active_ = false;
+    bool extras_was_connected_ = false;
+    std::string extras_sent_activity_;
+    mutable std::mutex extras_rt_mtx_; // protege os campos abaixo (lidos pela UI)
+    std::string extras_game_;
+    std::string extras_activity_;
+    CallInvite extras_call_invite_;
+    std::deque<FailedSend> extras_failed_sends_;
+    void TickSoundboardHotkeys(bool authed);
+    std::array<bool, 256> extras_sb_prev_{};
+    mutable std::mutex extras_mtx_;
+    ExtrasConfig extras_;
+    bool extras_dirty_ = false;
+    std::atomic<uint64_t> viewed_channel_id_{0};
+    std::atomic<bool> game_name_cache_empty_{true}; // nenhum jogo aberto agora
+
     void ConnectCandidatesWorker(uint64_t connect_gen,
                                  std::vector<std::pair<std::string, uint16_t>> candidates,
                                  std::string auto_join_code,

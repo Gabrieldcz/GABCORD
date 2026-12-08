@@ -684,6 +684,20 @@ uint32_t AudioEngine::SoundboardCooldownRemainingMs() const {
     return sb_cooldown_.RemainingMs(NowSteadyMs());
 }
 
+void AudioEngine::PreviewSoundboard(SoundPcm pcm) {
+    if (!pcm || pcm->empty()) return;
+    float vol = 0.8f;
+    {
+        std::lock_guard<std::mutex> lk(settings_mtx_);
+        vol = std::clamp(settings_.soundboard_volume, 0.0f, 1.5f);
+    }
+    sb_local_.Play(std::move(pcm), vol);
+    if (render_standby_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> wlk(wake_mtx_);
+        ren_cv_.notify_one();
+    }
+}
+
 void AudioEngine::PlaySoundCue(SoundCue cue, float gain) {
     bool enabled = true;
     {
@@ -1108,6 +1122,24 @@ void AudioEngine::CaptureLoop() {
                     bool ptt_down = false;
                     if (cfg.dsp.use_push_to_talk && cfg.ptt_virtual_key > 0) {
                         ptt_down = (GetAsyncKeyState(cfg.ptt_virtual_key) & 0x8000) != 0;
+                    }
+                    if (cfg.dsp.use_push_to_talk) {
+                        // Soltou a tecla: segura a transmissão mais um pouco (não corta o fim da frase) + bipe opcional
+                        static thread_local uint32_t ptt_last_down_ms = 0;
+                        static thread_local bool ptt_prev_real = false;
+                        const uint32_t now_ptt = NowSteadyMs();
+                        if (ptt_down != ptt_prev_real) {
+                            ptt_prev_real = ptt_down;
+                            if (ptt_beep_.load(std::memory_order_relaxed) && call_active_.load()) {
+                                PlaySoundCue(ptt_down ? SoundCue::Unmute : SoundCue::Mute, 0.45f);
+                            }
+                        }
+                        if (ptt_down) {
+                            ptt_last_down_ms = now_ptt;
+                        } else if (ptt_last_down_ms != 0 &&
+                                   now_ptt - ptt_last_down_ms < static_cast<uint32_t>(ptt_release_ms_.load(std::memory_order_relaxed))) {
+                            ptt_down = true;
+                        }
                     }
 
                     float level_db = -90.0f;

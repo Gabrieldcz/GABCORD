@@ -556,6 +556,12 @@ void to_json(nlohmann::json& j, const PeerInfo& p) {
         {"camera_on", p.camera_on},
         {"stream_info", p.stream_info}
     };
+    if (!p.activity.empty()) j["activity"] = p.activity;
+    if (p.ping_ms != 0) j["ping_ms"] = p.ping_ms;
+    if (p.np_active) {
+        j["np"] = nlohmann::json{{"title", p.np_title}, {"by", p.np_by}, {"paused", p.np_paused},
+                                 {"volume", p.np_volume}, {"queue", p.np_queue}};
+    }
 }
 
 void from_json(const nlohmann::json& j, PeerInfo& p) {
@@ -584,6 +590,21 @@ void from_json(const nlohmann::json& j, PeerInfo& p) {
     p.camera_on = j.value("camera_on", false);
     if (j.contains("stream_info") && j["stream_info"].is_object()) {
         p.stream_info = j["stream_info"].get<StreamSettings>();
+    }
+    p.activity.clear();
+    if (j.contains("activity") && j["activity"].is_string()) p.activity = j["activity"].get<std::string>().substr(0, 96);
+    p.ping_ms = static_cast<uint16_t>(std::clamp(j.contains("ping_ms") && j["ping_ms"].is_number() ? j["ping_ms"].get<int>() : 0, 0, 9999));
+    p.np_active = false;
+    p.np_title.clear();
+    p.np_by.clear();
+    if (j.contains("np") && j["np"].is_object()) {
+        const auto& n = j["np"];
+        p.np_active = true;
+        p.np_title = n.value("title", std::string{}).substr(0, 200);
+        p.np_by = n.value("by", std::string{}).substr(0, 64);
+        p.np_paused = n.value("paused", false);
+        p.np_volume = std::clamp(n.value("volume", 100), 0, 200);
+        p.np_queue = std::clamp(n.value("queue", 0), 0, 999);
     }
 }
 

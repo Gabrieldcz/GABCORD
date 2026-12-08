@@ -10,6 +10,8 @@
 #include <imgui.h>
 
 #include <cstdint>
+#include <functional>
+#include <unordered_set>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -173,6 +175,11 @@ private:
     // Soundboard
     bool sb_panel_open_ = false;
     bool sb_add_mode_ = false;
+    // Gravando o atalho global de um som do soundboard
+    std::string sb_capture_key_;
+    std::string sb_capture_label_;
+    uint64_t sb_capture_gid_ = 0;
+    uint32_t sb_capture_ignore_until_ = 0;
     uint64_t sb_list_requested_guild_ = 0;
     std::string sb_add_file_;
     char sb_add_name_[64] = {};
@@ -356,6 +363,51 @@ private:
     std::string toast_text_;
     ToastKind toast_kind_ = ToastKind::Info;
     uint32_t toast_until_ms_ = 0;
+
+    // ---- Recursos extras (app_ui_extras.cpp) ----
+    // Confirmação "Tem certeza?" antes de ações sem volta. host diz onde o modal é desenhado:
+    // 0 = raiz da janela, 1 = dentro do modal de cargos, 2 = dentro do painel do soundboard
+    enum ConfirmHost { kConfirmRoot = 0, kConfirmRoles = 1, kConfirmSoundboard = 2 };
+    void RequestConfirm(const std::string& title, const std::string& body, const std::string& confirm_label,
+                        std::function<void()> action, int host = kConfirmRoot);
+    void RenderConfirmModal(int host);
+    // Itens "Notificações do canal" no menu de clique direito do canal
+    void RenderChannelNotifyMenuItems(uint64_t channel_id);
+    // Avisa o núcleo qual canal está aberto (som de mensagem não toca nele com a janela em foco)
+    void UpdateViewedChannel();
+    // Card "Tocando agora" do GABBOT embaixo dele na lista da call
+    void RenderBotNowPlayingCard(const PeerInfo& bot, const ClientSnapshot& snap, uint64_t guild_id, float avail_w);
+    int bot_vol_drag_ = -1; // volume sendo arrastado no card (-1 = segue o do servidor)
+    // "Chamar a galera pra call" embaixo de quem está na sua call
+    void RenderCallPingButton();
+    // Faixa no topo quando alguém chama você pra call
+    void RenderCallInviteBanner(const ClientSnapshot& snap);
+    // Configurações > Jogo e Avisos
+    void RenderExtrasSettings();
+    int start_with_windows_state_ = -1; // -1 = ainda não leu do registro
+    // Chat: pular até a mensagem, spoilers revelados, linha "Novas mensagens"
+    uint64_t jump_to_msg_id_ = 0;
+    uint64_t flash_msg_id_ = 0;
+    uint32_t flash_msg_until_ms_ = 0;
+    std::unordered_set<uint64_t> revealed_spoilers_;
+    uint64_t divider_tracked_cid_ = 0;
+    uint64_t new_msgs_after_id_ = 0;
+    // Enquete: votos e resultado ao vivo no lugar do texto "/enquete ..."
+    void RenderPollMessage(const ChatMessage& m, uint64_t guild_id, uint64_t channel_id, const ClientSnapshot& snap, float width);
+    // Lista de comandos "/" acima do campo de mensagem
+    void RenderSlashAutocomplete(ImVec2 input_min, float max_w);
+    // Aviso de mensagem que não saiu, com "Tentar de novo"
+    void RenderUnsentBanner(ImVec2 input_min, float max_w);
+    // Atalhos novos: Ctrl+= / Ctrl+- / Ctrl+0 (zoom), Alt+setas (canal), Esc (marca como lido)
+    void HandleExtraShortcuts(const ClientSnapshot& snap);
+    // Junta na fonte normal só os ~46 emojis do seletor (Segoe UI Emoji, monocromático)
+    void MergeChatEmojiFont(const ImFontConfig& base_cfg, float base_sz);
+    bool confirm_open_req_ = false;
+    int confirm_host_ = kConfirmRoot;
+    std::string confirm_title_;
+    std::string confirm_body_;
+    std::string confirm_btn_;
+    std::function<void()> confirm_action_;
 };
 
 } // namespace velox

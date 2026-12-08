@@ -84,6 +84,8 @@ if(WIN32)
         ${imgui_SOURCE_DIR}/backends
     )
     target_link_libraries(velox_imgui PUBLIC d3d11 dxgi dwmapi)
+    # Emojis acima de U+FFFF (😀 🔥 👍...) precisam de ImWchar de 32 bits
+    target_compile_definitions(velox_imgui PUBLIC IMGUI_USE_WCHAR32)
 
     # 3. Xiph/Mozilla RNNoise v0.1.1 (supressão de ruído por rede neural GRU embutida e VAD neural)
     FetchContent_Declare(
@@ -137,6 +139,7 @@ if(WIN32)
         src/common/auth_crypto.cpp
         src/common/supabase_client.cpp
         src/common/secure_channel.cpp
+        src/common/chat_extras.cpp
     )
     target_include_directories(velox_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(velox_common PUBLIC mbedtls mbedx509 mbedcrypto nlohmann_json::nlohmann_json ws2_32 iphlpapi advapi32 bcrypt winhttp secur32 crypt32 shell32 ole32)
@@ -154,6 +157,7 @@ else()
         src/common/auth_crypto_linux.cpp
         src/common/supabase_client_linux.cpp
         src/common/secure_channel.cpp
+        src/common/chat_extras.cpp
     )
     target_include_directories(velox_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(velox_common PUBLIC mbedtls mbedx509 mbedcrypto nlohmann_json::nlohmann_json OpenSSL::Crypto CURL::libcurl Threads::Threads)
@@ -165,6 +169,7 @@ add_library(velox_server_core STATIC
     src/server/velox_server.cpp
     src/server/velox_server_bot.cpp
     src/server/velox_server_soundboard.cpp
+    src/server/velox_server_extras.cpp
     src/server/music_bot.cpp
 )
 target_include_directories(velox_server_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -226,9 +231,12 @@ add_executable(GABCORD WIN32
     src/client/client_core.cpp
     src/client/client_camera.cpp
     src/client/client_core_soundboard.cpp
+    src/client/client_core_extras.cpp
+    src/client/client_extras_config.cpp
     src/client/app_updater.cpp
     src/client/app_ui.cpp
     src/client/app_ui_soundboard.cpp
+    src/client/app_ui_extras.cpp
     src/client/client_main.cpp
     src/client/gabcord.rc
 )
@@ -259,11 +267,14 @@ gabcord_apply_warnings(GABCORD)
 # Executor dos testes de verificação
 add_executable(gabcord_tests
     tests/velox_tests.cpp
+    tests/recursos_tests.cpp
     src/client/client_config.cpp
     src/client/media_cache.cpp
     src/client/client_core.cpp
     src/client/client_camera.cpp
     src/client/client_core_soundboard.cpp
+    src/client/client_core_extras.cpp
+    src/client/client_extras_config.cpp
     src/client/app_updater.cpp
 )
 target_include_directories(gabcord_tests PRIVATE
@@ -273,6 +284,7 @@ target_include_directories(gabcord_tests PRIVATE
 target_link_libraries(GABCORD PRIVATE version)
 
 target_link_libraries(gabcord_tests PRIVATE
+    velox_imgui
     velox_common
     velox_server_core
     velox_audio
