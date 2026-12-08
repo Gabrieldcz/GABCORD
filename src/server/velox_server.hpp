@@ -383,6 +383,7 @@ private:
     uint64_t next_account_id_ = 1;
     uint64_t next_guild_id_ = 1;
     uint64_t next_channel_id_ = 1;
+    std::thread pulse_thread_; // pulso de atividade no Supabase (o Stop espera)
     uint64_t next_role_id_ = 1;
     uint64_t next_message_id_ = 1;
 

@@ -1657,6 +1657,7 @@ void VeloxServer::Stop() {
     udp_socket_.Close();
 
     if (accept_thread_.joinable()) accept_thread_.join();
+    if (pulse_thread_.joinable()) pulse_thread_.join();
     if (udp_thread_.joinable()) udp_thread_.join();
 
     std::vector<std::shared_ptr<ClientSession>> to_join;
@@ -2012,7 +2013,9 @@ void VeloxServer::AcceptLoop() {
                     cfg_copy = auth_config_;
                 }
                 if (cfg_copy.HasSupabaseConfigured() && !allow_guests_for_testing_) {
-                    std::thread([this, cfg_copy]() {
+                    // Uma thread só por vez e o Stop espera por ela (antes ficava solta e podia logar depois do fim)
+                    if (pulse_thread_.joinable()) pulse_thread_.join();
+                    pulse_thread_ = std::thread([this, cfg_copy]() {
                         int st = 0;
                         const bool ok = SupabaseKeepalivePing(cfg_copy, &st);
                         Log(std::string("[Supabase] Pulso de atividade: ") + (ok ? "ok" : "falhou") + " (HTTP " + std::to_string(st) + ")");
