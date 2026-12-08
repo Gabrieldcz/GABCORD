@@ -792,6 +792,15 @@ bool VeloxServer::CanAccessGuildLocked(const ClientSession& s, uint64_t gid) {
     return !(s.account_id != 0 && IsAccountBannedLocked(git->second, s.account_id));
 }
 
+bool VeloxServer::CanUseChannelLocked(const ClientSession& s, uint64_t gid, uint64_t cid, ChannelType type) {
+    if (cid == 0 || !CanAccessGuildLocked(s, gid)) return false;
+    const auto git = guilds_.find(gid);
+    for (const auto& ch : git->second.info.channels) {
+        if (ch.id == cid) return ch.type == type;
+    }
+    return false;
+}
+
 uint64_t VeloxServer::GuildOfChannelLocked(uint64_t cid) const {
     if (cid == 0) return 0;
     for (const auto& [gid, sg] : guilds_) {
@@ -1581,7 +1590,8 @@ bool VeloxServer::SendWireToClient(const std::shared_ptr<ClientSession>& session
         std::lock_guard<std::mutex> lk(session->out_mtx);
         if (session->out_stop) return false;
         if (session->out_bytes + wire->size() > kMaxSessionOutBytes) {
-            // Cliente parado há muito tempo: derruba só ele (o app reconecta sozinho)
+            // Cliente parado há muito tempo: derruba só ele (o app reconecta sozinho). Só shutdown aqui:
+            // a thread de leitura vê o erro e faz a limpeza (HandleDisconnect) sem travar quem chamou
             session->out_stop = true;
             session->alive.store(false);
             session->out_cv.notify_all();
@@ -3287,7 +3297,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     if (type == "create_channel") {
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         auto it = guilds_.find(gid);
-        if (it == guilds_.end()) return;
+        if (it == guilds_.end() || !CanAccessGuildLocked(*session, gid)) return;
         if (session->authenticated &&
             !GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageChannels)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para criar canais."}});
@@ -3314,7 +3324,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         auto it = guilds_.find(gid);
-        if (it == guilds_.end()) return;
+        if (it == guilds_.end() || !CanAccessGuildLocked(*session, gid)) return;
         if (session->authenticated &&
             !GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageChannels)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para editar canais."}});
@@ -3340,7 +3350,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         auto it = guilds_.find(gid);
-        if (it == guilds_.end()) return;
+        if (it == guilds_.end() || !CanAccessGuildLocked(*session, gid)) return;
         if (session->authenticated &&
             !GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageChannels)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para excluir canais."}});
@@ -3401,7 +3411,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t rid = msg.value("role_id", uint64_t{0});
         const int dir = msg.value("direction", 0) > 0 ? 1 : -1; // +1 sobe, -1 desce
         auto it = guilds_.find(gid);
-        if (it == guilds_.end()) return;
+        if (it == guilds_.end() || !CanAccessGuildLocked(*session, gid)) return;
         GuildInfo& gi = it->second.info;
         if (!GuildMemberHasPermission(gi, session->account_id, session->info.is_app_owner, Perm_ManageRoles)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para reordenar cargos."}});
@@ -3472,7 +3482,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t rid = msg.value("role_id", uint64_t{0});
         auto it = guilds_.find(gid);
-        if (it == guilds_.end()) return;
+        if (it == guilds_.end() || !CanAccessGuildLocked(*session, gid)) return;
         if (!GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageRoles)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para excluir cargos."}});
             return;
@@ -3550,7 +3560,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         std::string reason = SanitizeName(msg.value("reason", std::string{}), 120, "");
 
         auto git = guilds_.find(gid);
-        if (git == guilds_.end()) return;
+        if (git == guilds_.end() || !CanAccessGuildLocked(*session, gid)) return;
 
         std::shared_ptr<ClientSession> target_sess;
         if (target_pid != 0) {
@@ -3698,6 +3708,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         uint64_t mid = msg.value("message_id", uint64_t{0});
+        if (!CanUseChannelLocked(*session, gid, cid, ChannelType::Text)) return;
         auto git = guilds_.find(gid);
         auto cit = channel_messages_.find(cid);
         if (git == guilds_.end() || cit == channel_messages_.end()) return;
@@ -3705,8 +3716,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         auto& dq = cit->second;
         for (auto it = dq.begin(); it != dq.end(); ++it) {
             if (it->id != mid) continue;
-            bool is_author = (it->author_id == session->peer_id) ||
-                             (session->account_id != 0 && it->author_account_id == session->account_id);
+            const bool is_author = IsMessageAuthor(*it, *session);
             bool can_del = is_author || session->info.is_app_owner ||
                            GuildMemberHasPermission(git->second.info, session->account_id, session->info.is_app_owner, Perm_ManageMessages);
             if (!can_del) {
@@ -3752,6 +3762,10 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
 
         auto git = guilds_.find(gid);
         if (git == guilds_.end()) { fail("Servidor inválido."); return; }
+        if (!CanUseChannelLocked(*session, gid, cid, ChannelType::Text)) {
+            fail("Sem acesso a este canal.");
+            return;
+        }
         if (session->authenticated &&
             !GuildMemberHasPermission(git->second.info, session->account_id, session->info.is_app_owner, Perm_SendMessages)) {
             fail("Sem permissão para enviar arquivos neste servidor.");
@@ -3881,6 +3895,11 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         if (content.empty() || content.size() > 2000) return;
         auto git = guilds_.find(gid);
         if (git == guilds_.end()) return;
+        // Banido / fora do grupo / canal de outro grupo ou inventado: não entra nada (nem cria fila de mensagens)
+        if (!CanUseChannelLocked(*session, gid, cid, ChannelType::Text)) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sem acesso a este canal."}});
+            return;
+        }
         if (session->authenticated &&
             !GuildMemberHasPermission(git->second.info, session->account_id, session->info.is_app_owner, Perm_SendMessages)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para enviar mensagens neste servidor."}});
@@ -3942,14 +3961,14 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t mid = msg.value("message_id", uint64_t{0});
         std::string content = msg.value("content", std::string{});
         if (content.empty() || content.size() > 2000) return;
+        if (!CanUseChannelLocked(*session, gid, cid, ChannelType::Text)) return;
         auto git = guilds_.find(gid);
         auto cit = channel_messages_.find(cid);
         if (git == guilds_.end() || cit == channel_messages_.end()) return;
 
         for (auto& m : cit->second) {
             if (m.id != mid) continue;
-            bool is_author = (m.author_id == session->peer_id) ||
-                             (session->account_id != 0 && m.author_account_id == session->account_id);
+            const bool is_author = IsMessageAuthor(m, *session);
             if (!is_author && !session->info.is_app_owner) {
                 SendToClient(session, {{"type", "error"}, {"message", "Você só pode editar suas próprias mensagens."}});
                 return;
@@ -3973,6 +3992,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         uint64_t mid = msg.value("message_id", uint64_t{0});
+        if (!CanUseChannelLocked(*session, gid, cid, ChannelType::Text)) return;
         auto git = guilds_.find(gid);
         auto cit = channel_messages_.find(cid);
         if (git == guilds_.end() || cit == channel_messages_.end()) return;
@@ -4008,7 +4028,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         uint64_t mid = msg.value("message_id", uint64_t{0});
-        if (GuildOfChannelLocked(cid) != gid || !CanAccessGuildLocked(*session, gid)) return;
+        if (!CanUseChannelLocked(*session, gid, cid, ChannelType::Text)) return;
         std::string raw_emoji = msg.value("emoji", std::string{});
         std::string emoji;
         for (char ch : raw_emoji) {
@@ -4066,7 +4086,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         if (gid == 0 || cid == 0) return;
-        if (GuildOfChannelLocked(cid) != gid || !CanAccessGuildLocked(*session, gid)) return;
+        if (!CanUseChannelLocked(*session, gid, cid, ChannelType::Text)) return;
         BroadcastToGuildMembersLocked(gid, nlohmann::json{
             {"type", "typing_indicator"},
             {"guild_id", gid},
@@ -4140,6 +4160,10 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         auto git = guilds_.find(gid);
         if (git == guilds_.end()) return;
+        if (!CanUseChannelLocked(*session, gid, cid, ChannelType::Voice)) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sem acesso a este canal de voz."}});
+            return;
+        }
         if (session->authenticated &&
             !GuildMemberHasPermission(git->second.info, session->account_id, session->info.is_app_owner, Perm_ConnectVoice)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para entrar em canais de voz."}});

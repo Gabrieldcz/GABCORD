@@ -233,6 +233,8 @@ private:
     // Câmera: desliga a de quem saiu da call e avisa cada câmera ligada de quantos no canal estão vendo
     void UpdateCameraViewersLocked();
     bool CanAccessGuildLocked(const ClientSession& s, uint64_t gid);
+    // Acesso ao grupo (membro e não banido) + o canal existe nesse grupo e é do tipo pedido
+    bool CanUseChannelLocked(const ClientSession& s, uint64_t gid, uint64_t cid, ChannelType type);
     // Atualização automática: oferece a versão do arquivo update.json (pasta do estado) a quem estiver atrás
     void SendUpdateOfferLocked(const std::shared_ptr<ClientSession>& session);
     // Atualização obrigatória: se a versão do app é antiga, manda o aviso e marca para desconectar (antes de logar)
@@ -312,10 +314,10 @@ private:
     void PostBotChatLocked(uint64_t guild_id, uint64_t channel_id, const std::string& text);
     void AppendBotPeersLocked(std::vector<PeerInfo>& out) const;
     void MusicBotThread(std::shared_ptr<MusicBot> bot);
+    std::string MusicBotLoop(const std::shared_ptr<MusicBot>& bot); // corpo da thread; devolve o motivo da saída
     void BotPostChat(const std::shared_ptr<MusicBot>& bot, const std::string& text);
     void BotBroadcastPeer(const std::shared_ptr<MusicBot>& bot);
     void StopAllMusicBots();
-    std::string MusicBotLoop(const std::shared_ptr<MusicBot>& bot); // corpo da thread; devolve o motivo da saída
 
     // ---- Soundboard do grupo (velox_server_soundboard.cpp) ----
     void HandleSoundboardMessageLocked(const std::shared_ptr<ClientSession>& session, const std::string& type,
