@@ -245,6 +245,7 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
     const float tile_w = (panel_w - S(28.0f) - S(8.0f) * 2.0f) / 3.0f;
     const float tile_h = S(38.0f);
     std::string pending_delete;
+    std::string pending_delete_label;
     auto draw_grid = [&](const std::vector<SbTile>& tiles, const char* idp) {
         for (size_t i = 0; i < tiles.size(); ++i) {
             const SbTile& t = tiles[i];
@@ -270,7 +271,10 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
                 if (!why.empty()) ShowToast(why, ToastKind::Error);
             }
             if (t.can_delete && ImGui::BeginPopupContextItem("##ctx")) {
-                if (ImGui::MenuItem("Apagar som do grupo")) pending_delete = t.key;
+                if (ImGui::MenuItem("Apagar som do grupo")) {
+                    pending_delete = t.key;
+                    pending_delete_label = t.label;
+                }
                 ImGui::EndPopup();
             }
             ImGui::PopID();
@@ -300,7 +304,11 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
     }
     ImGui::EndChild();
 
-    if (!pending_delete.empty()) core_->DeleteSoundboardSound(gid, pending_delete);
+    if (!pending_delete.empty()) {
+        const std::string sid = pending_delete;
+        RequestConfirm("Apagar som", "Apagar o som \"" + pending_delete_label + "\" do grupo? Ele some para todo mundo.",
+                       "Apagar", [this, gid, sid]() { core_->DeleteSoundboardSound(gid, sid); }, kConfirmSoundboard);
+    }
 
     ImGui::Dummy(ImVec2(0, S(2.0f)));
     ImGui::BeginDisabled(custom.size() >= kSoundboardMaxPerGuild);
@@ -309,6 +317,7 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
         sb_add_error_.clear();
     }
     ImGui::EndDisabled();
+    RenderConfirmModal(kConfirmSoundboard);
     ImGui::EndPopup();
 }
 

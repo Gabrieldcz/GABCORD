@@ -229,6 +229,7 @@ add_executable(GABCORD WIN32
     src/client/app_updater.cpp
     src/client/app_ui.cpp
     src/client/app_ui_soundboard.cpp
+    src/client/app_ui_extras.cpp
     src/client/client_main.cpp
     src/client/gabcord.rc
 )

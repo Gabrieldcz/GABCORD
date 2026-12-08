@@ -10,6 +10,7 @@
 #include <imgui.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -356,6 +357,20 @@ private:
     std::string toast_text_;
     ToastKind toast_kind_ = ToastKind::Info;
     uint32_t toast_until_ms_ = 0;
+
+    // ---- Recursos extras (app_ui_extras.cpp) ----
+    // Confirmação "Tem certeza?" antes de ações sem volta. host diz onde o modal é desenhado:
+    // 0 = raiz da janela, 1 = dentro do modal de cargos, 2 = dentro do painel do soundboard
+    enum ConfirmHost { kConfirmRoot = 0, kConfirmRoles = 1, kConfirmSoundboard = 2 };
+    void RequestConfirm(const std::string& title, const std::string& body, const std::string& confirm_label,
+                        std::function<void()> action, int host = kConfirmRoot);
+    void RenderConfirmModal(int host);
+    bool confirm_open_req_ = false;
+    int confirm_host_ = kConfirmRoot;
+    std::string confirm_title_;
+    std::string confirm_body_;
+    std::string confirm_btn_;
+    std::function<void()> confirm_action_;
 };
 
 } // namespace velox

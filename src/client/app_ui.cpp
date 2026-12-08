@@ -1,4 +1,5 @@
 #include "client/app_ui.hpp"
+#include "client/app_ui_shared.hpp"
 #include "client/app_updater.hpp"
 #include "common/app_version.hpp"
 #include "client/gabcord_logo_data.hpp"
@@ -320,6 +321,24 @@ bool DrawAccentSwatchRow(const char* id_prefix, uint32_t& selected_rgb, float sc
 }
 
 } // namespace
+
+namespace ui {
+Palette Pal() {
+    return Palette{kColRailBg, kColSidebarBg, kColMainBg, kColCardBg, kColCardInnerBg, kColInputBg,
+                   kColHairline, kColBorderPane, kColBorderElev, kColInputBorder,
+                   kColHoverRow, kColActiveRow,
+                   kColBlurple, kColBlurpleHov, kColBlurpleAct,
+                   kColSecBtn, kColSecBtnHov,
+                   kColGreen, kColRed, kColAmber, kColGold,
+                   kColTextPrimary, kColTextSecondary, kColTextMuted};
+}
+void PushPrimaryBtn() { PushPrimaryBtnStyle(); }
+void PopPrimaryBtn() { PopPrimaryBtnStyle(); }
+void PushDangerBtn() { PushDangerBtnStyle(); }
+void PopDangerBtn() { PopDangerBtnStyle(); }
+void PushSuccessBtn() { PushSuccessBtnStyle(); }
+void PopSuccessBtn() { PopSuccessBtnStyle(); }
+} // namespace ui
 
 AppUI::~AppUI() {
     Shutdown();
@@ -930,7 +949,11 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
                             PushDangerBtnStyle();
                             if (can_kick) {
                                 if (ImGui::Button("Expulsar", ImVec2(can_ban ? half_w : inner_w, S(30.0f)))) {
-                                    core_->ModerateMember(active_guild->id, peer.id, peer.account_id, "kick_guild");
+                                    const uint64_t gid = active_guild->id;
+                                    const uint32_t pid = peer.id;
+                                    const uint64_t aid = peer.account_id;
+                                    RequestConfirm("Expulsar do servidor", "Expulsar " + peer.username + " do servidor? A pessoa pode voltar com um convite.",
+                                                   "Expulsar", [this, gid, pid, aid]() { core_->ModerateMember(gid, pid, aid, "kick_guild"); });
                                     out_close_popout = true;
                                 }
                                 if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -938,7 +961,11 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
                             }
                             if (can_ban) {
                                 if (ImGui::Button("Banir", ImVec2(can_kick ? half_w : inner_w, S(30.0f)))) {
-                                    core_->ModerateMember(active_guild->id, peer.id, peer.account_id, "ban_guild");
+                                    const uint64_t gid = active_guild->id;
+                                    const uint32_t pid = peer.id;
+                                    const uint64_t aid = peer.account_id;
+                                    RequestConfirm("Banir do servidor", "Banir " + peer.username + "? A pessoa sai e não consegue voltar até alguém tirar o banimento.",
+                                                   "Banir", [this, gid, pid, aid]() { core_->ModerateMember(gid, pid, aid, "ban_guild"); });
                                     out_close_popout = true;
                                 }
                                 if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -1673,7 +1700,9 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
 
                 ImGui::SetCursorScreenPos(ImVec2(rp.x + content_w - S(96.0f), rp.y + S(12.0f)));
                 if (ImGui::Button("Remover", ImVec2(S(86.0f), S(32.0f)))) {
-                    core_->RemoveFriend(fr->account_id);
+                    const uint64_t fid = fr->account_id;
+                    RequestConfirm("Remover amigo", "Remover " + fr->display_name + " (@" + fr->handle + ") da sua lista de amigos?",
+                                   "Remover", [this, fid]() { core_->RemoveFriend(fid); });
                 }
                 if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                 ImGui::SetCursorScreenPos(ImVec2(rp.x, rp.y + row_h));
@@ -1938,10 +1967,17 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
                     ImGui::Dummy(ImVec2(0, S(12.0f)));
                     PushDangerBtnStyle();
                     if (ImGui::Button("Excluir cargo", ImVec2(S(136.0f), S(34.0f)))) {
-                        core_->DeleteRole(active_guild->id, draft_role_.id);
-                        selected_role_id_ = 0;
-                        draft_role_loaded_ = false;
-                        ShowToast("Cargo excluído.", ToastKind::Info);
+                        const uint64_t gid = active_guild->id;
+                        const uint64_t rid = draft_role_.id;
+                        RequestConfirm("Excluir cargo", "Excluir o cargo \"" + draft_role_.name + "\"? Quem tem esse cargo perde as permissões dele.",
+                                       "Excluir", [this, gid, rid]() {
+                                           core_->DeleteRole(gid, rid);
+                                           if (selected_role_id_ == rid) {
+                                               selected_role_id_ = 0;
+                                               draft_role_loaded_ = false;
+                                           }
+                                           ShowToast("Cargo excluído.", ToastKind::Info);
+                                       }, kConfirmRoles);
                     }
                     if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                     PopDangerBtnStyle();
@@ -1992,6 +2028,7 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
         ImGui::Dummy(ImVec2(0, S(8.0f)));
         if (ImGui::Button("Fechar", ImVec2(-1, S(36.0f)))) ImGui::CloseCurrentPopup();
         if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        RenderConfirmModal(kConfirmRoles);
         ImGui::EndPopup();
     }
 }
@@ -3026,6 +3063,7 @@ void AppUI::Render() {
     if (!settings_was_open_) cam_devices_loaded_ = false;
     RenderQuickSwitcherModal(snap);
     RenderAuthConfigModal();
+    RenderConfirmModal(kConfirmRoot);
     icons::RenderPendingTooltip();
 
     ImGui::End();
@@ -3161,7 +3199,9 @@ void AppUI::RenderServerRail(const ClientSnapshot& snap) {
                 ImGui::Separator();
                 ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kColRed));
                 if (ImGui::MenuItem("Excluir servidor")) {
-                    core_->DeleteGuild(g.id);
+                    const uint64_t gid = g.id;
+                    RequestConfirm("Excluir servidor", "Excluir o servidor \"" + g.name + "\" com todos os canais e mensagens? Não dá para desfazer.",
+                                   "Excluir", [this, gid]() { core_->DeleteGuild(gid); });
                 }
                 ImGui::PopStyleColor();
             }
@@ -3701,7 +3741,12 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                 if (can_manage_ch) {
                     ImGui::Separator();
                     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kColRed));
-                    if (ImGui::MenuItem("Excluir canal")) core_->DeleteChannel(active_guild->id, ch.id);
+                    if (ImGui::MenuItem("Excluir canal")) {
+                        const uint64_t gid = active_guild->id;
+                        const uint64_t cid = ch.id;
+                        RequestConfirm("Excluir canal", "Excluir o canal \"" + ch.name + "\"? As mensagens dele somem para todo mundo.",
+                                       "Excluir", [this, gid, cid]() { core_->DeleteChannel(gid, cid); });
+                    }
                     ImGui::PopStyleColor();
                 } else {
                     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "Sem permissão para gerenciar canais");
@@ -3807,7 +3852,12 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                 if (can_manage_ch) {
                     ImGui::Separator();
                     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kColRed));
-                    if (ImGui::MenuItem("Excluir canal")) core_->DeleteChannel(active_guild->id, ch.id);
+                    if (ImGui::MenuItem("Excluir canal")) {
+                        const uint64_t gid = active_guild->id;
+                        const uint64_t cid = ch.id;
+                        RequestConfirm("Excluir canal", "Excluir o canal \"" + ch.name + "\"? As mensagens dele somem para todo mundo.",
+                                       "Excluir", [this, gid, cid]() { core_->DeleteChannel(gid, cid); });
+                    }
                     ImGui::PopStyleColor();
                 } else {
                     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "Sem permissão para gerenciar canais");
@@ -6180,13 +6230,30 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         focus_chat_input_ = true;
     };
 
-    auto delete_msg_now = [&](uint64_t mid) {
-        core_->DeleteChatMessage(active_guild->id, active_text_ch->id, mid);
-        if (editing_msg_id_ == mid) editing_msg_id_ = 0;
-        if (replying_to_msg_id_ == mid) replying_to_msg_id_ = 0;
-        if (hovered_msg_id_ == mid) hovered_msg_id_ = 0;
-        if (ctx_menu_msg_id_ == mid) ctx_menu_msg_id_ = 0;
-        ShowToast("Mensagem apagada!", ToastKind::Info, 1800);
+    // Apaga na hora com Shift (igual ao Discord); sem Shift pergunta antes
+    auto delete_msg_now = [&](const ChatMessage& dm) {
+        const uint64_t gid = active_guild->id;
+        const uint64_t cid = active_text_ch->id;
+        const uint64_t mid = dm.id;
+        auto do_delete = [this, gid, cid, mid]() {
+            core_->DeleteChatMessage(gid, cid, mid);
+            if (editing_msg_id_ == mid) editing_msg_id_ = 0;
+            if (replying_to_msg_id_ == mid) replying_to_msg_id_ = 0;
+            if (hovered_msg_id_ == mid) hovered_msg_id_ = 0;
+            if (ctx_menu_msg_id_ == mid) ctx_menu_msg_id_ = 0;
+            ShowToast("Mensagem apagada!", ToastKind::Info, 1800);
+        };
+        if (ImGui::GetIO().KeyShift) {
+            do_delete();
+            return;
+        }
+        std::string prev = dm.content;
+        if (prev.empty() && !dm.attachments.empty()) prev = "[Anexo: " + dm.attachments[0].filename + "]";
+        for (char& ch : prev) if (ch == '\n' || ch == '\r') ch = ' ';
+        if (prev.size() > 120) prev = prev.substr(0, 117) + "...";
+        RequestConfirm("Apagar mensagem", "Apagar esta mensagem de " + dm.author_name + "?\n\n\"" + prev +
+                       "\"\n\nDica: segure Shift ao clicar para apagar sem esta pergunta.",
+                       "Apagar", std::move(do_delete));
     };
 
     // Abre o único menu de contexto do feed quando uma linha recebeu clique direito
@@ -6289,8 +6356,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             if (icons::IconButton("##q_del", ImVec2(ib_sz, ib_sz), 0, IM_COL32(218, 55, 60, 210),
                                   [this](ImDrawList* d, ImVec2 c, bool h) {
                                       icons::DrawTrash(d, c, S(16.0f), h ? IM_COL32(255, 255, 255, 255) : kColRed);
-                                  }, "Apagar mensagem", S(6.0f))) {
-                delete_msg_now(hm.id);
+                                  }, "Apagar mensagem (Shift: sem perguntar)", S(6.0f))) {
+                delete_msg_now(hm);
             }
         }
         ImGui::PopID();
@@ -6359,7 +6426,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 ImGui::Separator();
                 ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kColRed));
                 if (ImGui::MenuItem("Apagar mensagem")) {
-                    delete_msg_now(cm->id);
+                    delete_msg_now(*cm);
                 }
                 ImGui::PopStyleColor();
             }
@@ -7844,14 +7911,22 @@ void AppUI::RenderPeerContextMenu(const PeerInfo& peer, const GuildInfo* active_
                 if (can_kick) {
                     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kColRed));
                     if (ImGui::MenuItem("Expulsar do servidor")) {
-                        core_->ModerateMember(active_guild->id, peer.id, peer.account_id, "kick_guild");
+                        const uint64_t gid = active_guild->id;
+                        const uint32_t pid = peer.id;
+                        const uint64_t aid = peer.account_id;
+                        RequestConfirm("Expulsar do servidor", "Expulsar " + peer.username + " do servidor? A pessoa pode voltar com um convite.",
+                                       "Expulsar", [this, gid, pid, aid]() { core_->ModerateMember(gid, pid, aid, "kick_guild"); });
                     }
                     ImGui::PopStyleColor();
                 }
                 if (can_ban) {
                     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kColRed));
                     if (ImGui::MenuItem("Banir do servidor")) {
-                        core_->ModerateMember(active_guild->id, peer.id, peer.account_id, "ban_guild");
+                        const uint64_t gid = active_guild->id;
+                        const uint32_t pid = peer.id;
+                        const uint64_t aid = peer.account_id;
+                        RequestConfirm("Banir do servidor", "Banir " + peer.username + "? A pessoa sai e não consegue voltar até alguém tirar o banimento.",
+                                       "Banir", [this, gid, pid, aid]() { core_->ModerateMember(gid, pid, aid, "ban_guild"); });
                     }
                     ImGui::PopStyleColor();
                 }
@@ -8681,16 +8756,26 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             const bool own_local_host = (snap.host_running && !snap.host_is_failover);
             if (draw_danger_nav("##cfg_leave_srv", own_local_host ? "Encerrar servidor" : "Sair do servidor",
                                 body_h - S(94.0f))) {
-                if (own_local_host) core_->StopLocalHost(true);
-                else core_->LeaveCurrentServer();
+                const std::string srv_name = snap.server_name.empty() ? std::string("servidor") : snap.server_name;
+                if (own_local_host) {
+                    RequestConfirm("Encerrar servidor", "Encerrar o servidor \"" + srv_name + "\" que está rodando neste PC? Todo mundo nele cai.",
+                                   "Encerrar", [this]() { core_->StopLocalHost(true); });
+                } else {
+                    RequestConfirm("Sair do servidor", "Sair do servidor \"" + srv_name + "\"? Para voltar você vai precisar do link de convite.",
+                                   "Sair", [this]() { core_->LeaveCurrentServer(); });
+                }
                 should_close = true;
                 ImGui::CloseCurrentPopup();
             }
         }
         if (draw_danger_nav("##cfg_logout", "Sair da conta", body_h - S(48.0f))) {
-            core_->AuthLogout();
-            viewing_friends_ = false;
-            viewing_voice_stage_ = false;
+            const std::string who = snap.self_account.email.empty() ? core_->Config().username : snap.self_account.email;
+            RequestConfirm("Sair da conta", "Sair da conta " + who + " neste PC? Você vai precisar entrar de novo com e-mail e senha.",
+                           "Sair", [this]() {
+                               core_->AuthLogout();
+                               viewing_friends_ = false;
+                               viewing_voice_stage_ = false;
+                           });
             should_close = true;
             ImGui::CloseCurrentPopup();
         }
