@@ -641,7 +641,7 @@ void VeloxServer::LoadState() {
             }
         }
     } catch (...) {
-        Log("[Server] Aviso: nao foi possivel carregar estado salvo; iniciando limpo.");
+        Log("[Server] Aviso: não foi possível carregar o estado salvo; iniciando limpo.");
     }
 }
 

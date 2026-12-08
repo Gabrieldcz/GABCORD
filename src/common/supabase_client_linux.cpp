@@ -49,13 +49,13 @@ SbCurlResp SupabaseGetCurl(const AuthServerConfig& cfg, const std::string& path_
     const std::string base = cfg.EffectiveSupabaseUrl();
     const std::string key = cfg.EffectiveSupabaseAnonKey();
     if (base.empty() || key.empty()) {
-        res.error = "Supabase nao configurado.";
+        res.error = "Supabase não configurado.";
         return res;
     }
 
     CURL* curl = curl_easy_init();
     if (!curl) {
-        res.error = "libcurl indisponivel.";
+        res.error = "libcurl indisponível.";
         return res;
     }
 
@@ -172,7 +172,7 @@ bool ParseHttpsHostAndBasePath(const std::string& url, std::string& out_host,
 SupabaseAuthResult SupabaseVerifyAccessToken(const AuthServerConfig& cfg, const std::string& access_token) {
     SupabaseAuthResult out{};
     if (access_token.size() < 20) {
-        out.error = "Token invalido.";
+        out.error = "Token inválido.";
         return out;
     }
     SbCurlResp hr = SupabaseGetCurl(cfg, "/auth/v1/user", access_token);
@@ -187,7 +187,7 @@ SupabaseAuthResult SupabaseVerifyAccessToken(const AuthServerConfig& cfg, const 
         out.ok = !out.user_uuid.empty() && !out.email.empty();
         return out;
     } catch (...) {
-        out.error = "Resposta invalida do Supabase.";
+        out.error = "Resposta inválida do Supabase.";
         return out;
     }
 }

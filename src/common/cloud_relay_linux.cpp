@@ -77,7 +77,7 @@ SupabaseRelaySession::~SupabaseRelaySession() { Stop(); }
 
 bool SupabaseRelaySession::Start(const AuthServerConfig&, const std::string&, const std::string&,
                                  uint32_t, OnPacketFn, int) {
-    last_error_ = "Servidor Linux dedicado opera em UDP/TCP direto sem necessidade de Cloud Relay.";
+    last_error_ = "O servidor Linux dedicado usa UDP/TCP direto e não precisa do Relay na Nuvem.";
     return false;
 }
 

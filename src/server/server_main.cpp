@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
     std::string invite_link = velox::EncodeInviteLink(link_data);
 
     std::printf("\nStatus Rede: %s\n", nat.summary.c_str());
-    std::printf("IP Publico:  %s:%u\n", link_data.public_ipv4.empty() ? "(nao detectado)" : link_data.public_ipv4.c_str(), link_data.port);
+    std::printf("IP Publico:  %s:%u\n", link_data.public_ipv4.empty() ? "(não detectado)" : link_data.public_ipv4.c_str(), link_data.port);
     if (!link_data.invite_code.empty()) {
         std::printf("Codigo:      %s\n", link_data.invite_code.c_str());
     }

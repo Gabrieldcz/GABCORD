@@ -386,19 +386,19 @@ EmailSendResult SendVerificationEmail(const AuthServerConfig& cfg,
 
 GoogleOAuthResult RunGoogleOAuthDesktopFlow(const AuthServerConfig&, std::atomic<bool>&, int) {
     GoogleOAuthResult r{};
-    r.error = "Fluxo OAuth desktop indisponivel no servidor headless Linux.";
+    r.error = "Login pelo navegador não está disponível no servidor Linux.";
     return r;
 }
 
 GoogleOAuthResult VerifyGoogleAccessToken(const std::string& access_token) {
     GoogleOAuthResult res{};
     if (access_token.size() < 16) {
-        res.error = "Token Google invalido.";
+        res.error = "Token do Google inválido.";
         return res;
     }
     CURL* curl = curl_easy_init();
     if (!curl) {
-        res.error = "libcurl indisponivel.";
+        res.error = "libcurl indisponível.";
         return res;
     }
     std::string body;
@@ -414,7 +414,7 @@ GoogleOAuthResult VerifyGoogleAccessToken(const std::string& access_token) {
     curl_slist_free_all(hdrs);
     curl_easy_cleanup(curl);
     if (rc != CURLE_OK || status != 200) {
-        res.error = "Falha ao validar token Google.";
+        res.error = "Falha ao validar o token do Google.";
         return res;
     }
     try {
@@ -426,7 +426,7 @@ GoogleOAuthResult VerifyGoogleAccessToken(const std::string& access_token) {
         res.access_token = access_token;
         res.ok = !res.google_sub.empty() && !res.email.empty();
     } catch (...) {
-        res.error = "Resposta Google invalida.";
+        res.error = "Resposta inválida do Google.";
     }
     return res;
 }
