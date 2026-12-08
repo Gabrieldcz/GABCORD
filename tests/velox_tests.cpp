@@ -5685,6 +5685,189 @@ void TestSoundboard() {
     cleanup();
 }
 
+// Revisão do servidor: UTF-8, banido, canal inventado, autoria pela conta, cargos, limite de upload e estado corrompido
+void TestServerReviewHardening() {
+    std::printf("\n=== Revisão do servidor (acesso, cargos, upload, estado corrompido) ===\n");
+
+    // 1. Truncar UTF-8 sem partir caractere (e o JSON continua válido)
+    {
+        const std::string s = "a\xC3\xA7\xC3\xA3o"; // "ação"
+        const std::string t2 = TruncateUtf8(s, 2), t3 = TruncateUtf8(s, 3), t9 = TruncateUtf8(s, 9);
+        bool dump_ok = true;
+        try { (void)nlohmann::json{{"x", t2}}.dump(); } catch (...) { dump_ok = false; }
+        CHECK(t2 == "a" && t3 == "a\xC3\xA7" && t9 == s && dump_ok, "Revisão: TruncateUtf8 não parte caractere acentuado");
+    }
+
+    WinsockGuard wsa;
+    const std::string st_file = "velox_test_review_state.json";
+    const std::string outbox = "velox_test_review_outbox.json";
+    auto cleanup = [&]() {
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(".", ec)) {
+            const std::string n = e.path().filename().string();
+            if (n.rfind(st_file, 0) == 0) std::filesystem::remove_all(e.path(), ec);
+        }
+        std::remove(outbox.c_str());
+    };
+    cleanup();
+
+    AuthServerConfig acfg{};
+    acfg.owner_email = "dono@rev.test";
+    acfg.dev_local_outbox_path = outbox;
+    uint64_t gid = 0, tcid = 0;
+    {
+        VeloxServer server;
+        server.SetAuthConfig(acfg);
+        CHECK(server.Start(0, st_file, "RevHub"), "Revisão: servidor de teste sobe");
+        AudioTestClient own, b, c;
+        uint64_t own_aid = 0, b_aid = 0, c_aid = 0;
+        const bool reg = RegisterAudioTestAccount(own, server.TcpPort(), outbox, "dono@rev.test", "dono_rev", "Dono", own_aid) &&
+                         RegisterAudioTestAccount(b, server.TcpPort(), outbox, "bia@rev.test", "bia_rev", "Bia", b_aid) &&
+                         RegisterAudioTestAccount(c, server.TcpPort(), outbox, "caio@rev.test", "caio_rev", "Caio", c_aid);
+        CHECK(reg, "Revisão: três contas registradas");
+        nlohmann::json ss;
+        if (own.WaitFor([](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "state_sync" && m.contains("guilds") && !m["guilds"].empty();
+            }, 3000, &ss)) {
+            const auto guilds = ss["guilds"].get<std::vector<GuildInfo>>();
+            gid = guilds.front().id;
+            for (const auto& ch : guilds.front().channels) if (ch.type == ChannelType::Text) { tcid = ch.id; break; }
+        }
+        CHECK(gid != 0 && tcid != 0, "Revisão: grupo e canal de texto encontrados");
+        auto chat_with = [](const std::string& txt) {
+            return [txt](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "chat_message" && m.contains("message") &&
+                       m["message"].value("content", std::string{}) == txt;
+            };
+        };
+
+        // Canal inventado: erro e nada é criado
+        own.DropBacklog();
+        own.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", 987654321ull}, {"content", "fantasma"}});
+        nlohmann::json err;
+        const bool got_err = own.WaitType("error", 2000, &err);
+        CHECK(got_err && err.value("message", std::string{}).find("canal") != std::string::npos &&
+                  !own.WaitFor(chat_with("fantasma"), 400),
+              "Revisão: mensagem para canal que não existe é recusada");
+
+        // Autoria pela conta: Bia manda, reconecta (outro peer_id) e ainda edita a própria mensagem
+        b.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "da bia"}});
+        nlohmann::json bm;
+        CHECK(own.WaitFor(chat_with("da bia"), 3000, &bm), "Revisão: mensagem da Bia chega");
+        const uint64_t bmid = bm["message"].value("id", uint64_t{0});
+        c.tcp.SendJsonFrame({{"type", "edit_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"message_id", bmid},
+                             {"content", "hackeado"}});
+        CHECK(c.WaitType("error", 2000), "Revisão: outra conta não edita a mensagem da Bia");
+        b.tcp.Close();
+        AudioTestClient b2;
+        bool relog = ConnectTls(b2.tcp, "127.0.0.1", server.TcpPort(), 2000);
+        b2.tcp.SendJsonFrame({{"type", "auth_login"}, {"email", "bia@rev.test"}, {"password", "SenhaBoa123!"}});
+        relog = relog && b2.WaitType("welcome", 4000, &b2.welcome);
+        const uint32_t new_pid = b2.welcome.value("peer_id", 0u);
+        b2.tcp.SendJsonFrame({{"type", "edit_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"message_id", bmid},
+                              {"content", "da bia (editada)"}});
+        CHECK(relog && new_pid != b.pid && b2.WaitFor([](const nlohmann::json& m) {
+                  return m.value("type", std::string{}) == "message_updated" &&
+                         m["message"].value("content", std::string{}) == "da bia (editada)";
+              }, 3000),
+              "Revisão: a Bia edita a própria mensagem depois de reconectar (autoria pela conta)");
+
+        // Limite de upload: acima de 100 MB é recusado
+        own.DropBacklog();
+        own.tcp.SendJsonFrame({{"type", "file_upload_init"}, {"client_req_id", "grande"}, {"guild_id", gid},
+                               {"channel_id", tcid}, {"filename", "enorme.bin"}, {"size_bytes", 101ull * 1024ull * 1024ull},
+                               {"mime_type", "application/octet-stream"}, {"caption", ""}, {"is_image", false}, {"is_gif", false}});
+        nlohmann::json upr;
+        CHECK(own.WaitType("file_upload_ready", 3000, &upr) && !upr.value("ok", true) &&
+                  upr.value("error", std::string{}).find("100 MB") != std::string::npos,
+              "Revisão: upload acima de 100 MB é recusado com mensagem clara");
+
+        // Cargos: quem só gerencia cargos não cria um "Administrador" nem mexe no @everyone
+        own.tcp.SendJsonFrame({{"type", "create_role"}, {"guild_id", gid}, {"name", "Gerente"}, {"color", 0x22AA22},
+                               {"permissions", Perm_ManageRoles | Perm_SendMessages}});
+        uint64_t gerente = 0, everyone = 0;
+        own.WaitFor([&](const nlohmann::json& m) {
+            if (m.value("type", std::string{}) != "state_sync" || !m.contains("guilds")) return false;
+            for (const auto& g : m["guilds"].get<std::vector<GuildInfo>>()) {
+                for (const auto& r : g.roles) {
+                    if (r.name == "Gerente") gerente = r.id;
+                    if (r.is_default) everyone = r.id;
+                }
+            }
+            return gerente != 0;
+        }, 3000);
+        own.tcp.SendJsonFrame({{"type", "assign_role"}, {"guild_id", gid}, {"target_account_id", c_aid}, {"role_id", gerente},
+                               {"assign", true}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        c.DropBacklog();
+        c.tcp.SendJsonFrame({{"type", "create_role"}, {"guild_id", gid}, {"name", "Hack"}, {"color", 0xFF0000},
+                             {"permissions", kAllRolePerms}});
+        uint32_t hack_perms = 0xFFFFFFFFu;
+        const bool hack_seen = c.WaitFor([&](const nlohmann::json& m) {
+            if (m.value("type", std::string{}) != "state_sync" || !m.contains("guilds")) return false;
+            for (const auto& g : m["guilds"].get<std::vector<GuildInfo>>()) {
+                for (const auto& r : g.roles) if (r.name == "Hack") { hack_perms = r.permissions; return true; }
+            }
+            return false;
+        }, 3000);
+        if (!hack_seen || (hack_perms & Perm_Administrator)) std::printf("    (gerente=%llu visto=%d perms=0x%X)\n", static_cast<unsigned long long>(gerente), hack_seen ? 1 : 0, hack_perms);
+        CHECK(gerente != 0 && hack_seen && (hack_perms & Perm_Administrator) == 0 && (hack_perms & ~(kDefaultEveryonePerms | Perm_ManageRoles | Perm_SendMessages)) == 0,
+              "Revisão: cargo criado só tem permissões que quem criou já tinha");
+        c.DropBacklog();
+        c.tcp.SendJsonFrame({{"type", "update_role"}, {"guild_id", gid}, {"role_id", everyone}, {"permissions", 0}});
+        CHECK(everyone != 0 && c.WaitType("error", 2000), "Revisão: só dono/administrador edita o @everyone");
+
+        // Banido não manda mais mensagem
+        own.tcp.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", gid}, {"target_peer_id", c.pid},
+                               {"target_account_id", c_aid}, {"action", "ban_guild"}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        own.DropBacklog();
+        c.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "banido falando"}});
+        CHECK(!own.WaitFor(chat_with("banido falando"), 800), "Revisão: banido não manda mensagem no grupo");
+
+        own.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "persistida"}});
+        CHECK(own.WaitFor(chat_with("persistida"), 3000), "Revisão: mensagem para conferir a persistência");
+        server.Stop();
+    }
+
+    // 2. Sobe de novo (o arquivo bom vira .bak), corrompe o principal e sobe outra vez
+    {
+        VeloxServer server;
+        server.SetAuthConfig(acfg);
+        CHECK(server.Start(0, st_file, "RevHub"), "Revisão: servidor reinicia com o estado salvo");
+        server.Stop();
+    }
+    const bool bak_ok = std::filesystem::exists(st_file + ".bak");
+    {
+        std::ofstream f(st_file, std::ios::binary | std::ios::trunc);
+        f << "{\"guilds\": [ lixo";
+    }
+    {
+        VeloxServer server;
+        server.SetAuthConfig(acfg);
+        server.SetAllowGuestsForTesting(true);
+        CHECK(server.Start(0, st_file, "RevHub"), "Revisão: servidor sobe com o estado corrompido");
+        bool corrupt_kept = false;
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(".", ec)) {
+            if (e.path().filename().string().rfind(st_file + ".corrupt-", 0) == 0) corrupt_kept = true;
+        }
+        AudioTestClient g;
+        bool restored = ConnectAudioTestClient(g, server.TcpPort(), "Visitante");
+        g.tcp.SendJsonFrame({{"type", "fetch_history"}, {"guild_id", gid}, {"channel_id", tcid}, {"all", true}});
+        nlohmann::json h;
+        restored = restored && g.WaitType("chat_history", 3000, &h);
+        bool found = false;
+        if (restored) {
+            for (const auto& m : h["messages"]) if (m.value("content", std::string{}) == "persistida") found = true;
+        }
+        CHECK(bak_ok && corrupt_kept && found,
+              "Revisão: estado corrompido é guardado como .corrupt-* e o servidor volta do .bak");
+        server.Stop();
+    }
+    cleanup();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5712,6 +5895,12 @@ int main(int argc, char** argv) {
         TestSoundboard();
         CoUninitialize();
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "BOT/SOUNDBOARD OK" : "BOT/SOUNDBOARD COM FALHAS", g_failures);
+        return (g_failures == 0) ? 0 : 1;
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--server-review-only") {
+        TestServerReviewHardening();
+        CoUninitialize();
+        std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "REVISÃO DO SERVIDOR OK" : "REVISÃO DO SERVIDOR COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
     }
     if (argc >= 2 && std::string(argv[1]) == "--audio-only") {
@@ -5753,6 +5942,7 @@ int main(int argc, char** argv) {
     TestCameraCalls();
     TestMusicBotServer();
     TestSoundboard();
+    TestServerReviewHardening();
     TestScreenShareCursor();
 
     // Benchmarks reais de encode + decode + renderização em hardware na GPU!
