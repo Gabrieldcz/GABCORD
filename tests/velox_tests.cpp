@@ -2337,14 +2337,22 @@ void TestV2OptimizationsRosterAndChatFeatures() {
             s.SendJsonFrame({{"type", "auth_register"}, {"email", email}, {"handle", handle},
                              {"display_name", name}, {"password", "SecretPass123!"}});
             nlohmann::json r1;
-            if (!wait_type(s, "auth_result", r1) || !r1.value("ok", false)) return false;
+            if (!wait_type(s, "auth_result", r1) || !r1.value("ok", false)) {
+                std::printf("  [diag] auth_register de %s falhou: %s\n", email.c_str(), r1.dump().c_str());
+                return false;
+            }
             std::string code = read_outbox();
-            if (code.size() != 6) return false;
+            if (code.size() != 6) { std::printf("  [diag] código do e-mail não achado\n"); return false; }
             s.SendJsonFrame({{"type", "auth_verify_code"}, {"email", email}, {"code", code}});
             nlohmann::json r2;
-            if (!wait_type(s, "auth_result", r2) || !r2.value("ok", false)) return false;
+            if (!wait_type(s, "auth_result", r2) || !r2.value("ok", false)) {
+                std::printf("  [diag] auth_verify_code de %s falhou: %s\n", email.c_str(), r2.dump().c_str());
+                return false;
+            }
             out_tok = r2.value("session_token", std::string{});
-            return wait_type(s, "welcome", out_wel);
+            const bool w = wait_type(s, "welcome", out_wel);
+            if (!w) std::printf("  [diag] welcome de %s não chegou\n", email.c_str());
+            return w;
         };
 
         VeloxServer srv;
@@ -6194,8 +6202,27 @@ void TestAppRevisionFixes() {
     }
 }
 
+// O servidor restaura o estado do .bak quando o arquivo principal some: apaga as cópias de segurança
+// deixadas por rodadas anteriores, senão um teste que "começa limpo" herdaria contas e mensagens antigas
+static void RemoveLeftoverTestBackups() {
+    std::error_code ec;
+    for (const auto& dir : {std::filesystem::temp_directory_path(ec), std::filesystem::current_path(ec)}) {
+        std::error_code ec2;
+        for (const auto& e : std::filesystem::directory_iterator(dir, ec2)) {
+            const std::string n = e.path().filename().string();
+            const bool ours = n.rfind("gabcord_", 0) == 0 || n.rfind("velox_test", 0) == 0;
+            const bool backup = n.find(".bak") != std::string::npos || n.find(".corrupt-") != std::string::npos;
+            if (ours && backup) {
+                std::error_code ec3;
+                std::filesystem::remove_all(e.path(), ec3);
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    RemoveLeftoverTestBackups();
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     if (argc >= 2 && std::string(argv[1]) == "--recursos-only") {
@@ -6233,6 +6260,11 @@ int main(int argc, char** argv) {
         TestServerReviewHardening();
         CoUninitialize();
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "REVISÃO DO SERVIDOR OK" : "REVISÃO DO SERVIDOR COM FALHAS", g_failures);
+        return (g_failures == 0) ? 0 : 1;
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--v2-only") {
+        TestV2OptimizationsRosterAndChatFeatures();
+        CoUninitialize();
         return (g_failures == 0) ? 0 : 1;
     }
     if (argc >= 2 && std::string(argv[1]) == "--rev-only") {
