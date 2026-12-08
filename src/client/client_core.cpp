@@ -4012,6 +4012,7 @@ bool ClientCore::StartScreenShare(const StreamSettings& settings) {
     {
         std::lock_guard<std::mutex> dlk(decode_q_mtx_);
         decode_queue_.clear();
+        decode_wait_keyframe_ = false;
     }
     {
         std::lock_guard<std::mutex> tlk(telem_mtx_);
@@ -4120,6 +4121,7 @@ void ClientCore::WatchStream(uint32_t streamer_id) {
     {
         std::lock_guard<std::mutex> lk(decode_q_mtx_);
         decode_queue_.clear();
+        decode_wait_keyframe_ = false;
     }
     {
         std::lock_guard<std::mutex> lk(telem_mtx_);
@@ -4687,6 +4689,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
             {
                 std::lock_guard<std::mutex> dlk(decode_q_mtx_);
                 decode_queue_.clear();
+                decode_wait_keyframe_ = false;
             }
             std::lock_guard<std::mutex> lk(telem_mtx_);
             telem_.active = false;
@@ -5289,16 +5292,38 @@ void ClientCore::UdpRecvLoop() {
     }
 }
 
+void ClientCore::RequestStreamKeyframeThrottled() {
+    const uint32_t now = NowSteadyMs();
+    const uint32_t last = last_decode_pli_ms_.load(std::memory_order_relaxed);
+    if (last != 0 && (now - last) < 600u) return;
+    last_decode_pli_ms_.store(now == 0 ? 1u : now, std::memory_order_relaxed);
+    const uint32_t sid = watching_streamer_id_.load(std::memory_order_relaxed);
+    if (sid != 0) SendVideoPli(sid);
+}
+
 void ClientCore::EnqueueVideoForDecode(AssembledVideoFrame&& frame) {
-    std::lock_guard<std::mutex> lk(decode_q_mtx_);
-    // Teto apertado de 3 quadros mantém a latência do espectador mínima; keyframes IDR novos descartam na hora os quadros velhos
-    if (frame.keyframe && decode_queue_.size() >= 2) {
-        decode_queue_.clear();
-    } else if (decode_queue_.size() >= 3) {
-        decode_queue_.pop_front();
+    bool need_kf = false;
+    {
+        std::lock_guard<std::mutex> lk(decode_q_mtx_);
+        // Teto apertado de 3 quadros mantém a latência do espectador mínima; keyframes IDR novos descartam na hora os quadros velhos
+        if (frame.keyframe) {
+            decode_queue_.clear();
+            decode_wait_keyframe_ = false;
+        } else if (decode_wait_keyframe_) {
+            need_kf = true; // quadro P sem a referência: decodificar daria imagem quebrada
+        } else if (decode_queue_.size() >= 3) {
+            // Decodificação atrasou: jogar fora um quadro P quebra os seguintes. Como na câmera:
+            // limpa a fila e espera o próximo quadro-chave
+            decode_queue_.clear();
+            decode_wait_keyframe_ = true;
+            need_kf = true;
+        }
+        if (!need_kf) {
+            decode_queue_.push_back(std::move(frame));
+            decode_q_cv_.notify_one();
+        }
     }
-    decode_queue_.push_back(std::move(frame));
-    decode_q_cv_.notify_one();
+    if (need_kf) RequestStreamKeyframeThrottled();
 }
 
 void ClientCore::StreamCaptureLoop(StreamSettings settings) {
@@ -5787,23 +5812,35 @@ void ClientCore::VideoDecodeLoop() {
         }
 
         auto t0 = std::chrono::steady_clock::now();
-        decoded.clear();
-        decoder.Decode(frame.bitstream.data(), frame.bitstream.size(),
-                       static_cast<uint64_t>(frame.timestamp_ms) * 10000ULL, decoded);
+        size_t n_dec = 0;
+        // Pool reaproveitado: os planos Y/UV voltam da interface por troca (sem ~3 MB novos por quadro)
+        const bool dec_ok = decoder.DecodeInto(frame.bitstream.data(), frame.bitstream.size(),
+                                               static_cast<uint64_t>(frame.timestamp_ms) * 10000ULL, decoded, n_dec);
         auto t1 = std::chrono::steady_clock::now();
         float dec_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
 
-        if (!decoded.empty()) {
+        if (!dec_ok) {
+            // Quadro quebrado: não decodifica mais nada até o próximo quadro-chave
+            {
+                std::lock_guard<std::mutex> qlk(decode_q_mtx_);
+                decode_queue_.clear();
+                decode_wait_keyframe_ = true;
+            }
+            RequestStreamKeyframeThrottled();
+            continue;
+        }
+
+        if (n_dec > 0) {
             last_video_decoded_ms_.store(NowSteadyMs(), std::memory_order_relaxed);
-            auto& latest = decoded.back();
+            auto& latest = decoded[n_dec - 1];
             uint32_t w = latest.width;
             uint32_t h = latest.height;
             {
                 std::lock_guard<std::mutex> lk(latest_frame_mtx_);
-                latest_frame_ = std::move(latest);
+                std::swap(latest_frame_, latest); // o quadro antigo volta para o pool
                 has_new_frame_ = true;
             }
-            fps_frames += static_cast<uint32_t>(decoded.size());
+            fps_frames += static_cast<uint32_t>(n_dec);
 
             auto now = std::chrono::steady_clock::now();
             double dt = std::chrono::duration<double>(now - fps_t0).count();
@@ -6227,7 +6264,8 @@ bool ClientCore::HasUnread(uint64_t channel_id) const {
 bool ClientCore::ConsumeLatestVideoFrame(DecodedNv12Frame& out_frame) {
     std::lock_guard<std::mutex> lk(latest_frame_mtx_);
     if (!has_new_frame_) return false;
-    out_frame = std::move(latest_frame_);
+    // Troca em vez de mover: os buffers que a interface já usou voltam para o decodificador reaproveitar
+    std::swap(out_frame, latest_frame_);
     has_new_frame_ = false;
     return true;
 }

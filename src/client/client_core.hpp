@@ -647,6 +647,9 @@ private:
     std::mutex decode_q_mtx_;
     std::condition_variable decode_q_cv_;
     std::deque<AssembledVideoFrame> decode_queue_;
+    bool decode_wait_keyframe_ = false;            // sob decode_q_mtx_: quadro jogado fora/quebrado, só volta no próximo quadro-chave
+    std::atomic<uint32_t> last_decode_pli_ms_{0};  // limita o pedido de quadro-chave a um a cada 600 ms
+    void RequestStreamKeyframeThrottled();
 
     std::mutex latest_frame_mtx_;
     DecodedNv12Frame latest_frame_;
@@ -683,6 +686,8 @@ private:
     uint64_t cam_view_key_ = 0; // canal de voz para o qual o "camera_view" ligado foi avisado (0 = desligado)
     std::mutex cam_frames_mtx_;
     std::unordered_map<uint32_t, DecodedNv12Frame> cam_frames_;
+    std::vector<DecodedNv12Frame> cam_free_frames_; // sob cam_frames_mtx_: quadros já mostrados, reaproveitados (sem alocar por quadro)
+    DecodedNv12Frame TakeFreeCamFrameLocked();
 
     void EnsureVideoCodecCapsProbed() const;
     mutable std::once_flag codec_caps_once_;

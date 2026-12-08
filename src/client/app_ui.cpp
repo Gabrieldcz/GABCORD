@@ -2836,7 +2836,7 @@ void AppUI::Render() {
         last_rendered_stream_key_ = cur_stream_key;
     }
 
-    DecodedNv12Frame new_frame;
+    static DecodedNv12Frame new_frame; // fica entre quadros: os buffers vão e voltam do decodificador por troca
     if (core_->ConsumeLatestVideoFrame(new_frame) && cur_stream_key != 0) {
         nv12_renderer_.UploadAndConvert(new_frame.y_plane.data(), new_frame.y_stride,
                                         new_frame.uv_plane.data(), new_frame.uv_stride,
