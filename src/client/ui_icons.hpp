@@ -171,6 +171,28 @@ inline void DrawScreenShare(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
     dl->AddPolyline(chev, 3, col, 0, t * 1.05f);
 }
 
+inline void DrawCamera(ImDrawList* dl, ImVec2 c, float s, ImU32 col, bool off = false) {
+    // Filmadora: corpo arredondado + lente em trapézio à direita (estilo do botão de vídeo do Discord)
+    float r = s * 0.47f;
+    float t = std::max(1.7f, s * 0.115f);
+    const float bx0 = c.x - r * 0.95f, bx1 = c.x + r * 0.30f;
+    const float by0 = c.y - r * 0.55f, by1 = c.y + r * 0.55f;
+    dl->AddRectFilled(ImVec2(bx0, by0), ImVec2(bx1, by1), col, std::max(2.5f, r * 0.24f));
+    ImVec2 lens[4] = {
+        {bx1 + r * 0.10f, c.y - r * 0.16f},
+        {c.x + r * 0.95f, c.y - r * 0.50f},
+        {c.x + r * 0.95f, c.y + r * 0.50f},
+        {bx1 + r * 0.10f, c.y + r * 0.16f}
+    };
+    dl->AddConvexPolyFilled(lens, 4, col);
+    if (off) {
+        detail::DrawSlashCutout(dl,
+                                ImVec2(c.x - r * 0.88f, c.y - r * 0.86f),
+                                ImVec2(c.x + r * 0.88f, c.y + r * 0.86f),
+                                t, IM_COL32(242, 63, 66, 255));
+    }
+}
+
 inline void DrawHangup(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
     // Fone de telefone clássico curvado para baixo com pontas arredondadas de ouvido/boca
     float r = s * 0.48f;

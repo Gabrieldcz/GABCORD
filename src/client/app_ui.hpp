@@ -10,6 +10,7 @@
 #include <imgui.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -113,6 +114,14 @@ private:
     static std::string FormatCallDuration(uint32_t elapsed_ms);
     static void OpenExternalUrl(const std::string& url);
 
+    // Câmera na call (grade de câmeras, tela ampliada, configurações)
+    void ToggleCamera(const ClientSnapshot& snap);
+    void UpdateCameraTextures(const ClientSnapshot& snap, bool grid_visible);
+    void ReleaseCameraTextures();
+    ID3D11ShaderResourceView* CameraSrv(uint32_t key, float& out_aspect) const;
+    bool RenderCameraFocus(const ClientSnapshot& snap);
+    void RenderCameraSettings(const ClientSnapshot& snap);
+
     void RefreshDevicesAndMonitors();
     void EnsureValidSelections(const ClientSnapshot& snap);
     void ShowToast(const std::string& msg, ToastKind kind = ToastKind::Info, uint32_t duration_ms = 2600);
@@ -132,6 +141,14 @@ private:
     ID3D11Device* device_ = nullptr;
     ClientCore* core_ = nullptr;
     GpuNv12Renderer nv12_renderer_;
+    ID3D11DeviceContext* ctx_ = nullptr;
+    std::unordered_map<uint32_t, std::unique_ptr<GpuNv12Renderer>> cam_renderers_; // id do peer -> textura da câmera
+    std::vector<std::pair<uint32_t, DecodedNv12Frame>> cam_frames_scratch_;
+    bool camera_focus_active_ = false;
+    uint32_t camera_focus_key_ = 0;
+    std::vector<CameraDeviceInfo> cam_devices_;
+    bool cam_devices_loaded_ = false;
+    bool camera_test_open_ = false;
     MediaTextureCache media_cache_;
 
     ID3D11Texture2D* logo_tex_ = nullptr;

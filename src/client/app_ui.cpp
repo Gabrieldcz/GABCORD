@@ -418,6 +418,7 @@ uint32_t AppUI::ResolveServerColorRgb(uint32_t guild_accent_rgb) const {
 bool AppUI::Init(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* ctx, ClientCore* core) {
     hwnd_ = hwnd;
     device_ = device;
+    ctx_ = ctx;
     core_ = core;
     if (!nv12_renderer_.Init(device, ctx)) return false;
     CreateLogoTexture(device, core_ ? core_->Config().ui_theme : 0);
@@ -444,12 +445,15 @@ void AppUI::OnDeviceLost() {
     logo_tex_theme_ = -1;
     device_ = nullptr;
     nv12_renderer_.Shutdown();
+    ReleaseCameraTextures();
+    ctx_ = nullptr;
 }
 
 bool AppUI::OnDeviceRestored(ID3D11Device* device, ID3D11DeviceContext* ctx) {
     OnDeviceLost();
     if (!device || !ctx) return false;
     device_ = device;
+    ctx_ = ctx;
     if (!nv12_renderer_.Init(device, ctx)) return false;
     CreateLogoTexture(device, core_ ? core_->Config().ui_theme : 0);
     media_cache_.Init(device);
@@ -465,6 +469,7 @@ void AppUI::Shutdown() {
 void AppUI::OnEnterBackground() {
     nv12_renderer_.Clear();
     last_rendered_stream_key_ = 0;
+    ReleaseCameraTextures();
     media_cache_.TrimChatPreviews();
 }
 
@@ -560,6 +565,7 @@ PeerInfo AppUI::BuildSelfPeerInfo(const ClientSnapshot& snap) const {
     p.voice_guild_id = snap.active_voice_guild_id;
     p.voice_channel_id = snap.active_voice_channel_id;
     p.streaming = snap.local_streaming;
+    p.camera_on = snap.local_camera_on;
     return p;
 }
 
@@ -2821,6 +2827,19 @@ void AppUI::Render() {
     }
 
     wants_high_fps_ = (cur_stream_key != 0 || telem.active);
+
+    // Câmeras da call: a grade fica no palco da call (fora da tela cheia do stream). Fora dele nada é recebido nem decodificado.
+    const bool cam_grid_visible = viewing_voice_stage_ && !viewing_friends_ && snap.active_voice_channel_id != 0 &&
+                                  !(stream_theatre_mode_ && (snap.watching_streamer_id != 0 || snap.local_preview));
+    core_->SetCameraGridVisible(cam_grid_visible);
+    UpdateCameraTextures(snap, cam_grid_visible);
+    bool any_camera_on_screen = camera_test_open_;
+    if (cam_grid_visible) {
+        any_camera_on_screen = any_camera_on_screen || snap.local_camera_on;
+        for (const auto& p : snap.peers) {
+            if (p.camera_on && p.voice_channel_id == snap.active_voice_channel_id) { any_camera_on_screen = true; break; }
+        }
+    }
     const uint32_t now_anim_ms = NowSteadyMs();
     bool any_speaking = core_->Audio().IsLocalSpeaking() || snap.speaking_while_muted;
     if (!any_speaking && snap.active_voice_channel_id != 0) {
@@ -2838,6 +2857,7 @@ void AppUI::Render() {
         if (tit != snap.typing_users.end() && !tit->second.empty()) any_typing = true;
     }
     wants_active_anim_ = any_speaking ||
+                         any_camera_on_screen ||
                          any_typing ||
                          any_rail_animating_ ||
                          core_->Audio().IsVoiceNoteRecording() ||
@@ -2974,6 +2994,11 @@ void AppUI::Render() {
     }
     if (snap.conn_state == ConnectionState::Connected) RenderScreenShareModal(snap);
     RenderSettingsModal(snap);
+    if (camera_test_open_ && (!settings_was_open_ || settings_section_ != 4)) {
+        core_->StopCameraTest(); // saiu da aba Câmera ou fechou as configurações: solta o dispositivo
+        camera_test_open_ = false;
+    }
+    if (!settings_was_open_) cam_devices_loaded_ = false;
     RenderQuickSwitcherModal(snap);
     RenderAuthConfigModal();
     icons::RenderPendingTooltip();
@@ -3832,6 +3857,11 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                                  IM_COL32(255, 255, 255, 255), lt);
                     if (font_small_) ImGui::PopFont();
                 }
+                if (is_self ? snap.local_camera_on : peer.camera_on) {
+                    rx -= S(16.0f);
+                    icons::DrawCamera(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(15.0f), kColTextMuted);
+                    rx -= S(6.0f);
+                }
                 if (peer.deafened || peer.server_deafened) {
                     rx -= S(16.0f);
                     icons::DrawHeadphones(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(15.0f),
@@ -3934,14 +3964,14 @@ void AppUI::RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h) 
 
         const float vbsz = S(36.0f);
         ImGui::SetCursorPos(ImVec2(S(5.0f), cur_y + S(6.0f)));
-        if (ImGui::InvisibleButton("##open_stage_dock", ImVec2(inner_w - S(94.0f), voice_h - S(14.0f)))) {
+        if (ImGui::InvisibleButton("##open_stage_dock", ImVec2(inner_w - S(134.0f), voice_h - S(14.0f)))) {
             viewing_voice_stage_ = true;
         }
         bool voice_hov = ImGui::IsItemHovered();
         if (voice_hov) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             dl->AddRectFilled(ImVec2(wp.x + S(5.0f), wp.y + cur_y + S(6.0f)),
-                              ImVec2(wp.x + inner_w - S(90.0f), wp.y + cur_y + voice_h - S(8.0f)), kColHoverRow, S(8.0f));
+                              ImVec2(wp.x + inner_w - S(130.0f), wp.y + cur_y + voice_h - S(8.0f)), kColHoverRow, S(8.0f));
             const char* tmode = snap.transport_mode.empty() ? "Conectado" : snap.transport_mode.c_str();
             char tip_title[96], tip_sub[160];
             std::snprintf(tip_title, sizeof(tip_title), "Voz · %s", tmode);
@@ -3972,11 +4002,23 @@ void AppUI::RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h) 
             std::snprintf(sub_v, sizeof(sub_v), "%s", vname.c_str());
         }
         if (font_small_) ImGui::PushFont(font_small_);
-        std::string vn = TruncateToWidth(sub_v, inner_w - S(104.0f));
+        std::string vn = TruncateToWidth(sub_v, inner_w - S(144.0f));
         dl->AddText(ImVec2(wp.x + S(13.0f), wp.y + cur_y + S(41.0f)), kColTextSecondary, vn.c_str());
         if (font_small_) ImGui::PopFont();
 
         const float vby = cur_y + std::round((voice_h - S(2.0f) - vbsz) * 0.5f);
+        ImGui::SetCursorPos(ImVec2(inner_w - S(124.0f), vby));
+        {
+            const bool cam_on = snap.local_camera_on;
+            if (icons::IconButton("##dock_cam", ImVec2(vbsz, vbsz),
+                                  cam_on ? IM_COL32(35, 165, 90, 60) : kColActiveRow, kColHoverRow,
+                                  [this, cam_on](ImDrawList* d, ImVec2 c, bool h) {
+                                      icons::DrawCamera(d, c, S(20.0f), cam_on ? kColGreen : (h ? kColTextPrimary : kColTextSecondary), !cam_on);
+                                  }, cam_on ? "Desligar câmera" : "Ligar câmera", S(8.0f),
+                                  cam_on ? IM_COL32(35, 165, 90, 150) : kColBorderPane)) {
+                ToggleCamera(snap);
+            }
+        }
         ImGui::SetCursorPos(ImVec2(inner_w - S(84.0f), vby));
         bool live = snap.local_streaming;
         if (icons::IconButton("##dock_share", ImVec2(vbsz, vbsz),
@@ -6990,7 +7032,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
         const float left_reserve = snap.local_preview ? S(132.0f) : S(314.0f);
         const float csz = S(42.0f);
         const float cgap = S(10.0f);
-        const float center_w = csz * 4.0f + cgap * 3.0f;
+        const float center_w = csz * 5.0f + cgap * 4.0f;
         if (cw >= left_reserve + center_w + stop_w + S(44.0f)) {
             const float cx0 = std::max(left_reserve + S(12.0f), std::round((cw - center_w) * 0.5f));
             const float cy = std::round((bar_h - csz) * 0.5f);
@@ -7017,6 +7059,18 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                 core_->SetDeafened(!deaf);
             }
             ImGui::SetCursorPos(ImVec2(cx0 + (csz + cgap) * 2.0f, cy));
+            {
+                const bool cam_on = snap.local_camera_on;
+                if (icons::IconButton("##st_cam", ImVec2(csz, csz),
+                                      cam_on ? kColGreen : kColCardBg,
+                                      cam_on ? kColGreenHov : kColHoverRow,
+                                      [this, cam_on](ImDrawList* d, ImVec2 c, bool) {
+                                          icons::DrawCamera(d, c, S(19.5f), IM_COL32(255, 255, 255, 255), !cam_on);
+                                      }, cam_on ? "Desligar câmera" : "Ligar câmera", csz * 0.5f, kColBorderElev)) {
+                    ToggleCamera(snap);
+                }
+            }
+            ImGui::SetCursorPos(ImVec2(cx0 + (csz + cgap) * 3.0f, cy));
             if (icons::IconButton("##st_share", ImVec2(csz, csz),
                                   live ? kColGreen : kColCardBg,
                                   live ? kColGreenHov : kColBlurple,
@@ -7034,7 +7088,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                     open_share_modal_ = true;
                 }
             }
-            ImGui::SetCursorPos(ImVec2(cx0 + (csz + cgap) * 3.0f, cy));
+            ImGui::SetCursorPos(ImVec2(cx0 + (csz + cgap) * 4.0f, cy));
             if (icons::IconButton("##st_hangup", ImVec2(csz, csz), kColLiveRed, kColRed,
                                   [this](ImDrawList* d, ImVec2 c, bool) {
                                       icons::DrawHangup(d, c, S(19.5f), IM_COL32(255, 255, 255, 255));
@@ -7124,6 +7178,8 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             vpeers.push_back(&p);
         }
     }
+    // Câmera ampliada: ocupa o lugar da grade até clicar de novo
+    if (camera_focus_active_ && RenderCameraFocus(snap)) vpeers.clear();
 
     int cols = std::max(1, static_cast<int>((avail_w - S(36.0f)) / (card_w + gap)));
     int used_cols = std::min(cols, static_cast<int>(vpeers.size()));
@@ -7167,18 +7223,55 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                           ImVec2(wp.x + card_w - 1.0f, wp.y + card_h * 0.45f),
                           RgbToImU32(peer->accent_color, 34), S(13.0f), ImDrawFlags_RoundCornersTop);
 
+        // Câmera ligada: o vídeo preenche o card (a própria câmera aparece espelhada, como num espelho)
+        const uint32_t cam_key = is_self ? ClientCore::kLocalCameraKey : peer->id;
+        const bool cam_on = is_self ? snap.local_camera_on : peer->camera_on;
+        float cam_aspect = 0.0f;
+        ID3D11ShaderResourceView* cam_srv = cam_on ? CameraSrv(cam_key, cam_aspect) : nullptr;
+        if (cam_srv) {
+            const float reg_w = card_w - 2.0f, reg_h = card_h - 2.0f;
+            const float reg_aspect = reg_w / std::max(1.0f, reg_h);
+            ImVec2 uv0(0.0f, 0.0f), uv1(1.0f, 1.0f);
+            if (cam_aspect > reg_aspect) {
+                const float uw = reg_aspect / cam_aspect;
+                uv0.x = (1.0f - uw) * 0.5f;
+                uv1.x = uv0.x + uw;
+            } else if (cam_aspect > 0.0f) {
+                const float vh = cam_aspect / reg_aspect;
+                uv0.y = (1.0f - vh) * 0.5f;
+                uv1.y = uv0.y + vh;
+            }
+            if (is_self) std::swap(uv0.x, uv1.x);
+            dl->AddImageRounded(reinterpret_cast<ImTextureID>(cam_srv), ImVec2(wp.x + 1.0f, wp.y + 1.0f),
+                                ImVec2(wp.x + card_w - 1.0f, wp.y + card_h - 1.0f), uv0, uv1,
+                                IM_COL32(255, 255, 255, 255), S(13.0f));
+        } else if (cam_on) {
+            ImVec2 ic(wp.x + card_w - S(22.0f), wp.y + S(22.0f));
+            dl->AddCircleFilled(ic, S(13.0f), WithAlpha(kColRailBg, 230), 24);
+            icons::DrawCamera(dl, ic, S(15.0f), kColTextSecondary);
+        }
+
         bool tile_hov = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
         if (tile_hov && !speaking) {
             dl->AddRect(wp, ImVec2(wp.x + card_w, wp.y + card_h), WithAlpha(kColBlurple, 210), S(14.0f), 0, 1.5f);
         }
 
         // Clicar em qualquer parte do card abre o popout de perfil estilo Discord (SetNextItemAllowOverlap garante que Assistir/AO VIVO fique 100% clicável!)
+        // Com a câmera ligada, o clique amplia a câmera
         ImGui::SetCursorPos(ImVec2(0, 0));
         ImGui::SetNextItemAllowOverlap();
         if (ImGui::InvisibleButton("##vtile_card", ImVec2(card_w, card_h))) {
-            OpenProfilePopout(*peer, is_self, ImVec2(wp.x + card_w + S(10.0f), wp.y), false);
+            if (cam_srv) {
+                camera_focus_active_ = true;
+                camera_focus_key_ = cam_key;
+            } else {
+                OpenProfilePopout(*peer, is_self, ImVec2(wp.x + card_w + S(10.0f), wp.y), false);
+            }
         }
-        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (cam_srv) icons::ShowItemTooltip("Ampliar câmera", "Clique de novo na câmera ampliada para voltar à grade");
+        }
 
         float r = showing_video ? S(24.0f) : S(42.0f);
         ImVec2 center(std::round(wp.x + card_w * 0.5f), std::round(wp.y + (showing_video ? S(39.0f) : S(78.0f))));
@@ -7189,9 +7282,11 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             dl->AddCircleFilled(center, r + S(7.0f) + pulse * S(2.0f), IM_COL32(35, 165, 90, 56), 40);
             dl->AddCircleFilled(center, r + S(3.8f), kColGreen, 40);
         }
-        std::string av_h = is_self ? core_->GetSelfAvatarHash() : peer->avatar_hash;
-        DrawUserAvatar(dl, center, r, peer->accent_color, peer->username, av_h,
-                       showing_video ? font_semibold_ : font_title_, now_ms_stage);
+        if (!cam_srv) {
+            std::string av_h = is_self ? core_->GetSelfAvatarHash() : peer->avatar_hash;
+            DrawUserAvatar(dl, center, r, peer->accent_color, peer->username, av_h,
+                           showing_video ? font_semibold_ : font_title_, now_ms_stage);
+        }
 
         const float wave_w = speaking ? S(22.0f) : 0.0f;
         std::string tname = TruncateToWidth(peer->username, card_w - S(72.0f) - wave_w);
@@ -7259,7 +7354,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
         ImGui::BeginChild("##VoiceActionBar", ImVec2(0, call_bar_h), false, ImGuiWindowFlags_NoScrollbar);
         ImDrawList* vdl = ImGui::GetWindowDrawList();
         const float bw = ImGui::GetWindowWidth();
-        const float pill_w = S(276.0f);
+        const float pill_w = S(338.0f);
         const float pill_h = S(64.0f);
         ImVec2 wp = ImGui::GetWindowPos();
         ImVec2 p0(std::round(wp.x + (bw - pill_w) * 0.5f), std::round(wp.y + (call_bar_h - pill_h) * 0.5f));
@@ -7270,7 +7365,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
 
         const float csz = S(48.0f);
         const float cgap = S(14.0f);
-        const float sx = p0.x + (pill_w - (csz * 4.0f + cgap * 3.0f)) * 0.5f;
+        const float sx = p0.x + (pill_w - (csz * 5.0f + cgap * 4.0f)) * 0.5f;
         const float sy = p0.y + (pill_h - csz) * 0.5f;
         const bool muted = core_->IsMuted();
         const bool deaf = core_->IsDeafened();
@@ -7297,6 +7392,19 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
         }
 
         ImGui::SetCursorScreenPos(ImVec2(sx + (csz + cgap) * 2.0f, sy));
+        {
+            const bool cam_on = snap.local_camera_on;
+            if (icons::IconButton("##vc_cam", ImVec2(csz, csz),
+                                  cam_on ? kColGreen : kColActiveRow,
+                                  cam_on ? kColGreenHov : kColPressedRow,
+                                  [this, cam_on](ImDrawList* d, ImVec2 c, bool) {
+                                      icons::DrawCamera(d, c, S(22.0f), IM_COL32(255, 255, 255, 255), !cam_on);
+                                  }, cam_on ? "Desligar câmera" : "Ligar câmera", csz * 0.5f)) {
+                ToggleCamera(snap);
+            }
+        }
+
+        ImGui::SetCursorScreenPos(ImVec2(sx + (csz + cgap) * 3.0f, sy));
         if (icons::IconButton("##vc_share", ImVec2(csz, csz),
                               live ? kColGreen : kColActiveRow,
                               live ? kColGreenHov : kColBlurple,
@@ -7315,7 +7423,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             }
         }
 
-        ImGui::SetCursorScreenPos(ImVec2(sx + (csz + cgap) * 3.0f, sy));
+        ImGui::SetCursorScreenPos(ImVec2(sx + (csz + cgap) * 4.0f, sy));
         if (icons::IconButton("##vc_hangup", ImVec2(csz, csz), kColLiveRed, kColRed,
                               [this](ImDrawList* d, ImVec2 c, bool) {
                                   icons::DrawHangup(d, c, S(22.0f), IM_COL32(255, 255, 255, 255));
@@ -8477,8 +8585,8 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         if (font_small_) ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, S(6.0f)));
 
-        const char* navs[] = { "Voz e Áudio", "Meu Perfil", "Atalhos", "Aparência e PC" };
-        for (int i = 0; i < 4; ++i) {
+        const char* navs[] = { "Voz e Áudio", "Meu Perfil", "Atalhos", "Aparência e PC", "Câmera" };
+        for (int i = 0; i < 5; ++i) {
             bool sel = (settings_section_ == i);
             ImGui::PushID(i + 7100);
             ImGui::SetCursorPosX(S(10.0f));
@@ -8973,6 +9081,8 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         ImGui::PopStyleColor(2);
 
         ImGui::EndChild();
+    } else if (settings_section_ == 4) {
+        RenderCameraSettings(snap);
     } else if (settings_section_ == 2) {
         const float body_aw = ImGui::GetContentRegionAvail().x;
         ImDrawList* bdl = ImGui::GetWindowDrawList();
@@ -10089,6 +10199,282 @@ void AppUI::RenderQuickSwitcherModal(const ClientSnapshot& snap) {
     ImGui::EndPopup();
     ImGui::PopStyleVar(3);
     ImGui::PopStyleColor(2);
+}
+
+// ===================== Câmera na call =====================
+
+void AppUI::ToggleCamera(const ClientSnapshot& snap) {
+    if (snap.local_camera_on) {
+        core_->StopCamera();
+        return;
+    }
+    if (snap.active_voice_channel_id == 0) {
+        ShowToast("Entre em um canal de voz para ligar a câmera.", ToastKind::Info);
+        return;
+    }
+    camera_test_open_ = false; // ligar na call fecha o teste das configurações
+    if (core_->StartCamera()) viewing_voice_stage_ = true;
+}
+
+void AppUI::ReleaseCameraTextures() {
+    cam_renderers_.clear();
+    cam_frames_scratch_.clear();
+    camera_focus_active_ = false;
+}
+
+void AppUI::UpdateCameraTextures(const ClientSnapshot& snap, bool grid_visible) {
+    const bool want = grid_visible || camera_test_open_;
+    const bool got = core_->ConsumeCameraFrames(cam_frames_scratch_);
+    if (!want) {
+        // Ninguém olhando: nenhuma textura de câmera fica na placa de vídeo
+        if (!cam_renderers_.empty() || !cam_frames_scratch_.empty()) ReleaseCameraTextures();
+        return;
+    }
+    if (got && device_ && ctx_) {
+        for (auto& [key, f] : cam_frames_scratch_) {
+            if (f.width == 0 || f.height == 0 || f.y_plane.empty() || f.uv_plane.empty()) continue;
+            auto& r = cam_renderers_[key];
+            if (!r) {
+                r = std::make_unique<GpuNv12Renderer>();
+                if (!r->Init(device_, ctx_)) {
+                    cam_renderers_.erase(key);
+                    continue;
+                }
+            }
+            r->UploadAndConvert(f.y_plane.data(), f.y_stride, f.uv_plane.data(), f.uv_stride, f.width, f.height);
+        }
+    }
+    cam_frames_scratch_.clear();
+
+    // Solta a textura de quem desligou a câmera ou saiu do canal
+    for (auto it = cam_renderers_.begin(); it != cam_renderers_.end(); ) {
+        bool keep = false;
+        if (it->first == ClientCore::kLocalCameraKey) {
+            keep = snap.local_camera_on || camera_test_open_;
+        } else {
+            for (const auto& p : snap.peers) {
+                if (p.id == it->first) {
+                    keep = p.camera_on && p.voice_channel_id == snap.active_voice_channel_id &&
+                           snap.active_voice_channel_id != 0;
+                    break;
+                }
+            }
+        }
+        if (keep) ++it;
+        else it = cam_renderers_.erase(it);
+    }
+    if (camera_focus_active_ && !cam_renderers_.count(camera_focus_key_)) camera_focus_active_ = false;
+}
+
+ID3D11ShaderResourceView* AppUI::CameraSrv(uint32_t key, float& out_aspect) const {
+    auto it = cam_renderers_.find(key);
+    if (it == cam_renderers_.end() || !it->second) return nullptr;
+    const GpuNv12Renderer& r = *it->second;
+    if (!r.BgraSrv() || r.Width() == 0 || r.Height() == 0) return nullptr;
+    out_aspect = static_cast<float>(r.Width()) / static_cast<float>(r.Height());
+    return r.BgraSrv();
+}
+
+bool AppUI::RenderCameraFocus(const ClientSnapshot& snap) {
+    float aspect = 0.0f;
+    ID3D11ShaderResourceView* srv = CameraSrv(camera_focus_key_, aspect);
+    if (!srv || aspect <= 0.0f) {
+        camera_focus_active_ = false;
+        return false;
+    }
+    const bool is_self = (camera_focus_key_ == ClientCore::kLocalCameraKey);
+    std::string name = "Você";
+    if (!is_self) {
+        for (const auto& p : snap.peers) {
+            if (p.id == camera_focus_key_) { name = p.username; break; }
+        }
+    }
+
+    const ImVec2 wp = ImGui::GetWindowPos();
+    const ImVec2 ws = ImGui::GetWindowSize();
+    const float pad = S(18.0f);
+    const float avail_w = ws.x - pad * 2.0f;
+    const float avail_h = ws.y - pad * 2.0f;
+    if (avail_w < S(60.0f) || avail_h < S(60.0f)) return false;
+    float dw = avail_w;
+    float dh = dw / aspect;
+    if (dh > avail_h) { dh = avail_h; dw = dh * aspect; }
+    const ImVec2 p0(std::round(wp.x + (ws.x - dw) * 0.5f), std::round(wp.y + (ws.y - dh) * 0.5f));
+    const ImVec2 p1(p0.x + dw, p0.y + dh);
+
+    ImGui::SetCursorScreenPos(p0);
+    const bool clicked = ImGui::InvisibleButton("##cam_focus", ImVec2(dw, dh));
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        icons::ShowItemTooltip("Voltar para a grade", "Clique ou aperte Esc");
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 uv0(0.0f, 0.0f), uv1(1.0f, 1.0f);
+    if (is_self) std::swap(uv0.x, uv1.x);
+    dl->AddImageRounded(reinterpret_cast<ImTextureID>(srv), p0, p1, uv0, uv1, IM_COL32(255, 255, 255, 255), S(14.0f));
+    dl->AddRect(p0, p1, kColBorderElev, S(14.0f), 0, 1.0f);
+
+    if (font_semibold_) ImGui::PushFont(font_semibold_);
+    const ImVec2 ns = ImGui::CalcTextSize(name.c_str());
+    const ImVec2 n0(p0.x + S(14.0f), p1.y - ns.y - S(24.0f));
+    const ImVec2 n1(n0.x + ns.x + S(20.0f), n0.y + ns.y + S(10.0f));
+    dl->AddRectFilled(n0, n1, WithAlpha(kColRailBg, 226), S(8.0f));
+    dl->AddText(ImVec2(n0.x + S(10.0f), n0.y + S(5.0f)), kColTextPrimary, name.c_str());
+    if (font_semibold_) ImGui::PopFont();
+
+    if (clicked || (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId))) {
+        camera_focus_active_ = false;
+    }
+    return true;
+}
+
+void AppUI::RenderCameraSettings(const ClientSnapshot& snap) {
+    auto& cc = core_->Config().camera;
+    if (!cam_devices_loaded_) {
+        cam_devices_ = ClientCore::EnumerateCameras();
+        cam_devices_loaded_ = true;
+    }
+    bool restart = false;
+
+    if (font_small_) ImGui::PushFont(font_small_);
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "CÂMERA");
+    if (font_small_) ImGui::PopFont();
+    std::string cur = cc.device_id.empty() ? std::string("Padrão (primeira câmera)")
+                                            : (cc.device_name.empty() ? std::string("Câmera salva") : cc.device_name);
+    for (const auto& d : cam_devices_) {
+        if (d.id == cc.device_id) { cur = d.name; break; }
+    }
+    if (cam_devices_.empty()) cur = "Nenhuma câmera encontrada";
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - S(150.0f));
+    if (ImGui::BeginCombo("##cam_dev", cur.c_str())) {
+        if (ImGui::Selectable("Padrão (primeira câmera)", cc.device_id.empty())) {
+            cc.device_id.clear();
+            cc.device_name.clear();
+            restart = true;
+        }
+        for (size_t i = 0; i < cam_devices_.size(); ++i) {
+            const auto& d = cam_devices_[i];
+            ImGui::PushID(static_cast<int>(i));
+            if (ImGui::Selectable(d.name.c_str(), d.id == cc.device_id)) {
+                cc.device_id = d.id;
+                cc.device_name = d.name;
+                restart = true;
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine(0.0f, S(8.0f));
+    if (ImGui::Button("Procurar de novo##cam_rescan", ImVec2(S(142.0f), 0.0f))) {
+        cam_devices_loaded_ = false;
+    }
+
+    ImGui::Dummy(ImVec2(0, S(4.0f)));
+    if (font_small_) ImGui::PushFont(font_small_);
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "QUALIDADE");
+    if (font_small_) ImGui::PopFont();
+    static const char* kPresetLabels[] = { "480p (mais leve)", "720p (padrão)", "1080p (mais nítido)" };
+    const int cur_preset = std::clamp(cc.preset, 0, 2);
+    ImGui::SetNextItemWidth(S(220.0f));
+    if (ImGui::BeginCombo("##cam_preset", kPresetLabels[cur_preset])) {
+        for (int i = 0; i < 3; ++i) {
+            if (ImGui::Selectable(kPresetLabels[i], i == cur_preset) && i != cur_preset) {
+                cc.preset = i;
+                restart = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine(0.0f, S(8.0f));
+    ImGui::SetNextItemWidth(S(140.0f));
+    const bool fps15 = (cc.fps <= 15u);
+    if (ImGui::BeginCombo("##cam_fps", fps15 ? "15 fps" : "30 fps")) {
+        if (ImGui::Selectable("15 fps", fps15) && !fps15) { cc.fps = 15; restart = true; }
+        if (ImGui::Selectable("30 fps", !fps15) && fps15) { cc.fps = 30; restart = true; }
+        ImGui::EndCombo();
+    }
+
+    // Prévia (espelhada, como num espelho)
+    ImGui::Dummy(ImVec2(0, S(8.0f)));
+    const float aw = ImGui::GetContentRegionAvail().x;
+    const float ph = std::min(aw * 9.0f / 16.0f, S(300.0f));
+    const float pw = ph * 16.0f / 9.0f;
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const ImVec2 p1(p0.x + pw, p0.y + ph);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p0, p1, kColStageBg, S(10.0f));
+    dl->AddRect(p0, p1, kColBorderPane, S(10.0f), 0, 1.0f);
+    const CameraStatus st = core_->GetCameraStatus();
+    float aspect = 0.0f;
+    ID3D11ShaderResourceView* srv = CameraSrv(ClientCore::kLocalCameraKey, aspect);
+    if (srv && aspect > 0.0f) {
+        float dw = pw, dh = pw / aspect;
+        if (dh > ph) { dh = ph; dw = ph * aspect; }
+        const ImVec2 i0(std::round(p0.x + (pw - dw) * 0.5f), std::round(p0.y + (ph - dh) * 0.5f));
+        dl->AddImageRounded(reinterpret_cast<ImTextureID>(srv), i0, ImVec2(i0.x + dw, i0.y + dh),
+                            ImVec2(1.0f, 0.0f), ImVec2(0.0f, 1.0f), IM_COL32(255, 255, 255, 255), S(10.0f));
+    } else {
+        const char* msg = (camera_test_open_ || st.on) ? "Abrindo a câmera..." : "Prévia desligada";
+        if (!st.error.empty() && !st.capturing) msg = "Não deu para abrir a câmera";
+        const ImVec2 ts = ImGui::CalcTextSize(msg);
+        dl->AddText(ImVec2(p0.x + (pw - ts.x) * 0.5f, p0.y + (ph - ts.y) * 0.5f), kColTextMuted, msg);
+    }
+    ImGui::Dummy(ImVec2(pw, ph));
+
+    ImGui::Dummy(ImVec2(0, S(6.0f)));
+    if (snap.local_camera_on) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColGreen), "A câmera está ligada na call.");
+    } else if (camera_test_open_) {
+        PushDangerBtnStyle();
+        if (ImGui::Button("Parar teste##cam_test", ImVec2(S(160.0f), S(34.0f)))) {
+            core_->StopCameraTest();
+            camera_test_open_ = false;
+        }
+        PopDangerBtnStyle();
+    } else {
+        PushPrimaryBtnStyle();
+        if (ImGui::Button("Testar câmera##cam_test", ImVec2(S(160.0f), S(34.0f)))) {
+            core_->StartCameraTest();
+            camera_test_open_ = true;
+        }
+        PopPrimaryBtnStyle();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
+    if (font_small_) ImGui::PushFont(font_small_);
+    if (st.capturing) {
+        char line[256];
+        std::snprintf(line, sizeof(line), "%s  ·  câmera manda %s  ·  sai %ux%u a %u fps",
+                      st.device_name.c_str(), st.input_format.c_str(), st.width, st.height, st.fps);
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextSecondary), "%s", line);
+        if (st.on) {
+            std::snprintf(line, sizeof(line), "%u vendo  ·  %u kbps  ·  %s", st.viewers, st.bitrate_kbps,
+                          st.encoder_name.empty() ? "encoder em espera (ninguém vendo)" : st.encoder_name.c_str());
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "%s", line);
+        }
+    } else if (!st.error.empty()) {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColRed), "%s", st.error.c_str());
+        ImGui::PopTextWrapPos();
+    }
+    ImGui::Dummy(ImVec2(0, S(4.0f)));
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "%s",
+                       "A câmera liga dentro da call, no botão de câmera ao lado do microfone. Quem está na call vê a "
+                       "sua câmera na tela da call; clicar numa câmera amplia. Com a câmera desligada nada fica rodando.");
+    ImGui::PopTextWrapPos();
+    if (font_small_) ImGui::PopFont();
+
+    if (restart) {
+        core_->SaveConfig();
+        if (snap.local_camera_on) {
+            core_->StopCamera();
+            core_->StartCamera();
+        } else if (camera_test_open_) {
+            core_->StopCameraTest();
+            core_->StartCameraTest();
+        }
+    }
 }
 
 } // namespace velox
