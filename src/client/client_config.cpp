@@ -265,6 +265,13 @@ bool ClientConfig::Load(const std::string& path) {
         if (j.contains("stream") && j["stream"].is_object()) {
             stream = j["stream"].get<StreamSettings>();
         }
+        if (j.contains("camera") && j["camera"].is_object()) {
+            const auto& c = j["camera"];
+            camera.device_id = c.value("device_id", std::string{});
+            camera.device_name = c.value("device_name", std::string{});
+            camera.preset = std::clamp(c.value("preset", 1), 0, 2);
+            camera.fps = std::clamp(c.value("fps", 30u), 15u, 30u);
+        }
         return true;
     } catch (...) {
         return false;
@@ -351,6 +358,12 @@ bool ClientConfig::Save(const std::string& path) const {
             {"vad_hold_ms", audio.dsp.vad_hold_ms}
         };
         j["stream"] = stream;
+        j["camera"] = {
+            {"device_id", camera.device_id},
+            {"device_name", camera.device_name},
+            {"preset", camera.preset},
+            {"fps", camera.fps}
+        };
 
         const std::string resolved = path.empty() ? GetClientConfigPath() : path;
         return WriteFileAtomicUtf8(resolved, j.dump(2));

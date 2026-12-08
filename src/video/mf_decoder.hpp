@@ -32,7 +32,8 @@ public:
 
     static bool IsCodecSupported(VideoCodec codec);
 
-    bool Init(VideoCodec codec, uint32_t initial_width, uint32_t initial_height);
+    // allow_dxva = false decodifica na CPU sem criar um dispositivo D3D11 só para isso (câmeras pequenas, vários ao mesmo tempo)
+    bool Init(VideoCodec codec, uint32_t initial_width, uint32_t initial_height, bool allow_dxva = true);
     void Shutdown();
 
     // Recebe uma access unit Annex-B; retorna o(s) quadro(s) NV12 decodificado(s) se estiverem prontos.

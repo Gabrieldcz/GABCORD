@@ -206,6 +206,7 @@ void ClientCore::Shutdown() {
     StopCloudFriendsLoop();
     JoinGoogleThread();
     JoinCloudAuthThread();
+    StopAllCamera(true);
     StopScreenShare();
     Disconnect();
     StopLocalHost();
@@ -2459,6 +2460,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
 void ClientCore::Disconnect(bool preserve_voice_resume) {
     connect_gen_.fetch_add(1);
     StopAllFileTransfers();
+    StopAllCamera();
     StopScreenShare();
     net_running_.store(false);
     relay_mode_.store(false);
@@ -3760,6 +3762,11 @@ void ClientCore::JoinVoiceChannel(uint64_t guild_id, uint64_t channel_id) {
             }
         }
     }
+    {
+        // Servidor novo (reconexão) ou canal novo: a interface avisa de novo que a grade de câmeras está à vista
+        std::lock_guard<std::mutex> vlk(cam_view_mtx_);
+        cam_view_key_ = 0;
+    }
     audio_.SetCallActive(true);
     if (changed_channel) {
         audio_.PlaySoundCue(SoundCue::CallJoin);
@@ -3781,6 +3788,7 @@ void ClientCore::JoinVoiceChannel(uint64_t guild_id, uint64_t channel_id) {
 }
 
 void ClientCore::LeaveVoiceChannel() {
+    StopAllCamera();
     StopScreenShare();
     WatchStream(0);
     bool was_in_call = false;
@@ -4016,6 +4024,7 @@ void ClientCore::WatchStream(uint32_t streamer_id) {
 
 void ClientCore::SetWindowVisible(bool visible) {
     const bool prev = window_visible_.exchange(visible, std::memory_order_relaxed);
+    if (!visible) SetCameraGridVisible(false); // janela escondida: não recebe nem decodifica câmeras
     if (!prev && visible && streaming_active_.load() && local_preview_enabled_.load()) {
         force_keyframe_.store(true);
     }
@@ -4229,6 +4238,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
 
     if (type == "force_voice_disconnect") {
         std::string fmsg = msg.value("message", std::string{"Você foi desconectado da call."});
+        StopAllCamera();
         StopScreenShare();
         WatchStream(0);
         bool was_in_call = false;
@@ -4745,6 +4755,20 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         return;
     }
 
+    if (type == "camera_viewers") {
+        const uint32_t cnt = msg.value("count", 0u);
+        const uint32_t prev = camera_viewers_.exchange(cnt, std::memory_order_relaxed);
+        if (cnt > prev) camera_force_kf_.store(true);
+        return;
+    }
+
+    if (type == "camera_denied") {
+        // Sem permissão no servidor: o thread da câmera vê o modo desligado e fecha o dispositivo sozinho
+        int expected = kCameraModeCall;
+        camera_mode_.compare_exchange_strong(expected, kCameraModeOff);
+        return;
+    }
+
     if (type == "stream_viewers") {
         const uint32_t cnt = msg.value("count", 0u);
         const uint32_t prev = remote_stream_viewers_.exchange(cnt, std::memory_order_relaxed);
@@ -4886,6 +4910,11 @@ void ClientCore::UdpRecvLoop() {
         }
 
         if (ptype == UdpPacketType::VideoPli) {
+            UdpControlPacket pli_pkt{};
+            if (DeserializeUdpControl(data, n, pli_pkt) && (pli_pkt.flags & kPliFlagCamera)) {
+                HandleCameraPli();
+                return;
+            }
             force_keyframe_.store(true);
             pli_rx_count_.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -4918,6 +4947,10 @@ void ClientCore::UdpRecvLoop() {
         if (ptype == UdpPacketType::VideoFragment) {
             UdpVideoFragmentHeader hdr;
             if (!DeserializeUdpVideoFragmentHeader(data, n, hdr)) return;
+            if (hdr.kind == kVideoKindCamera) {
+                HandleCameraFragment(hdr, data + kUdpVideoFragmentHeaderSize, n - kUdpVideoFragmentHeaderSize);
+                return;
+            }
 
             uint32_t watch_id = 0;
             {
@@ -5897,6 +5930,7 @@ std::shared_ptr<const ClientSnapshot> ClientCore::GetSnapshotPtr() const {
         s->presence_status = config_.presence_status;
         s->watching_streamer_id = watching_streamer_id_;
         s->local_streaming = cur_stream;
+        s->local_camera_on = (camera_mode_.load(std::memory_order_relaxed) == kCameraModeCall);
         s->local_preview = cur_prev;
         s->host_running = cur_host;
         s->host_is_failover = cur_failover;

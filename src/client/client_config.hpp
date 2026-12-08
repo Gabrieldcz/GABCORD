@@ -18,6 +18,14 @@ struct SavedServerBookmark {
     bool pinned = false;
 };
 
+// Câmera da call (webcam ou qualquer câmera do Windows)
+struct CameraSettings {
+    std::string device_id;   // link simbólico do dispositivo; vazio = primeira câmera
+    std::string device_name; // só para mostrar enquanto a lista não carrega
+    int preset = 1;          // 0 = 480p, 1 = 720p, 2 = 1080p
+    uint32_t fps = 30;
+};
+
 // Retorna true se %LOCALAPPDATA%\GABCORD\server_state.json existe e tem pelo menos 1 guild salva.
 bool HasSavedLocalServerFile(const std::string& state_path = "");
 
@@ -59,6 +67,7 @@ struct ClientConfig {
 
     AudioEngineSettings audio{};
     StreamSettings stream{};
+    CameraSettings camera{};
 
     int hotkey_mute_vk = 0x78;       // F9
     int hotkey_deafen_vk = 0x79;     // F10

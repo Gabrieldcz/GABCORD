@@ -197,6 +197,7 @@ add_library(velox_video STATIC
     src/video/mf_encoder.cpp
     src/video/mf_decoder.cpp
     src/video/video_transport.cpp
+    src/video/camera_capture.cpp
 )
 target_include_directories(velox_video PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(velox_video PUBLIC
@@ -207,6 +208,7 @@ target_link_libraries(velox_video PUBLIC
     mfplat
     mfuuid
     mf
+    mfreadwrite
     ole32
     strmiids
     winmm
@@ -218,6 +220,7 @@ add_executable(GABCORD WIN32
     src/client/client_config.cpp
     src/client/media_cache.cpp
     src/client/client_core.cpp
+    src/client/client_camera.cpp
     src/client/app_updater.cpp
     src/client/app_ui.cpp
     src/client/client_main.cpp
@@ -253,6 +256,7 @@ add_executable(gabcord_tests
     src/client/client_config.cpp
     src/client/media_cache.cpp
     src/client/client_core.cpp
+    src/client/client_camera.cpp
     src/client/app_updater.cpp
 )
 target_include_directories(gabcord_tests PRIVATE
