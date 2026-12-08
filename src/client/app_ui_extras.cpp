@@ -79,4 +79,27 @@ void AppUI::RenderConfirmModal(int host) {
     ImGui::EndPopup();
 }
 
+// ============================================================================
+// Notificações por canal
+// ============================================================================
+
+void AppUI::RenderChannelNotifyMenuItems(uint64_t channel_id) {
+    if (!core_ || channel_id == 0) return;
+    const int mode = core_->ChannelNotifyMode(channel_id);
+    const ui::Palette pal = ui::Pal();
+    if (font_small_) ImGui::PushFont(font_small_);
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_muted), "NOTIFICAÇÕES DO CANAL");
+    if (font_small_) ImGui::PopFont();
+    if (ImGui::MenuItem("Tudo", nullptr, mode == kNotifyAll)) core_->SetChannelNotifyMode(channel_id, kNotifyAll);
+    if (ImGui::MenuItem("Só menções", nullptr, mode == kNotifyMentions)) core_->SetChannelNotifyMode(channel_id, kNotifyMentions);
+    if (ImGui::MenuItem("Silenciar", nullptr, mode == kNotifyNone)) core_->SetChannelNotifyMode(channel_id, kNotifyNone);
+    ImGui::Separator();
+}
+
+void AppUI::UpdateViewedChannel() {
+    if (!core_) return;
+    const bool viewing_text = !viewing_friends_ && !viewing_voice_stage_ && selected_text_channel_id_ != 0;
+    core_->SetViewedChannel(viewing_text ? selected_text_channel_id_ : 0);
+}
+
 } // namespace velox

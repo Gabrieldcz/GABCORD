@@ -137,6 +137,7 @@ if(WIN32)
         src/common/auth_crypto.cpp
         src/common/supabase_client.cpp
         src/common/secure_channel.cpp
+        src/common/chat_extras.cpp
     )
     target_include_directories(velox_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(velox_common PUBLIC mbedtls mbedx509 mbedcrypto nlohmann_json::nlohmann_json ws2_32 iphlpapi advapi32 bcrypt winhttp secur32 crypt32 shell32 ole32)
@@ -154,6 +155,7 @@ else()
         src/common/auth_crypto_linux.cpp
         src/common/supabase_client_linux.cpp
         src/common/secure_channel.cpp
+        src/common/chat_extras.cpp
     )
     target_include_directories(velox_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(velox_common PUBLIC mbedtls mbedx509 mbedcrypto nlohmann_json::nlohmann_json OpenSSL::Crypto CURL::libcurl Threads::Threads)
@@ -226,6 +228,8 @@ add_executable(GABCORD WIN32
     src/client/client_core.cpp
     src/client/client_camera.cpp
     src/client/client_core_soundboard.cpp
+    src/client/client_core_extras.cpp
+    src/client/client_extras_config.cpp
     src/client/app_updater.cpp
     src/client/app_ui.cpp
     src/client/app_ui_soundboard.cpp
@@ -260,11 +264,14 @@ gabcord_apply_warnings(GABCORD)
 # Executor dos testes de verificação
 add_executable(gabcord_tests
     tests/velox_tests.cpp
+    tests/recursos_tests.cpp
     src/client/client_config.cpp
     src/client/media_cache.cpp
     src/client/client_core.cpp
     src/client/client_camera.cpp
     src/client/client_core_soundboard.cpp
+    src/client/client_core_extras.cpp
+    src/client/client_extras_config.cpp
     src/client/app_updater.cpp
 )
 target_include_directories(gabcord_tests PRIVATE

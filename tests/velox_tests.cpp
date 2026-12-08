@@ -5684,9 +5684,18 @@ void TestSoundboard() {
 
 } // namespace
 
+int RunRecursosTests(); // tests/recursos_tests.cpp
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    if (argc >= 2 && std::string(argv[1]) == "--recursos-only") {
+        const int f = RunRecursosTests();
+        CoUninitialize();
+        std::printf("\n%s (%d falha(s))\n", f == 0 ? "RECURSOS OK" : "RECURSOS COM FALHAS", f);
+        return f == 0 ? 0 : 1;
+    }
 
     if (argc >= 2 && std::string(argv[1]) == "--relay-only") {
         TestLiveCloudRelayEndToEnd();
@@ -5751,6 +5760,7 @@ int main(int argc, char** argv) {
     TestMusicBotServer();
     TestSoundboard();
     TestScreenShareCursor();
+    g_failures += RunRecursosTests();
 
     // Benchmarks reais de encode + decode + renderização em hardware na GPU!
     RunHardwarePipelineBench(VideoCodec::H264, 1920, 1080, 60, 9000);

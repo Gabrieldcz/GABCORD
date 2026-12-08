@@ -1,0 +1,410 @@
+#include "common/chat_extras.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <unordered_set>
+
+namespace velox {
+
+namespace {
+
+std::string LowerAscii(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string TrimSpaces(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+
+// Tamanho da sequência UTF-8 válida que começa em s[i] (0 = inválida)
+size_t Utf8SeqLen(const std::string& s, size_t i) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    size_t n = 0;
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0 && c >= 0xC2) n = 2;
+    else if ((c & 0xF0) == 0xE0) n = 3;
+    else if ((c & 0xF8) == 0xF0 && c <= 0xF4) n = 4;
+    else return 0;
+    if (i + n > s.size()) return 0;
+    for (size_t k = 1; k < n; ++k) {
+        if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return 0;
+    }
+    return n;
+}
+
+// Corta em até max_bytes sem partir um caractere UTF-8 no meio
+std::string CutUtf8(const std::string& s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return s;
+    size_t i = 0;
+    while (i < s.size()) {
+        const size_t n = std::max<size_t>(1, Utf8SeqLen(s, i));
+        if (i + n > max_bytes) break;
+        i += n;
+    }
+    return s.substr(0, i);
+}
+
+std::string OneLine(std::string s) {
+    for (char& c : s) {
+        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+    }
+    return s;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Menções
+// ---------------------------------------------------------------------------
+
+bool IsMentionNameByte(unsigned char c) {
+    return std::isalnum(c) || c == '_' || c == '-' || c >= 0x80;
+}
+
+bool ContainsMentionWord(const std::string& content, const std::string& name) {
+    if (name.empty() || content.size() < name.size() + 1) return false;
+    const std::string low = LowerAscii(content);
+    const std::string needle = "@" + LowerAscii(name);
+    size_t pos = 0;
+    while ((pos = low.find(needle, pos)) != std::string::npos) {
+        const bool start_ok = (pos == 0) || !IsMentionNameByte(static_cast<unsigned char>(low[pos - 1]));
+        const size_t end = pos + needle.size();
+        bool end_ok = true;
+        if (end < low.size()) {
+            const unsigned char c = static_cast<unsigned char>(low[end]);
+            if (c == '.') {
+                // "@gab." no fim da frase é menção; "@gab.silva" é outro nome
+                end_ok = (end + 1 >= low.size()) || !IsMentionNameByte(static_cast<unsigned char>(low[end + 1]));
+            } else {
+                end_ok = !IsMentionNameByte(c);
+            }
+        }
+        if (start_ok && end_ok) return true;
+        pos = end;
+    }
+    return false;
+}
+
+bool MessageMentionsSelf(const std::string& content, const std::string& handle, const std::string& username) {
+    if (content.find('@') == std::string::npos) return false;
+    return ContainsMentionWord(content, "everyone") || ContainsMentionWord(content, "here") ||
+           ContainsMentionWord(content, handle) || ContainsMentionWord(content, username);
+}
+
+// ---------------------------------------------------------------------------
+// Enquete
+// ---------------------------------------------------------------------------
+
+bool ParsePollCommand(const std::string& content, PollSpec& out, std::string& out_error) {
+    out = PollSpec{};
+    out_error.clear();
+    const std::string t = TrimSpaces(content);
+    static const std::string kCmd = "/enquete";
+    if (t.size() < kCmd.size() || LowerAscii(t.substr(0, kCmd.size())) != kCmd) return false;
+    if (t.size() > kCmd.size() && !std::isspace(static_cast<unsigned char>(t[kCmd.size()]))) return false;
+    const std::string rest = OneLine(t.substr(kCmd.size()));
+
+    std::vector<std::string> parts;
+    size_t a = 0;
+    while (true) {
+        const size_t b = rest.find('|', a);
+        parts.push_back(TrimSpaces(rest.substr(a, b == std::string::npos ? std::string::npos : b - a)));
+        if (b == std::string::npos) break;
+        a = b + 1;
+    }
+    const char* kUso = "Use /enquete Pergunta | opção 1 | opção 2 (até 10 opções).";
+    if (parts.empty() || parts[0].empty()) { out_error = kUso; return true; }
+    out.question = parts[0];
+    for (size_t i = 1; i < parts.size(); ++i) {
+        if (!parts[i].empty()) out.options.push_back(parts[i]);
+    }
+    if (out.question.size() > kPollMaxQuestionBytes) { out_error = "A pergunta pode ter até 200 caracteres."; return true; }
+    if (out.options.size() < 2) { out_error = std::string("A enquete precisa de pelo menos 2 opções. ") + kUso; return true; }
+    if (out.options.size() > kPollMaxOptions) { out_error = "A enquete pode ter no máximo 10 opções."; return true; }
+    for (const auto& o : out.options) {
+        if (o.size() > kPollMaxOptionBytes) { out_error = "Cada opção pode ter até 80 caracteres."; return true; }
+    }
+    return true;
+}
+
+bool IsPollMessage(const std::string& content) {
+    PollSpec ps;
+    std::string err;
+    return ParsePollCommand(content, ps, err) && err.empty();
+}
+
+std::string PollVoteKey(size_t option_index) {
+    return "poll:" + std::to_string(option_index);
+}
+
+int PollOptionFromKey(const std::string& key) {
+    if (key.size() < 6 || key.size() > 7 || key.compare(0, 5, "poll:") != 0) return -1;
+    int v = 0;
+    for (size_t i = 5; i < key.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(key[i]))) return -1;
+        v = v * 10 + (key[i] - '0');
+    }
+    return (v >= 0 && static_cast<size_t>(v) < kPollMaxOptions) ? v : -1;
+}
+
+// ---------------------------------------------------------------------------
+// Spoiler
+// ---------------------------------------------------------------------------
+
+std::vector<SpoilerPart> SplitSpoilers(const std::string& line) {
+    std::vector<SpoilerPart> out;
+    size_t pos = 0;
+    std::string plain;
+    while (pos < line.size()) {
+        const size_t open = line.find("||", pos);
+        if (open == std::string::npos) break;
+        const size_t close = line.find("||", open + 2);
+        if (close == std::string::npos) break;
+        if (close == open + 2) { // "||||" não é spoiler
+            plain += line.substr(pos, close + 2 - pos);
+            pos = close + 2;
+            continue;
+        }
+        plain += line.substr(pos, open - pos);
+        if (!plain.empty()) { out.push_back({false, plain}); plain.clear(); }
+        out.push_back({true, line.substr(open + 2, close - open - 2)});
+        pos = close + 2;
+    }
+    plain += line.substr(std::min(pos, line.size()));
+    if (!plain.empty()) out.push_back({false, plain});
+    return out;
+}
+
+bool HasSpoiler(const std::string& text) {
+    const size_t a = text.find("||");
+    if (a == std::string::npos) return false;
+    const size_t b = text.find("||", a + 2);
+    return b != std::string::npos && b > a + 2;
+}
+
+std::string MaskSpoilers(const std::string& text) {
+    if (!HasSpoiler(text)) return text;
+    std::string out;
+    for (const auto& p : SplitSpoilers(text)) out += p.spoiler ? std::string("[spoiler]") : p.text;
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Emojis
+// ---------------------------------------------------------------------------
+
+bool MayHaveEmojiModifiers(const std::string& utf8) {
+    for (unsigned char c : utf8) {
+        if (c >= 0xE2) return true;
+    }
+    return false;
+}
+
+std::string StripEmojiModifiers(const std::string& s) {
+    if (!MayHaveEmojiModifiers(s)) return s;
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c0 = static_cast<unsigned char>(s[i]);
+        if (c0 == 0xEF && i + 2 < s.size() && static_cast<unsigned char>(s[i + 1]) == 0xB8 &&
+            (static_cast<unsigned char>(s[i + 2]) == 0x8F || static_cast<unsigned char>(s[i + 2]) == 0x8E)) {
+            i += 3; // U+FE0F / U+FE0E
+            continue;
+        }
+        if (c0 == 0xE2 && i + 2 < s.size() && static_cast<unsigned char>(s[i + 1]) == 0x80 &&
+            static_cast<unsigned char>(s[i + 2]) == 0x8D) {
+            i += 3; // U+200D (ZWJ)
+            continue;
+        }
+        if (c0 == 0xF0 && i + 3 < s.size() && static_cast<unsigned char>(s[i + 1]) == 0x9F &&
+            static_cast<unsigned char>(s[i + 2]) == 0x8F) {
+            const unsigned char c3 = static_cast<unsigned char>(s[i + 3]);
+            if (c3 >= 0xBB && c3 <= 0xBF) { i += 4; continue; } // U+1F3FB..1F3FF (tom de pele)
+        }
+        out.push_back(s[i]);
+        ++i;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Atividade
+// ---------------------------------------------------------------------------
+
+std::string SanitizeActivity(const std::string& in) {
+    std::string clean;
+    clean.reserve(std::min<size_t>(in.size(), 256));
+    for (size_t i = 0; i < in.size() && clean.size() < 256;) {
+        const size_t n = Utf8SeqLen(in, i);
+        if (n == 0) { ++i; continue; }
+        if (n == 1) {
+            const unsigned char c = static_cast<unsigned char>(in[i]);
+            if (c < 0x20 || c == 0x7F) { clean.push_back(' '); ++i; continue; }
+        }
+        clean.append(in, i, n);
+        i += n;
+    }
+    return TrimSpaces(CutUtf8(TrimSpaces(clean), kMaxActivityBytes));
+}
+
+const std::vector<GameDef>& DefaultGameList() {
+    static const std::vector<GameDef> kGames = {
+        {"cs2.exe", "CS2"},
+        {"valorant-win64-shipping.exe", "VALORANT"},
+        {"r5apex.exe", "Apex Legends"},
+        {"r5apex_dx12.exe", "Apex Legends"},
+        {"fortniteclient-win64-shipping.exe", "Fortnite"},
+        {"league of legends.exe", "League of Legends"},
+        {"dota2.exe", "Dota 2"},
+        {"rocketleague.exe", "Rocket League"},
+        {"overwatch.exe", "Overwatch 2"},
+        {"rainbowsix.exe", "Rainbow Six Siege"},
+        {"tslgame.exe", "PUBG"},
+        {"gta5.exe", "GTA V"},
+        {"gta5_enhanced.exe", "GTA V"},
+        {"deadlock.exe", "Deadlock"},
+        {"marvel-win64-shipping.exe", "Marvel Rivals"},
+    };
+    return kGames;
+}
+
+std::string DetectGameFromProcesses(const std::vector<std::string>& process_names, const std::vector<GameDef>& games) {
+    if (process_names.empty() || games.empty()) return {};
+    std::unordered_set<std::string> running;
+    running.reserve(process_names.size() * 2);
+    for (const auto& p : process_names) running.insert(LowerAscii(p));
+    for (const auto& g : games) {
+        if (g.exe_lower && running.count(g.exe_lower)) return g.name ? g.name : std::string{};
+    }
+    return {};
+}
+
+Cs2GameState ParseCs2GameState(const std::string& body, const std::string& expected_token) {
+    Cs2GameState st;
+    if (body.empty() || body.size() > 64 * 1024) return st;
+    const nlohmann::json j = nlohmann::json::parse(body, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return st;
+    st.valid = true;
+    std::string tok;
+    if (j.contains("auth") && j["auth"].is_object()) tok = j["auth"].value("token", std::string{});
+    st.auth_ok = expected_token.empty() || tok == expected_token;
+    if (j.contains("map") && j["map"].is_object()) {
+        const auto& m = j["map"];
+        st.in_match = true;
+        st.map_name = m.value("name", std::string{});
+        st.mode = m.value("mode", std::string{});
+        st.phase = m.value("phase", std::string{});
+        if (m.contains("team_ct") && m["team_ct"].is_object()) st.score_ct = m["team_ct"].value("score", 0);
+        if (m.contains("team_t") && m["team_t"].is_object()) st.score_t = m["team_t"].value("score", 0);
+    }
+    // O time só conta se o "player" for o próprio dono do jogo (espectando, o player é outra pessoa)
+    if (j.contains("player") && j["player"].is_object()) {
+        const auto& p = j["player"];
+        std::string prov;
+        if (j.contains("provider") && j["provider"].is_object()) prov = j["provider"].value("steamid", std::string{});
+        const std::string pid = p.value("steamid", std::string{});
+        if (prov.empty() || pid.empty() || prov == pid) st.my_team = p.value("team", std::string{});
+    }
+    st.score_ct = std::clamp(st.score_ct, 0, 99);
+    st.score_t = std::clamp(st.score_t, 0, 99);
+    return st;
+}
+
+std::string PrettyCs2MapName(const std::string& map) {
+    std::string m = map;
+    const size_t slash = m.rfind('/');
+    if (slash != std::string::npos) m = m.substr(slash + 1); // "workshop/123/de_cache"
+    for (const char* pre : {"de_", "cs_", "ar_", "dz_", "gd_"}) {
+        const std::string p(pre);
+        if (m.size() > p.size() && LowerAscii(m.substr(0, p.size())) == p) { m = m.substr(p.size()); break; }
+    }
+    for (char& c : m) if (c == '_') c = ' ';
+    m = CutUtf8(TrimSpaces(m), 24);
+    if (!m.empty()) m[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(m[0])));
+    return m;
+}
+
+std::string FormatCs2Activity(const Cs2GameState& st) {
+    if (!st.valid || !st.in_match || st.map_name.empty()) return "Jogando CS2";
+    std::string out = "Jogando CS2 — " + PrettyCs2MapName(st.map_name);
+    if (st.phase == "warmup") return out + " (aquecimento)";
+    const bool t_side = (st.my_team == "T");
+    out += " " + std::to_string(t_side ? st.score_t : st.score_ct) + "x" + std::to_string(t_side ? st.score_ct : st.score_t);
+    return SanitizeActivity(out);
+}
+
+std::string BuildCs2GsiConfig(uint16_t port, const std::string& token) {
+    std::string s;
+    s += "\"GABCORD\"\r\n{\r\n";
+    s += "    \"uri\" \"http://127.0.0.1:" + std::to_string(port) + "/\"\r\n";
+    s += "    \"timeout\" \"2.0\"\r\n";
+    s += "    \"buffer\" \"1.0\"\r\n";
+    s += "    \"throttle\" \"5.0\"\r\n";
+    s += "    \"heartbeat\" \"120.0\"\r\n";
+    s += "    \"auth\"\r\n    {\r\n        \"token\" \"" + token + "\"\r\n    }\r\n";
+    s += "    \"data\"\r\n    {\r\n        \"provider\" \"1\"\r\n        \"map\" \"1\"\r\n        \"player_id\" \"1\"\r\n    }\r\n";
+    s += "}\r\n";
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// Comandos com "/"
+// ---------------------------------------------------------------------------
+
+const std::vector<SlashCommandInfo>& SlashCommands() {
+    static const std::vector<SlashCommandInfo> kCmds = {
+        {"/play", "/play <música ou link do YouTube>", "GABBOT toca uma música na sua call"},
+        {"/pause", "/pause", "Pausa a música do GABBOT"},
+        {"/continuar", "/continuar", "Volta a tocar a música pausada"},
+        {"/pular", "/pular", "Pula para a próxima da fila"},
+        {"/parar", "/parar", "Para a música e tira o GABBOT da call"},
+        {"/volume", "/volume <0 a 200>", "Muda o volume do GABBOT para todos"},
+        {"/fila", "/fila", "Mostra o que está tocando e a fila"},
+        {"/ajuda", "/ajuda", "Lista os comandos do GABBOT"},
+        {"/enquete", "/enquete Pergunta | opção 1 | opção 2", "Cria uma enquete com votos por clique"},
+    };
+    return kCmds;
+}
+
+std::vector<SlashCommandInfo> FilterSlashCommands(const std::string& typed) {
+    std::vector<SlashCommandInfo> out;
+    if (typed.empty() || typed[0] != '/' || typed.find(' ') != std::string::npos || typed.size() > 16) return out;
+    const std::string low = LowerAscii(typed);
+    for (const auto& c : SlashCommands()) {
+        if (std::string(c.name).compare(0, low.size(), low) == 0) out.push_back(c);
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Notificação de mensagem
+// ---------------------------------------------------------------------------
+
+ChatNotifyResult DecideChatNotify(const ChatNotifyInput& in) {
+    ChatNotifyResult r;
+    if (in.from_self) return r;
+    r.mark_unread = !(in.channel_mode == kNotifyNone && !in.mentioned);
+    if (in.is_system || in.dnd || in.channel_mode == kNotifyNone) return r;
+    if (in.viewing_channel_focused || in.match_mode_active) return r;
+    const bool wants = (in.channel_mode == kNotifyAll) || in.mentioned;
+    r.play_sound = wants && in.sounds_enabled;
+    r.flash = in.mentioned;
+    return r;
+}
+
+bool SlidingRateLimit::Allow(uint32_t now_ms) {
+    times_.erase(std::remove_if(times_.begin(), times_.end(),
+                                [&](uint32_t t) { return static_cast<uint32_t>(now_ms - t) >= window_; }),
+                 times_.end());
+    if (times_.size() >= max_) return false;
+    times_.push_back(now_ms);
+    return true;
+}
+
+} // namespace velox

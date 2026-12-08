@@ -365,6 +365,10 @@ private:
     void RequestConfirm(const std::string& title, const std::string& body, const std::string& confirm_label,
                         std::function<void()> action, int host = kConfirmRoot);
     void RenderConfirmModal(int host);
+    // Itens "Notificações do canal" no menu de clique direito do canal
+    void RenderChannelNotifyMenuItems(uint64_t channel_id);
+    // Avisa o núcleo qual canal está aberto (som de mensagem não toca nele com a janela em foco)
+    void UpdateViewedChannel();
     bool confirm_open_req_ = false;
     int confirm_host_ = kConfirmRoot;
     std::string confirm_title_;

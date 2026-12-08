@@ -1,0 +1,225 @@
+// Testes dos recursos extras (menções, enquete, spoiler, jogo aberto, CS2, notificações, preferências
+// e as mensagens novas do servidor). Rodam junto com a suíte toda ou sozinhos com --recursos-only.
+
+#include "client/client_extras_config.hpp"
+#include "common/chat_extras.hpp"
+#include "common/net_socket.hpp"
+#include "common/protocol.hpp"
+#include "server/velox_server.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace velox;
+
+namespace {
+
+int g_rec_failures = 0;
+
+#define RCHECK(cond, msg) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "  [FAIL] %s (line %d)\n", msg, __LINE__); \
+        ++g_rec_failures; \
+    } else { \
+        std::printf("  [PASS] %s\n", msg); \
+    } \
+} while (0)
+
+void TestMentions() {
+    RCHECK(ContainsMentionWord("oi @gab tudo bem", "gab"), "Menção: @gab casa com gab");
+    RCHECK(!ContainsMentionWord("oi @gabriel tudo bem", "gab"), "Menção: @gabriel NÃO dispara para @gab");
+    RCHECK(ContainsMentionWord("@GAB, bora?", "gab") && ContainsMentionWord("chama o @gab.", "gab") &&
+               ContainsMentionWord("(@gab)", "gab") && ContainsMentionWord("@gab", "Gab"),
+           "Menção: pontuação depois do nome e maiúsculas contam");
+    RCHECK(!ContainsMentionWord("email@gab.com", "gab") && !ContainsMentionWord("@gab.silva", "gab") &&
+               !ContainsMentionWord("@gab_2", "gab") && !ContainsMentionWord("@gabé", "gab"),
+           "Menção: e-mail, nome mais comprido e acento depois do nome não contam");
+    RCHECK(MessageMentionsSelf("@everyone call agora", "x", "y") && MessageMentionsSelf("@here", "x", "y") &&
+               MessageMentionsSelf("valeu @Joao!", "joao", "João Pedro") && !MessageMentionsSelf("sem arroba", "joao", "j") &&
+               !MessageMentionsSelf("@everyoneelse", "a", "b"),
+           "Menção: @everyone, @here, handle; sem arroba nunca");
+}
+
+void TestPollParser() {
+    PollSpec ps;
+    std::string err;
+    RCHECK(ParsePollCommand("/enquete Qual mapa? | Mirage | Inferno | Nuke", ps, err) && err.empty() &&
+               ps.question == "Qual mapa?" && ps.options.size() == 3 && ps.options[2] == "Nuke",
+           "Enquete: pergunta e 3 opções");
+    RCHECK(ParsePollCommand("/ENQUETE  Bora?|Sim|  |Não|", ps, err) && err.empty() && ps.options.size() == 2,
+           "Enquete: maiúsculas, espaços e opções vazias ignoradas");
+    RCHECK(ParsePollCommand("/enquete Só uma | A", ps, err) && !err.empty(), "Enquete: 1 opção dá erro amigável");
+    RCHECK(ParsePollCommand("/enquete", ps, err) && !err.empty(), "Enquete: sem pergunta dá erro");
+    RCHECK(!ParsePollCommand("/enquetex a | b | c", ps, err) && !ParsePollCommand("enquete a|b|c", ps, err),
+           "Enquete: outros textos não são enquete");
+    std::string many = "/enquete X";
+    for (int i = 0; i < 11; ++i) many += " | op" + std::to_string(i);
+    RCHECK(ParsePollCommand(many, ps, err) && !err.empty(), "Enquete: mais de 10 opções é recusado");
+    RCHECK(ParsePollCommand("/enquete X | " + std::string(81, 'a') + " | b", ps, err) && !err.empty() &&
+               ParsePollCommand("/enquete " + std::string(201, 'q') + " | a | b", ps, err) && !err.empty(),
+           "Enquete: opção ou pergunta grande demais é recusada");
+    RCHECK(IsPollMessage("/enquete A? | 1 | 2") && !IsPollMessage("/enquete A? | 1"), "Enquete: IsPollMessage");
+    RCHECK(PollOptionFromKey(PollVoteKey(3)) == 3 && PollOptionFromKey("poll:10") == -1 && PollOptionFromKey("fire") == -1 &&
+               PollOptionFromKey("poll:x") == -1,
+           "Enquete: chave do voto ida e volta e chaves inválidas");
+}
+
+void TestSpoilers() {
+    auto parts = SplitSpoilers("o ||Bruno|| ganhou ||de novo||!");
+    RCHECK(parts.size() == 5 && !parts[0].spoiler && parts[1].spoiler && parts[1].text == "Bruno" &&
+               parts[3].spoiler && parts[3].text == "de novo" && parts[4].text == "!",
+           "Spoiler: separa texto e trechos escondidos");
+    auto p2 = SplitSpoilers("sem fechar ||aqui");
+    RCHECK(p2.size() == 1 && !p2[0].spoiler && p2[0].text == "sem fechar ||aqui", "Spoiler: || sem par fica como texto");
+    auto p3 = SplitSpoilers("a |||| b");
+    RCHECK(p3.size() == 1 && !p3[0].spoiler, "Spoiler: |||| vazio não vira spoiler");
+    RCHECK(HasSpoiler("x ||y||") && !HasSpoiler("a || b") && MaskSpoilers("o ||Bruno|| ganhou") == "o [spoiler] ganhou",
+           "Spoiler: detecção e texto escondido para balões");
+}
+
+void TestEmojiAndActivity() {
+    const std::string heart_vs = "\xE2\x9D\xA4\xEF\xB8\x8F";             // ❤️
+    const std::string thumbs_tone = "\xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD";  // 👍🏽
+    RCHECK(StripEmojiModifiers("oi " + heart_vs) == "oi \xE2\x9D\xA4" &&
+               StripEmojiModifiers(thumbs_tone) == "\xF0\x9F\x91\x8D" && StripEmojiModifiers("ação") == "ação",
+           "Emoji: tira seletor de variação e tom de pele, mantém acentos");
+    RCHECK(SanitizeActivity("  Jogando\nCS2  ") == "Jogando CS2", "Atividade: tira quebra de linha e espaços");
+    const std::string longa = std::string(70, 'a') + "ção";
+    const std::string cut = SanitizeActivity(longa);
+    RCHECK(cut.size() <= kMaxActivityBytes && cut == std::string(64, 'a'), "Atividade: corta em 64 bytes");
+    const std::string acento = std::string(63, 'a') + "é";
+    RCHECK(SanitizeActivity(acento) == std::string(63, 'a'), "Atividade: não corta um caractere UTF-8 no meio");
+    RCHECK(SanitizeActivity(std::string("a\xFF\xFE") + "b") == "ab", "Atividade: bytes inválidos somem");
+}
+
+void TestGameDetection() {
+    const std::vector<GameDef> lista = {{"cs2.exe", "CS2"}, {"valorant-win64-shipping.exe", "VALORANT"}, {"dota2.exe", "Dota 2"}};
+    RCHECK(DetectGameFromProcesses({"explorer.exe", "CS2.EXE", "chrome.exe"}, lista) == "CS2",
+           "Jogo: acha cs2.exe sem diferenciar maiúsculas");
+    RCHECK(DetectGameFromProcesses({"dota2.exe", "valorant-win64-shipping.exe"}, lista) == "VALORANT",
+           "Jogo: a ordem da lista é a prioridade");
+    RCHECK(DetectGameFromProcesses({"explorer.exe", "discord.exe"}, lista).empty() && DetectGameFromProcesses({}, lista).empty(),
+           "Jogo: sem jogo aberto não mostra nada");
+    RCHECK(!DefaultGameList().empty() && std::string(DefaultGameList()[0].exe_lower) == "cs2.exe", "Jogo: lista padrão começa no CS2");
+}
+
+void TestCs2Gsi() {
+    const std::string body = R"({"provider":{"steamid":"765"},"map":{"name":"de_mirage","mode":"competitive","phase":"live",
+        "team_ct":{"score":7},"team_t":{"score":5}},"player":{"steamid":"765","team":"T"},"auth":{"token":"abc"}})";
+    Cs2GameState st = ParseCs2GameState(body, "abc");
+    RCHECK(st.valid && st.auth_ok && st.in_match && st.map_name == "de_mirage" && st.my_team == "T" && st.score_ct == 7 &&
+               st.score_t == 5,
+           "CS2: lê mapa, placar e time do jogador");
+    RCHECK(FormatCs2Activity(st) == "Jogando CS2 — Mirage 5x7", "CS2: placar do time do jogador primeiro");
+    st.my_team = "CT";
+    RCHECK(FormatCs2Activity(st) == "Jogando CS2 — Mirage 7x5", "CS2: \"Jogando CS2 — Mirage 7x5\"");
+    RCHECK(!ParseCs2GameState(body, "outra").auth_ok, "CS2: senha errada é recusada");
+    Cs2GameState menu = ParseCs2GameState(R"({"provider":{"steamid":"1"}})", "");
+    RCHECK(menu.valid && !menu.in_match && FormatCs2Activity(menu) == "Jogando CS2", "CS2: no menu mostra só Jogando CS2");
+    RCHECK(!ParseCs2GameState("{lixo", "").valid && !ParseCs2GameState("", "").valid, "CS2: corpo inválido é ignorado");
+    const std::string spec = R"({"provider":{"steamid":"1"},"map":{"name":"de_nuke","phase":"live","team_ct":{"score":1},"team_t":{"score":2}},"player":{"steamid":"2","team":"T"}})";
+    RCHECK(ParseCs2GameState(spec, "").my_team.empty(), "CS2: espectando outra pessoa não troca o lado do placar");
+    RCHECK(PrettyCs2MapName("de_dust2") == "Dust2" && PrettyCs2MapName("cs_office") == "Office" &&
+               PrettyCs2MapName("workshop/123/de_cache") == "Cache",
+           "CS2: nome bonito do mapa");
+    const std::string cfg = BuildCs2GsiConfig(41234, "tok");
+    RCHECK(cfg.find("http://127.0.0.1:41234/") != std::string::npos && cfg.find("\"token\" \"tok\"") != std::string::npos,
+           "CS2: arquivo de configuração aponta para 127.0.0.1 com senha");
+}
+
+void TestSlashAndNotify() {
+    auto all = FilterSlashCommands("/");
+    auto pl = FilterSlashCommands("/pa");
+    RCHECK(all.size() == SlashCommands().size() && pl.size() == 2, "Comandos: / lista tudo e /pa filtra (pause, parar)");
+    RCHECK(FilterSlashCommands("/play musica").empty() && FilterSlashCommands("oi").empty(),
+           "Comandos: some depois do espaço e fora do /");
+
+    ChatNotifyInput in;
+    auto r = DecideChatNotify(in);
+    RCHECK(r.mark_unread && r.play_sound && !r.flash, "Notificação: mensagem comum toca som");
+    in.mentioned = true;
+    r = DecideChatNotify(in);
+    RCHECK(r.play_sound && r.flash, "Notificação: menção toca som e mostra balão");
+    in.viewing_channel_focused = true;
+    r = DecideChatNotify(in);
+    RCHECK(!r.play_sound && !r.flash && r.mark_unread, "Notificação: canal aberto com a janela em foco não toca");
+    in.viewing_channel_focused = false;
+    in.match_mode_active = true;
+    r = DecideChatNotify(in);
+    RCHECK(!r.play_sound && !r.flash, "Notificação: modo partida cala som e balão");
+    in = ChatNotifyInput{};
+    in.channel_mode = kNotifyMentions;
+    r = DecideChatNotify(in);
+    RCHECK(!r.play_sound && r.mark_unread, "Notificação: 'só menções' ignora mensagem comum");
+    in.mentioned = true;
+    RCHECK(DecideChatNotify(in).play_sound, "Notificação: 'só menções' toca na menção");
+    in = ChatNotifyInput{};
+    in.channel_mode = kNotifyNone;
+    r = DecideChatNotify(in);
+    RCHECK(!r.play_sound && !r.mark_unread && !r.flash, "Notificação: canal silenciado não toca nem marca");
+    in = ChatNotifyInput{};
+    in.from_self = true;
+    r = DecideChatNotify(in);
+    RCHECK(!r.play_sound && !r.mark_unread, "Notificação: mensagem própria não notifica");
+    in = ChatNotifyInput{};
+    in.dnd = true;
+    in.mentioned = true;
+    r = DecideChatNotify(in);
+    RCHECK(!r.play_sound && !r.flash, "Notificação: Não perturbe cala tudo");
+
+    SlidingRateLimit rl(2, 1000);
+    const bool a = rl.Allow(100), b = rl.Allow(200), c = rl.Allow(300), d = rl.Allow(1150);
+    RCHECK(a && b && !c && d, "Limite: 2 por segundo");
+}
+
+void TestExtrasConfig() {
+    const std::string path = "velox_test_recursos.json";
+    std::remove(path.c_str());
+    ExtrasConfig e;
+    e.channel_notify[42] = kNotifyNone;
+    e.channel_notify[43] = kNotifyAll; // padrão: nem é salvo
+    e.last_read[42] = 9001;
+    e.match_mode = false;
+    e.ptt_release_ms = 350;
+    e.streamer_mode = true;
+    e.sb_hotkeys.push_back({0x70, 7, "builtin:airhorn", "Buzina"});
+    RCHECK(e.Save(path), "Preferências extras: salva recursos.json");
+    ExtrasConfig l;
+    const bool ok = l.Load(path);
+    RCHECK(ok && l.NotifyModeFor(42) == kNotifyNone && l.NotifyModeFor(43) == kNotifyAll && l.channel_notify.size() == 1 &&
+               l.last_read[42] == 9001 && !l.match_mode && l.ptt_release_ms == 350 && l.streamer_mode &&
+               l.sb_hotkeys.size() == 1 && l.sb_hotkeys[0].vk == 0x70 && l.sb_hotkeys[0].sound_key == "builtin:airhorn",
+           "Preferências extras: lê de volta igual");
+    {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        if (f) { std::fputs("{\"ptt_release_ms\": 999999, \"channel_notify\": {\"5\": 77}}", f); std::fclose(f); }
+    }
+    ExtrasConfig z;
+    RCHECK(z.Load(path) && z.ptt_release_ms == 2000 && z.NotifyModeFor(5) == kNotifyNone, "Preferências extras: valores fora da faixa são limitados");
+    std::remove(path.c_str());
+    ExtrasConfig miss;
+    RCHECK(!miss.Load("nao_existe_recursos.json") && miss.match_mode && miss.ptt_release_ms == 200,
+           "Preferências extras: sem arquivo fica no padrão");
+}
+
+} // namespace
+
+// Chamado pelo main dos testes; devolve quantas falhas teve
+int RunRecursosTests() {
+    std::printf("\n=== Recursos extras: menções, enquete, spoiler, jogo, CS2, notificações e preferências ===\n");
+    g_rec_failures = 0;
+    TestMentions();
+    TestPollParser();
+    TestSpoilers();
+    TestEmojiAndActivity();
+    TestGameDetection();
+    TestCs2Gsi();
+    TestSlashAndNotify();
+    TestExtrasConfig();
+    return g_rec_failures;
+}

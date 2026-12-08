@@ -2849,6 +2849,7 @@ void AppUI::Render() {
     const ClientSnapshot& snap = *snap_ptr;
     VideoTelemetry telem = core_->GetVideoTelemetry();
     EnsureValidSelections(snap);
+    UpdateViewedChannel();
 
     // Atalhos de teclado globais práticos quando autenticado e sem nenhum campo de texto em foco
     if (snap.authenticated) {
@@ -3729,6 +3730,7 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
             if (selected || unread) { if (font_semibold_) ImGui::PopFont(); }
 
             if (BeginMenuPopup("##tch_ctx", 0)) {
+                RenderChannelNotifyMenuItems(ch.id);
                 bool can_manage_ch = snap.self_account.is_app_owner ||
                                      GuildMemberHasPermission(*active_guild, snap.self_account.account_id,
                                                               snap.self_account.is_app_owner, Perm_ManageChannels);
@@ -5039,7 +5041,7 @@ void AppUI::RenderFormattedChatText(const std::string& content, const GuildInfo*
                 } else {
                     std::string mlow = seg.text;
                     for (char& c : mlow) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                    bool is_self_m = (mlow == "@everyone") ||
+                    bool is_self_m = (mlow == "@everyone") || (mlow == "@here") ||
                                      (!self_h_low.empty() && mlow == "@" + self_h_low) ||
                                      (!self_u_low.empty() && mlow == "@" + self_u_low);
                     ImU32 mbg = is_self_m ? IM_COL32(240, 178, 50, 52)
@@ -6133,11 +6135,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         // Verifica se esta mensagem faz @menção ao usuário atual ou a @everyone (zero alocação quando não há '@'!)
         bool is_mentioned_row = false;
         if (!m.content.empty() && !m.is_system && m.content.find('@') != std::string::npos) {
-            std::string clow = m.content;
-            for (char& c : clow) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            is_mentioned_row = (clow.find("@everyone") != std::string::npos) ||
-                               (!self_h_low.empty() && clow.find("@" + self_h_low) != std::string::npos) ||
-                               (!self_u_low.empty() && clow.find("@" + self_u_low) != std::string::npos);
+            // Menção por palavra inteira: "@gab" não acende para "@gabriel"
+            is_mentioned_row = MessageMentionsSelf(m.content, self_h_low, self_u_low);
         }
 
         // Destaque da linha (tom de @menção OU tom de hover) + horário na margem para mensagens agrupadas

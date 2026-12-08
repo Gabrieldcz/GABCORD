@@ -50,6 +50,7 @@ void ClientCore::Initialize() {
     config_.Load();
     auth_config_.Load();
     config_loaded_ = true;
+    InitExtras();
     protocol_registered_ = RegisterGabcordUrlProtocol();
 
     // Carrega o avatar e o banner locais salvos (PNG/JPG/GIF) de %LOCALAPPDATA%\GABCORD\media
@@ -218,6 +219,7 @@ void ClientCore::Shutdown() {
         if (decode_thread_.joinable()) decode_thread_.join();
     }
     audio_.Stop();
+    ShutdownExtras();
     SaveConfigIfLoaded();
 }
 
@@ -4574,25 +4576,15 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
                          tl.end());
             }
             if (cm.author_id != self_peer_id_) {
-                unread_channels_[cm.channel_id] = true;
-                const bool dnd = (config_.presence_status == PresenceStatus::Dnd);
-                if (!cm.is_system && !dnd && config_.chat_sounds_enabled) play_msg_snd = true;
-                // Detecta @menção (@handle, @username, @everyone) para piscar a barra de tarefas do Windows + notificação na bandeja
-                if (!cm.is_system && !dnd && !cm.content.empty()) {
-                    std::string low = cm.content;
-                    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                    std::string my_h = self_account_.handle;
-                    for (char& c : my_h) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                    std::string my_u = config_.username;
-                    for (char& c : my_u) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                    bool mentioned = (low.find("@everyone") != std::string::npos) ||
-                                     (!my_h.empty() && low.find("@" + my_h) != std::string::npos) ||
-                                     (!my_u.empty() && low.find("@" + my_u) != std::string::npos);
-                    if (mentioned) {
-                        pending_flash_title_ = "GABCORD — " + cm.author_name + " mencionou você";
-                        pending_flash_body_ = (cm.content.size() > 140) ? (cm.content.substr(0, 137) + "...") : cm.content;
-                        has_pending_flash_ = true;
-                    }
+                // Som/balão: menção por palavra inteira, canal silenciado, canal aberto em foco e modo partida
+                bool mentioned = false;
+                const ChatNotifyResult nr = DecideIncomingChatNotifyLocked(cm, mentioned);
+                if (nr.mark_unread) unread_channels_[cm.channel_id] = true;
+                play_msg_snd = nr.play_sound;
+                if (nr.flash) {
+                    pending_flash_title_ = "GABCORD — " + cm.author_name + " mencionou você";
+                    pending_flash_body_ = NotificationBodyFor(cm);
+                    has_pending_flash_ = true;
                 }
             }
             BumpStateVersion();

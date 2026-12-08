@@ -1,0 +1,147 @@
+#pragma once
+
+// Lógica pura (sem interface e sem rede) dos recursos extras do chat e da presença:
+// menções por palavra inteira, enquetes, spoiler, atividade "Jogando ...", CS2 Game State Integration,
+// lista de comandos com "/" e a decisão de tocar som / mostrar balão de uma mensagem.
+// Compartilhada entre o app e o servidor (o servidor usa o parser de enquete para validar votos).
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace velox {
+
+// ---------------------------------------------------------------------------
+// Menções
+// ---------------------------------------------------------------------------
+// Caractere que continua um @nome (letra, número, _, -, . seguido de letra, ou byte UTF-8 de acento)
+bool IsMentionNameByte(unsigned char c);
+// true se o texto menciona "@nome" como palavra inteira (sem diferenciar maiúsculas):
+// "@gab" NÃO casa com "@gabriel", mas casa com "@gab," "@gab." e "(@gab)"
+bool ContainsMentionWord(const std::string& content, const std::string& name);
+// @everyone, @here, @handle ou @nome de exibição
+bool MessageMentionsSelf(const std::string& content, const std::string& handle, const std::string& username);
+
+// ---------------------------------------------------------------------------
+// Enquete: "/enquete Pergunta | opção 1 | opção 2 ..."
+// ---------------------------------------------------------------------------
+constexpr size_t kPollMaxOptions = 10;
+constexpr size_t kPollMaxQuestionBytes = 200;
+constexpr size_t kPollMaxOptionBytes = 80;
+struct PollSpec {
+    std::string question;
+    std::vector<std::string> options;
+};
+// Devolve true se a mensagem começa com /enquete (mesmo com erro). out_error vem preenchido se o formato estiver errado.
+bool ParsePollCommand(const std::string& content, PollSpec& out, std::string& out_error);
+// Mensagem já enviada que é uma enquete válida
+bool IsPollMessage(const std::string& content);
+// Reação usada para guardar o voto: "poll:0", "poll:1"...
+std::string PollVoteKey(size_t option_index);
+// -1 se não for chave de voto
+int PollOptionFromKey(const std::string& key);
+
+// ---------------------------------------------------------------------------
+// Spoiler ||texto||
+// ---------------------------------------------------------------------------
+struct SpoilerPart {
+    bool spoiler = false;
+    std::string text;
+};
+std::vector<SpoilerPart> SplitSpoilers(const std::string& line);
+bool HasSpoiler(const std::string& text);
+// Texto para balões/notificações: troca cada ||segredo|| por "[spoiler]"
+std::string MaskSpoilers(const std::string& text);
+
+// ---------------------------------------------------------------------------
+// Emojis: tira seletor de variação, união de largura zero e tons de pele (a fonte não junta esses)
+// ---------------------------------------------------------------------------
+std::string StripEmojiModifiers(const std::string& utf8);
+bool MayHaveEmojiModifiers(const std::string& utf8);
+
+// ---------------------------------------------------------------------------
+// Atividade (Jogando ...)
+// ---------------------------------------------------------------------------
+constexpr size_t kMaxActivityBytes = 64;
+// Corta em até kMaxActivityBytes sem quebrar UTF-8 e tira quebras de linha / controles
+std::string SanitizeActivity(const std::string& in);
+
+struct GameDef {
+    const char* exe_lower; // nome do executável em minúsculas
+    const char* name;      // nome bonito
+};
+const std::vector<GameDef>& DefaultGameList();
+// Recebe os nomes de processos em execução (qualquer caixa) e devolve o nome do primeiro jogo da lista
+// (a ordem da lista é a prioridade). "" se nenhum.
+std::string DetectGameFromProcesses(const std::vector<std::string>& process_names, const std::vector<GameDef>& games);
+
+// CS2 Game State Integration: corpo JSON que o jogo manda por POST
+struct Cs2GameState {
+    bool valid = false;
+    bool auth_ok = false;
+    bool in_match = false;
+    std::string map_name;  // "de_mirage"
+    std::string mode;      // "competitive"
+    std::string phase;     // "live", "warmup", "gameover"
+    std::string my_team;   // "CT" / "T" ("" se espectando ou sem dado)
+    int score_ct = 0;
+    int score_t = 0;
+};
+Cs2GameState ParseCs2GameState(const std::string& body, const std::string& expected_token);
+// "de_mirage" -> "Mirage", "cs_office" -> "Office", "de_dust2" -> "Dust2"
+std::string PrettyCs2MapName(const std::string& map);
+// "Jogando CS2 — Mirage 7x5" (placar do time do jogador primeiro) ou "Jogando Counter-Strike 2"
+std::string FormatCs2Activity(const Cs2GameState& st);
+// Conteúdo do arquivo gamestate_integration_gabcord.cfg
+std::string BuildCs2GsiConfig(uint16_t port, const std::string& token);
+
+// ---------------------------------------------------------------------------
+// Comandos com "/" (autocompletar do chat)
+// ---------------------------------------------------------------------------
+struct SlashCommandInfo {
+    const char* name;  // "/play"
+    const char* usage; // "/play <música ou link>"
+    const char* desc;  // descrição curta
+};
+const std::vector<SlashCommandInfo>& SlashCommands();
+// Comandos que começam com o que foi digitado (o texto inteiro do campo, só enquanto não tem espaço)
+std::vector<SlashCommandInfo> FilterSlashCommands(const std::string& typed);
+
+// ---------------------------------------------------------------------------
+// Som e balão de uma mensagem recebida
+// ---------------------------------------------------------------------------
+enum ChannelNotifyMode : int {
+    kNotifyAll = 0,      // tudo (padrão)
+    kNotifyMentions = 1, // só menções
+    kNotifyNone = 2      // silenciado
+};
+struct ChatNotifyInput {
+    bool from_self = false;
+    bool is_system = false;
+    bool dnd = false;
+    bool sounds_enabled = true;
+    int channel_mode = kNotifyAll;
+    bool mentioned = false;
+    bool viewing_channel_focused = false; // o canal está aberto e a janela em foco
+    bool match_mode_active = false;       // jogo aberto + "Modo partida" ligado
+};
+struct ChatNotifyResult {
+    bool mark_unread = false;
+    bool play_sound = false;
+    bool flash = false; // balão na bandeja + piscar a barra de tarefas
+};
+ChatNotifyResult DecideChatNotify(const ChatNotifyInput& in);
+
+// Limite simples "no máximo N eventos por janela" (para o servidor e o app)
+class SlidingRateLimit {
+public:
+    SlidingRateLimit(uint32_t max_events = 5, uint32_t window_ms = 10000) : max_(max_events), window_(window_ms) {}
+    // true se pode; registra o evento
+    bool Allow(uint32_t now_ms);
+private:
+    uint32_t max_;
+    uint32_t window_;
+    std::vector<uint32_t> times_;
+};
+
+} // namespace velox

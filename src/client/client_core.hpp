@@ -2,6 +2,8 @@
 
 #include "audio/wasapi_audio.hpp"
 #include "client/client_config.hpp"
+#include "client/client_extras_config.hpp"
+#include "common/chat_extras.hpp"
 #include "common/auth_crypto.hpp"
 #include "common/cloud_relay.hpp"
 #include "common/nat_traversal.hpp"
@@ -23,6 +25,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -326,7 +329,29 @@ public:
     bool HasHevcDecoder() const;
     bool ProtocolRegistered() const { return protocol_registered_; }
 
+    // ---- Recursos extras (client_core_extras.cpp) ----
+    ExtrasConfig ExtrasSnapshot() const;
+    // Muda as preferências extras; save_now = false só marca para salvar depois (FlushExtrasIfDirty)
+    void UpdateExtras(const std::function<void(ExtrasConfig&)>& fn, bool save_now = true);
+    void FlushExtrasIfDirty();
+    int ChannelNotifyMode(uint64_t channel_id) const;
+    void SetChannelNotifyMode(uint64_t channel_id, int mode);
+    // Canal de texto aberto na tela (0 = nenhum): mensagem dele com a janela em foco não toca som
+    void SetViewedChannel(uint64_t channel_id);
+    bool IsMatchModeActive() const;
+    bool IsStreamerMode() const;
+
 private:
+    void InitExtras();
+    void ShutdownExtras();
+    ChatNotifyResult DecideIncomingChatNotifyLocked(const ChatMessage& cm, bool& out_mentioned);
+    std::string NotificationBodyFor(const ChatMessage& cm) const;
+    mutable std::mutex extras_mtx_;
+    ExtrasConfig extras_;
+    bool extras_dirty_ = false;
+    std::atomic<uint64_t> viewed_channel_id_{0};
+    std::atomic<bool> game_name_cache_empty_{true}; // nenhum jogo aberto agora
+
     void ConnectCandidatesWorker(uint64_t connect_gen,
                                  std::vector<std::pair<std::string, uint16_t>> candidates,
                                  std::string auto_join_code,
