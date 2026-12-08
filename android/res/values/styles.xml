@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Tema" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/fundo</item>
+        <item name="android:colorAccent">@color/destaque</item>
+        <item name="android:colorPrimary">@color/fundo</item>
+        <item name="android:colorPrimaryDark">@color/fundo</item>
+        <item name="android:statusBarColor">@color/fundo</item>
+        <item name="android:navigationBarColor">@color/fundo</item>
+    </style>
+    <color name="fundo">#FF111214</color>
+    <color name="destaque">#FFE0393E</color>
+</resources>

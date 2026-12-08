@@ -6491,6 +6491,24 @@ int main(int argc, char** argv) {
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "BOT/SOUNDBOARD OK" : "BOT/SOUNDBOARD COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
     }
+    // Servidor local com convidados (sem Supabase) para testar o app Android/JVM: --servidor-teste <porta> <segundos>
+    if (argc >= 2 && std::string(argv[1]) == "--servidor-teste") {
+        WinsockGuard wsa;
+        const uint16_t port = argc >= 3 ? static_cast<uint16_t>(std::stoi(argv[2])) : 47990;
+        const int secs = argc >= 4 ? std::stoi(argv[3]) : 600;
+        const std::string st = "velox_test_mobile_state.json";
+        std::remove(st.c_str());
+        VeloxServer server;
+        server.SetSingleGuildMode(true);
+        server.SetAllowGuestsForTesting(true); // só os testes ligam isso
+        if (!server.Start(port, st, "Teste Celular")) return 1;
+        std::printf("PRONTO porta=%u pin=%s\n", server.TcpPort(), server.TlsPin().c_str());
+        std::this_thread::sleep_for(std::chrono::seconds(secs));
+        server.Stop();
+        std::remove(st.c_str());
+        CoUninitialize();
+        return 0;
+    }
     if (argc >= 2 && std::string(argv[1]) == "--mobile-only") {
         TestMobileDualSession();
         CoUninitialize();
