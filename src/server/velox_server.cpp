@@ -3454,7 +3454,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         if (single_guild_mode_) return;
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         auto it = guilds_.find(gid);
-        if (it != guilds_.end() && guilds_.size() > 1) {
+        if (it != guilds_.end() && guilds_.size() > 1 && CanAccessGuildLocked(*session, gid)) {
             bool can_del = session->info.is_app_owner ||
                            (it->second.info.owner_account_id == 0) ||
                            (session->account_id != 0 && it->second.info.owner_account_id == session->account_id);
@@ -3570,7 +3570,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     if (type == "create_role") {
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         auto it = guilds_.find(gid);
-        if (it == guilds_.end()) return;
+        if (it == guilds_.end() || !CanAccessGuildLocked(*session, gid)) return;
         if (!GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageRoles)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para gerenciar cargos."}});
             return;
@@ -3579,7 +3579,10 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         r.id = next_role_id_++;
         r.name = SanitizeName(msg.value("name", std::string{}), 32, "Novo Cargo");
         r.color = msg.value("color", 0x5865F2u) & 0xFFFFFFu;
-        r.permissions = msg.value("permissions", kDefaultEveryonePerms) & kAllRolePerms;
+        // Ninguém cria cargo com permissão que não tem (senão criava "Administrador" e atribuía a si mesmo)
+        const uint32_t actor_perms =
+            ComputeGuildPermissions(it->second.info, session->account_id, session->info.is_app_owner);
+        r.permissions = msg.value("permissions", kDefaultEveryonePerms) & kAllRolePerms & actor_perms;
         r.hoist = msg.value("hoist", false);
         r.is_default = false;
         // Cargo novo entra no fim da fila (logo acima do @everyone), como no Discord; o gestor sobe depois
@@ -3636,7 +3639,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t rid = msg.value("role_id", uint64_t{0});
         auto it = guilds_.find(gid);
-        if (it == guilds_.end()) return;
+        if (it == guilds_.end() || !CanAccessGuildLocked(*session, gid)) return;
         if (!GuildMemberHasPermission(it->second.info, session->account_id, session->info.is_app_owner, Perm_ManageRoles)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para editar cargos."}});
             return;
@@ -3648,6 +3651,11 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                 SendToClient(session, {{"type", "error"}, {"message", "Você não pode editar um cargo igual ou superior ao seu."}});
                 return;
             }
+            // O @everyone vale para todo mundo: só o dono do grupo (ou um Administrador) mexe nele
+            if (r.is_default && !IsGuildBoss(it->second.info, session->account_id, session->info.is_app_owner)) {
+                SendToClient(session, {{"type", "error"}, {"message", "Só o dono do servidor ou um administrador pode editar o @everyone."}});
+                return;
+            }
             if (!r.is_default) {
                 r.name = SanitizeName(msg.value("name", r.name), 32, r.name);
                 r.color = msg.value("color", r.color) & 0xFFFFFFu;
@@ -3657,7 +3665,11 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                     r.position = session->info.is_app_owner ? req_pos : std::min(req_pos, std::max<int32_t>(1, actor_pos - 1));
                 }
             }
-            r.permissions = msg.value("permissions", r.permissions) & kAllRolePerms;
+            // Só liga/desliga permissões que a própria pessoa tem; as outras ficam como estavam
+            const uint32_t actor_perms =
+                ComputeGuildPermissions(it->second.info, session->account_id, session->info.is_app_owner);
+            const uint32_t req_perms = msg.value("permissions", r.permissions) & kAllRolePerms;
+            r.permissions = (req_perms & actor_perms) | (r.permissions & ~actor_perms);
             EnsureDefaultRolesLocked(it->second.info);
             MarkGuildCloudDirtyLocked(gid);
             SaveStateLocked();
@@ -3700,7 +3712,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t rid = msg.value("role_id", uint64_t{0});
         bool assign = msg.value("assign", true);
         auto it = guilds_.find(gid);
-        if (it == guilds_.end() || target_aid == 0) return;
+        if (it == guilds_.end() || target_aid == 0 || !CanAccessGuildLocked(*session, gid)) return;
 
         bool target_is_owner = IsAccountAppOwnerLocked(target_aid);
         if (target_is_owner && !session->info.is_app_owner) {
@@ -3721,6 +3733,12 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         int32_t actor_pos = GetHighestRolePosition(it->second.info, session->account_id, session->info.is_app_owner);
         if (!session->info.is_app_owner && role_ptr->position >= actor_pos) {
             SendToClient(session, {{"type", "error"}, {"message", "Você não pode atribuir um cargo igual ou superior ao seu."}});
+            return;
+        }
+        // Mexer nos cargos de outra pessoa só se ela estiver abaixo de você na hierarquia
+        if (!session->info.is_app_owner && target_aid != session->account_id &&
+            GetHighestRolePosition(it->second.info, target_aid, false) >= actor_pos) {
+            SendToClient(session, {{"type", "error"}, {"message", "Você não pode alterar os cargos de quem está igual ou acima de você."}});
             return;
         }
 
