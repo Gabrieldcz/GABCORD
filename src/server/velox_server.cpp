@@ -2019,7 +2019,7 @@ void VeloxServer::AcceptLoop() {
                         int st = 0;
                         const bool ok = SupabaseKeepalivePing(cfg_copy, &st);
                         Log(std::string("[Supabase] Pulso de atividade: ") + (ok ? "ok" : "falhou") + " (HTTP " + std::to_string(st) + ")");
-                    }).detach();
+                    });
                 }
             }
             if (now_ms - last_reap_ms >= 1500u) {
@@ -2787,12 +2787,34 @@ bool VeloxServer::ShouldNotifyLegacyClient(const std::string& ip, uint32_t inter
     return true;
 }
 
+nlohmann::json VeloxServer::LoadUpdateManifest() {
+    // update.json só é lido de novo quando muda (data de modificação/tamanho): antes era lido a cada login
+    if (update_manifest_path_.empty()) return {};
+    std::error_code ec;
+    const auto p = PathFromUtf8(update_manifest_path_);
+    const auto mtime = std::filesystem::last_write_time(p, ec);
+    if (ec) return {};
+    const auto size = std::filesystem::file_size(p, ec);
+    if (ec) return {};
+    std::lock_guard<std::mutex> lk(update_manifest_mtx_);
+    if (update_manifest_loaded_ && mtime == update_manifest_mtime_ && size == update_manifest_size_) {
+        return update_manifest_cache_;
+    }
+    nlohmann::json m;
+    std::ifstream f(p, std::ios::binary);
+    if (f.is_open()) {
+        try { f >> m; } catch (...) { m = nlohmann::json(); }
+    }
+    update_manifest_cache_ = m.is_object() ? m : nlohmann::json();
+    update_manifest_mtime_ = mtime;
+    update_manifest_size_ = size;
+    update_manifest_loaded_ = true;
+    return update_manifest_cache_;
+}
+
 bool VeloxServer::BlockOutdatedClient(const std::shared_ptr<ClientSession>& session, const nlohmann::json& hello) {
     if (update_manifest_path_.empty() || session->update_blocked.load()) return session->update_blocked.load();
-    std::ifstream f(PathFromUtf8(update_manifest_path_), std::ios::binary);
-    if (!f.is_open()) return false;
-    nlohmann::json m;
-    try { f >> m; } catch (...) { return false; }
+    const nlohmann::json m = LoadUpdateManifest();
     if (!m.is_object() || !m.value("required", false)) return false;
     const std::string ver = m.value("version", std::string{});
     const std::string url = m.value("url", std::string{});
@@ -2834,10 +2856,7 @@ bool VeloxServer::BlockOutdatedClient(const std::shared_ptr<ClientSession>& sess
 
 void VeloxServer::SendUpdateOfferLocked(const std::shared_ptr<ClientSession>& session) {
     if (update_manifest_path_.empty()) return;
-    std::ifstream f(PathFromUtf8(update_manifest_path_), std::ios::binary);
-    if (!f.is_open()) return;
-    nlohmann::json m;
-    try { f >> m; } catch (...) { return; }
+    const nlohmann::json m = LoadUpdateManifest();
     if (!m.is_object()) return;
     const std::string ver = m.value("version", std::string{});
     const std::string url = m.value("url", std::string{});

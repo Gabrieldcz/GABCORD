@@ -13,6 +13,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -337,6 +338,13 @@ private:
     std::string tls_pin_;
     bool allow_guests_for_testing_ = false;
     std::string update_manifest_path_;
+    // Cache do update.json (relido só quando o arquivo muda)
+    nlohmann::json LoadUpdateManifest();
+    std::mutex update_manifest_mtx_;
+    nlohmann::json update_manifest_cache_;
+    std::filesystem::file_time_type update_manifest_mtime_{};
+    uintmax_t update_manifest_size_ = 0;
+    bool update_manifest_loaded_ = false;
     std::mutex legacy_notice_mtx_;
     std::unordered_map<std::string, uint32_t> legacy_notice_ms_;
     std::atomic<bool> running_{false};
@@ -375,6 +383,7 @@ private:
     std::unordered_map<uint16_t, uint32_t> bridged_loopback_ports_; // porta -> NowSteadyMs() em que foi registrada
 
     std::thread accept_thread_;
+    std::thread pulse_thread_; // pulso de atividade no Supabase (o Stop espera)
     std::thread udp_thread_;
 
     mutable std::mutex state_mtx_;
@@ -383,7 +392,6 @@ private:
     uint64_t next_account_id_ = 1;
     uint64_t next_guild_id_ = 1;
     uint64_t next_channel_id_ = 1;
-    std::thread pulse_thread_; // pulso de atividade no Supabase (o Stop espera)
     uint64_t next_role_id_ = 1;
     uint64_t next_message_id_ = 1;
 
