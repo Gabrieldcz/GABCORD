@@ -113,6 +113,17 @@ bool IsMessageAuthor(const ChatMessage& m, const Session& s) {
 
 std::string SanitizeMediaHash(const std::string& s) {
     std::string out;
+// allowed_usernames só guarda nomes de quem ainda é membro (antes crescia a cada troca de nome, para sempre)
+template <typename Guild>
+void PruneAllowedUsernames(Guild& sg) {
+    for (auto it = sg.allowed_usernames.begin(); it != sg.allowed_usernames.end();) {
+        const bool member = std::any_of(sg.info.members.begin(), sg.info.members.end(),
+                                        [&](const GuildMemberRecord& m) { return m.username == *it; });
+        if (member) ++it;
+        else it = sg.allowed_usernames.erase(it);
+    }
+}
+
     out.reserve(std::min<size_t>(s.size(), 32));
     for (unsigned char c : s) {
         if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
@@ -637,6 +648,7 @@ bool VeloxServer::ApplyStateJson(const nlohmann::json& root) {
                 }
                 next_guild_id_ = std::max(next_guild_id_, sg.info.id + 1);
                 for (const auto& ch : sg.info.channels) {
+                PruneAllowedUsernames(sg);
                     next_channel_id_ = std::max(next_channel_id_, ch.id + 1);
                 }
                 EnsureDefaultRolesLocked(sg.info);
@@ -2940,6 +2952,7 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
 
 void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
     const std::string type = msg.value("type", std::string{});
+            PruneAllowedUsernames(sg);
     if (type == "hello" || type.rfind("auth_", 0) == 0) {
         // Versão do app (para a atualização automática); vem no hello e nos pedidos de login
         const auto vit = msg.find("app_version");
@@ -2949,6 +2962,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         }
         // Barra versão antiga antes de qualquer login (nem chega a consultar o Supabase)
         if (BlockOutdatedClient(session, msg)) return;
+            PruneAllowedUsernames(sg);
     }
     if (session->update_blocked.load()) return;
 
@@ -3397,6 +3411,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                     s->info.voice_guild_id = 0;
                     s->info.voice_channel_id = 0;
                     s->info.streaming = false;
+                PruneAllowedUsernames(sg);
                 }
                 s->member_guilds.erase(gid);
             }
