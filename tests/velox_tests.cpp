@@ -4440,6 +4440,389 @@ void TestV31SecurityHardening() {
     std::filesystem::remove(outbox, ec);
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Bot de música (GABBOT) e soundboard: helpers compartilhados pelos testes de --audio-bot-only
+// ---------------------------------------------------------------------------------------------
+struct AudioTestClient {
+    TcpSocket tcp;
+    SfuTestUdp udp;
+    uint32_t pid = 0;
+    uint32_t tok = 0;
+    nlohmann::json welcome;
+    std::vector<nlohmann::json> backlog; // quadros lidos e ainda não consumidos
+
+    // Espera um quadro que satisfaça pred (procura primeiro no que já chegou)
+    bool WaitFor(const std::function<bool(const nlohmann::json&)>& pred, int timeout_ms, nlohmann::json* out = nullptr) {
+        for (size_t i = 0; i < backlog.size(); ++i) {
+            if (pred(backlog[i])) {
+                if (out) *out = backlog[i];
+                backlog.erase(backlog.begin() + static_cast<std::ptrdiff_t>(i));
+                return true;
+            }
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (std::chrono::steady_clock::now() < deadline) {
+            nlohmann::json m;
+            const int r = tcp.RecvJsonFrame(m, 50);
+            if (r < 0) return false;
+            if (r != 1) continue;
+            if (pred(m)) {
+                if (out) *out = std::move(m);
+                return true;
+            }
+            backlog.push_back(std::move(m));
+            if (backlog.size() > 400) backlog.erase(backlog.begin());
+        }
+        return false;
+    }
+    bool WaitType(const std::string& type, int timeout_ms, nlohmann::json* out = nullptr) {
+        return WaitFor([&](const nlohmann::json& m) { return m.value("type", std::string{}) == type; }, timeout_ms, out);
+    }
+    // Mensagem do GABBOT no chat contendo o trecho
+    bool WaitBotChat(const std::string& part, int timeout_ms, std::string* out_text = nullptr) {
+        nlohmann::json m;
+        const bool ok = WaitFor([&](const nlohmann::json& j) {
+            if (j.value("type", std::string{}) != "chat_message" || !j.contains("message")) return false;
+            const auto& msg = j["message"];
+            return IsBotPeerId(msg.value("author_id", 0u)) &&
+                   msg.value("content", std::string{}).find(part) != std::string::npos;
+        }, timeout_ms, &m);
+        if (ok && out_text) *out_text = m["message"].value("content", std::string{});
+        return ok;
+    }
+    void DropBacklog() { backlog.clear(); }
+    // Descarta tudo que já chegou no UDP
+    void DrainUdp(int ms) {
+        uint8_t b[1600];
+        Endpoint from;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while (std::chrono::steady_clock::now() < deadline) udp.RecvFrom(b, sizeof(b), from, 10);
+    }
+};
+
+static bool ConnectAudioTestClient(AudioTestClient& c, uint16_t tcp_port, const std::string& name) {
+    if (!ConnectTls(c.tcp, "127.0.0.1", tcp_port, 2000)) return false;
+    c.tcp.SendJsonFrame({{"type", "hello"}, {"username", name}, {"accent_color", 0x5865F2}});
+    if (!c.WaitType("welcome", 4000, &c.welcome)) return false;
+    c.pid = c.welcome.value("peer_id", 0u);
+    c.tok = c.welcome.value("udp_token", 0u);
+    c.udp.Bind(0);
+    c.udp.SetKey(c.welcome);
+    return c.pid != 0;
+}
+
+static bool UdpHelloBind(AudioTestClient& c, const Endpoint& srv) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        UdpControlPacket h{UdpPacketType::Hello, c.pid, c.tok, 0, NowSteadyUs()};
+        uint8_t b[kUdpControlPacketSize];
+        SerializeUdpControl(h, b);
+        c.udp.SendTo(b, sizeof(b), srv);
+        uint8_t rbuf[64];
+        Endpoint from;
+        if (c.udp.RecvFrom(rbuf, sizeof(rbuf), from, 500) == static_cast<int>(kUdpControlPacketSize)) return true;
+    }
+    return false;
+}
+
+struct BotRxStats {
+    int packets = 0;
+    int stereo_flagged = 0;
+    int from_bot = 0;
+    double rms = 0.0;
+};
+
+// Junta os pacotes de voz do bot por um tempo e decodifica em ESTÉREO para medir o volume (RMS)
+static BotRxStats CollectBotAudio(AudioTestClient& c, int ms) {
+    BotRxStats st;
+    OpusCodec dec;
+    dec.InitDecoder(2);
+    std::vector<float> pcm(kAudioFrameSamples * 2);
+    double sq = 0.0;
+    size_t n = 0;
+    int decoded_frames = 0;
+    uint8_t buf[1600];
+    Endpoint from;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        const int r = c.udp.RecvFrom(buf, sizeof(buf), from, 20);
+        if (r <= 0) continue;
+        UdpAudioPacketHeader h;
+        if (!DeserializeUdpAudioHeader(buf, static_cast<size_t>(r), h) || h.type != UdpPacketType::VoiceAudio) continue;
+        ++st.packets;
+        if (!IsBotPeerId(h.sender_id)) continue;
+        ++st.from_bot;
+        if (h.flags & kAudioFlagStereo) ++st.stereo_flagged;
+        const int d = dec.Decode(buf + kUdpAudioHeaderSize, h.payload_len, pcm.data(), kAudioFrameSamples, false);
+        if (d == kAudioFrameSamples && ++decoded_frames > 3) { // pula o aquecimento do codec
+            for (float s : pcm) { sq += static_cast<double>(s) * s; ++n; }
+        }
+    }
+    st.rms = n ? std::sqrt(sq / static_cast<double>(n)) : 0.0;
+    return st;
+}
+
+static bool PeersHaveBot(const nlohmann::json& j, uint64_t voice_cid) {
+    const std::string t = j.value("type", std::string{});
+    if (t == "state_sync" && j.contains("peers")) {
+        for (const auto& p : j["peers"]) {
+            if (IsBotPeerId(p.value("id", 0u)) && p.value("voice_channel_id", uint64_t{0}) == voice_cid) return true;
+        }
+    }
+    return false;
+}
+
+static bool StateSyncWithoutBot(const nlohmann::json& j) {
+    if (j.value("type", std::string{}) != "state_sync" || !j.contains("peers")) return false;
+    for (const auto& p : j["peers"]) {
+        if (IsBotPeerId(p.value("id", 0u))) return false;
+    }
+    return true;
+}
+
+void TestMusicBotServer() {
+    std::printf("\n=== Bot de música GABBOT: comandos, canal certo, estéreo, volume e saída ===\n");
+    WinsockGuard wsa;
+
+    // 1. Comandos e validação dos links (funções puras)
+    {
+        auto p = ParseBotCommand("/play never gonna give you up");
+        CHECK(p.cmd == BotCmd::Play && p.arg == "never gonna give you up" && p.error.empty(),
+              "Bot: /play <nome> reconhecido com o texto da busca");
+        CHECK(ParseBotCommand("/PAUSE").cmd == BotCmd::Pause && ParseBotCommand("/continuar").cmd == BotCmd::Resume &&
+              ParseBotCommand("/pular").cmd == BotCmd::Skip && ParseBotCommand("/parar").cmd == BotCmd::Stop &&
+              ParseBotCommand("/fila").cmd == BotCmd::Queue && ParseBotCommand("/ajuda").cmd == BotCmd::Help &&
+              ParseBotCommand("  /volume 80  ").cmd == BotCmd::Volume,
+              "Bot: /pause /continuar /pular /parar /fila /ajuda /volume reconhecidos");
+        CHECK(ParseBotCommand("oi /play x").cmd == BotCmd::None && ParseBotCommand("/xyz abc").cmd == BotCmd::None &&
+              ParseBotCommand("/").cmd == BotCmd::None && ParseBotCommand("play x").cmd == BotCmd::None,
+              "Bot: mensagens normais e /comandos desconhecidos não viram comando");
+        CHECK(!ParseBotCommand("/play").error.empty() && !ParseBotCommand("/play    ").error.empty(),
+              "Bot: /play sem nada responde como usar");
+        auto v1 = ParseBotCommand("/volume 150");
+        auto v2 = ParseBotCommand("/volume 80%");
+        auto v3 = ParseBotCommand("/volume");
+        CHECK(v1.volume == 150 && v1.error.empty() && v2.volume == 80 && v3.volume == -1 && v3.error.empty(),
+              "Bot: /volume aceita 0-200 (com ou sem %) e sem número só mostra o atual");
+        CHECK(!ParseBotCommand("/volume 201").error.empty() && !ParseBotCommand("/volume -5").error.empty() &&
+              !ParseBotCommand("/volume abc").error.empty() && !ParseBotCommand("/volume 99999").error.empty() &&
+              ParseBotCommand("/volume 201").volume == -1,
+              "Bot: /volume fora da faixa (201, -5, abc) é recusado");
+
+        CHECK(IsAllowedYoutubeUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ") &&
+              IsAllowedYoutubeUrl("https://youtu.be/dQw4w9WgXcQ") &&
+              IsAllowedYoutubeUrl("https://music.youtube.com/watch?v=abc") &&
+              IsAllowedYoutubeUrl("http://m.youtube.com/watch?v=abc") &&
+              IsAllowedYoutubeUrl("HTTPS://YouTube.com/watch?v=abc"),
+              "Bot: links do YouTube (youtube.com, youtu.be, music, m.) aceitos");
+        CHECK(!IsAllowedYoutubeUrl("https://youtube.com.evil.com/watch?v=x") &&
+              !IsAllowedYoutubeUrl("https://evil.com/youtube.com/watch") &&
+              !IsAllowedYoutubeUrl("https://user@youtube.com/watch?v=x") &&
+              !IsAllowedYoutubeUrl("https://youtube.com:8080/watch?v=x") &&
+              !IsAllowedYoutubeUrl("ftp://youtube.com/watch?v=x") &&
+              !IsAllowedYoutubeUrl("file:///etc/passwd") &&
+              !IsAllowedYoutubeUrl("https://youtu.be/") &&
+              !IsAllowedYoutubeUrl("https://www.youtube.com/watch?v=a b") &&
+              !IsAllowedYoutubeUrl("https://notyoutube.com/watch?v=x"),
+              "Bot: links de outros sites, com usuário/porta ou esquema estranho são recusados");
+        std::string tgt, err;
+        const bool r1 = ResolvePlayTarget("https://evil.com/musica.mp3", tgt, err);
+        const bool r1b = !err.empty();
+        const bool r2 = ResolvePlayTarget("evil.com/x", tgt, err);
+        CHECK(!r1 && r1b && !r2, "Bot: /play com link que não é do YouTube é recusado com mensagem");
+        CHECK(ResolvePlayTarget("youtube.com/watch?v=abc", tgt, err) && tgt == "https://youtube.com/watch?v=abc",
+              "Bot: link do YouTube sem https:// é completado");
+        CHECK(ResolvePlayTarget("  lofi hip hop  ", tgt, err) && tgt == "ytsearch1:lofi hip hop",
+              "Bot: nome da música vira ytsearch1:<texto>");
+        CHECK(ResolvePlayTarget("--exec rm -rf /", tgt, err) && tgt == "ytsearch1:--exec rm -rf /",
+              "Bot: texto que parece opção vira só busca (vai depois do -- para o yt-dlp)");
+        CHECK(FriendlyYtDlpError("ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies").find("bloqueou") != std::string::npos &&
+              FriendlyYtDlpError("ERROR: [youtube] abc: Video unavailable").find("disponível") != std::string::npos &&
+              FriendlyYtDlpError("ERROR: [youtube] abc: Private video. Sign in if you've been granted access. Use --cookies").find("privado") != std::string::npos,
+              "Bot: erros do yt-dlp viram mensagens amigáveis");
+    }
+
+    // 2. Servidor com fonte de seno injetada (sem yt-dlp)
+    const std::string st_file = "velox_test_musicbot_state.json";
+    std::remove(st_file.c_str());
+    VeloxServer server;
+    server.SetAllowGuestsForTesting(true);
+    MusicBotBackend be;
+    std::atomic<int> opens{0};
+    be.check = [] { return std::string{}; };
+    be.open = [&opens](const std::string& target, std::string& err) -> std::unique_ptr<BotAudioSource> {
+        ++opens;
+        if (target.find("falha") != std::string::npos) { err = "Fonte de teste falhou."; return nullptr; }
+        const uint32_t dur = (target.find("curta") != std::string::npos) ? 400u : 30000u;
+        return MakeSineBotSource(440.0, 0.5f, dur, "Seno de teste 440 Hz");
+    };
+    be.idle_timeout_ms = 1500;
+    server.SetMusicBotBackend(be);
+    CHECK(server.Start(0, st_file, "BotTest"), "Bot: servidor de teste sobe");
+    Endpoint srv;
+    ResolveIPv4("127.0.0.1", server.UdpPort(), srv);
+
+    AudioTestClient a, b, c;
+    CHECK(ConnectAudioTestClient(a, server.TcpPort(), "Ana") && ConnectAudioTestClient(b, server.TcpPort(), "Beto") &&
+          ConnectAudioTestClient(c, server.TcpPort(), "Caio"),
+          "Bot: três clientes conectam");
+    auto guilds = a.welcome.at("guilds").get<std::vector<GuildInfo>>();
+    const uint64_t gid = guilds.empty() ? 0 : guilds[0].id;
+    uint64_t text_cid = 0, v1 = 0;
+    if (!guilds.empty()) {
+        for (const auto& ch : guilds[0].channels) {
+            if (ch.type == ChannelType::Text && text_cid == 0) text_cid = ch.id;
+            if (ch.type == ChannelType::Voice && v1 == 0) v1 = ch.id;
+        }
+    }
+    a.tcp.SendJsonFrame({{"type", "create_channel"}, {"guild_id", gid}, {"name", "Outra call"}, {"channel_type", 1}});
+    uint64_t v2 = 0;
+    nlohmann::json ss;
+    a.WaitFor([&](const nlohmann::json& j) {
+        if (j.value("type", std::string{}) != "state_sync") return false;
+        for (const auto& g : j["guilds"]) {
+            for (const auto& ch : g["channels"]) {
+                if (ch.value("name", std::string{}) == "Outra call") { v2 = ch.value("id", uint64_t{0}); return true; }
+            }
+        }
+        return false;
+    }, 3000, &ss);
+    CHECK(gid != 0 && text_cid != 0 && v1 != 0 && v2 != 0 && v2 != v1, "Bot: grupo com texto e dois canais de voz");
+
+    auto say = [&](AudioTestClient& who, const std::string& txt) {
+        who.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", text_cid}, {"content", txt}});
+    };
+
+    // Fora da call: o bot explica que precisa entrar num canal de voz
+    say(c, "/play alguma coisa");
+    CHECK(c.WaitBotChat("canal de voz", 3000) && server.ActiveMusicBotCount() == 0,
+          "Bot: /play de quem não está em call responde pedindo para entrar num canal de voz");
+    nlohmann::json cmd_echo;
+    CHECK(a.WaitFor([](const nlohmann::json& j) {
+              return j.value("type", std::string{}) == "chat_message" &&
+                     j["message"].value("content", std::string{}) == "/play alguma coisa" &&
+                     !IsBotPeerId(j["message"].value("author_id", 0u));
+          }, 2000, &cmd_echo),
+          "Bot: o comando do usuário continua visível no chat (como no Discord)");
+
+    a.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", v1}});
+    b.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", v1}});
+    c.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", v2}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK(UdpHelloBind(a, srv) && UdpHelloBind(b, srv) && UdpHelloBind(c, srv), "Bot: clientes fazem o Hello UDP");
+
+    say(a, "/play https://evil.com/musica.mp3");
+    CHECK(a.WaitBotChat("Só aceito links do YouTube", 3000) && server.ActiveMusicBotCount() == 0 && opens.load() == 0,
+          "Bot: /play com link de outro site é recusado e o bot não entra");
+    say(a, "/volume 300");
+    CHECK(a.WaitBotChat("0 a 200", 3000), "Bot: /volume 300 é recusado (faixa 0-200)");
+    say(a, "/pause");
+    CHECK(a.WaitBotChat("Não tem nada tocando", 3000), "Bot: /pause sem bot responde que não tem nada tocando");
+
+    // /play de verdade: o bot entra no canal de voz de quem pediu
+    a.DropBacklog();
+    say(a, "/play lofi para estudar");
+    std::string now_playing;
+    CHECK(a.WaitBotChat("Tocando agora", 4000, &now_playing) && now_playing.find("Seno de teste 440 Hz") != std::string::npos,
+          "Bot: anuncia \"Tocando agora: <título>\" no chat");
+    nlohmann::json bot_ss;
+    CHECK(b.WaitFor([&](const nlohmann::json& j) { return PeersHaveBot(j, v1); }, 3000, &bot_ss) &&
+          server.ActiveMusicBotCount() == 1,
+          "Bot: GABBOT aparece como membro da call no canal de voz de quem deu /play");
+
+    BotRxStats s1 = CollectBotAudio(b, 1200);
+    CHECK(s1.from_bot >= 25 && s1.stereo_flagged == s1.from_bot && s1.rms > 0.05,
+          "Bot: quem está no canal recebe Opus ESTÉREO do bot (flag de estéreo, ~50 pacotes/s, áudio audível)");
+    std::printf("    pacotes do bot em 1,2 s: %d (estéreo %d), RMS %.3f\n", s1.from_bot, s1.stereo_flagged, s1.rms);
+    BotRxStats sc = CollectBotAudio(c, 400);
+    CHECK(sc.from_bot == 0, "Bot: quem está em OUTRO canal de voz não recebe nada do bot");
+
+    say(a, "/volume 50");
+    CHECK(a.WaitBotChat("Volume do bot: 50%", 3000), "Bot: /volume 50 confirmado no chat");
+    b.DrainUdp(300);
+    BotRxStats s2 = CollectBotAudio(b, 1200);
+    const double ratio = (s1.rms > 0.0) ? s2.rms / s1.rms : 0.0;
+    std::printf("    RMS com volume 50%%: %.3f (razão %.2f)\n", s2.rms, ratio);
+    CHECK(s2.from_bot >= 25 && ratio > 0.35 && ratio < 0.65, "Bot: volume aplicado no áudio enviado (50% ~ metade do RMS)");
+    say(a, "/volume 250");
+    CHECK(a.WaitBotChat("0 a 200", 3000), "Bot: /volume 250 com o bot tocando é recusado");
+    say(a, "/volume");
+    CHECK(a.WaitBotChat("Volume atual do bot: 50%", 3000), "Bot: volume continua 50% depois do valor inválido");
+
+    // Ensurdecido não recebe o bot
+    b.tcp.SendJsonFrame({{"type", "voice_state"}, {"muted", false}, {"deafened", true}, {"speaking", false}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    b.DrainUdp(150);
+    BotRxStats sd = CollectBotAudio(b, 500);
+    CHECK(sd.from_bot == 0, "Bot: quem está ensurdecido não recebe o áudio do bot");
+    b.tcp.SendJsonFrame({{"type", "voice_state"}, {"muted", false}, {"deafened", false}, {"speaking", false}});
+
+    say(a, "/pause");
+    CHECK(a.WaitBotChat("Pausado", 3000), "Bot: /pause confirmado");
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    b.DrainUdp(150);
+    BotRxStats sp = CollectBotAudio(b, 400);
+    say(a, "/continuar");
+    CHECK(sp.from_bot == 0 && a.WaitBotChat("Voltando a tocar", 3000), "Bot: pausado não manda áudio e /continuar volta");
+
+    say(c, "/pular");
+    CHECK(c.WaitBotChat("canal de voz do bot", 3000), "Bot: quem está em outro canal não controla o bot");
+
+    say(a, "/play segunda musica");
+    CHECK(a.WaitBotChat("Adicionado à fila (#1)", 3000), "Bot: /play com música tocando entra na fila");
+    say(a, "/fila");
+    CHECK(a.WaitBotChat("segunda musica", 3000), "Bot: /fila mostra a música esperando");
+
+    a.DropBacklog();
+    say(a, "/parar");
+    CHECK(a.WaitBotChat("Parei a música", 3000), "Bot: /parar confirmado no chat");
+    bool gone = b.WaitFor([](const nlohmann::json& j) { return StateSyncWithoutBot(j); }, 3000);
+    for (int i = 0; i < 40 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(gone && server.ActiveMusicBotCount() == 0, "Bot: /parar faz o bot sair da call (some da lista de membros)");
+    b.DrainUdp(200);
+    BotRxStats sstop = CollectBotAudio(b, 400);
+    CHECK(sstop.from_bot == 0, "Bot: depois do /parar não chega mais áudio");
+
+    // Fila acabou: sai sozinho depois do tempo ocioso (1,5 s no teste; 1 min no servidor de verdade)
+    a.DropBacklog();
+    say(a, "/play musica curta");
+    const bool idle_left = a.WaitBotChat("A fila acabou", 6000);
+    for (int i = 0; i < 40 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(idle_left && server.ActiveMusicBotCount() == 0, "Bot: sai sozinho quando a fila acaba e fica ocioso");
+
+    // Fonte que falha: mensagem amigável no chat
+    a.DropBacklog();
+    say(a, "/play falha total");
+    CHECK(a.WaitBotChat("Fonte de teste falhou", 4000), "Bot: erro ao abrir a música vira mensagem no chat");
+    for (int i = 0; i < 80 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // Call sem humanos: o bot sai junto
+    a.DropBacklog();
+    say(a, "/play mais uma");
+    CHECK(a.WaitBotChat("Tocando agora", 4000) && server.ActiveMusicBotCount() == 1, "Bot: volta a tocar com novo /play");
+    a.tcp.SendJsonFrame({{"type", "leave_voice"}});
+    b.tcp.SendJsonFrame({{"type", "leave_voice"}});
+    const bool empty_left = a.WaitBotChat("Todo mundo saiu", 4000);
+    for (int i = 0; i < 40 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(empty_left && server.ActiveMusicBotCount() == 0, "Bot: sai sozinho quando a call fica sem humanos");
+
+    // Servidor desligando com bot tocando não trava
+    a.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", v1}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    a.DropBacklog();
+    say(a, "/play ultima");
+    a.WaitBotChat("Tocando agora", 4000);
+    const auto t0 = std::chrono::steady_clock::now();
+    a.tcp.Close();
+    b.tcp.Close();
+    c.tcp.Close();
+    server.Stop();
+    const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(stop_ms < 3000 && server.ActiveMusicBotCount() == 0, "Bot: servidor para limpo com o bot tocando");
+    std::remove(st_file.c_str());
+    std::remove((st_file + ".accounts.json").c_str());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4454,6 +4837,12 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::string(argv[1]) == "--cursor-only") {
         TestScreenShareCursor();
         CoUninitialize();
+        return (g_failures == 0) ? 0 : 1;
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--audio-bot-only") {
+        TestMusicBotServer();
+        CoUninitialize();
+        std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "BOT/SOUNDBOARD OK" : "BOT/SOUNDBOARD COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
     }
     if (argc >= 2 && std::string(argv[1]) == "--audio-only") {
@@ -4492,6 +4881,7 @@ int main(int argc, char** argv) {
     TestV29SingleOfficialServerAndMutualVisibility();
     TestV30CropVoiceNoteProcessLoopbackAndMultiViewer();
     TestV31SecurityHardening();
+    TestMusicBotServer();
     TestScreenShareCursor();
 
     // Benchmarks reais de encode + decode + renderização em hardware na GPU!

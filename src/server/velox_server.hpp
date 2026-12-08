@@ -7,6 +7,7 @@
 #include "common/rudp_tunnel.hpp"
 #include "common/secure_channel.hpp"
 #include "common/types.hpp"
+#include "server/music_bot.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -95,6 +96,10 @@ public:
     bool GetStunPublicEndpoint(std::string& out_ip, uint16_t& out_port) const;
     bool GetStunPublicIPv6(std::string& out_ip, uint16_t& out_port) const;
     std::vector<GuildInfo> GetHostedGuildSummaries() const;
+
+    // Bot de música (GABBOT): troca a forma de abrir as músicas (os testes injetam um gerador de seno)
+    void SetMusicBotBackend(MusicBotBackend backend);
+    size_t ActiveMusicBotCount() const;
     void InitiateNatPunch(const std::string& session_nonce_hex,
                           const std::vector<std::pair<std::string, uint16_t>>& peer_endpoints);
     bool StartCloudRelayHostSession(const AuthServerConfig& cfg,
@@ -291,6 +296,18 @@ private:
                                       const ChatMessage& msg, bool deleted = false);
     void Log(const std::string& msg);
 
+    // ---- Bot de música (velox_server_bot.cpp) ----
+    struct MusicBot;
+    // Trata /play, /pause... vindos do chat. Chamado com state_mtx_ travado, depois de a mensagem ir para o canal.
+    void HandleMusicBotCommandLocked(const std::shared_ptr<ClientSession>& session, uint64_t guild_id,
+                                     uint64_t text_channel_id, const ParsedBotCommand& cmd);
+    void PostBotChatLocked(uint64_t guild_id, uint64_t channel_id, const std::string& text);
+    void AppendBotPeersLocked(std::vector<PeerInfo>& out) const;
+    void MusicBotThread(std::shared_ptr<MusicBot> bot);
+    void BotPostChat(const std::shared_ptr<MusicBot>& bot, const std::string& text);
+    void BotBroadcastPeer(const std::shared_ptr<MusicBot>& bot);
+    void StopAllMusicBots();
+
     WinsockGuard wsa_;
     std::shared_ptr<TlsServerIdentity> tls_identity_;
     std::string tls_pin_;
@@ -379,6 +396,13 @@ private:
 
     std::mutex log_mtx_;
     std::function<void(const std::string&)> log_cb_;
+
+    // Bots de música ativos (um por grupo). Ordem dos locks: state_mtx_ -> bots_mtx_ -> MusicBot::mtx
+    mutable std::mutex bots_mtx_;
+    std::unordered_map<uint64_t, std::shared_ptr<MusicBot>> music_bots_;
+    std::vector<std::shared_ptr<MusicBot>> retired_bots_;
+    MusicBotBackend bot_backend_;
+    bool bot_backend_ready_ = false;
 };
 
 } // namespace velox

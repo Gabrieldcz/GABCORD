@@ -1434,6 +1434,9 @@ void VeloxServer::InitiateNatPunch(const std::string& session_nonce_hex,
 void VeloxServer::Stop() {
     if (!running_.exchange(false)) return;
 
+    // Bots de música primeiro (matam yt-dlp/ffmpeg e terminam as threads sem segurar nenhum lock)
+    StopAllMusicBots();
+
     // Para primeiro todas as sessões do Cloud Relay e pontes RUDP, para os callbacks e os sockets de loopback fecharem de forma limpa
     std::vector<std::shared_ptr<SupabaseRelaySession>> relays;
     std::vector<std::shared_ptr<RudpPeer>> bridges;
@@ -1623,6 +1626,7 @@ std::vector<PeerInfo> VeloxServer::SnapshotPeersLocked() const {
             out.push_back(s->info);
         }
     }
+    AppendBotPeersLocked(out); // GABBOT aparece na call como membro
     std::sort(out.begin(), out.end(), [](const PeerInfo& a, const PeerInfo& b) { return a.id < b.id; });
     return out;
 }
@@ -3869,6 +3873,11 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             {"guild_id", gid},
             {"message", cm}
         });
+        // Comandos do bot de música (/play, /pause...): a mensagem fica visível no chat e o GABBOT responde logo abaixo
+        if (content[0] == '/') {
+            const ParsedBotCommand bc = ParseBotCommand(content);
+            if (bc.cmd != BotCmd::None) HandleMusicBotCommandLocked(session, gid, cid, bc);
+        }
         return;
     }
 
