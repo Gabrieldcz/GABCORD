@@ -6,6 +6,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #ifndef _WIN32
@@ -349,7 +353,10 @@ class YtDlpSource final : public BotAudioSource {
 public:
     ~YtDlpSource() override { Kill(); }
 
-    bool Start(const MusicBotConfig& cfg, const std::string& target, std::string& err) {
+    // info_json: link já resolvido antes (prefetch) -> pula o desafio do YouTube e começa em ~2 s.
+    // fast_client: pede só pelo cliente de TV (um desafio de JavaScript em vez de dois: ~12 s em vez de ~19 s na VM)
+    bool Start(const MusicBotConfig& cfg, const std::string& target, std::string& err,
+               const std::string& info_json = std::string(), bool fast_client = true) {
         static std::atomic<uint32_t> s_counter{0};
         const uint32_t n = ++s_counter;
         ::mkdir(cfg.work_dir.c_str(), 0700);
@@ -406,8 +413,18 @@ public:
             "--cookies", cookie_copy_,
             "--cache-dir", cfg.work_dir + "/cache",
             "--js-runtimes", "deno:" + cfg.deno_path,
-            "-o", "-",
-            "--", target};
+            "-o", "-"};
+        if (!info_json.empty()) {
+            yargs.push_back("--load-info-json");
+            yargs.push_back(info_json);
+        } else {
+            if (fast_client) {
+                yargs.push_back("--extractor-args");
+                yargs.push_back("youtube:player_client=tv_downgraded");
+            }
+            yargs.push_back("--");
+            yargs.push_back(target);
+        }
         {
             SpawnPrep sp(pgid_);
             posix_spawn_file_actions_addopen(&sp.fa, 0, "/dev/null", O_RDONLY, 0);
@@ -546,6 +563,257 @@ private:
     std::string title_file_;
 };
 
+// Resolve links no YouTube em segundo plano (um por vez, prioridade baixa) e guarda o resultado (info.json).
+// Assim a próxima música da fila já está pronta quando a atual acaba, sem esperar o desafio do YouTube.
+class YtResolver : public std::enable_shared_from_this<YtResolver> {
+public:
+    explicit YtResolver(MusicBotConfig cfg) : cfg_(std::move(cfg)) {}
+
+    enum class State { None, Pending, Ready, Failed };
+
+    void Request(const std::string& target) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        PruneLocked();
+        auto& e = entries_[target];
+        if (e.state == State::Pending || e.state == State::Ready) return;
+        e = Entry{};
+        e.state = State::Pending;
+        e.created = std::chrono::steady_clock::now();
+        pending_.push_back(target);
+        if (!worker_running_) {
+            worker_running_ = true;
+            if (worker_.joinable()) worker_.join();
+            worker_ = std::thread([self = shared_from_this()] { self->WorkerLoop(); });
+        }
+    }
+
+    // Estado atual do alvo; se pronto, devolve o caminho do info.json (o dono passa a ser quem chamou)
+    State Take(const std::string& target, std::string& out_path, std::string& out_error) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = entries_.find(target);
+        if (it == entries_.end()) return State::None;
+        const State st = it->second.state;
+        if (st == State::Ready) {
+            out_path = it->second.path;
+            entries_.erase(it);
+        } else if (st == State::Failed) {
+            out_error = it->second.error;
+            entries_.erase(it);
+        }
+        return st;
+    }
+
+    ~YtResolver() {
+        if (worker_.joinable()) worker_.detach();
+    }
+
+private:
+    struct Entry {
+        State state = State::None;
+        std::string path;
+        std::string error;
+        std::chrono::steady_clock::time_point created{};
+    };
+
+    void PruneLocked() {
+        // Link resolvido vale umas horas (as URLs do YouTube expiram); descarta os velhos
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            if (it->second.state != State::Pending && now - it->second.created > std::chrono::hours(3)) {
+                if (!it->second.path.empty()) ::unlink(it->second.path.c_str());
+                it = entries_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void WorkerLoop() {
+        for (;;) {
+            std::string target;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (pending_.empty()) {
+                    worker_running_ = false;
+                    return;
+                }
+                target = pending_.front();
+                pending_.erase(pending_.begin());
+            }
+            std::string path, err;
+            bool ok = ResolveOnce(target, true, path, err);
+            if (!ok) ok = ResolveOnce(target, false, path, err); // cliente de TV falhou: tenta o caminho padrão
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = entries_.find(target);
+            if (it == entries_.end()) {
+                if (ok) ::unlink(path.c_str());
+                continue;
+            }
+            it->second.state = ok ? State::Ready : State::Failed;
+            it->second.path = ok ? path : std::string{};
+            it->second.error = err;
+            it->second.created = std::chrono::steady_clock::now();
+        }
+    }
+
+    bool ResolveOnce(const std::string& target, bool fast_client, std::string& out_path, std::string& out_err) {
+        static std::atomic<uint32_t> s_counter{0};
+        ::mkdir(cfg_.work_dir.c_str(), 0700);
+        const std::string tag = cfg_.work_dir + "/info_" + std::to_string(static_cast<long>(::getpid())) + "_" +
+                                std::to_string(++s_counter);
+        const std::string cookies = tag + "_cookies.txt";
+        const std::string json = tag + ".json";
+        const std::string errf = tag + ".err";
+        if (!CopyFileTo(cfg_.cookies_path, cookies)) {
+            out_err = "Não consegui ler o arquivo de cookies do YouTube no servidor.";
+            return false;
+        }
+        const std::string filter = "duration<=" + std::to_string(cfg_.max_duration_s) + " & !is_live";
+        std::vector<std::string> args = {
+            cfg_.ytdlp_path, "--dump-json", "--no-playlist", "--quiet", "--no-warnings",
+            "--match-filters", filter, "-f", "bestaudio/best", "--socket-timeout", "15",
+            "--cookies", cookies, "--cache-dir", cfg_.work_dir + "/cache",
+            "--js-runtimes", "deno:" + cfg_.deno_path};
+        if (fast_client) {
+            args.push_back("--extractor-args");
+            args.push_back("youtube:player_client=tv_downgraded");
+        }
+        args.push_back("--");
+        args.push_back(target);
+
+        const int out_fd = ::open(json.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        const int err_fd = ::open(errf.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        pid_t pid = -1;
+        if (out_fd >= 0 && err_fd >= 0) {
+            SpawnPrep sp(0);
+            posix_spawn_file_actions_addopen(&sp.fa, 0, "/dev/null", O_RDONLY, 0);
+            posix_spawn_file_actions_adddup2(&sp.fa, out_fd, 1);
+            posix_spawn_file_actions_adddup2(&sp.fa, err_fd, 2);
+            sp.CloseOthers();
+            std::vector<char*> argv;
+            for (auto& s : args) argv.push_back(s.data());
+            argv.push_back(nullptr);
+            if (posix_spawn(&pid, cfg_.ytdlp_path.c_str(), &sp.fa, &sp.attr, argv.data(), environ) != 0) pid = -1;
+        }
+        if (out_fd >= 0) ::close(out_fd);
+        if (err_fd >= 0) ::close(err_fd);
+        int status = -1;
+        if (pid > 0) {
+            ::setpriority(PRIO_PROCESS, static_cast<id_t>(pid), 10);
+            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        }
+        ::unlink(cookies.c_str());
+        struct stat stj {};
+        const bool ok = pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+                        ::stat(json.c_str(), &stj) == 0 && stj.st_size > 2;
+        if (!ok) {
+            std::string e;
+            const int fd = ::open(errf.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                char buf[4096];
+                const ssize_t n = ::read(fd, buf, sizeof(buf));
+                if (n > 0) e.assign(buf, static_cast<size_t>(n));
+                ::close(fd);
+            }
+            out_err = e.empty() ? std::string("Não consegui abrir essa música.") : FriendlyYtDlpError(e);
+            ::unlink(json.c_str());
+        } else {
+            out_path = json;
+        }
+        ::unlink(errf.c_str());
+        return ok;
+    }
+
+    MusicBotConfig cfg_;
+    std::mutex mtx_;
+    std::map<std::string, Entry> entries_;
+    std::vector<std::string> pending_;
+    std::thread worker_;
+    bool worker_running_ = false;
+};
+
+// Fonte que escolhe o caminho mais rápido: usa o link já resolvido (prefetch), espera ele terminar se
+// estiver sendo resolvido agora, ou abre direto pelo cliente de TV (e tenta o caminho padrão se falhar).
+class SmartYtSource final : public BotAudioSource {
+public:
+    SmartYtSource(MusicBotConfig cfg, std::shared_ptr<YtResolver> resolver, std::string target)
+        : cfg_(std::move(cfg)), resolver_(std::move(resolver)), target_(std::move(target)) {}
+    ~SmartYtSource() override { Kill(); }
+
+    bool Begin(std::string& err) {
+        std::string path, rerr;
+        const auto st = resolver_->Take(target_, path, rerr);
+        if (st == YtResolver::State::Pending) { waiting_ = true; return true; }
+        if (st == YtResolver::State::Failed) { err = rerr; return false; }
+        if (st == YtResolver::State::Ready) return StartWith(path, true, err);
+        return StartWith(std::string(), true, err);
+    }
+
+    int ReadAvailable(int16_t* out, int max_frames) override {
+        if (waiting_) {
+            std::string path, rerr;
+            const auto st = resolver_->Take(target_, path, rerr);
+            if (st == YtResolver::State::Pending) return 0;
+            waiting_ = false;
+            std::string err;
+            if (st == YtResolver::State::Ready) {
+                if (!StartWith(path, true, err)) { error_ = err; return -1; }
+            } else if (st == YtResolver::State::Failed) {
+                error_ = rerr;
+                return -1;
+            } else if (!StartWith(std::string(), true, err)) {
+                error_ = err;
+                return -1;
+            }
+        }
+        if (!src_) return -1;
+        const int n = src_->ReadAvailable(out, max_frames);
+        if (n > 0) got_audio_ = true;
+        if (n < 0 && !got_audio_ && !retried_ && info_path_.empty()) {
+            // O cliente de TV não deu (vídeo com restrição etc.): tenta uma vez pelo caminho padrão do yt-dlp
+            retried_ = true;
+            src_->Kill();
+            src_.reset();
+            std::string err;
+            if (!StartWith(std::string(), false, err)) { error_ = err; return -1; }
+            return 0;
+        }
+        return n;
+    }
+
+    std::string Title() override { return src_ ? src_->Title() : std::string{}; }
+    std::string ErrorText() override {
+        if (!error_.empty()) return error_;
+        return src_ ? src_->ErrorText() : std::string{};
+    }
+    void Kill() override {
+        if (src_) src_->Kill();
+        if (!info_path_.empty()) { ::unlink(info_path_.c_str()); info_path_.clear(); }
+    }
+
+private:
+    bool StartWith(const std::string& info, bool fast, std::string& err) {
+        if (!info_path_.empty() && info_path_ != info) ::unlink(info_path_.c_str());
+        info_path_ = info;
+        src_ = std::make_unique<YtDlpSource>();
+        if (!src_->Start(cfg_, target_, err, info, fast)) {
+            src_.reset();
+            return false;
+        }
+        return true;
+    }
+
+    MusicBotConfig cfg_;
+    std::shared_ptr<YtResolver> resolver_;
+    std::string target_;
+    std::unique_ptr<YtDlpSource> src_;
+    std::string info_path_;
+    std::string error_;
+    bool waiting_ = false;
+    bool got_audio_ = false;
+    bool retried_ = false;
+};
+
 } // namespace
 #endif
 
@@ -570,11 +838,13 @@ MusicBotBackend MakeDefaultMusicBotBackend(const MusicBotConfig& cfg) {
         }
         return {};
     };
-    be.open = [cfg](const std::string& target, std::string& err) -> std::unique_ptr<BotAudioSource> {
-        auto src = std::make_unique<YtDlpSource>();
-        if (!src->Start(cfg, target, err)) return nullptr;
+    auto resolver = std::make_shared<YtResolver>(cfg);
+    be.open = [cfg, resolver](const std::string& target, std::string& err) -> std::unique_ptr<BotAudioSource> {
+        auto src = std::make_unique<SmartYtSource>(cfg, resolver, target);
+        if (!src->Begin(err)) return nullptr;
         return src;
     };
+    be.prefetch = [resolver](const std::string& target) { resolver->Request(target); };
 #endif
     return be;
 }

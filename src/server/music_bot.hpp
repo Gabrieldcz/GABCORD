@@ -66,6 +66,9 @@ struct MusicBotBackend {
     std::function<std::string()> check;
     // Abre o alvo (link ou "ytsearch1:..."). nullptr + out_error se não deu.
     std::function<std::unique_ptr<BotAudioSource>(const std::string& target, std::string& out_error)> open;
+    // Opcional: começa a resolver o link no YouTube em segundo plano (a próxima da fila já fica pronta).
+    // Quando o open() for chamado para o mesmo alvo, ele aproveita o que já foi resolvido.
+    std::function<void(const std::string& target)> prefetch;
     uint32_t idle_timeout_ms = 60000;        // fila vazia por esse tempo -> o bot sai da call
     uint32_t paused_timeout_ms = 10u * 60000u; // pausado por esse tempo -> o bot sai
     uint32_t first_audio_timeout_ms = 60000; // sem nenhum áudio nesse tempo -> desiste da música

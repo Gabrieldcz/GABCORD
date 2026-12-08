@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -224,7 +225,11 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
             bot->text_channel_id = cid;
             bot->queue.push_back(tr);
             const size_t pos = bot->queue.size();
-            if (bot->has_current) reply("Adicionado à fila (#" + std::to_string(pos) + "): " + tr.label);
+            if (bot->has_current) {
+                reply("Adicionado à fila (#" + std::to_string(pos) + "): " + tr.label);
+                // Já resolve no YouTube enquanto a atual toca: quando chegar a vez, começa na hora
+                if (bot->backend.prefetch) bot->backend.prefetch(tr.target);
+            }
             bot->cv.notify_all();
             return;
         }
@@ -251,6 +256,7 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
         }
         nb->th = std::thread(&VeloxServer::MusicBotThread, this, nb);
         BroadcastStateSyncLocked(); // o bot aparece na call para todo mundo
+        reply("Procurando \"" + tr.label + "\" no YouTube... a primeira música leva uns 10 segundos pra começar.");
         Log("[Bot] GABBOT entrou na call (guild " + std::to_string(gid) + ", canal " +
             std::to_string(nb->voice_channel_id) + ") a pedido de " + who);
         return;
@@ -339,7 +345,7 @@ void VeloxServer::MusicBotThread(std::shared_ptr<MusicBot> bot) {
     using Clock = std::chrono::steady_clock;
     using std::chrono::milliseconds;
     constexpr int kFrame = 960;             // 20 ms a 48 kHz
-    constexpr size_t kFifoMax = 48000u * 2u; // 1 s de PCM estéreo guardado à frente
+    constexpr size_t kFifoMax = 48000u * 2u * 5u; // 5 s de PCM estéreo à frente (a VM às vezes é freada pela Oracle)
 
     int oerr = 0;
     OpusEncoder* enc = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &oerr);
@@ -352,8 +358,8 @@ void VeloxServer::MusicBotThread(std::shared_ptr<MusicBot> bot) {
         opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(5));
     }
 
-    std::vector<int16_t> fifo;
-    fifo.reserve(kFifoMax + kFrame * 16);
+    std::deque<int16_t> fifo; // tira do começo sem mover o resto (vector movia ~1 MB a cada 20 ms)
+    float lim_gain = 1.0f;     // ganho do limitador (só age quando o volume passaria do teto)
     std::vector<int16_t> rd(static_cast<size_t>(kFrame) * 2u * 8u);
     std::vector<float> pcm(static_cast<size_t>(kFrame) * 2u);
     uint8_t opus_out[1500];
@@ -529,12 +535,26 @@ void VeloxServer::MusicBotThread(std::shared_ptr<MusicBot> bot) {
             if (frames_sent == 0 || Clock::now() - last_sent > milliseconds(300)) next_tick = Clock::now();
             std::this_thread::sleep_until(next_tick);
 
-            // Volume (0..200%) + limitador suave para 200% não estourar
+            // Volume (0..200%) + limitador de ganho: em vez de amassar cada amostra (distorcia a música, que já
+            // vem perto do máximo), baixa o ganho do quadro inteiro só quando passaria do teto e volta devagar
             const float gain = static_cast<float>(std::clamp(vol, 0, kMusicBotMaxVolume)) / 100.0f;
+            float peak = 0.0f;
             for (size_t i = 0; i < pcm.size(); ++i) {
-                float s = static_cast<float>(fifo[i]) * (gain / 32768.0f);
-                if (std::fabs(s) > 0.9f) s = 0.9f * std::tanh(s / 0.9f);
-                pcm[i] = s;
+                pcm[i] = static_cast<float>(fifo[i]) * (gain / 32768.0f);
+                peak = std::max(peak, std::fabs(pcm[i]));
+            }
+            const float target_gain = peak > 0.98f ? 0.98f / peak : 1.0f;
+            const float start_gain = lim_gain;
+            if (target_gain < lim_gain) lim_gain = target_gain;                        // ataque imediato
+            else lim_gain = std::min(1.0f, lim_gain + (target_gain - lim_gain) * 0.05f); // volta em ~0,4 s
+            if (start_gain < 0.9999f || lim_gain < 0.9999f) {
+                for (int f = 0; f < kFrame; ++f) {
+                    // rampa dentro do quadro para não dar "clique"
+                    const float g = std::min(start_gain, lim_gain) +
+                                    (lim_gain - std::min(start_gain, lim_gain)) * (static_cast<float>(f) / kFrame);
+                    pcm[f * 2] *= g;
+                    pcm[f * 2 + 1] *= g;
+                }
             }
             fifo.erase(fifo.begin(), fifo.begin() + static_cast<std::ptrdiff_t>(kFrame) * 2);
 

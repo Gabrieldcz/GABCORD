@@ -641,7 +641,9 @@ void AudioEngine::PushRemoteVoicePacket(uint32_t peer_id, uint32_t seq, const ui
 
         if (static_cast<int32_t>(seq - st->next_seq) >= 0) {
             st->jitter_buf[seq] = JitterSlot{std::vector<uint8_t>(opus_data, opus_data + len)};
-            while (st->jitter_buf.size() > 12) {
+            // Música (estéreo, bot) aguenta mais atraso e precisa de mais folga que voz
+            const size_t max_buf = (st->channels == 2) ? 60u : 12u;
+            while (st->jitter_buf.size() > max_buf) {
                 st->jitter_buf.erase(st->jitter_buf.begin());
                 st->next_seq = st->jitter_buf.begin()->first;
             }
@@ -1560,8 +1562,19 @@ void AudioEngine::RenderLoop() {
                     if (!st->seq_init) continue;
                     if ((now_ms - st->last_rx_ms) > 400 && st->jitter_buf.empty()) continue;
 
+                    // Música do bot (estéreo): colchão de ~160 ms em vez de 40 ms. Atraso não importa para
+                    // música, e o servidor (VM fraca) às vezes atrasa alguns pacotes: sem folga isso vira picote
+                    const bool music_peer = (st->channels == 2);
+                    const size_t peer_prebuf = music_peer ? 8u : target_prebuf;
+                    const uint32_t peer_prebuf_ms = music_peer ? 400u : max_prebuf_ms;
+                    if (music_peer && !st->prebuffering && st->jitter_buf.empty() && st->consecutive_missing >= 1) {
+                        // Esvaziou: em vez de inventar som (PLC soa estranho em música), espera encher de novo
+                        st->prebuffering = true;
+                        st->prebuf_start_ms = now_ms;
+                        st->consecutive_missing = 0;
+                    }
                     if (st->prebuffering) {
-                        if (st->jitter_buf.size() < target_prebuf && (now_ms - st->prebuf_start_ms) < max_prebuf_ms) {
+                        if (st->jitter_buf.size() < peer_prebuf && (now_ms - st->prebuf_start_ms) < peer_prebuf_ms) {
                             frame_had_audio = true;
                             continue;
                         }
