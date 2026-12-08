@@ -320,6 +320,8 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
 }
 
 void VeloxServer::StopAllMusicBots() {
+    // Mata o yt-dlp que estiver resolvendo link em segundo plano (antes ficava solto depois do fim)
+    if (bot_backend_.shutdown) bot_backend_.shutdown();
     std::vector<std::shared_ptr<MusicBot>> all;
     {
         std::lock_guard<std::mutex> blk(bots_mtx_);
@@ -381,6 +383,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
     auto paused_since = now;
     bool was_paused = false;
     auto last_sent = now - milliseconds(1000);
+    auto last_data = now; // último PCM que chegou da fonte (música travada no meio = sem dados por 20 s)
     auto last_human_check = now - milliseconds(1000);
     auto next_tick = now;
     std::string exit_msg;
@@ -455,6 +458,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
             }
             cur = std::move(next);
             track_start = Clock::now();
+            last_data = track_start;
             frames_sent = 0;
             announced = false;
             eof = false;
@@ -491,6 +495,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
         }
 
         if (paused) {
+            last_data = now; // pausado não conta como travado
             if (!was_paused) { was_paused = true; paused_since = now; }
             set_speaking(false);
             if (now - paused_since >= milliseconds(bot->backend.paused_timeout_ms)) {
@@ -511,6 +516,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
             const int n = src->ReadAvailable(rd.data(), room);
             if (n > 0) {
                 fifo.insert(fifo.end(), rd.begin(), rd.begin() + static_cast<std::ptrdiff_t>(n) * 2);
+                last_data = Clock::now();
             } else {
                 if (n < 0) eof = true;
                 break;
@@ -604,6 +610,14 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
                 BotPostChat(bot, e);
                 Log("[Bot] Música sem áudio: " + cur.target);
             }
+            end_track();
+            continue;
+        }
+
+        // Já tocou e parou de chegar áudio (yt-dlp/ffmpeg travado, rede caiu): pula em vez de ficar mudo para sempre
+        if (frames_sent > 0 && Clock::now() - last_data > milliseconds(bot->backend.stall_timeout_ms)) {
+            BotPostChat(bot, "A música \"" + cur.label + "\" travou no meio, pulei para a próxima.");
+            Log("[Bot] Música travada (sem dados): " + cur.target);
             end_track();
             continue;
         }

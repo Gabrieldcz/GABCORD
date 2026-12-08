@@ -14,7 +14,9 @@
 
 #ifndef _WIN32
 #include <cerrno>
+#include <chrono>
 #include <csignal>
+#include <dirent.h>
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/resource.h>
@@ -573,6 +575,7 @@ public:
 
     void Request(const std::string& target) {
         std::lock_guard<std::mutex> lk(mtx_);
+        if (stopping_) return;
         PruneLocked();
         auto& e = entries_[target];
         if (e.state == State::Pending || e.state == State::Ready) return;
@@ -590,6 +593,7 @@ public:
     // Estado atual do alvo; se pronto, devolve o caminho do info.json (o dono passa a ser quem chamou)
     State Take(const std::string& target, std::string& out_path, std::string& out_error) {
         std::lock_guard<std::mutex> lk(mtx_);
+        PruneLocked(); // link resolvido há horas já expirou: não entrega
         auto it = entries_.find(target);
         if (it == entries_.end()) return State::None;
         const State st = it->second.state;
@@ -603,8 +607,28 @@ public:
         return st;
     }
 
+    // Desligamento: para a fila, mata o yt-dlp em andamento (grupo inteiro) e espera a thread
+    void Shutdown() {
+        std::thread t;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            stopping_ = true;
+            pending_.clear();
+            if (child_pgid_ > 0) ::kill(-child_pgid_, SIGKILL);
+            t = std::move(worker_);
+        }
+        if (t.joinable()) {
+            if (t.get_id() == std::this_thread::get_id()) t.detach();
+            else t.join();
+        }
+    }
+
     ~YtResolver() {
-        if (worker_.joinable()) worker_.detach();
+        // A thread segura uma referência (shared_from_this): se o destrutor roda, ela já acabou ou é ela mesma
+        if (worker_.joinable()) {
+            if (worker_.get_id() == std::this_thread::get_id()) worker_.detach();
+            else worker_.join();
+        }
     }
 
 private:
@@ -658,6 +682,7 @@ private:
 
     bool ResolveOnce(const std::string& target, bool fast_client, std::string& out_path, std::string& out_err) {
         static std::atomic<uint32_t> s_counter{0};
+        out_err.clear();
         ::mkdir(cfg_.work_dir.c_str(), 0700);
         const std::string tag = cfg_.work_dir + "/info_" + std::to_string(static_cast<long>(::getpid())) + "_" +
                                 std::to_string(++s_counter);
@@ -700,7 +725,34 @@ private:
         int status = -1;
         if (pid > 0) {
             ::setpriority(PRIO_PROCESS, static_cast<id_t>(pid), 10);
-            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                child_pgid_ = pid; // SpawnPrep(0): o yt-dlp abre um grupo próprio (o deno dele vai junto no kill)
+                if (stopping_) ::kill(-pid, SIGKILL);
+            }
+            // Prazo de 60 s (antes esperava para sempre se o YouTube travasse) e para logo no desligamento
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            bool reaped = false;
+            while (!reaped) {
+                const pid_t w = ::waitpid(pid, &status, WNOHANG);
+                if (w == pid || (w < 0 && errno != EINTR)) { reaped = true; break; }
+                bool stop_now = false;
+                {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    stop_now = stopping_;
+                }
+                if (stop_now || std::chrono::steady_clock::now() >= deadline) {
+                    ::kill(-pid, SIGKILL);
+                    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                    status = -1;
+                    if (!stop_now) out_err = "O YouTube demorou demais para responder.";
+                    reaped = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            std::lock_guard<std::mutex> lk(mtx_);
+            child_pgid_ = 0;
         }
         ::unlink(cookies.c_str());
         struct stat stj {};
@@ -715,7 +767,9 @@ private:
                 if (n > 0) e.assign(buf, static_cast<size_t>(n));
                 ::close(fd);
             }
-            out_err = e.empty() ? std::string("Não consegui abrir essa música.") : FriendlyYtDlpError(e);
+            if (out_err.empty()) {
+                out_err = e.empty() ? std::string("Não consegui abrir essa música.") : FriendlyYtDlpError(e);
+            }
             ::unlink(json.c_str());
         } else {
             out_path = json;
@@ -730,7 +784,24 @@ private:
     std::vector<std::string> pending_;
     std::thread worker_;
     bool worker_running_ = false;
+    bool stopping_ = false;
+    pid_t child_pgid_ = 0; // yt-dlp rodando agora (0 = nenhum)
 };
+
+// Apaga sobras de execuções anteriores (track_*/info_* de outro pid: o servidor caiu no meio de uma música)
+void CleanupStaleBotFiles(const std::string& work_dir) {
+    DIR* d = ::opendir(work_dir.c_str());
+    if (!d) return;
+    const std::string mine_track = "track_" + std::to_string(static_cast<long>(::getpid())) + "_";
+    const std::string mine_info = "info_" + std::to_string(static_cast<long>(::getpid())) + "_";
+    while (dirent* e = ::readdir(d)) {
+        const std::string n = e->d_name;
+        const bool ours = n.rfind("track_", 0) == 0 || n.rfind("info_", 0) == 0;
+        if (!ours || n.rfind(mine_track, 0) == 0 || n.rfind(mine_info, 0) == 0) continue;
+        ::unlink((work_dir + "/" + n).c_str());
+    }
+    ::closedir(d);
+}
 
 // Fonte que escolhe o caminho mais rápido: usa o link já resolvido (prefetch), espera ele terminar se
 // estiver sendo resolvido agora, ou abre direto pelo cliente de TV (e tenta o caminho padrão se falhar).
@@ -838,6 +909,7 @@ MusicBotBackend MakeDefaultMusicBotBackend(const MusicBotConfig& cfg) {
         }
         return {};
     };
+    CleanupStaleBotFiles(cfg.work_dir);
     auto resolver = std::make_shared<YtResolver>(cfg);
     be.open = [cfg, resolver](const std::string& target, std::string& err) -> std::unique_ptr<BotAudioSource> {
         auto src = std::make_unique<SmartYtSource>(cfg, resolver, target);
@@ -845,6 +917,7 @@ MusicBotBackend MakeDefaultMusicBotBackend(const MusicBotConfig& cfg) {
         return src;
     };
     be.prefetch = [resolver](const std::string& target) { resolver->Request(target); };
+    be.shutdown = [resolver]() { resolver->Shutdown(); };
 #endif
     return be;
 }
