@@ -1,4 +1,5 @@
 #include "audio/audio_dsp.hpp"
+#include "audio/jitter_buffer.hpp"
 #include "audio/sound_effects.hpp"
 #include "audio/voice_note.hpp"
 #include "audio/wasapi_audio.hpp"
@@ -26,6 +27,7 @@
 
 #include <windows.h>
 #include <d3d11.h>
+#include <opus.h>
 
 #include <algorithm>
 #include <map>
@@ -5684,6 +5686,79 @@ void TestSoundboard() {
 
 } // namespace
 
+// Revisão do app (rev-app): jitter buffer, drenagem, FEC do Opus e o resto das correções do cliente
+void TestAppRevisionFixes() {
+    std::printf("\n=== Revisão do app: áudio, vídeo, config, reconexão ===\n");
+
+    // --- Jitter buffer em anel: sem alocação, sequências com volta do contador
+    {
+        JitterRing ring;
+        const uint8_t a[3] = {1, 2, 3};
+        const uint8_t b[2] = {9, 8};
+        CHECK(ring.Put(0xFFFFFFFEu, a, 3) && ring.Put(0xFFFFFFFFu, b, 2) && ring.Put(0u, a, 1) && ring.size() == 3,
+              "JitterRing guarda pacotes atravessando a volta do contador de sequência");
+        uint32_t oldest = 0;
+        CHECK(ring.Oldest(0xFFFFFFF0u, oldest) && oldest == 0xFFFFFFFEu, "JitterRing acha o mais antigo mesmo com a volta do contador");
+        size_t len = 0;
+        const uint8_t* p = ring.Find(0xFFFFFFFFu, len);
+        CHECK(p && len == 2 && p[0] == 9, "JitterRing devolve o pacote certo pela sequência");
+        CHECK(!ring.Contains(5u) && ring.Erase(0u) && ring.size() == 2 && !ring.Contains(0u), "JitterRing apaga e confere presença");
+        ring.clear();
+        CHECK(ring.empty(), "JitterRing esvazia");
+    }
+
+    // --- Drenagem: acima do alvo+2 por 1 s descarta (silêncio primeiro, forçado depois)
+    {
+        JitterDrainPolicy d;
+        CHECK(d.Check(4, 2, 1000, 1000) == JitterDrainPolicy::kNone, "Drenagem: fila no alvo+2 não descarta nada");
+        CHECK(d.Check(6, 2, 1000, 1000) == JitterDrainPolicy::kNone, "Drenagem: acabou de passar do alvo, ainda espera");
+        CHECK(d.Check(6, 2, 1900, 1000) == JitterDrainPolicy::kNone, "Drenagem: antes de 1 s acima do alvo não descarta");
+        CHECK(d.Check(6, 2, 2001, 1000) == JitterDrainPolicy::kDropIfQuiet, "Drenagem: depois de 1 s descarta se o quadro for silêncio");
+        CHECK(d.Check(6, 2, 3001, 1000) == JitterDrainPolicy::kDropNow, "Drenagem: sem silêncio por mais 1 s, descarta mesmo assim");
+        d.OnDropped(3001);
+        CHECK(d.Check(6, 2, 3100, 1000) == JitterDrainPolicy::kNone && d.Check(6, 2, 3202, 1000) == JitterDrainPolicy::kDropIfQuiet,
+              "Drenagem: depois de um descarte, o próximo só vem 200 ms depois");
+        CHECK(d.Check(3, 2, 3300, 1000) == JitterDrainPolicy::kNone && d.over_since_ms == 0, "Drenagem: voltou ao alvo, zera o contador");
+        std::vector<float> quiet(960, 0.001f), loud(960, 0.3f);
+        CHECK(JitterDrainPolicy::IsQuiet(quiet.data(), quiet.size()) && !JitterDrainPolicy::IsQuiet(loud.data(), loud.size()),
+              "Drenagem: detector de quadro baixo (silêncio) funciona");
+    }
+
+    // --- FEC do Opus a 96 kbps (item 14): com SIGNAL_VOICE e perda >= 3% o Opus fica no modo híbrido (SILK + CELT)
+    // e manda o LBRR (a cópia de baixa taxa do quadro anterior). Ou seja, o FEC já funciona em 96 kbps.
+    {
+        OpusCodec enc;
+        CHECK(enc.InitEncoder(1, 96000, false), "Opus: encoder de voz a 96 kbps");
+        enc.SetExpectedPacketLoss(3);
+        std::vector<float> pcm(kAudioFrameSamples);
+        std::vector<uint8_t> out(1500);
+        int hybrid = 0, lbrr = 0, total = 0;
+        uint32_t rng = 12345;
+        for (int f = 0; f < 60; ++f) {
+            for (int i = 0; i < kAudioFrameSamples; ++i) {
+                const double t = static_cast<double>(f * kAudioFrameSamples + i) / kAudioSampleRate;
+                rng = rng * 1664525u + 1013904223u;
+                const float noise = (static_cast<float>(rng >> 8) / 16777216.0f - 0.5f) * 0.02f;
+                // "voz" sintética: fundamental de 140 Hz com harmônicos e envelope de sílaba
+                const double env = 0.5 + 0.5 * std::sin(2.0 * 3.14159265 * 3.0 * t);
+                pcm[i] = static_cast<float>(env * (0.25 * std::sin(2 * 3.14159265 * 140 * t) +
+                                                   0.12 * std::sin(2 * 3.14159265 * 280 * t) +
+                                                   0.06 * std::sin(2 * 3.14159265 * 560 * t))) + noise;
+            }
+            const int n = enc.Encode(pcm.data(), kAudioFrameSamples, out.data(), static_cast<int>(out.size()));
+            if (n <= 0 || f < 10) continue;
+            ++total;
+            const int config = out[0] >> 3;
+            if (config >= 12 && config <= 15) ++hybrid;
+            if (opus_packet_has_lbrr(out.data(), n) > 0) ++lbrr;
+        }
+        std::printf("  Opus 96 kbps: %d/%d pacotes híbridos, %d com LBRR (FEC)\n", hybrid, total, lbrr);
+        CHECK(total > 0 && hybrid == total, "Opus 96 kbps voz: todos os pacotes no modo híbrido (camada SILK presente)");
+        // O SILK só manda LBRR em quadro com voz ativa (os vales do envelope sintético ficam sem)
+        CHECK(lbrr >= total * 6 / 10, "Opus 96 kbps voz: FEC (LBRR) presente nos quadros com voz, então não precisa baixar a taxa");
+    }
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -5709,6 +5784,12 @@ int main(int argc, char** argv) {
         TestSoundboard();
         CoUninitialize();
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "BOT/SOUNDBOARD OK" : "BOT/SOUNDBOARD COM FALHAS", g_failures);
+        return (g_failures == 0) ? 0 : 1;
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--rev-only") {
+        TestAppRevisionFixes();
+        CoUninitialize();
+        std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "REVISÃO DO APP OK" : "REVISÃO DO APP COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
     }
     if (argc >= 2 && std::string(argv[1]) == "--audio-only") {
@@ -5751,6 +5832,7 @@ int main(int argc, char** argv) {
     TestMusicBotServer();
     TestSoundboard();
     TestScreenShareCursor();
+    TestAppRevisionFixes();
 
     // Benchmarks reais de encode + decode + renderização em hardware na GPU!
     RunHardwarePipelineBench(VideoCodec::H264, 1920, 1080, 60, 9000);

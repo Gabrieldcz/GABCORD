@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/audio_dsp.hpp"
+#include "audio/jitter_buffer.hpp"
 #include "audio/sound_effects.hpp"
 #include "audio/soundboard.hpp"
 
@@ -139,14 +140,11 @@ public:
     void NotifyDeviceListChanged();
 
 private:
-    struct JitterSlot {
-        std::vector<uint8_t> opus;
-    };
-
     struct PeerPlaybackState {
         OpusCodec decoder;
-        int channels = 1; // 2 = música estéreo do bot
-        std::map<uint32_t, JitterSlot> jitter_buf;
+        int channels = 1; // 2 = música estéreo do bot / áudio do stream
+        JitterRing jitter_buf; // anel fixo: chegar e tocar pacotes não aloca nada
+        JitterDrainPolicy drain;
         uint32_t next_seq = 0;
         bool seq_init = false;
         bool prebuffering = true;
@@ -160,6 +158,10 @@ private:
     void CaptureLoop();
     void RenderLoop();
     void SetOpenedDevice(bool is_capture, const std::string& opened_id, bool fell_back);
+    // Decodifica o próximo quadro de 20 ms do jitter buffer (FEC/PLC quando falta pacote) e drena a fila
+    // se ela ficou acima do alvo por muito tempo. Retorna as amostras por canal decodificadas (0 = nada).
+    static int DecodeJitterFrame(PeerPlaybackState& st, float* out, size_t target, uint32_t force_drop_ms,
+                                 uint32_t now_ms);
     void LoopbackLoop();
 
     std::atomic<bool> running_{false};
@@ -186,6 +188,7 @@ private:
     std::atomic<bool> net_relay_mode_{false};
 
     mutable std::mutex settings_mtx_;
+    std::atomic<uint32_t> settings_version_{1}; // a captura só copia as configurações quando isto muda
     AudioEngineSettings settings_{};
     PacketCallback voice_cb_;
     std::string opened_capture_id_; // aparelhos abertos agora (sob settings_mtx_): o hot-plug só reinicia o que importa

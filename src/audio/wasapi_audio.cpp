@@ -257,14 +257,17 @@ bool OpenEndpointDevice(IMMDeviceEnumerator* enumerator, EDataFlow flow, const s
 }
 
 struct CaptureConvertState {
-    double phase = 0.0;
+    double phase = 0.0; // posição de leitura relativa ao começo do próximo pacote (-1 = última amostra do anterior)
     float ch0_rms = 0.01f;
     float ch1_rms = 0.01f;
+    float last[2] = {0.0f, 0.0f}; // última amostra do pacote anterior: a interpolação emenda sem degrau
+    bool has_last = false;
     std::vector<float> tmp; // Buffer de rascunho reaproveitado -> zero alocação no heap a cada callback de 10ms do WASAPI!
     void Reset() {
         phase = 0.0;
         ch0_rms = 0.01f;
         ch1_rms = 0.01f;
+        has_last = false;
     }
 };
 
@@ -346,22 +349,34 @@ void ConvertCapturedAudio(const uint8_t* src, UINT32 num_frames, const WAVEFORMA
     if (fmt->nSamplesPerSec == static_cast<DWORD>(kAudioSampleRate)) {
         dst.insert(dst.end(), tmp.begin(), tmp.end());
     } else {
+        // Interpolação linear contínua entre pacotes: a posição -1 é a última amostra do pacote anterior,
+        // então o trecho entre dois pacotes é interpolado de verdade (antes repetia a última amostra = degrau/estalo)
         const double step = static_cast<double>(fmt->nSamplesPerSec) / static_cast<double>(kAudioSampleRate);
+        const bool has_last = state && state->has_last;
         double pos = state ? state->phase : 0.0;
-        while (pos < static_cast<double>(num_frames)) {
-            size_t idx0 = std::min(static_cast<size_t>(pos), static_cast<size_t>(num_frames - 1));
-            size_t idx1 = std::min(idx0 + 1, static_cast<size_t>(num_frames - 1));
-            float frac = static_cast<float>(pos - static_cast<double>(idx0));
+        if (!has_last && pos < 0.0) pos = 0.0;
+        const double end = static_cast<double>(num_frames - 1);
+        while (pos < end) {
+            const double fl = std::floor(pos);
+            const long long i0 = static_cast<long long>(fl);
+            const float frac = static_cast<float>(pos - fl);
             for (int c = 0; c < target_channels; ++c) {
-                float a = tmp[idx0 * target_channels + c];
-                float b = tmp[idx1 * target_channels + c];
+                const float a = (i0 < 0) ? state->last[c] : tmp[static_cast<size_t>(i0) * target_channels + c];
+                const float b = tmp[static_cast<size_t>(i0 + 1) * target_channels + c];
                 dst.push_back(a + (b - a) * frac);
             }
             pos += step;
         }
         if (state) {
-            state->phase = pos - static_cast<double>(num_frames);
-            if (state->phase < 0.0) state->phase = 0.0;
+            state->phase = pos - static_cast<double>(num_frames); // fica em [-1, 0): continua no próximo pacote
+            if (state->phase < -1.0) state->phase = -1.0;
+            for (int c = 0; c < target_channels && c < 2; ++c) {
+                state->last[c] = tmp[static_cast<size_t>(num_frames - 1) * target_channels + c];
+            }
+            state->has_last = true;
+        } else if (num_frames > 0) {
+            // Sem estado: fecha o pacote com a última amostra (comportamento antigo)
+            for (int c = 0; c < target_channels; ++c) dst.push_back(tmp[static_cast<size_t>(num_frames - 1) * target_channels + c]);
         }
     }
 }
@@ -504,6 +519,7 @@ bool AudioEngine::Start(const AudioEngineSettings& settings, PacketCallback on_v
         std::lock_guard<std::mutex> lk(settings_mtx_);
         settings_ = settings;
         voice_cb_ = std::move(on_voice_packet);
+        settings_version_.fetch_add(1, std::memory_order_release);
     }
     running_.store(true);
     restart_capture_.store(false);
@@ -619,6 +635,7 @@ void AudioEngine::UpdateSettings(const AudioEngineSettings& settings) {
         restart_loopback_.store(true);
     }
     settings_ = settings;
+    settings_version_.fetch_add(1, std::memory_order_release);
 }
 
 AudioEngineSettings AudioEngine::GetSettings() const {
@@ -681,12 +698,13 @@ void AudioEngine::PushRemoteVoicePacket(uint32_t peer_id, uint32_t seq, const ui
         }
 
         if (static_cast<int32_t>(seq - st->next_seq) >= 0) {
-            st->jitter_buf[seq] = JitterSlot{std::vector<uint8_t>(opus_data, opus_data + len)};
+            st->jitter_buf.Put(seq, opus_data, len);
             // Música (estéreo, bot) aguenta mais atraso e precisa de mais folga que voz
+            // (a janela de sequências fica em até 30, abaixo da capacidade do anel)
             const size_t max_buf = (st->channels == 2) ? 60u : 12u;
             while (st->jitter_buf.size() > max_buf) {
-                st->jitter_buf.erase(st->jitter_buf.begin());
-                st->next_seq = st->jitter_buf.begin()->first;
+                st->jitter_buf.EraseOldest(st->next_seq);
+                st->jitter_buf.Oldest(st->next_seq, st->next_seq);
             }
         }
         st->last_rx_ms = now_ms;
@@ -895,6 +913,7 @@ void AudioEngine::PushRemoteStreamAudioPacket(uint32_t seq, const uint8_t* opus_
         const uint32_t now_ms = NowSteadyMs();
         if (!remote_stream_audio_) {
             remote_stream_audio_ = std::make_unique<PeerPlaybackState>();
+            remote_stream_audio_->channels = 2;
             remote_stream_audio_->decoder.InitDecoder(2);
         }
         auto& st = *remote_stream_audio_;
@@ -907,12 +926,13 @@ void AudioEngine::PushRemoteStreamAudioPacket(uint32_t seq, const uint8_t* opus_
             st.prebuffering = true;
             st.prebuf_start_ms = now_ms;
             st.consecutive_missing = 0;
+            st.drain.Reset();
         }
         if (static_cast<int32_t>(seq - st.next_seq) >= 0) {
-            st.jitter_buf[seq] = JitterSlot{std::vector<uint8_t>(opus_data, opus_data + len)};
+            st.jitter_buf.Put(seq, opus_data, len);
             while (st.jitter_buf.size() > 10) {
-                st.jitter_buf.erase(st.jitter_buf.begin());
-                st.next_seq = st.jitter_buf.begin()->first;
+                st.jitter_buf.EraseOldest(st.next_seq);
+                st.jitter_buf.Oldest(st.next_seq, st.next_seq);
             }
         }
         st.last_rx_ms = now_ms;
@@ -977,6 +997,10 @@ void AudioEngine::CaptureLoop() {
     uint32_t seq = 1;
     std::vector<float> pcm_accum;
     std::vector<uint8_t> opus_out;
+    // Cópia local das configurações: só é refeita quando a versão muda (nada de copiar strings a cada 20 ms)
+    AudioEngineSettings cfg;
+    PacketCallback cb;
+    uint32_t cfg_version = 0;
 
     while (running_.load()) {
         // Standby com zero CPU: fora de call de voz, sem teste de microfone e sem gravar mensagem de voz, libera a captura WASAPI por completo!
@@ -1130,13 +1154,15 @@ void AudioEngine::CaptureLoop() {
                 }
                 cap_client->ReleaseBuffer(frames);
 
-                while (pcm_accum.size() >= static_cast<size_t>(kAudioFrameSamples)) {
-                    AudioEngineSettings cfg;
-                    PacketCallback cb;
-                    {
+                size_t rd = 0; // quadros saem do começo sem mover a fila a cada 20 ms; compacta uma vez no fim
+                while (pcm_accum.size() - rd >= static_cast<size_t>(kAudioFrameSamples)) {
+                    float* frame = pcm_accum.data() + rd;
+                    const uint32_t sv = settings_version_.load(std::memory_order_acquire);
+                    if (sv != cfg_version) {
                         std::lock_guard<std::mutex> lk(settings_mtx_);
                         cfg = settings_;
                         cb = voice_cb_;
+                        cfg_version = sv;
                     }
                     if (cfg.voice_bitrate_kbps != active_bitrate_kbps) {
                         active_bitrate_kbps = cfg.voice_bitrate_kbps;
@@ -1164,7 +1190,7 @@ void AudioEngine::CaptureLoop() {
                             double sq = 0.0;
                             const float gain = std::clamp(cfg.dsp.input_gain, 0.0f, 3.0f);
                             for (size_t i = 0; i < static_cast<size_t>(kAudioFrameSamples); ++i) {
-                                float x = pcm_accum[i] * gain;
+                                float x = frame[i] * gain;
                                 sq += static_cast<double>(x) * x;
                             }
                             float raw_rms = static_cast<float>(std::sqrt(sq / static_cast<double>(kAudioFrameSamples) + 1e-12));
@@ -1180,17 +1206,17 @@ void AudioEngine::CaptureLoop() {
                             muted_speech_frames = 0;
                             speaking_while_muted_.store(false);
                         }
-                        std::fill_n(pcm_accum.begin(), kAudioFrameSamples, 0.0f);
+                        std::fill_n(frame, kAudioFrameSamples, 0.0f);
                     } else {
                         muted_speech_frames = 0;
                         speaking_while_muted_.store(false);
-                        dsp->ProcessFrame(pcm_accum.data(), kAudioFrameSamples, cfg.dsp,
+                        dsp->ProcessFrame(frame, kAudioFrameSamples, cfg.dsp,
                                           ptt_down, level_db, voice_active);
                     }
 
                     // Soundboard: entra DEPOIS do supressor de ruído/gate (para não ser cortado) e só fora da gravação de nota de voz
                     const bool sb_active = !rec_voice_note && call_active_.load() &&
-                                           MixSoundboardIntoVoiceFrame(sb_send_, pcm_accum.data(), kAudioFrameSamples, is_muted);
+                                           MixSoundboardIntoVoiceFrame(sb_send_, frame, kAudioFrameSamples, is_muted);
                     if (sb_active) voice_active = true;
 
                     local_mic_db_.store(level_db);
@@ -1201,7 +1227,7 @@ void AudioEngine::CaptureLoop() {
                     if (rec_voice_note) {
                         double sq = 0.0;
                         for (size_t i = 0; i < static_cast<size_t>(kAudioFrameSamples); ++i) {
-                            const float s = pcm_accum[i];
+                            const float s = frame[i];
                             sq += static_cast<double>(s) * s;
                         }
                         const float rms = static_cast<float>(std::sqrt(sq / static_cast<double>(kAudioFrameSamples)));
@@ -1209,8 +1235,7 @@ void AudioEngine::CaptureLoop() {
                         const size_t max_rec_samples = static_cast<size_t>(kAudioSampleRate) * (kVoiceNoteMaxDurationMs / 1000u);
                         std::lock_guard<std::mutex> rlk(voice_rec_mtx_);
                         if (voice_rec_pcm_.size() + static_cast<size_t>(kAudioFrameSamples) <= max_rec_samples) {
-                            voice_rec_pcm_.insert(voice_rec_pcm_.end(), pcm_accum.begin(),
-                                                  pcm_accum.begin() + kAudioFrameSamples);
+                            voice_rec_pcm_.insert(voice_rec_pcm_.end(), frame, frame + kAudioFrameSamples);
                         }
                         voice_rec_bars_[voice_rec_bar_cursor_] = bar;
                         voice_rec_bar_cursor_ = (voice_rec_bar_cursor_ + 1u) % voice_rec_bars_.size();
@@ -1219,7 +1244,7 @@ void AudioEngine::CaptureLoop() {
                     if (!rec_voice_note && mic_test_.load() && !is_muted) {
                         std::lock_guard<std::mutex> lk(playback_mtx_);
                         if (mic_test_fifo_.size() < 6) {
-                            mic_test_fifo_.emplace_back(pcm_accum.begin(), pcm_accum.begin() + kAudioFrameSamples);
+                            mic_test_fifo_.emplace_back(frame, frame + kAudioFrameSamples);
                         }
                     }
 
@@ -1235,15 +1260,16 @@ void AudioEngine::CaptureLoop() {
                     }
 
                     if (should_send && cb) {
-                        int encoded = encoder->Encode(pcm_accum.data(), kAudioFrameSamples,
+                        int encoded = encoder->Encode(frame, kAudioFrameSamples,
                                                       opus_out.data(), static_cast<int>(opus_out.size()));
                         if (encoded > 0) {
                             cb(opus_out.data(), static_cast<size_t>(encoded), seq++, voice_active);
                         }
                     }
 
-                    pcm_accum.erase(pcm_accum.begin(), pcm_accum.begin() + kAudioFrameSamples);
+                    rd += static_cast<size_t>(kAudioFrameSamples);
                 }
+                if (rd > 0) pcm_accum.erase(pcm_accum.begin(), pcm_accum.begin() + static_cast<ptrdiff_t>(rd));
 
                 if (FAILED(cap_client->GetNextPacketSize(&pkt_len))) {
                     pkt_len = 0;
@@ -1444,6 +1470,56 @@ void AudioEngine::LoopbackLoop() {
     CoUninitialize();
 }
 
+int AudioEngine::DecodeJitterFrame(PeerPlaybackState& st, float* out, size_t target, uint32_t force_drop_ms,
+                                   uint32_t now_ms) {
+    const size_t frame_values = static_cast<size_t>(kAudioFrameSamples) * static_cast<size_t>(st.channels);
+    size_t len = 0;
+    const uint8_t* pkt = st.jitter_buf.Find(st.next_seq, len);
+
+    // Fila acima do alvo + 2 por ~1 s: descarta um quadro (de preferência silêncio) para a latência voltar ao alvo.
+    // Só quando o quadro seguinte já chegou, para nunca trocar um quadro real por PLC.
+    const auto action = st.drain.Check(st.jitter_buf.size(), target, now_ms, force_drop_ms);
+    if (action != JitterDrainPolicy::kNone && pkt && st.jitter_buf.Contains(st.next_seq + 1)) {
+        const int d = st.decoder.Decode(pkt, static_cast<int>(len), out, kAudioFrameSamples, false);
+        st.jitter_buf.Erase(st.next_seq);
+        st.next_seq++;
+        st.consecutive_missing = 0;
+        const bool quiet = (d == kAudioFrameSamples) && JitterDrainPolicy::IsQuiet(out, frame_values);
+        if (action == JitterDrainPolicy::kDropIfQuiet && !quiet && d == kAudioFrameSamples) {
+            return d; // não era silêncio: toca normalmente e tenta de novo no próximo quadro
+        }
+        st.drain.OnDropped(now_ms);
+        pkt = st.jitter_buf.Find(st.next_seq, len);
+    }
+
+    int decoded = 0;
+    if (pkt) {
+        decoded = st.decoder.Decode(pkt, static_cast<int>(len), out, kAudioFrameSamples, false);
+        st.jitter_buf.Erase(st.next_seq);
+        st.next_seq++;
+        st.consecutive_missing = 0;
+    } else if (!st.jitter_buf.empty()) {
+        // FEC com lookahead ou PLC se o próximo pacote estiver faltando
+        size_t nlen = 0;
+        const uint8_t* next_pkt = st.jitter_buf.Find(st.next_seq + 1, nlen);
+        if (next_pkt) {
+            decoded = st.decoder.Decode(next_pkt, static_cast<int>(nlen), out, kAudioFrameSamples, true);
+        } else {
+            decoded = st.decoder.Decode(nullptr, 0, out, kAudioFrameSamples, false);
+        }
+        st.next_seq++;
+        if (++st.consecutive_missing > 3 && !st.jitter_buf.empty()) {
+            st.jitter_buf.Oldest(st.next_seq, st.next_seq);
+            st.consecutive_missing = 0;
+        }
+    } else if (st.consecutive_missing < 2 && (now_ms - st.last_rx_ms) < 120) {
+        // Ponte curta de PLC durante uma pequena lacuna de jitter
+        decoded = st.decoder.Decode(nullptr, 0, out, kAudioFrameSamples, false);
+        st.consecutive_missing++;
+    }
+    return decoded;
+}
+
 void AudioEngine::RenderLoop() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
@@ -1626,41 +1702,14 @@ void AudioEngine::RenderLoop() {
                             continue;
                         }
                         st->prebuffering = false;
-                        if (!st->jitter_buf.empty()) {
-                            st->next_seq = st->jitter_buf.begin()->first;
-                        }
+                        st->drain.Reset();
+                        st->jitter_buf.Oldest(st->next_seq, st->next_seq);
                     }
 
-                    int decoded = 0;
                     const bool peer_stereo = (st->channels == 2);
                     float* dec_buf = peer_stereo ? decode_stereo.data() : decode_mono.data();
-                    auto it = st->jitter_buf.find(st->next_seq);
-                    if (it != st->jitter_buf.end()) {
-                        decoded = st->decoder.Decode(it->second.opus.data(), static_cast<int>(it->second.opus.size()),
-                                                     dec_buf, kAudioFrameSamples, false);
-                        st->jitter_buf.erase(it);
-                        st->next_seq++;
-                        st->consecutive_missing = 0;
-                    } else if (!st->jitter_buf.empty()) {
-                        // FEC com lookahead ou PLC se o próximo pacote estiver faltando
-                        auto next_it = st->jitter_buf.find(st->next_seq + 1);
-                        if (next_it != st->jitter_buf.end()) {
-                            decoded = st->decoder.Decode(next_it->second.opus.data(),
-                                                         static_cast<int>(next_it->second.opus.size()),
-                                                         dec_buf, kAudioFrameSamples, true);
-                        } else {
-                            decoded = st->decoder.Decode(nullptr, 0, dec_buf, kAudioFrameSamples, false);
-                        }
-                        st->next_seq++;
-                        if (++st->consecutive_missing > 3 && !st->jitter_buf.empty()) {
-                            st->next_seq = st->jitter_buf.begin()->first;
-                            st->consecutive_missing = 0;
-                        }
-                    } else if (st->consecutive_missing < 2 && (now_ms - st->last_rx_ms) < 120) {
-                        // Ponte curta de PLC durante uma pequena lacuna de jitter
-                        decoded = st->decoder.Decode(nullptr, 0, dec_buf, kAudioFrameSamples, false);
-                        st->consecutive_missing++;
-                    }
+                    // Drena até o alvo do peer: música (alvo 8) espera mais por um trecho baixo antes de forçar
+                    const int decoded = DecodeJitterFrame(*st, dec_buf, peer_prebuf, music_peer ? 3000u : 1000u, now_ms);
 
                     if (decoded == kAudioFrameSamples) {
                         frame_had_audio = true;
@@ -1687,38 +1736,12 @@ void AudioEngine::RenderLoop() {
                             frame_had_audio = true;
                         } else {
                             st.prebuffering = false;
-                            if (!st.jitter_buf.empty()) {
-                                st.next_seq = st.jitter_buf.begin()->first;
-                            }
+                            st.drain.Reset();
+                            st.jitter_buf.Oldest(st.next_seq, st.next_seq);
                         }
                     }
                     if (ready) {
-                        int decoded = 0;
-                        auto it = st.jitter_buf.find(st.next_seq);
-                        if (it != st.jitter_buf.end()) {
-                            decoded = st.decoder.Decode(it->second.opus.data(), static_cast<int>(it->second.opus.size()),
-                                                        decode_stereo.data(), kAudioFrameSamples, false);
-                            st.jitter_buf.erase(it);
-                            st.next_seq++;
-                            st.consecutive_missing = 0;
-                        } else if (!st.jitter_buf.empty()) {
-                            auto next_it = st.jitter_buf.find(st.next_seq + 1);
-                            if (next_it != st.jitter_buf.end()) {
-                                decoded = st.decoder.Decode(next_it->second.opus.data(),
-                                                            static_cast<int>(next_it->second.opus.size()),
-                                                            decode_stereo.data(), kAudioFrameSamples, true);
-                            } else {
-                                decoded = st.decoder.Decode(nullptr, 0, decode_stereo.data(), kAudioFrameSamples, false);
-                            }
-                            st.next_seq++;
-                            if (++st.consecutive_missing > 3 && !st.jitter_buf.empty()) {
-                                st.next_seq = st.jitter_buf.begin()->first;
-                                st.consecutive_missing = 0;
-                            }
-                        } else if (st.consecutive_missing < 2 && (now_ms - st.last_rx_ms) < 120) {
-                            decoded = st.decoder.Decode(nullptr, 0, decode_stereo.data(), kAudioFrameSamples, false);
-                            st.consecutive_missing++;
-                        }
+                        const int decoded = DecodeJitterFrame(st, decode_stereo.data(), target_prebuf, 1500u, now_ms);
                         if (decoded == kAudioFrameSamples) {
                             frame_had_audio = true;
                             for (int i = 0; i < kAudioFrameSamples * 2; ++i) {
