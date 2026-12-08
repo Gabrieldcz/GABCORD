@@ -35,6 +35,7 @@ struct VeloxServer::MusicBot {
     std::deque<Track> queue;
     bool has_current = false;
     std::string current_title;
+    std::string current_by; // quem pediu a música atual (card "Tocando agora")
     bool paused = false;
     bool skip = false;
     bool stop = false;
@@ -62,6 +63,17 @@ static PeerInfo BuildBotPeerInfo(uint32_t peer_id, uint64_t gid, uint64_t vcid, 
     return p;
 }
 
+// Card "Tocando agora" do app: título, quem pediu, pausa, volume e tamanho da fila (chamar com b.mtx travado)
+static void FillBotNowPlaying(PeerInfo& p, const VeloxServer::MusicBotView& b) {
+    p.np_active = b.has_current;
+    if (!b.has_current) return;
+    p.np_title = b.title;
+    p.np_by = b.by;
+    p.np_paused = b.paused;
+    p.np_volume = b.volume;
+    p.np_queue = static_cast<int>(std::min<size_t>(b.queue, 999));
+}
+
 void VeloxServer::SetMusicBotBackend(MusicBotBackend backend) {
     std::lock_guard<std::mutex> lk(state_mtx_);
     bot_backend_ = std::move(backend);
@@ -80,6 +92,7 @@ void VeloxServer::AppendBotPeersLocked(std::vector<PeerInfo>& out) const {
         std::lock_guard<std::mutex> lk(b->mtx);
         if (b->stop) continue;
         out.push_back(BuildBotPeerInfo(b->peer_id, b->guild_id, b->voice_channel_id, b->speaking, b->current_title));
+        FillBotNowPlaying(out.back(), {b->has_current, b->paused, b->volume_pct, b->queue.size(), b->current_title, b->current_by});
     }
 }
 
@@ -133,8 +146,35 @@ void VeloxServer::BotBroadcastPeer(const std::shared_ptr<MusicBot>& bot) {
         std::lock_guard<std::mutex> blk(bot->mtx);
         if (bot->stop) return;
         p = BuildBotPeerInfo(bot->peer_id, bot->guild_id, bot->voice_channel_id, bot->speaking, bot->current_title);
+        FillBotNowPlaying(p, {bot->has_current, bot->paused, bot->volume_pct, bot->queue.size(), bot->current_title, bot->current_by});
     }
     BroadcastPeerUpdateLocked(p);
+}
+
+void VeloxServer::BroadcastBotPeerLocked(uint64_t gid) {
+    std::shared_ptr<MusicBot> bot;
+    {
+        std::lock_guard<std::mutex> blk(bots_mtx_);
+        auto it = music_bots_.find(gid);
+        if (it != music_bots_.end()) bot = it->second;
+    }
+    if (!bot) return;
+    PeerInfo p;
+    {
+        std::lock_guard<std::mutex> lk(bot->mtx);
+        if (bot->stop) return;
+        p = BuildBotPeerInfo(bot->peer_id, bot->guild_id, bot->voice_channel_id, bot->speaking, bot->current_title);
+        FillBotNowPlaying(p, {bot->has_current, bot->paused, bot->volume_pct, bot->queue.size(), bot->current_title, bot->current_by});
+    }
+    BroadcastPeerUpdateLocked(p);
+}
+
+uint64_t VeloxServer::MusicBotTextChannelLocked(uint64_t gid) {
+    std::lock_guard<std::mutex> blk(bots_mtx_);
+    auto it = music_bots_.find(gid);
+    if (it == music_bots_.end() || !it->second) return 0;
+    std::lock_guard<std::mutex> lk(it->second->mtx);
+    return it->second->text_channel_id;
 }
 
 void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSession>& session, uint64_t gid,
@@ -316,6 +356,8 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
         // Some da lista da call na hora (a thread termina sozinha em seguida)
         BroadcastStateSyncLocked();
         Log("[Bot] /parar por " + who + " (guild " + std::to_string(gid) + ")");
+    } else {
+        BroadcastBotPeerLocked(gid); // card "Tocando agora" atualiza (pausa, volume...)
     }
 }
 
@@ -401,6 +443,7 @@ void VeloxServer::MusicBotThread(std::shared_ptr<MusicBot> bot) {
             std::lock_guard<std::mutex> lk(bot->mtx);
             bot->has_current = false;
             bot->current_title.clear();
+            bot->current_by.clear();
             bot->paused = false;
         }
         idle_since = Clock::now();
@@ -429,6 +472,7 @@ void VeloxServer::MusicBotThread(std::shared_ptr<MusicBot> bot) {
                 bot->queue.pop_front();
                 bot->has_current = true;
                 bot->current_title.clear();
+                bot->current_by = next.requested_by;
                 bot->paused = false;
                 paused = false;
                 got_next = true;

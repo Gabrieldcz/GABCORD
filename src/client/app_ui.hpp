@@ -174,6 +174,11 @@ private:
     // Soundboard
     bool sb_panel_open_ = false;
     bool sb_add_mode_ = false;
+    // Gravando o atalho global de um som do soundboard
+    std::string sb_capture_key_;
+    std::string sb_capture_label_;
+    uint64_t sb_capture_gid_ = 0;
+    uint32_t sb_capture_ignore_until_ = 0;
     uint64_t sb_list_requested_guild_ = 0;
     std::string sb_add_file_;
     char sb_add_name_[64] = {};
@@ -369,6 +374,16 @@ private:
     void RenderChannelNotifyMenuItems(uint64_t channel_id);
     // Avisa o núcleo qual canal está aberto (som de mensagem não toca nele com a janela em foco)
     void UpdateViewedChannel();
+    // Card "Tocando agora" do GABBOT embaixo dele na lista da call
+    void RenderBotNowPlayingCard(const PeerInfo& bot, const ClientSnapshot& snap, uint64_t guild_id, float avail_w);
+    int bot_vol_drag_ = -1; // volume sendo arrastado no card (-1 = segue o do servidor)
+    // "Chamar a galera pra call" embaixo de quem está na sua call
+    void RenderCallPingButton();
+    // Faixa no topo quando alguém chama você pra call
+    void RenderCallInviteBanner(const ClientSnapshot& snap);
+    // Configurações > Jogo e Avisos
+    void RenderExtrasSettings();
+    int start_with_windows_state_ = -1; // -1 = ainda não leu do registro
     bool confirm_open_req_ = false;
     int confirm_host_ = kConfirmRoot;
     std::string confirm_title_;

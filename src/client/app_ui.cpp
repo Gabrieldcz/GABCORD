@@ -721,6 +721,7 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
     }
 
     std::string sub_line = peer.custom_status;
+    if (!peer.activity.empty()) sub_line = sub_line.empty() ? peer.activity : (peer.activity + "\n" + sub_line);
     if (sub_line.empty()) {
         if (peer.streaming) sub_line = "Transmitindo a tela";
         else if (peer.voice_channel_id != 0) sub_line = "Em canal de voz";
@@ -3065,6 +3066,7 @@ void AppUI::Render() {
     RenderQuickSwitcherModal(snap);
     RenderAuthConfigModal();
     RenderConfirmModal(kConfirmRoot);
+    RenderCallInviteBanner(*core_->GetSnapshotPtr());
     icons::RenderPendingTooltip();
 
     ImGui::End();
@@ -3956,6 +3958,19 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                     rx -= S(6.0f);
                 }
 
+                {
+                    // Ping de cada pessoa na call (o servidor repassa só quando muda bastante)
+                    const uint32_t pms = is_self ? snap.rtt_ms : peer.ping_ms;
+                    if (pms > 0 && !IsBotPeerId(peer.id)) {
+                        rx -= S(18.0f);
+                        DrawSignalBars(ldl, ImVec2(rx, pp.y + peer_h * 0.5f - S(5.5f)), S(11.0f), pms, 0);
+                        if (ImGui::IsMouseHoveringRect(ImVec2(rx - S(2.0f), pp.y), ImVec2(rx + S(20.0f), pp.y + peer_h))) {
+                            ImGui::SetTooltip("Ping: %u ms", pms);
+                        }
+                        rx -= S(6.0f);
+                    }
+                }
+
                 float max_name_w = std::max(S(36.0f), rx - (pp.x + S(36.0f)));
                 std::string pname = TruncateToWidth(peer.username, max_name_w);
                 float pty = std::round((peer_h - ImGui::GetTextLineHeight()) * 0.5f);
@@ -3963,7 +3978,11 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                              speaking ? kColTextPrimary : kColTextSecondary, pname.c_str());
 
                 ImGui::PopID();
+                if (IsBotPeerId(peer.id) && peer.np_active) {
+                    RenderBotNowPlayingCard(peer, snap, active_guild->id, list_avail_w);
+                }
             }
+            if (snap.active_voice_channel_id == ch.id) RenderCallPingButton();
 
             ImGui::PopID();
         }
@@ -7813,6 +7832,8 @@ void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active
                 sub_str = "Offline";
             } else if (peer->streaming) {
                 sub_str = "Transmitindo";
+            } else if (!peer->activity.empty()) {
+                sub_str = peer->activity;
             } else if (!peer->custom_status.empty()) {
                 sub_str = peer->custom_status;
             } else if (peer->is_app_owner) {
@@ -8133,7 +8154,9 @@ void AppUI::RenderInviteModal(const ClientSnapshot& snap, const GuildInfo* activ
         if (font_small_) ImGui::PopFont();
 
         char link_buf[512]{};
-        if (!link.empty()) {
+        if (!link.empty() && core_->IsStreamerMode()) {
+            std::snprintf(link_buf, sizeof(link_buf), "Escondido (modo streamer): use o botão Copiar link");
+        } else if (!link.empty()) {
             std::snprintf(link_buf, sizeof(link_buf), "%s", link.c_str());
         } else if (snap.nat_discovering) {
             std::snprintf(link_buf, sizeof(link_buf), "Descobrindo rota pública e gerando link...");
@@ -8702,8 +8725,8 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         if (font_small_) ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, S(6.0f)));
 
-        const char* navs[] = { "Voz e Áudio", "Meu Perfil", "Atalhos", "Aparência e PC", "Câmera" };
-        for (int i = 0; i < 5; ++i) {
+        const char* navs[] = { "Voz e Áudio", "Meu Perfil", "Atalhos", "Aparência e PC", "Câmera", "Jogo e Avisos" };
+        for (int i = 0; i < 6; ++i) {
             bool sel = (settings_section_ == i);
             ImGui::PushID(i + 7100);
             ImGui::SetCursorPosX(S(10.0f));
@@ -8768,7 +8791,8 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             }
         }
         if (draw_danger_nav("##cfg_logout", "Sair da conta", body_h - S(48.0f))) {
-            const std::string who = snap.self_account.email.empty() ? core_->Config().username : snap.self_account.email;
+            const std::string who = (snap.self_account.email.empty() || core_->IsStreamerMode())
+                                        ? core_->Config().username : snap.self_account.email;
             RequestConfirm("Sair da conta", "Sair da conta " + who + " neste PC? Você vai precisar entrar de novo com e-mail e senha.",
                            "Sair", [this]() {
                                core_->AuthLogout();
@@ -9221,6 +9245,8 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         ImGui::PopStyleColor(2);
 
         ImGui::EndChild();
+    } else if (settings_section_ == 5) {
+        RenderExtrasSettings(); // app_ui_extras.cpp
     } else if (settings_section_ == 4) {
         RenderCameraSettings(snap);
     } else if (settings_section_ == 2) {

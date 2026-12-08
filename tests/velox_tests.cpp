@@ -5682,6 +5682,169 @@ void TestSoundboard() {
     cleanup();
 }
 
+// ---------------------------------------------------------------------------------------------
+// Recursos extras no servidor: atividade, ping, chamar a galera, enquete e card do GABBOT
+// ---------------------------------------------------------------------------------------------
+void TestRecursosServidor() {
+    std::printf("\n=== Recursos extras no servidor: atividade, ping, chamar pra call, enquete e card do GABBOT ===\n");
+    WinsockGuard wsa;
+    const std::string st_file = "velox_test_recursos_state.json";
+    std::remove(st_file.c_str());
+    VeloxServer server;
+    server.SetAllowGuestsForTesting(true);
+    MusicBotBackend be;
+    be.check = [] { return std::string{}; };
+    be.open = [](const std::string&, std::string&) -> std::unique_ptr<BotAudioSource> {
+        return MakeSineBotSource(440.0, 0.3f, 30000u, "Seno de teste 440 Hz");
+    };
+    be.idle_timeout_ms = 1500;
+    server.SetMusicBotBackend(be);
+    CHECK(server.Start(0, st_file, "Recursos"), "Recursos: servidor de teste sobe");
+
+    AudioTestClient a, b, c;
+    CHECK(ConnectAudioTestClient(a, server.TcpPort(), "Ana") && ConnectAudioTestClient(b, server.TcpPort(), "Beto") &&
+              ConnectAudioTestClient(c, server.TcpPort(), "Caio"),
+          "Recursos: três clientes conectam");
+    auto guilds = a.welcome.at("guilds").get<std::vector<GuildInfo>>();
+    const uint64_t gid = guilds.empty() ? 0 : guilds[0].id;
+    uint64_t text_cid = 0, v1 = 0;
+    if (!guilds.empty()) {
+        for (const auto& ch : guilds[0].channels) {
+            if (ch.type == ChannelType::Text && text_cid == 0) text_cid = ch.id;
+            if (ch.type == ChannelType::Voice && v1 == 0) v1 = ch.id;
+        }
+    }
+    auto peer_upd = [](uint32_t pid, const std::function<bool(const nlohmann::json&)>& cond) {
+        return [pid, cond](const nlohmann::json& j) {
+            return j.value("type", std::string{}) == "peer_update" && j.contains("peer") &&
+                   j["peer"].value("id", 0u) == pid && cond(j["peer"]);
+        };
+    };
+
+    // 1. Atividade: limpa quebra de linha e corta em 64 bytes; todo mundo recebe
+    a.tcp.SendJsonFrame({{"type", "set_activity"}, {"activity", "Jogando\nCS2"}});
+    CHECK(b.WaitFor(peer_upd(a.pid, [](const nlohmann::json& p) { return p.value("activity", std::string{}) == "Jogando CS2"; }), 3000),
+          "Recursos: \"Jogando CS2\" chega para os outros (sem quebra de linha)");
+    a.tcp.SendJsonFrame({{"type", "set_activity"}, {"activity", std::string(300, 'x')}});
+    CHECK(b.WaitFor(peer_upd(a.pid, [](const nlohmann::json& p) { return p.value("activity", std::string{}).size() == 64; }), 3000),
+          "Recursos: atividade gigante é cortada em 64 bytes");
+    for (int i = 0; i < 10; ++i) a.tcp.SendJsonFrame({{"type", "set_activity"}, {"activity", "spam " + std::to_string(i)}});
+    int seen = 0;
+    while (b.WaitFor(peer_upd(a.pid, [](const nlohmann::json& p) {
+               return p.value("activity", std::string{}).rfind("spam", 0) == 0; }), 600)) ++seen;
+    CHECK(seen >= 1 && seen <= 5, "Recursos: troca de atividade tem limite por minuto");
+
+    // 2. Ping: fora da call é ignorado; na call chega para os outros
+    a.tcp.SendJsonFrame({{"type", "voice_ping"}, {"ms", 42}});
+    const bool ping_out = b.WaitFor(peer_upd(a.pid, [](const nlohmann::json& p) { return p.value("ping_ms", 0) == 42; }), 600);
+    a.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", v1}});
+    b.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", v1}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    a.tcp.SendJsonFrame({{"type", "voice_ping"}, {"ms", 42}});
+    const bool ping_in = b.WaitFor(peer_upd(a.pid, [](const nlohmann::json& p) { return p.value("ping_ms", 0) == 42; }), 3000);
+    a.tcp.SendJsonFrame({{"type", "voice_ping"}, {"ms", 300}}); // logo em seguida: segurado (no máximo a cada 10 s)
+    const bool ping_flood = b.WaitFor(peer_upd(a.pid, [](const nlohmann::json& p) { return p.value("ping_ms", 0) == 300; }), 600);
+    CHECK(!ping_out && ping_in && !ping_flood, "Recursos: ping só na call e sem inundar o servidor");
+
+    // 3. Chamar a galera: Caio (fora da call) recebe; Beto (na call) não; segunda vez em 2 min é recusada
+    c.DropBacklog();
+    b.DropBacklog();
+    a.tcp.SendJsonFrame({{"type", "call_ping"}});
+    nlohmann::json inv, res;
+    const bool c_got = c.WaitType("call_invite", 3000, &inv);
+    const bool a_ok = a.WaitType("call_ping_result", 3000, &res) && res.value("ok", false) && res.value("count", 0) == 1;
+    const bool b_got = b.WaitType("call_invite", 500);
+    CHECK(c_got && inv.value("channel_id", uint64_t{0}) == v1 && inv.value("from_name", std::string{}) == "Ana" && a_ok && !b_got,
+          "Recursos: \"chamar a galera\" avisa só quem está fora da call");
+    a.tcp.SendJsonFrame({{"type", "call_ping"}});
+    nlohmann::json res2;
+    CHECK(a.WaitType("call_ping_result", 3000, &res2) && !res2.value("ok", true) && !c.WaitType("call_invite", 500),
+          "Recursos: chamar de novo antes de 2 min é recusado");
+    c.tcp.SendJsonFrame({{"type", "call_ping"}});
+    nlohmann::json res3;
+    CHECK(c.WaitType("call_ping_result", 3000, &res3) && !res3.value("ok", true), "Recursos: quem não está em call não chama ninguém");
+
+    // 4. Enquete: um voto por pessoa, trocar de opção move o voto, clicar de novo tira
+    a.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", text_cid},
+                         {"content", "/enquete Qual mapa? | Mirage | Nuke"}});
+    nlohmann::json pm;
+    const bool poll_msg = b.WaitFor([](const nlohmann::json& j) {
+        return j.value("type", std::string{}) == "chat_message" &&
+               j["message"].value("content", std::string{}).rfind("/enquete", 0) == 0;
+    }, 3000, &pm);
+    const uint64_t poll_id = poll_msg ? pm["message"].value("id", uint64_t{0}) : 0;
+    auto votes_of = [](const nlohmann::json& msg, const std::string& key) -> size_t {
+        if (!msg.contains("reactions")) return 0;
+        for (const auto& r : msg["reactions"]) {
+            if (r.value("emoji", std::string{}) == key && r.contains("actor_ids")) return r["actor_ids"].size();
+        }
+        return 0;
+    };
+    auto wait_upd = [&](AudioTestClient& who, nlohmann::json& out) {
+        return who.WaitFor([&](const nlohmann::json& j) {
+            return j.value("type", std::string{}) == "message_updated" && j["message"].value("id", uint64_t{0}) == poll_id;
+        }, 3000, &out);
+    };
+    nlohmann::json u1, u2, u3, u4;
+    b.tcp.SendJsonFrame({{"type", "poll_vote"}, {"guild_id", gid}, {"channel_id", text_cid}, {"message_id", poll_id}, {"option", 1}});
+    const bool v_a = wait_upd(a, u1) && votes_of(u1["message"], "poll:1") == 1;
+    c.tcp.SendJsonFrame({{"type", "poll_vote"}, {"guild_id", gid}, {"channel_id", text_cid}, {"message_id", poll_id}, {"option", 1}});
+    const bool v_b = wait_upd(a, u2) && votes_of(u2["message"], "poll:1") == 2;
+    b.tcp.SendJsonFrame({{"type", "poll_vote"}, {"guild_id", gid}, {"channel_id", text_cid}, {"message_id", poll_id}, {"option", 0}});
+    const bool v_c = wait_upd(a, u3) && votes_of(u3["message"], "poll:1") == 1 && votes_of(u3["message"], "poll:0") == 1;
+    b.tcp.SendJsonFrame({{"type", "poll_vote"}, {"guild_id", gid}, {"channel_id", text_cid}, {"message_id", poll_id}, {"option", 0}});
+    const bool v_d = wait_upd(a, u4) && votes_of(u4["message"], "poll:0") == 0;
+    CHECK(poll_msg && v_a && v_b && v_c && v_d, "Recursos: enquete conta 1 voto por pessoa, troca e tira o voto");
+    nlohmann::json bad;
+    b.tcp.SendJsonFrame({{"type", "poll_vote"}, {"guild_id", gid}, {"channel_id", text_cid}, {"message_id", poll_id}, {"option", 5}});
+    b.tcp.SendJsonFrame({{"type", "poll_vote"}, {"guild_id", gid}, {"channel_id", text_cid}, {"message_id", poll_id}, {"option", -1}});
+    CHECK(!wait_upd(a, bad), "Recursos: voto em opção que não existe é ignorado");
+    a.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", text_cid}, {"content", "mensagem comum"}});
+    nlohmann::json nm;
+    const bool got_nm = b.WaitFor([](const nlohmann::json& j) {
+        return j.value("type", std::string{}) == "chat_message" && j["message"].value("content", std::string{}) == "mensagem comum";
+    }, 3000, &nm);
+    const uint64_t normal_id = got_nm ? nm["message"].value("id", uint64_t{0}) : 0;
+    b.tcp.SendJsonFrame({{"type", "poll_vote"}, {"guild_id", gid}, {"channel_id", text_cid}, {"message_id", normal_id}, {"option", 0}});
+    const bool nm_upd = a.WaitFor([&](const nlohmann::json& j) {
+        return j.value("type", std::string{}) == "message_updated" && j["message"].value("id", uint64_t{0}) == normal_id;
+    }, 600);
+    CHECK(got_nm && !nm_upd, "Recursos: voto em mensagem que não é enquete é ignorado");
+
+    // 5. Card do GABBOT: título, quem pediu, pausa e volume pelos botões; só quem está na call controla
+    a.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", text_cid}, {"content", "/play teste"}});
+    const uint32_t bot_id = BotPeerIdForGuild(gid);
+    const bool np = b.WaitFor(peer_upd(bot_id, [](const nlohmann::json& p) {
+        return p.contains("np") && p["np"].value("title", std::string{}) == "Seno de teste 440 Hz" &&
+               p["np"].value("by", std::string{}) == "Ana";
+    }), 8000);
+    CHECK(np, "Recursos: card do GABBOT recebe o título e quem pediu");
+    a.tcp.SendJsonFrame({{"type", "bot_control"}, {"guild_id", gid}, {"action", "pause"}});
+    const bool paused = b.WaitFor(peer_upd(bot_id, [](const nlohmann::json& p) {
+        return p.contains("np") && p["np"].value("paused", false); }), 3000);
+    a.tcp.SendJsonFrame({{"type", "bot_control"}, {"guild_id", gid}, {"action", "volume"}, {"volume", 999}});
+    const bool vol = b.WaitFor(peer_upd(bot_id, [](const nlohmann::json& p) {
+        return p.contains("np") && p["np"].value("volume", 0) == kMusicBotMaxVolume; }), 3000);
+    CHECK(paused && vol, "Recursos: botões pausar e volume (limitado a 200%) funcionam");
+    c.DropBacklog();
+    b.DropBacklog(); // updates antigos do bot (antes da pausa) não contam
+    c.tcp.SendJsonFrame({{"type", "bot_control"}, {"guild_id", gid}, {"action", "resume"}});
+    const bool c_denied = c.WaitBotChat("Entre no canal de voz do bot", 3000);
+    const bool still_paused = !b.WaitFor(peer_upd(bot_id, [](const nlohmann::json& p) {
+        return p.contains("np") && !p["np"].value("paused", true); }), 600);
+    if (!c_denied || !still_paused) std::printf("    (negado=%d continua_pausado=%d)\n", c_denied, still_paused);
+    CHECK(c_denied && still_paused, "Recursos: quem está fora da call do bot não controla a música");
+    a.tcp.SendJsonFrame({{"type", "bot_control"}, {"guild_id", gid}, {"action", "stop"}});
+    CHECK(b.WaitFor(StateSyncWithoutBot, 5000), "Recursos: botão parar tira o GABBOT da call");
+
+    a.tcp.Close();
+    b.tcp.Close();
+    c.tcp.Close();
+    server.Stop();
+    std::remove(st_file.c_str());
+    std::remove((st_file + ".accounts.json").c_str());
+}
+
 } // namespace
 
 int RunRecursosTests(); // tests/recursos_tests.cpp
@@ -5691,7 +5854,8 @@ int main(int argc, char** argv) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     if (argc >= 2 && std::string(argv[1]) == "--recursos-only") {
-        const int f = RunRecursosTests();
+        TestRecursosServidor();
+        const int f = RunRecursosTests() + g_failures;
         CoUninitialize();
         std::printf("\n%s (%d falha(s))\n", f == 0 ? "RECURSOS OK" : "RECURSOS COM FALHAS", f);
         return f == 0 ? 0 : 1;
@@ -5761,6 +5925,7 @@ int main(int argc, char** argv) {
     TestSoundboard();
     TestScreenShareCursor();
     g_failures += RunRecursosTests();
+    TestRecursosServidor();
 
     // Benchmarks reais de encode + decode + renderização em hardware na GPU!
     RunHardwarePipelineBench(VideoCodec::H264, 1920, 1080, 60, 9000);

@@ -167,6 +167,7 @@ add_library(velox_server_core STATIC
     src/server/velox_server.cpp
     src/server/velox_server_bot.cpp
     src/server/velox_server_soundboard.cpp
+    src/server/velox_server_extras.cpp
     src/server/music_bot.cpp
 )
 target_include_directories(velox_server_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)

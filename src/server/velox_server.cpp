@@ -2962,6 +2962,8 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         HandleSoundboardMessageLocked(session, type, msg);
         return;
     }
+    // Atividade, ping, chamar a galera, enquete e card do GABBOT: velox_server_extras.cpp
+    if (HandleExtrasMessageLocked(session, type, msg)) return;
 
     if (type == "update_profile") {
         session->info.username = SanitizeName(msg.value("username", session->info.username), 32, "Jogador");

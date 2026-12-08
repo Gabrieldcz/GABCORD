@@ -4133,6 +4133,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         HandleSoundboardMessage(type, msg);
         return;
     }
+    if (HandleExtrasMessage(type, msg)) return; // client_core_extras.cpp
 
     if (type == "auth_result") {
         bool ok = msg.value("ok", false);
@@ -5841,6 +5842,8 @@ void ClientCore::TickUi() {
             }
         }
     }
+
+    TickExtras(now_ms); // client_core_extras.cpp
 
     if (window_visible_.load(std::memory_order_relaxed) && (now_ms - last_mem_check_ms_ >= 1000)) {
         last_mem_check_ms_ = now_ms;

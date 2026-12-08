@@ -243,6 +243,16 @@ struct PeerInfo {
     bool streaming = false;
     bool camera_on = false; // câmera ligada na call (o servidor só repassa o vídeo da câmera com isso ligado)
     StreamSettings stream_info{};
+    // Recursos extras (só vão no JSON quando têm valor; versões antigas ignoram)
+    std::string activity;   // "Jogando CS2 — Mirage 7x5", detectado no PC da pessoa
+    uint16_t ping_ms = 0;   // ping da pessoa até o servidor na call (0 = não informado)
+    // GABBOT: card "Tocando agora"
+    bool np_active = false;
+    bool np_paused = false;
+    int np_volume = 100;
+    int np_queue = 0;
+    std::string np_title;
+    std::string np_by;
 };
 
 void ResolvePresetDimensions(ResolutionPreset preset, uint32_t native_w, uint32_t native_h,

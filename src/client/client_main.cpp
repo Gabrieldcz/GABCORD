@@ -201,6 +201,20 @@ std::string ExtractInviteArgFromCmdLine() {
     return found;
 }
 
+// Aberto pelo "Iniciar com o Windows": começa escondido na bandeja
+bool HasStartInTrayArg() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    bool found = false;
+    if (argv) {
+        for (int i = 1; i < argc; ++i) {
+            if (std::wstring(argv[i]) == L"--bandeja") { found = true; break; }
+        }
+        LocalFree(argv);
+    }
+    return found;
+}
+
 void CreateRenderTarget() {
     ID3D11Texture2D* back_buf = nullptr;
     if (SUCCEEDED(g_swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back_buf))) && back_buf) {
@@ -542,7 +556,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         return 1;
     }
 
-    ShowWindow(hwnd, SW_SHOWDEFAULT);
+    ShowWindow(hwnd, HasStartInTrayArg() ? SW_HIDE : SW_SHOWDEFAULT);
     UpdateWindow(hwnd);
 
     IMGUI_CHECKVERSION();

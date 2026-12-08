@@ -114,6 +114,13 @@ public:
     enum class SoundboardResult { Ok, NotInCall, Muted, Cooldown, Empty };
     SoundboardResult PlaySoundboard(SoundPcm pcm, uint32_t* out_wait_ms = nullptr);
     uint32_t SoundboardCooldownRemainingMs() const;
+    // Prévia do soundboard: toca só para você (não vai para a call e não gasta o anti-spam)
+    void PreviewSoundboard(SoundPcm pcm);
+    // Apertar para falar: continua transmitindo release_ms depois de soltar a tecla; bipe opcional ao apertar/soltar
+    void SetPttExtras(int release_ms, bool beep) {
+        ptt_release_ms_.store(release_ms < 0 ? 0 : (release_ms > 2000 ? 2000 : release_ms));
+        ptt_beep_.store(beep);
+    }
 
     // Controles de mixagem de reprodução por usuário
     void SetPeerVolume(uint32_t peer_id, float volume); // 0.0 .. 2.0
@@ -219,6 +226,8 @@ private:
 
     // Soundboard: efeito que vai junto da sua voz + cópia que você ouve; anti-spam
     PcmOneShotMixer sb_send_;
+    std::atomic<int> ptt_release_ms_{200};
+    std::atomic<bool> ptt_beep_{false};
     PcmOneShotMixer sb_local_;
     SoundboardCooldown sb_cooldown_;
 };
