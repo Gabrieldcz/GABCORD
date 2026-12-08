@@ -395,6 +395,7 @@ private:
     std::unordered_map<uint64_t, std::deque<ChatMessage>> channel_messages_;
     std::unordered_map<std::string, StoredFileRecord> stored_files_;
     std::unordered_map<std::string, PendingFileTransfer> pending_transfers_;
+    uint64_t uploads_in_progress_bytes_ = 0; // envios de arquivo chegando agora (conta no espaço livre)
     std::unordered_map<std::string, std::string> media_blobs_; // hash -> bytes de imagem/GIF em base64
     std::deque<std::string> media_blob_order_;
     size_t media_blobs_bytes_ = 0;
