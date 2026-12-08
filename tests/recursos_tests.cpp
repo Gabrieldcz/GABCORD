@@ -7,6 +7,8 @@
 #include "common/protocol.hpp"
 #include "server/velox_server.hpp"
 
+#include <imgui.h>
+
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -89,6 +91,9 @@ void TestEmojiAndActivity() {
                StripEmojiModifiers(thumbs_tone) == "\xF0\x9F\x91\x8D" && StripEmojiModifiers("ação") == "ação",
            "Emoji: tira seletor de variação e tom de pele, mantém acentos");
     RCHECK(SanitizeActivity("  Jogando\nCS2  ") == "Jogando CS2", "Atividade: tira quebra de linha e espaços");
+    RCHECK(Utf8FromCodepoint(0x1F525) == "\xF0\x9F\x94\xA5" && Utf8FromCodepoint(0xE9) == "\xC3\xA9" &&
+               Utf8FromCodepoint(0xD800).empty() && ChatEmojiCodepoints().size() >= 40,
+           "Emoji: código vira UTF-8 e o seletor tem 40+ emojis");
     const std::string longa = std::string(70, 'a') + "ção";
     const std::string cut = SanitizeActivity(longa);
     RCHECK(cut.size() <= kMaxActivityBytes && cut == std::string(64, 'a'), "Atividade: corta em 64 bytes");
@@ -207,6 +212,39 @@ void TestExtrasConfig() {
            "Preferências extras: sem arquivo fica no padrão");
 }
 
+// Quanto o atlas de fontes cresce ao juntar os emojis do seletor (Segoe UI Emoji monocromático)
+void TestEmojiAtlasGrowth() {
+    const char* reg = "C:/Windows/Fonts/segoeui.ttf";
+    const char* emo = "C:/Windows/Fonts/seguiemj.ttf";
+    FILE* fr = std::fopen(reg, "rb");
+    FILE* fe = std::fopen(emo, "rb");
+    if (fr) std::fclose(fr);
+    if (fe) std::fclose(fe);
+    if (!fr || !fe) { std::printf("  (sem Segoe UI / Segoe UI Emoji: medição do atlas pulada)\n"); return; }
+    static const ImWchar latin[] = {0x0020, 0x00FF, 0x0100, 0x017F, 0};
+    std::vector<ImWchar> er;
+    for (uint32_t cp : ChatEmojiCodepoints()) { er.push_back(static_cast<ImWchar>(cp)); er.push_back(static_cast<ImWchar>(cp)); }
+    er.push_back(0);
+    auto measure = [&](bool with_emoji, int& glyphs) {
+        ImFontAtlas atlas;
+        ImFontConfig cfg;
+        ImFont* f = atlas.AddFontFromFileTTF(reg, 16.0f, &cfg, latin);
+        if (with_emoji) {
+            ImFontConfig m;
+            m.MergeMode = true;
+            atlas.AddFontFromFileTTF(emo, 16.0f, &m, er.data());
+        }
+        atlas.Build();
+        glyphs = f ? f->Glyphs.Size : 0;
+        return atlas.TexWidth * atlas.TexHeight;
+    };
+    int g0 = 0, g1 = 0;
+    const int a0 = measure(false, g0);
+    const int a1 = measure(true, g1);
+    std::printf("  atlas 16px: sem emoji %d px (%d glifos), com emoji %d px (%d glifos)\n", a0, g0, a1, g1);
+    RCHECK(g1 - g0 >= 40 && a1 <= a0 * 2, "Emoji: os ~46 emojis entram na fonte e o atlas no máximo dobra");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -221,5 +259,6 @@ int RunRecursosTests() {
     TestCs2Gsi();
     TestSlashAndNotify();
     TestExtrasConfig();
+    TestEmojiAtlasGrowth();
     return g_rec_failures;
 }

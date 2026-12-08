@@ -56,6 +56,10 @@ std::string MaskSpoilers(const std::string& text);
 // ---------------------------------------------------------------------------
 // Emojis: tira seletor de variação, união de largura zero e tons de pele (a fonte não junta esses)
 // ---------------------------------------------------------------------------
+// Emojis do seletor do chat (os glifos destes entram na fonte; o resto do Segoe UI Emoji não é carregado)
+const std::vector<uint32_t>& ChatEmojiCodepoints();
+// Código Unicode -> UTF-8 ("" se inválido)
+std::string Utf8FromCodepoint(uint32_t cp);
 std::string StripEmojiModifiers(const std::string& utf8);
 bool MayHaveEmojiModifiers(const std::string& utf8);
 

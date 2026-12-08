@@ -84,6 +84,8 @@ if(WIN32)
         ${imgui_SOURCE_DIR}/backends
     )
     target_link_libraries(velox_imgui PUBLIC d3d11 dxgi dwmapi)
+    # Emojis acima de U+FFFF (😀 🔥 👍...) precisam de ImWchar de 32 bits
+    target_compile_definitions(velox_imgui PUBLIC IMGUI_USE_WCHAR32)
 
     # 3. Xiph/Mozilla RNNoise v0.1.1 (supressão de ruído por rede neural GRU embutida e VAD neural)
     FetchContent_Declare(
@@ -282,6 +284,7 @@ target_include_directories(gabcord_tests PRIVATE
 target_link_libraries(GABCORD PRIVATE version)
 
 target_link_libraries(gabcord_tests PRIVATE
+    velox_imgui
     velox_common
     velox_server_core
     velox_audio

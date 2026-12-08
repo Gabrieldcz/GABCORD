@@ -400,6 +400,8 @@ private:
     void RenderUnsentBanner(ImVec2 input_min, float max_w);
     // Atalhos novos: Ctrl+= / Ctrl+- / Ctrl+0 (zoom), Alt+setas (canal), Esc (marca como lido)
     void HandleExtraShortcuts(const ClientSnapshot& snap);
+    // Junta na fonte normal só os ~46 emojis do seletor (Segoe UI Emoji, monocromático)
+    void MergeChatEmojiFont(const ImFontConfig& base_cfg, float base_sz);
     bool confirm_open_req_ = false;
     int confirm_host_ = kConfirmRoot;
     std::string confirm_title_;

@@ -2210,6 +2210,7 @@ void AppUI::ApplyThemeAndFonts(float dpi_scale) {
             io.Fonts->AddFontFromFileTTF(sym_path, base_sz, &mcfg, sb_ranges);
         }
     }
+    MergeChatEmojiFont(fcfg, base_sz); // app_ui_extras.cpp
 
     const char* weight_path = (GetFileAttributesA(semi_path) != INVALID_FILE_ATTRIBUTES)
                                   ? semi_path
@@ -4957,10 +4958,14 @@ void AppUI::RenderCenterArea(const ClientSnapshot& snap, const GuildInfo* active
     }
 }
 
-void AppUI::RenderFormattedChatText(const std::string& content, const GuildInfo*,
+void AppUI::RenderFormattedChatText(const std::string& content_in, const GuildInfo*,
                                     const ClientSnapshot&, float max_w,
                                     const std::string& self_h_low, const std::string& self_u_low) {
-    if (content.empty()) return;
+    if (content_in.empty()) return;
+    // Tira seletor de variação / tom de pele / ZWJ dos emojis (senão viram "?" na fonte monocromática)
+    std::string stripped;
+    if (MayHaveEmojiModifiers(content_in)) stripped = StripEmojiModifiers(content_in);
+    const std::string& content = stripped.empty() ? content_in : stripped;
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImFont* f_reg = font_regular_ ? font_regular_ : ImGui::GetFont();
     ImFont* f_bold = font_semibold_ ? font_semibold_ : f_reg;
@@ -6924,6 +6929,26 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         if (ImGui::MenuItem("Código inline    `código`"))  append_snippet("`código`");
         if (ImGui::MenuItem("Citação          > frase"))   append_snippet("> ");
         if (ImGui::MenuItem("Mencionar        @usuário"))  append_snippet("@");
+        if (ImGui::MenuItem("Spoiler          ||texto||")) append_snippet("||spoiler||");
+        if (ImGui::MenuItem("Enquete          /enquete"))  append_snippet("/enquete Pergunta? | opção 1 | opção 2");
+        ImGui::Dummy(ImVec2(0, S(4.0f)));
+        if (font_small_) ImGui::PushFont(font_small_);
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "EMOJIS");
+        if (font_small_) ImGui::PopFont();
+        {
+            const auto& emo = ChatEmojiCodepoints();
+            for (size_t ei = 0; ei < emo.size(); ++ei) {
+                if (ei % 10 != 0) ImGui::SameLine(0, S(2.0f));
+                const std::string e = Utf8FromCodepoint(emo[ei]);
+                ImGui::PushID(static_cast<int>(ei) + 8800);
+                if (ImGui::Selectable(e.c_str(), false, ImGuiSelectableFlags_DontClosePopups, ImVec2(S(24.0f), S(24.0f)))) {
+                    const size_t cur = std::strlen(buf_chat_input_);
+                    if (cur + e.size() + 1 < sizeof(buf_chat_input_)) std::strncat(buf_chat_input_, e.c_str(), e.size());
+                    focus_chat_input_ = true;
+                }
+                ImGui::PopID();
+            }
+        }
         if (ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }

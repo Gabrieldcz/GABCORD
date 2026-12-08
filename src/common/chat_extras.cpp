@@ -199,6 +199,38 @@ std::string MaskSpoilers(const std::string& text) {
 // Emojis
 // ---------------------------------------------------------------------------
 
+const std::vector<uint32_t>& ChatEmojiCodepoints() {
+    static const std::vector<uint32_t> kList = {
+        0x1F600, 0x1F602, 0x1F923, 0x1F605, 0x1F60A, 0x1F60D, 0x1F60E, 0x1F914, 0x1F610, 0x1F644,
+        0x1F634, 0x1F62D, 0x1F621, 0x1F92F, 0x1F976, 0x1F973, 0x1F631, 0x1F921, 0x1F480, 0x1F47B,
+        0x1F44D, 0x1F44E, 0x1F44F, 0x1F64F, 0x1F4AA, 0x1F440, 0x1F91D, 0x270C,  0x1F525, 0x1F4AF,
+        0x2764,  0x1F494, 0x2B50,  0x1F389, 0x1F3C6, 0x1F3AE, 0x1F3A7, 0x1F355, 0x1F37A, 0x26BD,
+        0x1F4A3, 0x1F52B, 0x1F680, 0x2705,  0x274C,  0x26A0,
+    };
+    return kList;
+}
+
+std::string Utf8FromCodepoint(uint32_t cp) {
+    std::string o;
+    if (cp < 0x80) {
+        o.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        o.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        o.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        if (cp >= 0xD800 && cp <= 0xDFFF) return {};
+        o.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        o.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        o.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+        o.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        o.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        o.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        o.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    return o;
+}
+
 bool MayHaveEmojiModifiers(const std::string& utf8) {
     for (unsigned char c : utf8) {
         if (c >= 0xE2) return true;

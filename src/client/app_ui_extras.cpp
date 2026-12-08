@@ -517,4 +517,25 @@ void AppUI::HandleExtraShortcuts(const ClientSnapshot& snap) {
     }
 }
 
+// ============================================================================
+// Emojis do chat
+// ============================================================================
+
+void AppUI::MergeChatEmojiFont(const ImFontConfig& base_cfg, float base_sz) {
+    const char* emo_path = "C:/Windows/Fonts/seguiemj.ttf";
+    if (!font_regular_ || GetFileAttributesA(emo_path) == INVALID_FILE_ATTRIBUTES) return;
+    static std::vector<ImWchar> ranges;
+    if (ranges.empty()) {
+        for (uint32_t cp : ChatEmojiCodepoints()) {
+            ranges.push_back(static_cast<ImWchar>(cp));
+            ranges.push_back(static_cast<ImWchar>(cp));
+        }
+        ranges.push_back(0);
+    }
+    ImFontConfig mcfg = base_cfg;
+    mcfg.MergeMode = true;
+    mcfg.GlyphMinAdvanceX = base_sz;
+    ImGui::GetIO().Fonts->AddFontFromFileTTF(emo_path, base_sz, &mcfg, ranges.data());
+}
+
 } // namespace velox
