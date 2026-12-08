@@ -2408,6 +2408,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
                 if (rel) rel->Stop();
                 relay_mode_.store(false);
             } else {
+                udp_.WakeRecv(); // tira o RecvFrom da espera longa
                 udp_.Close();
             }
             std::lock_guard<std::mutex> lk(state_mtx_);
@@ -2434,6 +2435,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
                 if (rel) rel->Stop();
                 relay_mode_.store(false);
             }
+            udp_.WakeRecv(); // tira o RecvFrom da espera longa
             udp_.Close();
             if (udp_thread_.joinable()) udp_thread_.join();
             bridge->Stop();
@@ -2589,6 +2591,7 @@ void ClientCore::Disconnect(bool preserve_voice_resume) {
     relay_mode_.store(false);
     relay_rx_cv_.notify_all();
     tcp_.Close();
+    udp_.WakeRecv(); // tira o RecvFrom da espera longa
     udp_.Close();
 
     std::shared_ptr<SupabaseRelaySession> relay;
@@ -5298,6 +5301,14 @@ void ClientCore::UdpRecvLoop() {
         }
     };
 
+    // Espera até o próximo ping (no máximo 1 s) em vez de acordar a cada 15/25 ms fora de call.
+    // Se o ping está atrasado (ainda sem welcome), revisa a cada 50 ms.
+    auto next_wait_ms = [&]() -> int {
+        const uint32_t el = NowSteadyMs() - last_udp_ping_ms;
+        if (el >= 1000u) return 50;
+        return static_cast<int>(std::clamp<uint32_t>(1000u - el, 1u, 1000u));
+    };
+
     while (net_running_.load()) {
         pump_keepalives();
 
@@ -5306,7 +5317,7 @@ void ClientCore::UdpRecvLoop() {
             {
                 std::unique_lock<std::mutex> lk(relay_rx_mtx_);
                 if (relay_rx_queue_.empty()) {
-                    relay_rx_cv_.wait_for(lk, std::chrono::milliseconds(25), [&] {
+                    relay_rx_cv_.wait_for(lk, std::chrono::milliseconds(next_wait_ms()), [&] {
                         return !net_running_.load() || !relay_rx_queue_.empty();
                     });
                 }
@@ -5319,7 +5330,7 @@ void ClientCore::UdpRecvLoop() {
         }
 
         Endpoint from;
-        int n = udp_.RecvFrom(buf.data(), buf.size(), from, 15);
+        int n = udp_.RecvFrom(buf.data(), buf.size(), from, next_wait_ms());
         if (n <= 0) continue;
         process_datagram(buf.data(), static_cast<size_t>(n), from);
     }
