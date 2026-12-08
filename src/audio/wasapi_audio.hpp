@@ -128,10 +128,13 @@ public:
     bool IsLocalSpeaking() const { return local_speaking_.load(); }
     bool IsSpeakingWhileMuted() const { return speaking_while_muted_.load(); }
     uint32_t DeviceTopologyVersion() const { return device_topology_version_.load(); }
+    // true = o aparelho escolhido nas configurações não está conectado e o padrão do Windows está sendo usado
+    bool IsCaptureDeviceMissing() const { return capture_device_missing_.load(std::memory_order_relaxed); }
+    bool IsRenderDeviceMissing() const { return render_device_missing_.load(std::memory_order_relaxed); }
     bool IsPeerSpeaking(uint32_t peer_id) const;
 
     // Hooks de callback de hot-plug chamados pelo IMMNotificationClient COM
-    void NotifyDefaultDeviceChanged(bool is_capture);
+    void NotifyDefaultDeviceChanged(bool is_capture, const std::string& new_default_id = std::string());
     void NotifyDeviceStateChanged(const std::string& device_id);
     void NotifyDeviceListChanged();
 
@@ -156,6 +159,7 @@ private:
 
     void CaptureLoop();
     void RenderLoop();
+    void SetOpenedDevice(bool is_capture, const std::string& opened_id, bool fell_back);
     void LoopbackLoop();
 
     std::atomic<bool> running_{false};
@@ -184,6 +188,10 @@ private:
     mutable std::mutex settings_mtx_;
     AudioEngineSettings settings_{};
     PacketCallback voice_cb_;
+    std::string opened_capture_id_; // aparelhos abertos agora (sob settings_mtx_): o hot-plug só reinicia o que importa
+    std::string opened_render_id_;
+    std::atomic<bool> capture_device_missing_{false};
+    std::atomic<bool> render_device_missing_{false};
 
     std::thread capture_thread_;
     std::thread render_thread_;

@@ -8715,6 +8715,9 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             }
             ImGui::EndCombo();
         }
+        if (core_->Audio().IsCaptureDeviceMissing()) {
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "Microfone escolhido desconectado: usando o padrão do Windows.");
+        }
 
         ImGui::Dummy(ImVec2(0, S(4.0f)));
         if (font_small_) ImGui::PushFont(font_small_);
@@ -8729,6 +8732,9 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
                 if (ImGui::Selectable(d.name.c_str(), d.id == acfg.render_device_id)) { acfg.render_device_id = d.id; changed = true; }
             }
             ImGui::EndCombo();
+        }
+        if (core_->Audio().IsRenderDeviceMissing()) {
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "Saída escolhida desconectada: usando o padrão do Windows.");
         }
 
         ImGui::Dummy(ImVec2(0, S(8.0f)));

@@ -221,13 +221,33 @@ bool ActivateProcessExcludedLoopbackClient(IAudioClient** out_client) {
     return ok;
 }
 
+std::string EndpointIdOf(IMMDevice* dev) {
+    std::string id;
+    LPWSTR wid = nullptr;
+    if (dev && SUCCEEDED(dev->GetId(&wid)) && wid) {
+        id = WideToUtf8(wid);
+        CoTaskMemFree(wid);
+    }
+    return id;
+}
+
+// Abre o aparelho escolhido; se ele não existir mais ou estiver desconectado (NOTPRESENT/UNPLUGGED/DISABLED),
+// cai no padrão do Windows para o papel usado e marca *fell_back (a interface mostra um aviso curto).
 bool OpenEndpointDevice(IMMDeviceEnumerator* enumerator, EDataFlow flow, const std::string& device_id,
-                        IMMDevice** out_dev) {
+                        IMMDevice** out_dev, bool* fell_back = nullptr) {
+    if (fell_back) *fell_back = false;
     if (!device_id.empty()) {
         std::wstring wid = Utf8ToWide(device_id);
-        if (SUCCEEDED(enumerator->GetDevice(wid.c_str(), out_dev)) && *out_dev) {
-            return true;
+        IMMDevice* dev = nullptr;
+        if (SUCCEEDED(enumerator->GetDevice(wid.c_str(), &dev)) && dev) {
+            DWORD state = 0;
+            if (SUCCEEDED(dev->GetState(&state)) && state == DEVICE_STATE_ACTIVE) {
+                *out_dev = dev;
+                return true;
+            }
+            dev->Release();
         }
+        if (fell_back) *fell_back = true;
     }
     ERole role = (flow == eCapture) ? eCommunications : eConsole;
     if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(flow, role, out_dev)) && *out_dev) {
@@ -395,12 +415,14 @@ public:
         return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR /*pwstrDefaultDeviceId*/) override {
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR pwstrDefaultDeviceId) override {
+        // Só o papel que cada lado usa: a captura abre o padrão de comunicação e a saída o padrão do console
         if (engine_) {
-            if (flow == eCapture && (role == eCommunications || role == eConsole)) {
-                engine_->NotifyDefaultDeviceChanged(true);
+            const std::string new_id = pwstrDefaultDeviceId ? WideToUtf8(pwstrDefaultDeviceId) : std::string();
+            if (flow == eCapture && role == eCommunications) {
+                engine_->NotifyDefaultDeviceChanged(true, new_id);
             } else if (flow == eRender && role == eConsole) {
-                engine_->NotifyDefaultDeviceChanged(false);
+                engine_->NotifyDefaultDeviceChanged(false, new_id);
             }
         }
         return S_OK;
@@ -537,15 +559,19 @@ void AudioEngine::SetMicTestEnabled(bool enabled) {
     ren_cv_.notify_all();
 }
 
-void AudioEngine::NotifyDefaultDeviceChanged(bool is_capture) {
+void AudioEngine::NotifyDefaultDeviceChanged(bool is_capture, const std::string& new_default_id) {
     device_topology_version_.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(settings_mtx_);
+    // Só reinicia quem está no padrão (escolheu "padrão" ou caiu nele porque o escolhido sumiu)
+    // e só se o padrão novo não for o aparelho que já está aberto
     if (is_capture) {
-        if (settings_.capture_device_id.empty()) {
+        const bool on_default = settings_.capture_device_id.empty() || capture_device_missing_.load();
+        if (on_default && (new_default_id.empty() || new_default_id != opened_capture_id_)) {
             restart_capture_.store(true);
         }
     } else {
-        if (settings_.render_device_id.empty()) {
+        const bool on_default = settings_.render_device_id.empty() || render_device_missing_.load();
+        if (on_default && (new_default_id.empty() || new_default_id != opened_render_id_)) {
             restart_render_.store(true);
             restart_loopback_.store(true);
         }
@@ -554,13 +580,28 @@ void AudioEngine::NotifyDefaultDeviceChanged(bool is_capture) {
 
 void AudioEngine::NotifyDeviceStateChanged(const std::string& device_id) {
     device_topology_version_.fetch_add(1, std::memory_order_relaxed);
+    if (device_id.empty()) return;
     std::lock_guard<std::mutex> lk(settings_mtx_);
-    if (settings_.capture_device_id.empty() || (!device_id.empty() && settings_.capture_device_id == device_id)) {
+    // Reinicia só se o evento é do aparelho aberto agora, ou do escolhido que estava faltando (voltou)
+    if (device_id == opened_capture_id_ ||
+        (capture_device_missing_.load() && device_id == settings_.capture_device_id)) {
         restart_capture_.store(true);
     }
-    if (settings_.render_device_id.empty() || (!device_id.empty() && settings_.render_device_id == device_id)) {
+    if (device_id == opened_render_id_ ||
+        (render_device_missing_.load() && device_id == settings_.render_device_id)) {
         restart_render_.store(true);
         restart_loopback_.store(true);
+    }
+}
+
+void AudioEngine::SetOpenedDevice(bool is_capture, const std::string& opened_id, bool fell_back) {
+    {
+        std::lock_guard<std::mutex> lk(settings_mtx_);
+        (is_capture ? opened_capture_id_ : opened_render_id_) = opened_id;
+    }
+    std::atomic<bool>& missing = is_capture ? capture_device_missing_ : render_device_missing_;
+    if (missing.exchange(fell_back) != fell_back) {
+        device_topology_version_.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -981,14 +1022,17 @@ void AudioEngine::CaptureLoop() {
         ComPtr<IMMDevice> device;
         ComPtr<IAudioClient> client;
         ComPtr<IAudioCaptureClient> cap_client;
+        bool cap_fell_back = false;
 
         if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                     __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Addr()))) ||
-            !OpenEndpointDevice(enumerator.ptr, eCapture, dev_id, device.Addr()) ||
+            !OpenEndpointDevice(enumerator.ptr, eCapture, dev_id, device.Addr(), &cap_fell_back) ||
             FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.Addr())))) {
+            SetOpenedDevice(true, std::string(), !dev_id.empty());
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
             continue;
         }
+        SetOpenedDevice(true, EndpointIdOf(device.ptr), cap_fell_back);
 
         WAVEFORMATEXTENSIBLE desired = MakeFloatFormat(kAudioSampleRate, 1);
         WAVEFORMATEX* actual_fmt = nullptr;
@@ -1460,14 +1504,17 @@ void AudioEngine::RenderLoop() {
         ComPtr<IMMDevice> device;
         ComPtr<IAudioClient> client;
         ComPtr<IAudioRenderClient> render_client;
+        bool ren_fell_back = false;
 
         if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                     __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Addr()))) ||
-            !OpenEndpointDevice(enumerator.ptr, eRender, dev_id, device.Addr()) ||
+            !OpenEndpointDevice(enumerator.ptr, eRender, dev_id, device.Addr(), &ren_fell_back) ||
             FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.Addr())))) {
+            SetOpenedDevice(false, std::string(), !dev_id.empty());
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
             continue;
         }
+        SetOpenedDevice(false, EndpointIdOf(device.ptr), ren_fell_back);
 
         WAVEFORMATEXTENSIBLE desired = MakeFloatFormat(kAudioSampleRate, 2);
         DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
