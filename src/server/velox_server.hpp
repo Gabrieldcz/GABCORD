@@ -314,6 +314,7 @@ private:
     void BotPostChat(const std::shared_ptr<MusicBot>& bot, const std::string& text);
     void BotBroadcastPeer(const std::shared_ptr<MusicBot>& bot);
     void StopAllMusicBots();
+    std::string MusicBotLoop(const std::shared_ptr<MusicBot>& bot); // corpo da thread; devolve o motivo da saída
 
     // ---- Soundboard do grupo (velox_server_soundboard.cpp) ----
     void HandleSoundboardMessageLocked(const std::shared_ptr<ClientSession>& session, const std::string& type,

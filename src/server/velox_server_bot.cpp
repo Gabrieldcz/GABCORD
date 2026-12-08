@@ -99,7 +99,7 @@ void VeloxServer::PostBotChatLocked(uint64_t guild_id, uint64_t channel_id, cons
     cm.author_account_id = 0;
     cm.author_name = kMusicBotName;
     cm.author_color = kMusicBotColor;
-    cm.content = text.size() > 2000 ? text.substr(0, 2000) : text;
+    cm.content = TruncateUtf8(text, 2000);
     cm.timestamp_ms = NowEpochMs();
     cm.is_system = false;
 
@@ -205,7 +205,7 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
         if (!ResolvePlayTarget(cmd.arg, target, err)) { reply(err); return; }
         MusicBot::Track tr;
         tr.target = target;
-        tr.label = cmd.arg.size() > 120 ? cmd.arg.substr(0, 117) + "..." : cmd.arg;
+        tr.label = cmd.arg.size() > 120 ? TruncateUtf8(cmd.arg, 117) + "..." : cmd.arg;
         tr.requested_by = who;
 
         if (bot) {
@@ -341,7 +341,7 @@ void VeloxServer::StopAllMusicBots() {
     retired_bots_.clear();
 }
 
-void VeloxServer::MusicBotThread(std::shared_ptr<MusicBot> bot) {
+std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
     using Clock = std::chrono::steady_clock;
     using std::chrono::milliseconds;
     constexpr int kFrame = 960;             // 20 ms a 48 kHz
@@ -349,6 +349,8 @@ void VeloxServer::MusicBotThread(std::shared_ptr<MusicBot> bot) {
 
     int oerr = 0;
     OpusEncoder* enc = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &oerr);
+    // Libera o codificador mesmo se algo lançar exceção no meio da música
+    std::unique_ptr<OpusEncoder, void (*)(OpusEncoder*)> enc_guard(enc, [](OpusEncoder* e) { if (e) opus_encoder_destroy(e); });
     if (enc) {
         opus_encoder_ctl(enc, OPUS_SET_BITRATE(96000));
         opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
@@ -620,7 +622,20 @@ void VeloxServer::MusicBotThread(std::shared_ptr<MusicBot> bot) {
 
     if (src) src->Kill();
     src.reset();
-    if (enc) opus_encoder_destroy(enc);
+    return exit_msg;
+}
+
+void VeloxServer::MusicBotThread(std::shared_ptr<MusicBot> bot) {
+    std::string exit_msg;
+    try {
+        exit_msg = MusicBotLoop(bot);
+    } catch (const std::exception& e) {
+        Log(std::string("[Bot] Erro inesperado no bot de música: ") + e.what());
+        exit_msg = "Tive um problema interno e precisei sair da call. Use /play de novo.";
+    } catch (...) {
+        Log("[Bot] Erro desconhecido no bot de música.");
+        exit_msg = "Tive um problema interno e precisei sair da call. Use /play de novo.";
+    }
 
     {
         std::lock_guard<std::mutex> lk(state_mtx_);

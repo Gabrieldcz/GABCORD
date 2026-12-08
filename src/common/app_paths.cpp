@@ -9,6 +9,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -236,6 +237,22 @@ void AppendAppLog(const std::string& line) {
     }
 }
 
+std::string TruncateUtf8(const std::string& s, size_t max_bytes) {
+    size_t cut = std::min(s.size(), max_bytes);
+    if (cut < s.size()) {
+        // Volta até o começo do caractere que ficaria partido
+        while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0u) == 0x80u) --cut;
+    } else if (cut > 0) {
+        // Texto inteiro cabe: ainda assim tira um caractere incompleto no fim (vindo de um corte antigo)
+        size_t start = cut - 1;
+        while (start > 0 && (static_cast<unsigned char>(s[start]) & 0xC0u) == 0x80u && cut - start < 4) --start;
+        const unsigned char lead = static_cast<unsigned char>(s[start]);
+        const size_t need = lead >= 0xF0u ? 4u : lead >= 0xE0u ? 3u : lead >= 0xC0u ? 2u : 1u;
+        if (lead >= 0x80u && cut - start < need) cut = start;
+    }
+    return s.substr(0, cut);
+}
+
 std::string SanitizeAttachmentFilename(const std::string& raw) {
     std::string base = raw;
     size_t slash = base.find_last_of("/\\");
@@ -258,9 +275,9 @@ std::string SanitizeAttachmentFilename(const std::string& raw) {
         size_t dot = out.rfind('.');
         if (dot != std::string::npos && dot > 0 && out.size() - dot <= 16) {
             std::string ext = out.substr(dot);
-            out = out.substr(0, 180 - ext.size()) + ext;
+            out = TruncateUtf8(out.substr(0, out.size() - ext.size()), 180 - ext.size()) + ext;
         } else {
-            out.resize(180);
+            out = TruncateUtf8(out, 180);
         }
     }
     if (out.empty()) out = "arquivo.bin";

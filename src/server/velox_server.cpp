@@ -24,15 +24,17 @@ namespace {
 constexpr size_t kMaxMessagesPerChannel = 100000;
 constexpr size_t kHistoryChunkSize = 250;
 
+// max_len é em bytes; o corte nunca parte um caractere UTF-8 no meio (JSON com UTF-8 inválido derruba o dump)
 std::string SanitizeName(const std::string& s, size_t max_len, const std::string& fallback) {
     std::string out;
-    out.reserve(std::min(s.size(), max_len));
+    out.reserve(std::min(s.size(), max_len + 4));
     for (unsigned char c : s) {
         if (c >= 0x20 && c != 0x7F) {
             out.push_back(static_cast<char>(c));
-            if (out.size() >= max_len) break;
+            if (out.size() >= max_len + 4) break;
         }
     }
+    out = TruncateUtf8(out, max_len);
     // Remove espaços no começo/fim
     while (!out.empty() && out.front() == ' ') out.erase(out.begin());
     while (!out.empty() && out.back() == ' ') out.pop_back();
@@ -41,15 +43,24 @@ std::string SanitizeName(const std::string& s, size_t max_len, const std::string
 
 std::string SanitizeMultiline(const std::string& s, size_t max_len) {
     std::string out;
-    out.reserve(std::min(s.size(), max_len));
+    out.reserve(std::min(s.size(), max_len + 4));
     for (unsigned char c : s) {
         if ((c >= 0x20 && c != 0x7F) || c == '\n') {
             out.push_back(static_cast<char>(c));
-            if (out.size() >= max_len) break;
+            if (out.size() >= max_len + 4) break;
         }
     }
+    out = TruncateUtf8(out, max_len);
     while (!out.empty() && (out.back() == ' ' || out.back() == '\n')) out.pop_back();
     return out;
+}
+
+// Autor de verdade: com conta, só a conta vale (o peer_id recomeça do 1 a cada reinício do servidor
+// e passaria a apontar para outra pessoa); sem conta (convidado nos testes), o peer_id da sessão
+template <typename Session>
+bool IsMessageAuthor(const ChatMessage& m, const Session& s) {
+    if (m.author_account_id != 0) return s.account_id != 0 && m.author_account_id == s.account_id;
+    return s.account_id == 0 && m.author_id != 0 && m.author_id == s.peer_id;
 }
 
 std::string SanitizeMediaHash(const std::string& s) {
@@ -296,7 +307,7 @@ void VeloxServer::SaveAccountsLocked() {
         }
         root["accounts"] = std::move(arr);
 
-        WriteFileAtomicUtf8(accounts_file_, root.dump(2));
+        WriteFileAtomicUtf8(accounts_file_, root.dump(2, ' ', false, nlohmann::json::error_handler_t::replace));
     } catch (...) {
     }
 }
@@ -695,8 +706,9 @@ std::string VeloxServer::BuildStateJsonStringLocked() const {
         root["guild_cloud_revs"] = std::move(revs);
     }
 
-    // JSON compacto corta ~40% do tamanho do arquivo de estado e da CPU de serialização em relação a dump(2)
-    return root.dump();
+    // JSON compacto corta ~40% do tamanho do arquivo de estado e da CPU de serialização em relação a dump(2).
+    // UTF-8 inválido vira U+FFFD em vez de lançar exceção (senão o estado nunca mais seria salvo)
+    return root.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 void VeloxServer::SaveStateLocked() {
@@ -894,7 +906,7 @@ bool VeloxServer::ExportGuildCloudSnapshot(const std::string& invite_code,
     st["next_role_id"] = next_role_id_;
     st["next_message_id"] = next_message_id_;
 
-    out_state_json = st.dump();
+    out_state_json = st.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     out_server_name = found->info.name;
     out_accent_color = found->info.accent_color;
     auto rit = guild_cloud_revs_.find(invite_code);
@@ -1548,7 +1560,8 @@ size_t VeloxServer::MediaBlobsBytes() const {
 }
 
 std::shared_ptr<const std::string> VeloxServer::MakeWireFrame(const nlohmann::json& j) {
-    std::string payload = j.dump();
+    // UTF-8 inválido vira U+FFFD: um texto ruim nunca derruba a thread que está mandando
+    std::string payload = j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     if (payload.size() > kMaxTcpFrameBytes) return nullptr;
     const uint32_t hdr[2] = {kTcpFrameMagic, static_cast<uint32_t>(payload.size())};
     auto wire = std::make_shared<std::string>(reinterpret_cast<const char*>(hdr), sizeof(hdr));
@@ -1950,7 +1963,13 @@ void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
     }
 
     if (magic == kTcpFileMagic) {
-        HandleFileStreamConnection(cw->tcp);
+        try {
+            HandleFileStreamConnection(cw->tcp);
+        } catch (const std::exception& e) {
+            Log(std::string("[Server] Exceção na transferência de arquivo: ") + e.what());
+        } catch (...) {
+            Log("[Server] Exceção desconhecida na transferência de arquivo.");
+        }
         cw->tcp.Close();
         cw->done.store(true);
         return;
@@ -2799,7 +2818,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         const auto vit = msg.find("app_version");
         if (vit != msg.end() && vit->is_string()) {
             std::lock_guard<std::mutex> vlk(state_mtx_);
-            session->app_version = vit->get<std::string>().substr(0, 24);
+            session->app_version = TruncateUtf8(vit->get<std::string>(), 24);
         }
         // Barra versão antiga antes de qualquer login (nem chega a consultar o Supabase)
         if (BlockOutdatedClient(session, msg)) return;
@@ -3890,7 +3909,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                     for (char& ch : prev) {
                         if (ch == '\r' || ch == '\n') ch = ' ';
                     }
-                    if (prev.size() > 90) prev = prev.substr(0, 87) + "...";
+                    if (prev.size() > 90) prev = TruncateUtf8(prev, 87) + "...";
                     cm.reply_preview = std::move(prev);
                     break;
                 }

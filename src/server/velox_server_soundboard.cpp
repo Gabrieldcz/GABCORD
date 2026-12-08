@@ -89,7 +89,7 @@ void VeloxServer::SaveSoundboardIndexLocked() {
             Log("[Soundboard] Não consegui gravar o índice.");
             return;
         }
-        f << nlohmann::json{{"version", 1}, {"guilds", guilds}}.dump();
+        f << nlohmann::json{{"version", 1}, {"guilds", guilds}}.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     }
     std::error_code ec;
     std::filesystem::rename(PathFromUtf8(tmp), PathFromUtf8(path), ec);
@@ -156,7 +156,7 @@ void VeloxServer::HandleSoundboardMessageLocked(const std::shared_ptr<ClientSess
     }
 
     if (type == "soundboard_add") {
-        const std::string req = msg.value("client_req_id", std::string{}).substr(0, 40);
+        const std::string req = TruncateUtf8(msg.value("client_req_id", std::string{}), 40);
         auto fail = [&](const std::string& why) {
             SendToClient(session, {{"type", "soundboard_add_result"}, {"guild_id", gid}, {"client_req_id", req},
                                    {"ok", false}, {"error", why}});
