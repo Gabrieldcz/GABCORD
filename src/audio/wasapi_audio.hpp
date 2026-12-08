@@ -2,6 +2,7 @@
 
 #include "audio/audio_dsp.hpp"
 #include "audio/sound_effects.hpp"
+#include "audio/soundboard.hpp"
 
 #include <array>
 #include <atomic>
@@ -34,6 +35,7 @@ struct AudioEngineSettings {
     float stream_output_volume = 0.85f; // 0.0 .. 1.5
     bool call_sounds_enabled = true;
     float call_sounds_volume = 0.85f; // 0.0 .. 1.5
+    float soundboard_volume = 0.8f; // 0.0 .. 1.5 (volume dos efeitos do soundboard: o que você manda e o que ouve)
     int ptt_virtual_key = 0x56; // tecla 'V'
 };
 
@@ -106,6 +108,12 @@ public:
 
     // Sons de call/interface sintetizados em estéreo em tempo real (Join, Leave, PeerJoin, PeerLeave, Mute, Deafen, StreamStart)
     void PlaySoundCue(SoundCue cue, float gain = 1.0f);
+
+    // Soundboard: toca o efeito NA CALL (mixado na sua voz depois do supressor/gate) e localmente.
+    // Não toca fora da call, mutado/ensurdecido ou antes de passar o tempo do anti-spam.
+    enum class SoundboardResult { Ok, NotInCall, Muted, Cooldown, Empty };
+    SoundboardResult PlaySoundboard(SoundPcm pcm, uint32_t* out_wait_ms = nullptr);
+    uint32_t SoundboardCooldownRemainingMs() const;
 
     // Controles de mixagem de reprodução por usuário
     void SetPeerVolume(uint32_t peer_id, float volume); // 0.0 .. 2.0
@@ -208,6 +216,11 @@ private:
     std::unique_ptr<PeerPlaybackState> remote_stream_audio_;
     std::deque<std::vector<float>> mic_test_fifo_;
     SoundEffectsMixer sfx_;
+
+    // Soundboard: efeito que vai junto da sua voz + cópia que você ouve; anti-spam
+    PcmOneShotMixer sb_send_;
+    PcmOneShotMixer sb_local_;
+    SoundboardCooldown sb_cooldown_;
 };
 
 } // namespace velox

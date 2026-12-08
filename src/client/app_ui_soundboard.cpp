@@ -1,0 +1,315 @@
+// Soundboard na interface: botão redondo na barra da call e painel com os sons padrão + os sons do grupo.
+
+#include "client/app_ui.hpp"
+#include "client/ui_icons.hpp"
+
+#include <windows.h>
+#include <commdlg.h>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace velox {
+
+namespace {
+
+constexpr ImU32 kSbPanelBg   = IM_COL32(29, 33, 44, 252);
+constexpr ImU32 kSbBorder    = IM_COL32(60, 69, 94, 255);
+constexpr ImU32 kSbTile      = IM_COL32(43, 49, 67, 255);
+constexpr ImU32 kSbTileHov   = IM_COL32(88, 101, 242, 255);
+constexpr ImU32 kSbTileDis   = IM_COL32(35, 40, 54, 255);
+constexpr ImU32 kSbBtnIdle   = IM_COL32(49, 56, 77, 255);
+constexpr ImU32 kSbBtnHov    = IM_COL32(88, 101, 242, 255);
+constexpr ImU32 kSbText      = IM_COL32(244, 246, 250, 255);
+constexpr ImU32 kSbTextMuted = IM_COL32(145, 156, 176, 255);
+constexpr ImU32 kSbRed       = IM_COL32(239, 71, 76, 255);
+
+std::string WideToUtf8Sb(const wchar_t* ws) {
+    if (!ws || !*ws) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string out(static_cast<size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+bool OpenSoundFileDialog(HWND owner, std::string& out_utf8) {
+    wchar_t buf[MAX_PATH * 4]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"Sons (*.wav;*.mp3;*.ogg)\0*.wav;*.mp3;*.ogg\0Todos os arquivos (*.*)\0*.*\0\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = static_cast<DWORD>(sizeof(buf) / sizeof(wchar_t));
+    ofn.lpstrTitle = L"Escolher som (até 5 s e 500 KB)";
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+    if (!GetOpenFileNameW(&ofn)) return false;
+    out_utf8 = WideToUtf8Sb(buf);
+    return !out_utf8.empty();
+}
+
+// Ícone do botão: alto-falante com ondinhas
+void DrawSpeakerIcon(ImDrawList* d, ImVec2 c, float sz, ImU32 col) {
+    const float h = sz * 0.5f;
+    const float th = std::max(1.5f, sz * 0.09f);
+    const ImVec2 b0(c.x - h * 0.85f, c.y - h * 0.32f), b1(c.x - h * 0.35f, c.y + h * 0.32f);
+    d->AddRectFilled(b0, b1, col, 1.5f);
+    d->AddTriangleFilled(ImVec2(b1.x - 1.0f, b0.y), ImVec2(c.x + h * 0.15f, c.y - h * 0.75f), ImVec2(b1.x - 1.0f, b1.y), col);
+    d->AddTriangleFilled(ImVec2(b1.x - 1.0f, b1.y), ImVec2(c.x + h * 0.15f, c.y - h * 0.75f), ImVec2(c.x + h * 0.15f, c.y + h * 0.75f), col);
+    d->PathArcTo(ImVec2(c.x + h * 0.15f, c.y), h * 0.45f, -0.8f, 0.8f, 10);
+    d->PathStroke(col, 0, th);
+    d->PathArcTo(ImVec2(c.x + h * 0.15f, c.y), h * 0.8f, -0.85f, 0.85f, 14);
+    d->PathStroke(col, 0, th);
+}
+
+struct SbTile {
+    std::string key;
+    std::string label;
+    std::string emoji;
+    std::string tooltip;
+    bool can_delete = false;
+};
+
+} // namespace
+
+void AppUI::PollSoundboardNotices() {
+    if (!core_) return;
+    std::string msg;
+    bool is_err = false;
+    while (core_->ConsumeSoundboardNotice(msg, is_err)) {
+        ShowToast(msg, is_err ? ToastKind::Error : ToastKind::Success);
+        if (!is_err) {
+            sb_add_mode_ = false;
+            sb_add_file_.clear();
+            sb_add_name_[0] = '\0';
+            sb_add_error_.clear();
+        } else if (sb_add_mode_) {
+            sb_add_error_ = msg;
+        }
+    }
+}
+
+void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSnapshot& snap) {
+    const uint64_t gid = snap.active_voice_guild_id;
+    if (gid == 0) return;
+
+    ImGui::SetCursorScreenPos(screen_pos);
+    const bool open = sb_panel_open_;
+    if (icons::IconButton("##vc_soundboard", ImVec2(size, size), open ? kSbBtnHov : kSbBtnIdle, kSbBtnHov,
+                          [this](ImDrawList* d, ImVec2 c, bool) { DrawSpeakerIcon(d, c, S(22.0f), kSbText); },
+                          "Soundboard (efeitos sonoros)", size * 0.5f)) {
+        sb_panel_open_ = !sb_panel_open_;
+        sb_add_mode_ = false;
+        if (sb_panel_open_) {
+            ImGui::OpenPopup("##soundboard_panel");
+            sb_list_requested_guild_ = 0; // pede a lista de novo a cada abertura (é pequena; o áudio só baixa ao tocar)
+        }
+    }
+    if (!sb_panel_open_) return;
+
+    // Lista do grupo: pede ao servidor quando o painel abre (enquanto aberto, o servidor avisa as mudanças)
+    if (sb_list_requested_guild_ != gid) {
+        sb_list_requested_guild_ = gid;
+        core_->RequestSoundboard(gid);
+    }
+
+    const float panel_w = S(392.0f);
+    const ImVec2 anchor(screen_pos.x + size * 0.5f, screen_pos.y - S(10.0f));
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    float px = std::clamp(anchor.x - panel_w * 0.5f, vp->WorkPos.x + S(8.0f), vp->WorkPos.x + vp->WorkSize.x - panel_w - S(8.0f));
+    ImGui::SetNextWindowPos(ImVec2(px, anchor.y), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(panel_w, 0), ImVec2(panel_w, S(460.0f)));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImGui::ColorConvertU32ToFloat4(kSbPanelBg));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(kSbBorder));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(14.0f), S(12.0f)));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, S(12.0f));
+    if (!ImGui::IsPopupOpen("##soundboard_panel")) ImGui::OpenPopup("##soundboard_panel");
+    const bool visible = ImGui::BeginPopup("##soundboard_panel", ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove);
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+    if (!visible) {
+        sb_panel_open_ = false;
+        sb_add_mode_ = false;
+        return;
+    }
+
+    const GuildInfo* guild = nullptr;
+    for (const auto& g : snap.guilds) if (g.id == gid) { guild = &g; break; }
+    const uint64_t self_aid = snap.self_account.account_id;
+    const bool can_manage = snap.self_account.is_app_owner ||
+                            (guild && GuildMemberHasPermission(*guild, self_aid, snap.self_account.is_app_owner, Perm_ManageMessages));
+    const bool muted = core_->IsMuted() || core_->IsDeafened();
+    const uint32_t cooldown = core_->Audio().SoundboardCooldownRemainingMs();
+
+    if (font_semibold_) ImGui::PushFont(font_semibold_);
+    ImGui::TextUnformatted("Soundboard");
+    if (font_semibold_) ImGui::PopFont();
+    ImGui::SameLine();
+    if (font_small_) ImGui::PushFont(font_small_);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(2.0f));
+    if (muted) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbRed), "  desmute para tocar");
+    } else if (cooldown > 0) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbTextMuted), "  aguarde %.1f s", cooldown / 1000.0f);
+    } else {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbTextMuted), "  toca para todos na call");
+    }
+    if (font_small_) ImGui::PopFont();
+
+    if (sb_add_mode_) {
+        // ---- Formulário de novo som ----
+        ImGui::Dummy(ImVec2(0, S(4.0f)));
+        if (font_small_) ImGui::PushFont(font_small_);
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbTextMuted), "ARQUIVO (.wav, .mp3 ou .ogg; até 5 s e 500 KB)");
+        if (font_small_) ImGui::PopFont();
+        std::string shown = sb_add_file_.empty() ? std::string("Nenhum arquivo escolhido") : sb_add_file_;
+        const size_t slash = shown.find_last_of("\\/");
+        if (slash != std::string::npos) shown = shown.substr(slash + 1);
+        if (ImGui::Button("Escolher...", ImVec2(S(110.0f), 0))) {
+            std::string path;
+            if (OpenSoundFileDialog(hwnd_, path)) {
+                sb_add_file_ = path;
+                sb_add_error_.clear();
+                if (sb_add_name_[0] == '\0') {
+                    std::string base = path.substr(path.find_last_of("\\/") + 1);
+                    const size_t dot = base.find_last_of('.');
+                    if (dot != std::string::npos) base.resize(dot);
+                    std::strncpy(sb_add_name_, base.substr(0, 24).c_str(), sizeof(sb_add_name_) - 1);
+                }
+            }
+        }
+        ImGui::SameLine();
+        ImGui::TextUnformatted(TruncateToWidth(shown, ImGui::GetContentRegionAvail().x).c_str());
+
+        if (font_small_) ImGui::PushFont(font_small_);
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbTextMuted), "NOME");
+        if (font_small_) ImGui::PopFont();
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputText("##sb_name", sb_add_name_, 25);
+
+        if (font_small_) ImGui::PushFont(font_small_);
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbTextMuted), "EMOJI");
+        if (font_small_) ImGui::PopFont();
+        const float esz = S(30.0f);
+        for (size_t i = 0; i < kSoundboardEmojiCount; ++i) {
+            if (i % 12 != 0) ImGui::SameLine(0, S(2.0f));
+            ImGui::PushID(static_cast<int>(i));
+            const bool sel = static_cast<int>(i) == sb_add_emoji_;
+            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(sel ? kSbTileHov : kSbTile));
+            if (ImGui::Button(kSoundboardEmojiPalette[i], ImVec2(esz, esz))) sb_add_emoji_ = static_cast<int>(i);
+            ImGui::PopStyleColor();
+            ImGui::PopID();
+        }
+        if (!sb_add_error_.empty()) {
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + panel_w - S(28.0f));
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbRed), "%s", sb_add_error_.c_str());
+            ImGui::PopTextWrapPos();
+        }
+        ImGui::Dummy(ImVec2(0, S(4.0f)));
+        const float bw = (panel_w - S(28.0f) - S(8.0f)) * 0.5f;
+        if (ImGui::Button("Voltar", ImVec2(bw, 0))) {
+            sb_add_mode_ = false;
+            sb_add_error_.clear();
+        }
+        ImGui::SameLine(0, S(8.0f));
+        ImGui::BeginDisabled(sb_add_file_.empty() || sb_add_name_[0] == '\0');
+        ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(kSbTileHov));
+        if (ImGui::Button("Enviar para o grupo", ImVec2(bw, 0))) {
+            std::string err;
+            if (core_->AddSoundboardSound(gid, sb_add_file_, sb_add_name_,
+                                          kSoundboardEmojiPalette[std::clamp(sb_add_emoji_, 0, static_cast<int>(kSoundboardEmojiCount) - 1)],
+                                          err)) {
+                sb_add_error_ = "Enviando...";
+            } else {
+                sb_add_error_ = err;
+            }
+        }
+        ImGui::PopStyleColor();
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
+        return;
+    }
+
+    // ---- Grade de sons ----
+    std::vector<SbTile> builtin;
+    for (const auto& b : BuiltinSounds()) builtin.push_back(SbTile{b.id, b.name, b.emoji, {}, false});
+    std::vector<SbTile> custom;
+    for (const auto& s : core_->GetSoundboardSounds(gid)) {
+        const bool own = (s.owner_account_id != 0 && s.owner_account_id == self_aid) ||
+                         (s.owner_account_id == 0 && self_aid == 0 && s.owner_peer_id == snap.self_peer_id);
+        char tip[160];
+        std::snprintf(tip, sizeof(tip), "Enviado por %s (%.1f s)", s.owner_name.c_str(), s.duration_ms / 1000.0f);
+        custom.push_back(SbTile{s.id, s.name, s.emoji, tip, own || can_manage});
+    }
+
+    const float tile_w = (panel_w - S(28.0f) - S(8.0f) * 2.0f) / 3.0f;
+    const float tile_h = S(38.0f);
+    std::string pending_delete;
+    auto draw_grid = [&](const std::vector<SbTile>& tiles, const char* idp) {
+        for (size_t i = 0; i < tiles.size(); ++i) {
+            const SbTile& t = tiles[i];
+            if (i % 3 != 0) ImGui::SameLine(0, S(8.0f));
+            ImGui::PushID(idp);
+            ImGui::PushID(static_cast<int>(i));
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const bool clicked = ImGui::InvisibleButton("##t", ImVec2(tile_w, tile_h));
+            const bool hov = ImGui::IsItemHovered();
+            ImDrawList* d = ImGui::GetWindowDrawList();
+            const bool usable = !muted && cooldown == 0;
+            d->AddRectFilled(p, ImVec2(p.x + tile_w, p.y + tile_h), usable ? (hov ? kSbTileHov : kSbTile) : kSbTileDis, S(8.0f));
+            std::string text = t.emoji.empty() ? t.label : (t.emoji + " " + t.label);
+            text = TruncateToWidth(text, tile_w - S(14.0f));
+            const ImVec2 ts = ImGui::CalcTextSize(text.c_str());
+            d->AddText(ImVec2(p.x + S(7.0f), p.y + (tile_h - ts.y) * 0.5f), usable ? kSbText : kSbTextMuted, text.c_str());
+            if (hov) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                ImGui::SetTooltip("%s%s%s", t.label.c_str(), t.tooltip.empty() ? "" : "\n", t.tooltip.c_str());
+            }
+            if (clicked) {
+                const std::string why = core_->PlaySoundboard(gid, t.key);
+                if (!why.empty()) ShowToast(why, ToastKind::Error);
+            }
+            if (t.can_delete && ImGui::BeginPopupContextItem("##ctx")) {
+                if (ImGui::MenuItem("Apagar som do grupo")) pending_delete = t.key;
+                ImGui::EndPopup();
+            }
+            ImGui::PopID();
+            ImGui::PopID();
+        }
+    };
+
+    ImGui::Dummy(ImVec2(0, S(2.0f)));
+    ImGui::BeginChild("##sb_scroll", ImVec2(0, std::min(S(330.0f), tile_h * 7.0f + S(120.0f))), false);
+    if (font_small_) ImGui::PushFont(font_small_);
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbTextMuted), "PADRÃO");
+    if (font_small_) ImGui::PopFont();
+    draw_grid(builtin, "b");
+    ImGui::Dummy(ImVec2(0, S(6.0f)));
+    if (font_small_) ImGui::PushFont(font_small_);
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbTextMuted), "DO GRUPO (%zu/%zu)", custom.size(), kSoundboardMaxPerGuild);
+    if (font_small_) ImGui::PopFont();
+    if (!core_->HasSoundboardList(gid)) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbTextMuted), "Carregando...");
+    } else if (custom.empty()) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbTextMuted), "Nenhum som ainda. Adicione o primeiro!");
+    } else {
+        draw_grid(custom, "c");
+        if (font_small_) ImGui::PushFont(font_small_);
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbTextMuted), "Clique direito num som seu para apagar.");
+        if (font_small_) ImGui::PopFont();
+    }
+    ImGui::EndChild();
+
+    if (!pending_delete.empty()) core_->DeleteSoundboardSound(gid, pending_delete);
+
+    ImGui::Dummy(ImVec2(0, S(2.0f)));
+    ImGui::BeginDisabled(custom.size() >= kSoundboardMaxPerGuild);
+    if (ImGui::Button("+ Adicionar som", ImVec2(-1, 0))) {
+        sb_add_mode_ = true;
+        sb_add_error_.clear();
+    }
+    ImGui::EndDisabled();
+    ImGui::EndPopup();
+}
+
+} // namespace velox

@@ -4118,6 +4118,10 @@ void ClientCore::TcpRecvLoop() {
 void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
     const std::string type = msg.value("type", std::string{});
     if (type == "keepalive_ack") return;
+    if (type.rfind("soundboard_", 0) == 0) {
+        HandleSoundboardMessage(type, msg);
+        return;
+    }
 
     if (type == "auth_result") {
         bool ok = msg.value("ok", false);

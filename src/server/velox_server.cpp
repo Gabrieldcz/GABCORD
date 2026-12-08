@@ -2931,6 +2931,12 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         return;
     }
 
+    // Soundboard do grupo (listar, adicionar, apagar e baixar sons): velox_server_soundboard.cpp
+    if (type.rfind("soundboard_", 0) == 0) {
+        HandleSoundboardMessageLocked(session, type, msg);
+        return;
+    }
+
     if (type == "update_profile") {
         session->info.username = SanitizeName(msg.value("username", session->info.username), 32, "Jogador");
         session->info.accent_color = msg.value("accent_color", session->info.accent_color) & 0xFFFFFFu;
@@ -3213,6 +3219,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                 channel_messages_.erase(ch.id);
             }
             DeleteStoredFilesForGuildLocked(gid);
+            DeleteSoundboardForGuildLocked(gid);
             for (auto& [id, s] : sessions_) {
                 if (s->info.voice_guild_id == gid) {
                     s->info.voice_guild_id = 0;

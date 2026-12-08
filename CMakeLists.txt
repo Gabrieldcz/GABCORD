@@ -164,6 +164,7 @@ gabcord_apply_warnings(velox_common)
 add_library(velox_server_core STATIC
     src/server/velox_server.cpp
     src/server/velox_server_bot.cpp
+    src/server/velox_server_soundboard.cpp
     src/server/music_bot.cpp
 )
 target_include_directories(velox_server_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -185,11 +186,12 @@ if(WIN32)
 add_library(velox_audio STATIC
     src/audio/audio_dsp.cpp
     src/audio/sound_effects.cpp
+    src/audio/soundboard.cpp
     src/audio/voice_note.cpp
     src/audio/wasapi_audio.cpp
 )
 target_include_directories(velox_audio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(velox_audio PUBLIC velox_common opus velox_rnnoise ole32 avrt mmdevapi winmm ksuser)
+target_link_libraries(velox_audio PUBLIC velox_common opus velox_rnnoise ole32 avrt mmdevapi winmm ksuser mfplat mfreadwrite mfuuid)
 gabcord_apply_warnings(velox_audio)
 
 # Motor de vídeo (DXGI Desktop Duplication + D3D11 VideoProcessor + H.264/HEVC por hardware via MF + transporte de vídeo UDP)
@@ -220,8 +222,10 @@ add_executable(GABCORD WIN32
     src/client/client_config.cpp
     src/client/media_cache.cpp
     src/client/client_core.cpp
+    src/client/client_core_soundboard.cpp
     src/client/app_updater.cpp
     src/client/app_ui.cpp
+    src/client/app_ui_soundboard.cpp
     src/client/client_main.cpp
     src/client/gabcord.rc
 )
@@ -255,6 +259,7 @@ add_executable(gabcord_tests
     src/client/client_config.cpp
     src/client/media_cache.cpp
     src/client/client_core.cpp
+    src/client/client_core_soundboard.cpp
     src/client/app_updater.cpp
 )
 target_include_directories(gabcord_tests PRIVATE

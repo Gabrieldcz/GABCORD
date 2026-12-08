@@ -7,6 +7,7 @@
 #include "common/rudp_tunnel.hpp"
 #include "common/secure_channel.hpp"
 #include "common/types.hpp"
+#include "common/soundboard_format.hpp"
 #include "server/music_bot.hpp"
 
 #include <atomic>
@@ -308,6 +309,14 @@ private:
     void BotBroadcastPeer(const std::shared_ptr<MusicBot>& bot);
     void StopAllMusicBots();
 
+    // ---- Soundboard do grupo (velox_server_soundboard.cpp) ----
+    void HandleSoundboardMessageLocked(const std::shared_ptr<ClientSession>& session, const std::string& type,
+                                       const nlohmann::json& msg);
+    void EnsureSoundboardLoadedLocked();
+    void SaveSoundboardIndexLocked();
+    std::string SoundboardDirLocked() const;
+    void DeleteSoundboardForGuildLocked(uint64_t guild_id);
+
     WinsockGuard wsa_;
     std::shared_ptr<TlsServerIdentity> tls_identity_;
     std::string tls_pin_;
@@ -403,6 +412,11 @@ private:
     std::vector<std::shared_ptr<MusicBot>> retired_bots_;
     MusicBotBackend bot_backend_;
     bool bot_backend_ready_ = false;
+
+    // Sons personalizados por grupo (índice em <estado>.soundboard.json, áudio em <estado>.soundboard/<id>.gsb).
+    // Carregado só no primeiro pedido do soundboard; protegido por state_mtx_
+    bool soundboard_loaded_ = false;
+    std::unordered_map<uint64_t, std::vector<SoundboardSoundInfo>> soundboard_;
 };
 
 } // namespace velox

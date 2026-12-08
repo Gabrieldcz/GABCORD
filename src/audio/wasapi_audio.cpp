@@ -654,6 +654,34 @@ void AudioEngine::PushRemoteVoicePacket(uint32_t peer_id, uint32_t seq, const ui
     }
 }
 
+AudioEngine::SoundboardResult AudioEngine::PlaySoundboard(SoundPcm pcm, uint32_t* out_wait_ms) {
+    if (out_wait_ms) *out_wait_ms = 0;
+    if (!pcm || pcm->empty()) return SoundboardResult::Empty;
+    if (!call_active_.load()) return SoundboardResult::NotInCall;
+    if (muted_.load() || deafened_.load()) return SoundboardResult::Muted;
+    const uint32_t now = NowSteadyMs();
+    if (!sb_cooldown_.TryAcquire(now)) {
+        if (out_wait_ms) *out_wait_ms = sb_cooldown_.RemainingMs(now);
+        return SoundboardResult::Cooldown;
+    }
+    float vol = 0.8f;
+    {
+        std::lock_guard<std::mutex> lk(settings_mtx_);
+        vol = std::clamp(settings_.soundboard_volume, 0.0f, 1.5f);
+    }
+    sb_send_.Play(pcm, vol);
+    sb_local_.Play(std::move(pcm), vol);
+    if (render_standby_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> wlk(wake_mtx_);
+        ren_cv_.notify_one();
+    }
+    return SoundboardResult::Ok;
+}
+
+uint32_t AudioEngine::SoundboardCooldownRemainingMs() const {
+    return sb_cooldown_.RemainingMs(NowSteadyMs());
+}
+
 void AudioEngine::PlaySoundCue(SoundCue cue, float gain) {
     bool enabled = true;
     {
@@ -1114,6 +1142,11 @@ void AudioEngine::CaptureLoop() {
                                           ptt_down, level_db, voice_active);
                     }
 
+                    // Soundboard: entra DEPOIS do supressor de ruído/gate (para não ser cortado) e só fora da gravação de nota de voz
+                    const bool sb_active = !rec_voice_note && call_active_.load() &&
+                                           MixSoundboardIntoVoiceFrame(sb_send_, pcm_accum.data(), kAudioFrameSamples, is_muted);
+                    if (sb_active) voice_active = true;
+
                     local_mic_db_.store(level_db);
                     local_neural_vad_.store(is_muted ? 0.0f : dsp->LastNeuralVadProb());
                     local_effective_vad_db_.store(dsp->EffectiveVadThresholdDb());
@@ -1385,7 +1418,7 @@ void AudioEngine::RenderLoop() {
     }
 
     auto needs_render = [&]() -> bool {
-        if (call_active_.load() || mic_test_.load() || sfx_.HasActiveVoices() ||
+        if (call_active_.load() || mic_test_.load() || sfx_.HasActiveVoices() || sb_local_.HasActive() ||
             voice_note_playing_.load(std::memory_order_acquire)) {
             return true;
         }
@@ -1653,6 +1686,11 @@ void AudioEngine::RenderLoop() {
             if (sfx_active) {
                 frame_had_audio = true;
                 sfx_.MixInto(mix_stereo.data(), kAudioFrameSamples, sfx_vol);
+            }
+
+            // 4b. Soundboard: o efeito que você mandou para a call, para você também ouvir
+            if (sb_local_.HasActive() && sb_local_.MixStereo(mix_stereo.data(), kAudioFrameSamples)) {
+                frame_had_audio = true;
             }
 
             // 5. Mixa a reprodução da mensagem de voz inline ativa do chat

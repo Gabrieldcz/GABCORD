@@ -2142,6 +2142,23 @@ void AppUI::ApplyThemeAndFonts(float dpi_scale) {
     } else {
         font_regular_ = io.Fonts->AddFontDefault();
     }
+    // Símbolos do soundboard (★ ♪ ⚡ ...): só os poucos glifos da paleta, mesclados na fonte normal (atlas quase não cresce)
+    {
+        static ImWchar sb_ranges[kSoundboardEmojiCount * 2 + 1] = {};
+        if (sb_ranges[0] == 0) {
+            for (size_t i = 0; i < kSoundboardEmojiCount; ++i) {
+                sb_ranges[i * 2] = static_cast<ImWchar>(kSoundboardEmojiCodepoints[i]);
+                sb_ranges[i * 2 + 1] = static_cast<ImWchar>(kSoundboardEmojiCodepoints[i]);
+            }
+        }
+        const char* sym_path = "C:/Windows/Fonts/seguisym.ttf";
+        if (font_regular_ && GetFileAttributesA(sym_path) != INVALID_FILE_ATTRIBUTES) {
+            ImFontConfig mcfg = fcfg;
+            mcfg.MergeMode = true;
+            mcfg.GlyphMinAdvanceX = base_sz;
+            io.Fonts->AddFontFromFileTTF(sym_path, base_sz, &mcfg, sb_ranges);
+        }
+    }
 
     const char* weight_path = (GetFileAttributesA(semi_path) != INVALID_FILE_ATTRIBUTES)
                                   ? semi_path
@@ -2961,6 +2978,7 @@ void AppUI::Render() {
         }
     }
 
+    PollSoundboardNotices();
     RenderToast(vp);
     RenderUpdateCard(snap, vp);
     RenderImageLightbox();
@@ -7338,6 +7356,9 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             viewing_voice_stage_ = false;
             stream_theatre_mode_ = false;
         }
+
+        // Soundboard: botão redondo à direita da pílula de controles
+        RenderSoundboardButton(ImVec2(p1.x + S(14.0f), sy), csz, snap);
         ImGui::EndChild();
     }
 
@@ -8828,6 +8849,19 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
                 core_->Audio().PlaySoundCue(SoundCue::CallJoin);
             }
             if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        }
+
+        ImGui::Dummy(ImVec2(0, S(6.0f)));
+        {
+            float sb_pct = acfg.soundboard_volume * 100.0f;
+            char sv[24];
+            std::snprintf(sv, sizeof(sv), "%.0f%%", sb_pct);
+            draw_slider_hdr("VOLUME DO SOUNDBOARD", sv);
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+            if (ImGui::SliderFloat("##sbv", &sb_pct, 0.0f, 150.0f, "")) {
+                acfg.soundboard_volume = sb_pct / 100.0f;
+                changed = true;
+            }
         }
 
         ImGui::Dummy(ImVec2(0, S(6.0f)));

@@ -4823,6 +4823,374 @@ void TestMusicBotServer() {
     std::remove((st_file + ".accounts.json").c_str());
 }
 
+// ---------------------------------------------------------------------------------------------
+// Soundboard: mixagem no áudio enviado, anti-spam, contêiner Opus, arquivo -> PCM e servidor
+// ---------------------------------------------------------------------------------------------
+static bool WriteTestWav(const std::string& path, uint32_t rate, uint16_t channels, double lead_silence_s,
+                         double tone_s, double freq) {
+    const uint32_t frames = static_cast<uint32_t>((lead_silence_s + tone_s) * rate);
+    std::vector<int16_t> pcm(static_cast<size_t>(frames) * channels, 0);
+    const uint32_t lead = static_cast<uint32_t>(lead_silence_s * rate);
+    for (uint32_t i = lead; i < frames; ++i) {
+        const double t = static_cast<double>(i - lead) / rate;
+        const int16_t s = static_cast<int16_t>(std::sin(6.283185307179586 * freq * t) * 12000.0);
+        for (uint16_t c = 0; c < channels; ++c) pcm[static_cast<size_t>(i) * channels + c] = s;
+    }
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return false;
+    auto u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+    auto u16 = [&](uint16_t v) { f.write(reinterpret_cast<const char*>(&v), 2); };
+    const uint32_t data_bytes = static_cast<uint32_t>(pcm.size() * 2);
+    f.write("RIFF", 4); u32(36 + data_bytes); f.write("WAVE", 4);
+    f.write("fmt ", 4); u32(16); u16(1); u16(channels); u32(rate); u32(rate * channels * 2u);
+    u16(static_cast<uint16_t>(channels * 2)); u16(16);
+    f.write("data", 4); u32(data_bytes);
+    f.write(reinterpret_cast<const char*>(pcm.data()), data_bytes);
+    return f.good();
+}
+
+static double RmsOf(const float* p, size_t n) {
+    double sq = 0.0;
+    for (size_t i = 0; i < n; ++i) sq += static_cast<double>(p[i]) * p[i];
+    return n ? std::sqrt(sq / static_cast<double>(n)) : 0.0;
+}
+
+// Conta registrada (fluxo de verificação por código do servidor local)
+static bool RegisterAudioTestAccount(AudioTestClient& c, uint16_t tcp_port, const std::string& outbox,
+                                     const std::string& email, const std::string& handle, const std::string& name,
+                                     uint64_t& out_aid) {
+    if (!ConnectTls(c.tcp, "127.0.0.1", tcp_port, 2000)) return false;
+    const std::string pw = "SenhaBoa123!";
+    c.tcp.SendJsonFrame({{"type", "auth_register"}, {"email", email}, {"handle", handle}, {"display_name", name}, {"password", pw}});
+    nlohmann::json r1;
+    if (!c.WaitType("auth_result", 4000, &r1) || !r1.value("ok", false)) return false;
+    std::string code;
+    {
+        std::ifstream f(outbox, std::ios::binary);
+        if (!f.is_open()) return false;
+        nlohmann::json j;
+        f >> j;
+        code = j.value("code", std::string{});
+    }
+    c.tcp.SendJsonFrame({{"type", "auth_verify_code"}, {"email", email}, {"code", code}});
+    nlohmann::json r2;
+    if (!c.WaitType("auth_result", 4000, &r2) || !r2.value("ok", false)) return false;
+    if (!c.WaitType("welcome", 4000, &c.welcome)) return false;
+    c.pid = c.welcome.value("peer_id", 0u);
+    out_aid = r2["account"].value("account_id", uint64_t{0});
+    return out_aid != 0 && c.pid != 0;
+}
+
+void TestSoundboard() {
+    std::printf("\n=== Soundboard (efeitos sonoros na call) ===\n");
+
+    // 1. Sons padrão sintetizados (sem asset), só no primeiro uso
+    const auto& defs = BuiltinSounds();
+    bool all_ok = defs.size() >= 8;
+    for (size_t i = 0; i < defs.size() && all_ok; ++i) {
+        SoundPcm p = BuiltinSoundPcm(i);
+        all_ok = p && p->size() > 4800 && p->size() <= static_cast<size_t>(kSoundClipMaxMs) * 48u &&
+                 RmsOf(p->data(), p->size()) > 0.02 && std::string(defs[i].id).rfind("builtin:", 0) == 0 &&
+                 std::strlen(defs[i].name) > 0;
+        float peak = 0.0f;
+        if (p) for (float s : *p) peak = std::max(peak, std::fabs(s));
+        all_ok = all_ok && peak <= 0.75f;
+    }
+    CHECK(all_ok, "Soundboard: 8+ sons padrão com nome, sintetizados, até 5 s e sem estourar");
+    CHECK(BuiltinSoundPcm(0) == BuiltinSoundPcm(0) && !BuiltinSoundPcm(999),
+          "Soundboard: PCM padrão fica em cache e índice inválido é recusado");
+
+    // 2. Mixado no quadro ENVIADO depois do gate (quadro do microfone zerado pelo gate continua levando o efeito)
+    {
+        auto tone = std::make_shared<std::vector<float>>(48000);
+        for (size_t i = 0; i < tone->size(); ++i) (*tone)[i] = 0.4f * std::sin(6.2831853f * 440.0f * i / 48000.0f);
+        PcmOneShotMixer mixer;
+        std::vector<float> frame(kAudioFrameSamples, 0.0f); // gate fechado: silêncio
+        CHECK(!MixSoundboardIntoVoiceFrame(mixer, frame.data(), frame.size(), false),
+              "Soundboard: sem som tocando o quadro não muda");
+        mixer.Play(tone, 1.0f);
+        const bool mixed = MixSoundboardIntoVoiceFrame(mixer, frame.data(), frame.size(), false);
+        const double rms = RmsOf(frame.data(), frame.size());
+        // E o quadro mixado sai do Opus com o efeito
+        OpusCodec enc, dec;
+        enc.InitEncoder(1, 64000, true);
+        dec.InitDecoder(1);
+        uint8_t pkt[1500];
+        std::vector<float> out(kAudioFrameSamples);
+        double out_rms = 0.0;
+        for (int k = 0; k < 6; ++k) {
+            std::vector<float> f2(kAudioFrameSamples, 0.0f);
+            MixSoundboardIntoVoiceFrame(mixer, f2.data(), f2.size(), false);
+            const int len = enc.Encode(f2.data(), kAudioFrameSamples, pkt, 1275);
+            if (len > 0 && dec.Decode(pkt, len, out.data(), kAudioFrameSamples, false) == kAudioFrameSamples) {
+                out_rms = RmsOf(out.data(), out.size());
+            }
+        }
+        CHECK(mixed && rms > 0.2 && out_rms > 0.15,
+              "Soundboard: efeito entra no quadro enviado mesmo com o gate fechado e passa pelo Opus");
+
+        std::vector<float> voice(kAudioFrameSamples, 0.0f);
+        for (size_t i = 0; i < voice.size(); ++i) voice[i] = 0.9f * std::sin(6.2831853f * 200.0f * i / 48000.0f);
+        MixSoundboardIntoVoiceFrame(mixer, voice.data(), voice.size(), false);
+        float peak = 0.0f;
+        for (float s : voice) peak = std::max(peak, std::fabs(s));
+        CHECK(peak <= 0.981f, "Soundboard: voz + efeito é limitada (sem estourar o quadro)");
+
+        std::vector<float> mframe(kAudioFrameSamples, 0.0f);
+        const bool mixed_muted = MixSoundboardIntoVoiceFrame(mixer, mframe.data(), mframe.size(), true);
+        CHECK(!mixed_muted && RmsOf(mframe.data(), mframe.size()) == 0.0 && !mixer.HasActive(),
+              "Soundboard: mutado não manda nada e descarta o efeito");
+    }
+
+    // 3. Anti-spam
+    {
+        SoundboardCooldown cd(2500);
+        const bool a = cd.TryAcquire(1000);
+        const bool b = cd.TryAcquire(2000);
+        const uint32_t rem = cd.RemainingMs(2000);
+        const bool c = cd.TryAcquire(3500);
+        CHECK(a && !b && rem == 1500 && c, "Soundboard: anti-spam de 2,5 s entre sons");
+    }
+
+    // 4. Regras do motor de áudio (sem abrir dispositivo)
+    {
+        AudioEngine eng;
+        SoundPcm p = BuiltinSoundPcm(0);
+        const auto r_out = eng.PlaySoundboard(p);
+        eng.SetCallActive(true);
+        eng.SetMuted(true);
+        const auto r_muted = eng.PlaySoundboard(p);
+        eng.SetMuted(false);
+        const auto r_ok = eng.PlaySoundboard(p);
+        uint32_t wait = 0;
+        const auto r_spam = eng.PlaySoundboard(p, &wait);
+        const auto r_empty = eng.PlaySoundboard(nullptr);
+        eng.SetCallActive(false);
+        CHECK(r_out == AudioEngine::SoundboardResult::NotInCall && r_muted == AudioEngine::SoundboardResult::Muted &&
+              r_ok == AudioEngine::SoundboardResult::Ok && r_spam == AudioEngine::SoundboardResult::Cooldown &&
+              wait > 1000 && wait <= 2500 && r_empty == AudioEngine::SoundboardResult::Empty,
+              "Soundboard: só toca na call, desmutado e respeitando o anti-spam");
+    }
+
+    // 5. Contêiner GSB1 (Opus mono) e base64
+    {
+        std::vector<float> tone(48000);
+        for (size_t i = 0; i < tone.size(); ++i) tone[i] = 0.5f * std::sin(6.2831853f * 523.0f * i / 48000.0f);
+        const auto clip = EncodeSoundClip(tone);
+        uint32_t dur = 0;
+        std::vector<float> back;
+        const bool ok = !clip.empty() && ValidateSoundClip(clip.data(), clip.size(), dur) &&
+                        DecodeSoundClip(clip.data(), clip.size(), back);
+        CHECK(ok && dur == 1000 && back.size() == 48000 &&
+                  std::fabs(RmsOf(back.data() + 4800, 38400) - 0.3535) < 0.06 && clip.size() < 16 * 1024,
+              "Soundboard: som de 1 s vira Opus (< 16 KB) e volta com o mesmo volume");
+
+        std::vector<float> long_tone(48000 * 7, 0.2f);
+        const auto clip7 = EncodeSoundClip(long_tone);
+        uint32_t dur7 = 0;
+        CHECK(!clip7.empty() && ValidateSoundClip(clip7.data(), clip7.size(), dur7) && dur7 == 5000,
+              "Soundboard: som longo é cortado em 5 s");
+
+        auto bad = clip;
+        bad[0] ^= 0xFF;
+        auto trailing = clip;
+        trailing.push_back(0);
+        auto truncated = clip;
+        truncated.resize(truncated.size() - 3);
+        uint32_t d2 = 0;
+        CHECK(!ValidateSoundClip(bad.data(), bad.size(), d2) && !ValidateSoundClip(trailing.data(), trailing.size(), d2) &&
+                  !ValidateSoundClip(truncated.data(), truncated.size(), d2) && !ValidateSoundClip(nullptr, 0, d2),
+              "Soundboard: contêiner corrompido, truncado ou com lixo é recusado");
+
+        const std::string b64 = SoundClipBase64Encode(clip.data(), clip.size());
+        std::string raw;
+        const bool rt = SoundClipBase64Decode(b64, raw, kSoundClipMaxBytes) && raw.size() == clip.size() &&
+                        std::memcmp(raw.data(), clip.data(), clip.size()) == 0;
+        std::string r1, r2, r3;
+        CHECK(rt && SoundClipBase64Decode("TWE=", r1, 10) && r1 == "Ma" && !SoundClipBase64Decode("T@E=", r2, 10) &&
+                  !SoundClipBase64Decode(b64, r3, 100),
+              "Soundboard: base64 ida e volta, caractere inválido e limite de tamanho");
+    }
+
+    // 6. Arquivo de áudio -> mono 48 kHz pelo Media Foundation
+    {
+        const std::string wav1 = "velox_test_sb_tone.wav";
+        const std::string wav7 = "velox_test_sb_long.wav";
+        const std::string wavbig = "velox_test_sb_big.wav";
+        WriteTestWav(wav1, 44100, 2, 0.3, 1.0, 660.0);
+        WriteTestWav(wav7, 8000, 1, 0.0, 7.0, 440.0);
+        WriteTestWav(wavbig, 48000, 2, 0.0, 3.0, 440.0); // ~576 KB
+        std::vector<float> pcm;
+        std::string err;
+        const bool ok1 = DecodeAudioFileToMono48k(wav1, kSoundClipMaxMs, pcm, err);
+        CHECK(ok1 && pcm.size() > 46000 && pcm.size() < 50500 && RmsOf(pcm.data() + 4800, 38400) > 0.2,
+              "Soundboard: .wav 44,1 kHz estéreo vira mono 48 kHz sem o silêncio do começo");
+        if (!ok1) std::printf("    (erro: %s, amostras: %zu)\n", err.c_str(), pcm.size());
+        const bool ok7 = DecodeAudioFileToMono48k(wav7, kSoundClipMaxMs, pcm, err);
+        CHECK(ok7 && pcm.size() == static_cast<size_t>(kSoundClipMaxMs) * 48u, "Soundboard: arquivo longo é cortado em 5 s");
+        const bool okbig = DecodeAudioFileToMono48k(wavbig, kSoundClipMaxMs, pcm, err);
+        CHECK(!okbig && err.find("500 KB") != std::string::npos, "Soundboard: arquivo acima de 500 KB é recusado");
+        std::string err2;
+        CHECK(!DecodeAudioFileToMono48k("nao_existe_123.wav", kSoundClipMaxMs, pcm, err2) && !err2.empty(),
+              "Soundboard: arquivo inexistente dá erro amigável");
+        std::remove(wav1.c_str());
+        std::remove(wav7.c_str());
+        std::remove(wavbig.c_str());
+    }
+
+    // 7. Servidor: adicionar, listar, apagar, permissões e persistência
+    WinsockGuard wsa;
+    const std::string st_file = "velox_test_soundboard_state.json";
+    const std::string outbox = "velox_test_sb_outbox.json";
+    auto cleanup = [&]() {
+        std::remove(st_file.c_str());
+        std::remove((st_file + ".accounts.json").c_str());
+        std::remove((st_file + ".soundboard.json").c_str());
+        std::remove(outbox.c_str());
+        std::error_code ec;
+        std::filesystem::remove_all(st_file + ".soundboard", ec);
+    };
+    cleanup();
+
+    std::vector<float> tone(24000);
+    for (size_t i = 0; i < tone.size(); ++i) tone[i] = 0.4f * std::sin(6.2831853f * 700.0f * i / 48000.0f);
+    const auto clip = EncodeSoundClip(tone);
+    const std::string clip_b64 = SoundClipBase64Encode(clip.data(), clip.size());
+
+    AuthServerConfig acfg{};
+    acfg.owner_email = "dono@sb.test";
+    acfg.dev_local_outbox_path = outbox;
+    uint64_t gid = 0;
+    uint64_t everyone_role = 0;
+    std::string sound_b1, sound_b2;
+    {
+        VeloxServer server;
+        server.SetAuthConfig(acfg);
+        CHECK(server.Start(0, st_file, "SoundHub"), "Soundboard: servidor de teste sobe");
+        AudioTestClient own, b, c;
+        uint64_t own_aid = 0, b_aid = 0, c_aid = 0;
+        const bool reg = RegisterAudioTestAccount(own, server.TcpPort(), outbox, "dono@sb.test", "dono_sb", "Dono", own_aid) &&
+                         RegisterAudioTestAccount(b, server.TcpPort(), outbox, "bia@sb.test", "bia_sb", "Bia", b_aid) &&
+                         RegisterAudioTestAccount(c, server.TcpPort(), outbox, "caio@sb.test", "caio_sb", "Caio", c_aid);
+        CHECK(reg, "Soundboard: três contas registradas e verificadas");
+
+        nlohmann::json ss;
+        if (b.WaitFor([](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "state_sync" && m.contains("guilds") && !m["guilds"].empty();
+            }, 3000, &ss)) {
+            const auto guilds = ss["guilds"].get<std::vector<GuildInfo>>();
+            gid = guilds.front().id;
+            for (const auto& r : guilds.front().roles) if (r.is_default) everyone_role = r.id;
+        }
+        CHECK(gid != 0 && everyone_role != 0, "Soundboard: grupo padrão e cargo @everyone encontrados");
+
+        b.DropBacklog();
+        c.DropBacklog();
+        b.tcp.SendJsonFrame({{"type", "soundboard_list"}, {"guild_id", gid}});
+        nlohmann::json l0;
+        CHECK(b.WaitType("soundboard_list", 3000, &l0) && l0["sounds"].empty(),
+              "Soundboard: grupo começa sem sons personalizados");
+
+        auto add = [&](AudioTestClient& cl, const std::string& name, const std::string& data, nlohmann::json& res) {
+            const std::string req = "r" + name;
+            cl.tcp.SendJsonFrame({{"type", "soundboard_add"}, {"guild_id", gid}, {"client_req_id", req}, {"name", name},
+                                  {"emoji", "\xE2\x98\x85"}, {"data_b64", data}});
+            return cl.WaitFor([&](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "soundboard_add_result" &&
+                       m.value("client_req_id", std::string{}) == req;
+            }, 3000, &res);
+        };
+
+        nlohmann::json ra, rb;
+        const bool added = add(b, "Risada", clip_b64, ra) && ra.value("ok", false) &&
+                           add(b, "Palmas", clip_b64, rb) && rb.value("ok", false);
+        sound_b1 = added ? ra["sound"].value("id", std::string{}) : "";
+        sound_b2 = added ? rb["sound"].value("id", std::string{}) : "";
+        CHECK(added && sound_b1.size() == 16 && ra["sound"].value("duration_ms", 0u) == 500 &&
+                  ra["sound"].value("owner_account_id", uint64_t{0}) == b_aid,
+              "Soundboard: membro adiciona som (500 ms) e o servidor grava dono e duração");
+
+        nlohmann::json ch;
+        const bool c_sees = c.WaitFor([&](const nlohmann::json& m) {
+            return m.value("type", std::string{}) == "soundboard_changed" && m.contains("sounds") && m["sounds"].size() == 2;
+        }, 3000, &ch);
+        CHECK(c_sees, "Soundboard: o grupo inteiro recebe a lista nova ao adicionar");
+
+        c.tcp.SendJsonFrame({{"type", "soundboard_get"}, {"guild_id", gid}, {"sound_id", sound_b1}});
+        nlohmann::json got;
+        std::string raw;
+        std::vector<float> pcm;
+        const bool dl = c.WaitType("soundboard_sound", 3000, &got) && got.value("ok", false) &&
+                        SoundClipBase64Decode(got.value("data_b64", std::string{}), raw, kSoundClipMaxBytes) &&
+                        DecodeSoundClip(reinterpret_cast<const uint8_t*>(raw.data()), raw.size(), pcm);
+        CHECK(dl && pcm.size() == 24000, "Soundboard: outro membro baixa o som e decodifica");
+
+        nlohmann::json rbad, rnoname;
+        const bool bad_rej =
+            add(b, "Lixo", SoundClipBase64Encode(reinterpret_cast<const uint8_t*>("GSB1xxxxxxxx"), 12), rbad) &&
+            !rbad.value("ok", true) && add(b, "", clip_b64, rnoname) && !rnoname.value("ok", true);
+        CHECK(bad_rej, "Soundboard: servidor recusa som inválido e som sem nome");
+
+        // Caio (membro comum) não pode apagar som da Bia
+        c.DropBacklog();
+        c.tcp.SendJsonFrame({{"type", "soundboard_delete"}, {"guild_id", gid}, {"sound_id", sound_b1}});
+        CHECK(c.WaitType("error", 3000), "Soundboard: membro comum não apaga som de outra pessoa");
+
+        // Bia apaga o próprio som
+        b.DropBacklog();
+        b.tcp.SendJsonFrame({{"type", "soundboard_delete"}, {"guild_id", gid}, {"sound_id", sound_b1}});
+        CHECK(b.WaitFor([&](const nlohmann::json& m) {
+                  return m.value("type", std::string{}) == "soundboard_changed" && m["sounds"].size() == 1 &&
+                         m["sounds"][0].value("id", std::string{}) == sound_b2;
+              }, 3000),
+              "Soundboard: quem enviou apaga o próprio som");
+
+        // Sem permissão de mandar mensagem no grupo, não adiciona som
+        own.tcp.SendJsonFrame({{"type", "update_role"}, {"guild_id", gid}, {"role_id", everyone_role},
+                               {"permissions", Perm_ConnectVoice}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        nlohmann::json rdeny;
+        CHECK(add(c, "Proibido", clip_b64, rdeny) && !rdeny.value("ok", true) &&
+                  rdeny.value("error", std::string{}).find("permiss") != std::string::npos,
+              "Soundboard: sem permissão de mandar mensagens, não adiciona som");
+        own.tcp.SendJsonFrame({{"type", "update_role"}, {"guild_id", gid}, {"role_id", everyone_role},
+                               {"permissions", kDefaultEveryonePerms}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        server.Stop();
+    }
+
+    // Reinicia: a lista volta do disco (carregada só no primeiro pedido) e quem gerencia apaga som dos outros
+    {
+        VeloxServer server;
+        server.SetAuthConfig(acfg);
+        CHECK(server.Start(0, st_file, "SoundHub"), "Soundboard: servidor reinicia com o mesmo estado");
+        AudioTestClient own;
+        bool logged = ConnectTls(own.tcp, "127.0.0.1", server.TcpPort(), 2000);
+        nlohmann::json r;
+        if (logged) {
+            // Entra de novo com a conta do dono do app (e-mail e senha)
+            own.tcp.SendJsonFrame({{"type", "auth_login"}, {"email", "dono@sb.test"}, {"password", "SenhaBoa123!"}});
+            logged = own.WaitType("auth_result", 4000, &r) && r.value("ok", false) && own.WaitType("welcome", 4000);
+        }
+        own.DropBacklog();
+        own.tcp.SendJsonFrame({{"type", "soundboard_list"}, {"guild_id", gid}});
+        nlohmann::json l1;
+        const bool persisted = logged && own.WaitType("soundboard_list", 3000, &l1) && l1["sounds"].size() == 1 &&
+                               l1["sounds"][0].value("id", std::string{}) == sound_b2 &&
+                               l1["sounds"][0].value("name", std::string{}) == "Palmas";
+        CHECK(persisted, "Soundboard: sons do grupo ficam salvos no servidor depois de reiniciar");
+
+        own.tcp.SendJsonFrame({{"type", "soundboard_delete"}, {"guild_id", gid}, {"sound_id", sound_b2}});
+        const bool del_ok = own.WaitFor([&](const nlohmann::json& m) {
+            return m.value("type", std::string{}) == "soundboard_changed" && m["sounds"].empty();
+        }, 3000);
+        CHECK(del_ok && !std::filesystem::exists(st_file + ".soundboard/" + sound_b2 + ".gsb"),
+              "Soundboard: quem gerencia o grupo apaga som dos outros (e o arquivo some do disco)");
+        server.Stop();
+    }
+    cleanup();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4841,6 +5209,7 @@ int main(int argc, char** argv) {
     }
     if (argc >= 2 && std::string(argv[1]) == "--audio-bot-only") {
         TestMusicBotServer();
+        TestSoundboard();
         CoUninitialize();
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "BOT/SOUNDBOARD OK" : "BOT/SOUNDBOARD COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
@@ -4882,6 +5251,7 @@ int main(int argc, char** argv) {
     TestV30CropVoiceNoteProcessLoopbackAndMultiViewer();
     TestV31SecurityHardening();
     TestMusicBotServer();
+    TestSoundboard();
     TestScreenShareCursor();
 
     // Benchmarks reais de encode + decode + renderização em hardware na GPU!

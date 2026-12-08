@@ -245,6 +245,7 @@ bool ClientConfig::Load(const std::string& path) {
             audio.stream_output_volume = std::clamp(a.value("stream_output_volume", 0.85f), 0.0f, 1.5f);
             audio.call_sounds_enabled = a.value("call_sounds_enabled", true);
             audio.call_sounds_volume = std::clamp(a.value("call_sounds_volume", 0.85f), 0.0f, 1.5f);
+            audio.soundboard_volume = std::clamp(a.value("soundboard_volume", 0.8f), 0.0f, 1.5f);
             audio.ptt_virtual_key = a.value("ptt_virtual_key", 0x56);
             audio.dsp.input_gain = std::clamp(a.value("input_gain", 1.0f), 0.0f, 3.0f);
             audio.dsp.high_pass_enabled = a.value("high_pass_enabled", true);
@@ -338,6 +339,7 @@ bool ClientConfig::Save(const std::string& path) const {
             {"stream_output_volume", audio.stream_output_volume},
             {"call_sounds_enabled", audio.call_sounds_enabled},
             {"call_sounds_volume", audio.call_sounds_volume},
+            {"soundboard_volume", audio.soundboard_volume},
             {"ptt_virtual_key", audio.ptt_virtual_key},
             {"input_gain", audio.dsp.input_gain},
             {"high_pass_enabled", audio.dsp.high_pass_enabled},
