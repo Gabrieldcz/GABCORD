@@ -334,7 +334,11 @@ void ClientCore::StartEmailConfirmListener() {
 }
 
 void ClientCore::StopCloudFriendsLoop() {
-    cloud_friends_running_.store(false);
+    {
+        std::lock_guard<std::mutex> wk(cloud_friends_wake_mtx_);
+        cloud_friends_running_.store(false);
+    }
+    cloud_friends_wake_cv_.notify_all();
     if (cloud_friends_thread_.joinable()) {
         cloud_friends_thread_.join();
     }
@@ -399,7 +403,10 @@ void ClientCore::StartCloudFriendsLoop() {
             }
 
             bool poll_now = cloud_friends_poll_now_.exchange(false);
-            if (poll_now || last_poll_ms == 0 || (now_ms - last_poll_ms) >= 20000u) {
+            // Janela visível: amigos a cada 20 s. Escondida/na bandeja: a cada 40 s (o mesmo ritmo do
+            // sinal de presença, que não pode atrasar senão o usuário aparece offline)
+            const uint32_t poll_interval_ms = window_visible_.load(std::memory_order_relaxed) ? 20000u : 40000u;
+            if (poll_now || last_poll_ms == 0 || (now_ms - last_poll_ms) >= poll_interval_ms) {
                 AuthServerConfig cfg_copy;
                 std::string tok, uuid;
                 std::vector<std::string> saved_codes;
@@ -458,13 +465,41 @@ void ClientCore::StartCloudFriendsLoop() {
                 }
                 last_poll_ms = now_ms;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            // Dorme até o próximo prazo (próxima consulta ou renovação do token), em vez de acordar 4x por segundo.
+            // RefreshCloudFriendsAsync e StopCloudFriendsLoop acordam na hora.
+            uint32_t wait_ms = 60000u;
+            {
+                const uint32_t now2 = NowSteadyMs();
+                const uint32_t iv = window_visible_.load(std::memory_order_relaxed) ? 20000u : 40000u;
+                const uint32_t since = now2 - last_poll_ms;
+                wait_ms = std::min(wait_ms, since >= iv ? 250u : (iv - since));
+                int64_t refresh_at = 0;
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    refresh_at = cloud_token_refresh_at_ms_;
+                }
+                if (refresh_at > 0) {
+                    const int64_t d = refresh_at - NowEpochMs();
+                    wait_ms = std::min<uint32_t>(wait_ms, d <= 250 ? 250u : static_cast<uint32_t>(std::min<int64_t>(d, 60000)));
+                }
+                wait_ms = std::max(wait_ms, 250u);
+            }
+            {
+                std::unique_lock<std::mutex> wk(cloud_friends_wake_mtx_);
+                cloud_friends_wake_cv_.wait_for(wk, std::chrono::milliseconds(wait_ms), [&] {
+                    return !cloud_friends_running_.load() || cloud_friends_poll_now_.load();
+                });
+            }
         }
     });
 }
 
 void ClientCore::RefreshCloudFriendsAsync() {
-    cloud_friends_poll_now_.store(true);
+    {
+        std::lock_guard<std::mutex> wk(cloud_friends_wake_mtx_);
+        cloud_friends_poll_now_.store(true);
+    }
+    cloud_friends_wake_cv_.notify_all();
 }
 
 bool ClientCore::SendUdpSafe(const void* data, size_t len, const Endpoint& ep) {

@@ -542,6 +542,8 @@ private:
     std::thread email_confirm_thread_;
     std::atomic<bool> cloud_friends_running_{false};
     std::atomic<bool> cloud_friends_poll_now_{false};
+    std::mutex cloud_friends_wake_mtx_;            // a thread de amigos dorme até o próximo prazo
+    std::condition_variable cloud_friends_wake_cv_;
     std::thread cloud_friends_thread_;
     std::atomic<bool> cloud_host_running_{false};
     std::atomic<bool> cloud_host_publish_now_{false};
