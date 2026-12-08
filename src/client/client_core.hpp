@@ -90,9 +90,13 @@ struct ClientSnapshot {
     std::string connected_endpoint;
     std::string transport_mode; // "", "Local", "Direto", "P2P", "Relay TLS 443"
     uint32_t self_peer_id = 0;
+    // rtt/jitter/perda: valor de quando o snapshot foi montado (não entram na chave do cache, senão o
+    // snapshot inteiro seria refeito a cada ping). Para mostrar ao vivo use ClientCore::LiveNetStats().
     uint32_t rtt_ms = 0;
     uint32_t jitter_ms = 0;
     uint8_t packet_loss_pct = 0;
+    bool capture_device_missing = false; // microfone escolhido desconectado: usando o padrão do Windows
+    bool render_device_missing = false;  // saída escolhida desconectada: usando o padrão do Windows
     uint64_t active_voice_guild_id = 0;
     uint64_t active_voice_channel_id = 0;
     uint32_t voice_joined_at_ms = 0;
@@ -320,6 +324,11 @@ public:
     std::shared_ptr<const ClientSnapshot> GetSnapshotPtr() const;
     ClientSnapshot GetSnapshot() const;
     uint64_t StateVersion() const { return state_version_.load(std::memory_order_acquire); }
+    struct NetStats { uint32_t rtt_ms = 0; uint32_t jitter_ms = 0; uint8_t loss_pct = 0; };
+    NetStats LiveNetStats() const {
+        return NetStats{rtt_ms_.load(std::memory_order_relaxed), jitter_ms_.load(std::memory_order_relaxed),
+                        packet_loss_pct_.load(std::memory_order_relaxed)};
+    }
     std::shared_ptr<const ChannelMessageSnapshot> GetChannelMessagesPtr(uint64_t channel_id) const;
     std::vector<ChatMessage> GetChannelMessages(uint64_t channel_id) const;
     void SetUiWakeWindow(HWND hwnd, uint32_t wake_msg = 0);
@@ -467,7 +476,7 @@ private:
     uint32_t voice_joined_at_ms_ = 0;
     uint64_t resume_voice_guild_id_ = 0;
     uint64_t resume_voice_channel_id_ = 0;
-    uint32_t watching_streamer_id_ = 0;
+    std::atomic<uint32_t> watching_streamer_id_{0}; // escrito sob state_mtx_, lido sem trava no caminho de cada pacote UDP
     uint32_t dismissed_streamer_id_ = 0;
     std::atomic<uint32_t> watch_gen_{0};
 

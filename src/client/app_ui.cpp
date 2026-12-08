@@ -3988,6 +3988,7 @@ void AppUI::RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h) 
 
         const float vbsz = S(36.0f);
         ImGui::SetCursorPos(ImVec2(S(5.0f), cur_y + S(6.0f)));
+        const auto net_live = core_->LiveNetStats(); // ping ao vivo (fora do cache do snapshot)
         if (ImGui::InvisibleButton("##open_stage_dock", ImVec2(inner_w - S(134.0f), voice_h - S(14.0f)))) {
             viewing_voice_stage_ = true;
         }
@@ -4000,17 +4001,17 @@ void AppUI::RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h) 
             char tip_title[96], tip_sub[160];
             std::snprintf(tip_title, sizeof(tip_title), "Voz · %s", tmode);
             std::snprintf(tip_sub, sizeof(tip_sub), "Ping %u ms · Jitter %u ms · Perda %u%%\nClique para abrir o palco da call",
-                          snap.rtt_ms, snap.jitter_ms, static_cast<unsigned>(snap.packet_loss_pct));
-            ImU32 scol = (snap.packet_loss_pct >= 8u || snap.rtt_ms >= 220u) ? kColRed
-                       : ((snap.packet_loss_pct >= 3u || snap.rtt_ms >= 130u) ? kColAmber : kColGreen);
+                          net_live.rtt_ms, net_live.jitter_ms, static_cast<unsigned>(net_live.loss_pct));
+            ImU32 scol = (net_live.loss_pct >= 8u || net_live.rtt_ms >= 220u) ? kColRed
+                       : ((net_live.loss_pct >= 3u || net_live.rtt_ms >= 130u) ? kColAmber : kColGreen);
             icons::ShowItemTooltip(tip_title, tip_sub, nullptr, scol, false);
         }
 
-        DrawSignalBars(dl, ImVec2(wp.x + S(13.0f), wp.y + cur_y + S(15.0f)), S(16.0f), snap.rtt_ms, snap.packet_loss_pct);
+        DrawSignalBars(dl, ImVec2(wp.x + S(13.0f), wp.y + cur_y + S(15.0f)), S(16.0f), net_live.rtt_ms, net_live.loss_pct);
 
         if (font_semibold_) ImGui::PushFont(font_semibold_);
-        ImU32 vcol = (snap.packet_loss_pct >= 8u || snap.rtt_ms >= 220u) ? kColRed
-                   : ((snap.packet_loss_pct >= 3u || snap.rtt_ms >= 130u) ? kColAmber : kColGreen);
+        ImU32 vcol = (net_live.loss_pct >= 8u || net_live.rtt_ms >= 220u) ? kColRed
+                   : ((net_live.loss_pct >= 3u || net_live.rtt_ms >= 130u) ? kColAmber : kColGreen);
         dl->AddText(ImVec2(wp.x + S(38.0f), wp.y + cur_y + S(13.0f)), vcol, "Voz conectada");
         if (font_semibold_) ImGui::PopFont();
 
@@ -4018,8 +4019,8 @@ void AppUI::RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h) 
                               ? FormatCallDuration(now_ms_dock - snap.voice_joined_at_ms)
                               : std::string{};
         char sub_v[160];
-        if (!dur.empty() && snap.rtt_ms > 0) {
-            std::snprintf(sub_v, sizeof(sub_v), "%s · %s · %u ms", vname.c_str(), dur.c_str(), snap.rtt_ms);
+        if (!dur.empty() && net_live.rtt_ms > 0) {
+            std::snprintf(sub_v, sizeof(sub_v), "%s · %s · %u ms", vname.c_str(), dur.c_str(), net_live.rtt_ms);
         } else if (!dur.empty()) {
             std::snprintf(sub_v, sizeof(sub_v), "%s · %s", vname.c_str(), dur.c_str());
         } else {
@@ -9561,11 +9562,12 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             const std::string tr = snap.transport_mode.empty()
                                        ? (snap.conn_state == ConnectionState::Connected ? "Direto" : "Desconectado")
                                        : snap.transport_mode;
+            const auto net_now = core_->LiveNetStats();
             char ram_buf[48], cpu_buf[48], net_buf[96], gpu_buf[64];
             std::snprintf(ram_buf, sizeof(ram_buf), "%.1f MB", mem_mb);
             std::snprintf(cpu_buf, sizeof(cpu_buf), "%.1f%%", cpu_pct);
             std::snprintf(net_buf, sizeof(net_buf), "%u ms · Jitter %u ms · Perda %u%%",
-                          snap.rtt_ms, snap.jitter_ms, static_cast<unsigned>(snap.packet_loss_pct));
+                          net_now.rtt_ms, net_now.jitter_ms, static_cast<unsigned>(net_now.loss_pct));
             std::snprintf(gpu_buf, sizeof(gpu_buf), "%zu / %zu texturas (LRU)", media_cache_.EntryCount(), media_cache_.MaxEntries());
 
             struct TelemRow { const char* label; std::string value; ImU32 color; };
@@ -9573,7 +9575,7 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
                 { "Memória RAM (Working Set)", ram_buf, mem_mb < 90.0f ? kColGreen : (mem_mb < 150.0f ? kColAmber : kColRed) },
                 { "Uso de CPU (GABCORD)",      cpu_buf, cpu_pct < 3.0f ? kColGreen : (cpu_pct < 8.0f ? kColAmber : kColRed) },
                 { "Rota de conexão ativa",     tr,      snap.conn_state == ConnectionState::Connected ? kColGreen : kColTextSecondary },
-                { "Latência / Rede",           net_buf, (snap.rtt_ms < 70 && snap.packet_loss_pct == 0) ? kColGreen : kColAmber },
+                { "Latência / Rede",           net_buf, (net_now.rtt_ms < 70 && net_now.loss_pct == 0) ? kColGreen : kColAmber },
                 { "Cache de mídia GPU",        gpu_buf, kColTextSecondary },
                 { "Motor de áudio",            "WASAPI Event-Driven + RNNoise", kColTextSecondary }
             };

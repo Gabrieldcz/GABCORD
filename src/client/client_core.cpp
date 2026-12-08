@@ -4390,6 +4390,19 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
 
         Endpoint uep;
         std::string auto_code;
+        // DNS fora da trava: resolver o host pode levar centenas de ms e travaria a interface e o UDP
+        Endpoint resolved_udp_ep;
+        bool resolve_udp = false;
+        bool resolved_ok = false;
+        {
+            std::string host_copy;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                resolve_udp = !using_rudp_tunnel_;
+                host_copy = connected_host_;
+            }
+            if (resolve_udp) resolved_ok = ResolveEndpoint(host_copy, uport, resolved_udp_ep, AF_UNSPEC);
+        }
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
             self_peer_id_ = pid;
@@ -4400,8 +4413,8 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
             status_message_ = using_cloud_relay_
                 ? ("Conectado via Relay (Nuvem) em " + sname)
                 : (using_rudp_tunnel_ ? ("Conectado via P2P em " + sname) : ("Conectado em " + sname));
-            if (!using_rudp_tunnel_) {
-                ResolveEndpoint(connected_host_, uport, server_udp_ep_, AF_UNSPEC);
+            if (resolve_udp && resolved_ok && !using_rudp_tunnel_) {
+                server_udp_ep_ = resolved_udp_ep;
             }
             uep = server_udp_ep_;
             auto_code = pending_auto_join_code_;
@@ -5053,11 +5066,7 @@ void ClientCore::UdpRecvLoop() {
         if (ptype == UdpPacketType::StreamAudio) {
             UdpAudioPacketHeader hdr;
             if (DeserializeUdpAudioHeader(data, n, hdr)) {
-                uint32_t watch_id = 0;
-                {
-                    std::lock_guard<std::mutex> lk(state_mtx_);
-                    watch_id = watching_streamer_id_;
-                }
+                const uint32_t watch_id = watching_streamer_id_.load(std::memory_order_relaxed); // sem trava a cada pacote
                 if (watch_id == hdr.sender_id) {
                     audio_.PushRemoteStreamAudioPacket(hdr.seq, data + kUdpAudioHeaderSize, hdr.payload_len);
                 }
@@ -5073,11 +5082,7 @@ void ClientCore::UdpRecvLoop() {
                 return;
             }
 
-            uint32_t watch_id = 0;
-            {
-                std::lock_guard<std::mutex> lk(state_mtx_);
-                watch_id = watching_streamer_id_;
-            }
+            const uint32_t watch_id = watching_streamer_id_.load(std::memory_order_relaxed); // sem trava a cada fragmento
             if (watch_id == 0) {
                 if (active_watch_id != 0) {
                     reassembler.Reset();
@@ -6010,13 +6015,15 @@ std::shared_ptr<const ClientSnapshot> ClientCore::GetSnapshotPtr() const {
     const bool cur_failover = host_is_failover_.load(std::memory_order_relaxed);
     const uint16_t cur_hport = local_server_.TcpPort();
     const bool cur_muted_spk = audio_.IsSpeakingWhileMuted();
+    const bool cur_cap_missing = audio_.IsCaptureDeviceMissing();
+    const bool cur_ren_missing = audio_.IsRenderDeviceMissing();
 
     {
         std::lock_guard<std::mutex> clk(snap_cache_mtx_);
+        // rtt/jitter/perda ficam fora da chave: mudam a cada ping e refariam o snapshot inteiro (a interface lê ao vivo)
         if (cached_snap_ && cached_snap_ver_ == cur_ver &&
-            cached_snap_->rtt_ms == cur_rtt &&
-            cached_snap_->jitter_ms == cur_jit &&
-            cached_snap_->packet_loss_pct == cur_loss &&
+            cached_snap_->capture_device_missing == cur_cap_missing &&
+            cached_snap_->render_device_missing == cur_ren_missing &&
             cached_snap_->local_streaming == cur_stream &&
             cached_snap_->local_preview == cur_prev &&
             cached_snap_->auth_google_waiting == cur_google &&
@@ -6048,6 +6055,8 @@ std::shared_ptr<const ClientSnapshot> ClientCore::GetSnapshotPtr() const {
         s->rtt_ms = cur_rtt;
         s->jitter_ms = cur_jit;
         s->packet_loss_pct = cur_loss;
+        s->capture_device_missing = cur_cap_missing;
+        s->render_device_missing = cur_ren_missing;
         s->active_voice_guild_id = active_voice_guild_id_;
         s->active_voice_channel_id = active_voice_channel_id_;
         s->voice_joined_at_ms = voice_joined_at_ms_;
