@@ -3991,15 +3991,23 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                                           peer.server_deafened ? kColRed : kColTextMuted, true);
                     rx -= S(6.0f);
                 }
+                // Mic mutado ou equalizador de voz: espaço fixo (o ping não pula quando a pessoa fala) e
+                // folga de 10 px até o ping, que também é feito de barrinhas verdes e parecia "sobrescrito"
                 if (peer.muted || peer.server_muted) {
-                    rx -= S(16.0f);
+                    rx -= S(9.0f);
                     icons::DrawMic(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(15.0f),
                                    peer.server_muted ? kColRed : kColTextMuted, true);
-                    rx -= S(4.0f);
+                    rx -= S(9.0f) + S(10.0f);
+                } else if (!IsBotPeerId(peer.id)) {
+                    rx -= S(8.0f);
+                    if (speaking) {
+                        icons::DrawVoiceWave(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(14.0f), kColGreen, now_ms_vc, peer.id);
+                    }
+                    rx -= S(8.0f) + S(10.0f);
                 } else if (speaking) {
-                    rx -= S(16.0f);
+                    rx -= S(8.0f);
                     icons::DrawVoiceWave(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(14.0f), kColGreen, now_ms_vc, peer.id);
-                    rx -= S(6.0f);
+                    rx -= S(8.0f) + S(6.0f);
                 }
 
                 if (PeerOnMobile(peer)) {
@@ -7031,7 +7039,11 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     ImGui::SetCursorPosY(std::round((composer_h - input_h) * 0.5f));
     ImGuiIO& cio = ImGui::GetIO();
     const bool saved_ctrl = cio.KeyCtrl;
-    if (cio.KeyShift) cio.KeyCtrl = true;
+    // Só no Enter: com o Ctrl "apertado" o ImGui ignora as letras, e Shift+letra (maiúscula, @, ?) não saía
+    if (cio.KeyShift && !cio.KeyCtrl &&
+        (ImGui::IsKeyDown(ImGuiKey_Enter) || ImGui::IsKeyDown(ImGuiKey_KeypadEnter))) {
+        cio.KeyCtrl = true;
+    }
     bool submitted = ImGui::InputTextMultiline("##msg_input", buf_chat_input_, sizeof(buf_chat_input_),
                                                ImVec2(std::max(S(100.0f), w - S(32.0f) - btn_sz * 4.0f - S(28.0f)), input_h),
                                                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CtrlEnterForNewLine |
@@ -9102,7 +9114,9 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             } else {
                 std::snprintf(db_str, sizeof(db_str), "%.0f dB", std::max(-90.0f, db));
             }
-            ImGui::SameLine(std::max(row_x0 + S(140.0f), row_x0 + row_aw - ImGui::CalcTextSize(db_str).x));
+            // Nunca encosta no rótulo: começa depois dele (com folga) mesmo que a janela esteja estreita
+            const float label_end = row_x0 + ImGui::CalcTextSize("NÍVEL DO MICROFONE").x + S(16.0f);
+            ImGui::SameLine(std::max(label_end, row_x0 + row_aw - ImGui::CalcTextSize(db_str).x));
             ImGui::TextColored(core_->Audio().IsLocalSpeaking() ? ImGui::ColorConvertU32ToFloat4(kColGreen)
                                                                 : ImGui::ColorConvertU32ToFloat4(kColTextSecondary),
                                "%s", db_str);
