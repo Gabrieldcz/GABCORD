@@ -239,6 +239,8 @@ public final class LoginScreen extends Screen {
 
     // ------------------------------------------------------------------ Google (mesmo retorno do PC: 127.0.0.1:47891)
     private static volatile ServerSocket googleServer;
+    /** Link que o Chrome entende para abrir o app de volta (gabcord:// já está no manifesto). */
+    private static final String VOLTAR = "intent://login#Intent;scheme=gabcord;package=com.gabcord.app;end";
 
     private void google() {
         if (working) return;
@@ -275,6 +277,19 @@ public final class LoginScreen extends Screen {
                         int ch;
                         while ((ch = in.read()) >= 0 && ch != '\n') req.append((char) ch);
                         String line = req.toString();
+                        // Lê o resto do pedido (cabeçalhos, até a linha vazia) antes de responder: fechar com
+                        // dados não lidos derruba a conexão (RST) e o navegador fica sem resposta
+                        try {
+                            int lineLen = 0;
+                            while ((ch = in.read()) >= 0) {
+                                if (ch == '\n') {
+                                    if (lineLen == 0) break;
+                                    lineLen = 0;
+                                } else if (ch != '\r') {
+                                    lineLen++;
+                                }
+                            }
+                        } catch (java.net.SocketTimeoutException ignored) {}
                         String target = line.split(" ").length > 1 ? line.split(" ")[1] : "";
                         if (target.startsWith("/callback")) {
                             int q = target.indexOf('?');
@@ -288,7 +303,10 @@ public final class LoginScreen extends Screen {
                         }
                         String html = "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
                                 + "<body style='background:#111214;color:#f2f3f5;font-family:sans-serif;text-align:center;padding-top:30vh'>"
-                                + "<h2>" + (codeStr != null ? "Pronto! Pode voltar para o GABCORD." : "Algo deu errado. Volte ao app.") + "</h2></body>";
+                                + "<h2>" + (codeStr != null ? "Pronto! Pode voltar para o GABCORD." : "Algo deu errado. Volte ao app.") + "</h2>"
+                                + "<a href='" + VOLTAR + "' style='display:inline-block;margin-top:24px;padding:14px 28px;"
+                                + "background:#e0393e;color:#fff;border-radius:12px;text-decoration:none;font-size:18px'>"
+                                + "Voltar para o GABCORD</a></body>";
                         byte[] body = html.getBytes("UTF-8");
                         OutputStream o = s.getOutputStream();
                         o.write(("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + body.length
@@ -318,8 +336,10 @@ public final class LoginScreen extends Screen {
                 try {
                     server.close();
                 } catch (Exception ignored) {}
+                LoginService.stop(act.getApplicationContext());
             }
         });
+        LoginService.start(act.getApplicationContext());
         act.openUrl(url);
     }
 }
