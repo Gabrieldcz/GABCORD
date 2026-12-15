@@ -53,7 +53,8 @@ Uso Agora() {
 }
 
 // Compara depois do aquecimento (1/4 dos ciclos) com o fim: cache e pool do Windows enchem no começo e não contam
-void Repete(const char* nome, int ciclos, const std::function<bool(int)>& ciclo) {
+// cache_mb: o driver da placa enche um cache de ~20 a 40 MB nos primeiros 60 ciclos e para ali (medido até 150)
+void Repete(const char* nome, int ciclos, const std::function<bool(int)>& ciclo, double cache_mb = 4.0) {
     const int aquece = std::max(5, ciclos / 4);
     Uso base;
     int falhas = 0;
@@ -73,7 +74,7 @@ void Repete(const char* nome, int ciclos, const std::function<bool(int)>& ciclo)
     const Uso fim = Agora();
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const bool ok = falhas == 0 && fim.handles - base.handles < ciclos / 8 + 8 && fim.threads - base.threads < 6 &&
-                    fim.gdi - base.gdi < 5 && fim.user - base.user < 5 && fim.mb - base.mb < 4.0 + ciclos * 0.02;
+                    fim.gdi - base.gdi < 5 && fim.user - base.user < 5 && fim.mb - base.mb < cache_mb + ciclos * 0.02;
     std::printf("  [%s] %s, %d vezes: handles %+ld, threads %+ld, GDI %+ld, USER %+ld, memória %+.1f MB (%.0f ms por vez, %d falhas)\n",
                 ok ? "PASS" : "FAIL", nome, ciclos, fim.handles - base.handles, fim.threads - base.threads,
                 fim.gdi - base.gdi, fim.user - base.user, fim.mb - base.mb, 1000.0 * s / (aquece + ciclos), falhas);
@@ -186,8 +187,8 @@ int RunResistenciaTests(int ciclos, bool camera) {
         cap.AcquireFrame(&tex, 30, novo);
         cap.Shutdown();
         return true;
-    });
-    Repete("Encoder da placa de vídeo + decoder da placa", ciclos / 2, [&](int i) { return EncodeDecode(1280, 720, true, true, i); });
+    }, 48.0);
+    Repete("Encoder da placa de vídeo + decoder da placa", ciclos / 2, [&](int i) { return EncodeDecode(1280, 720, true, true, i); }, 48.0);
     Repete("Encoder e decoder da câmera (CPU)", ciclos, [&](int i) { return EncodeDecode(640, 360, false, false, i); });
     if (camera) {
         Repete("Câmera de verdade", ciclos / 4, [&](int) {
