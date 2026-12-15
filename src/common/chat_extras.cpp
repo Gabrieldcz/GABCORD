@@ -97,6 +97,23 @@ bool MessageMentionsSelf(const std::string& content, const std::string& handle, 
            ContainsMentionWord(content, handle) || ContainsMentionWord(content, username);
 }
 
+size_t MentionTokenLength(const std::string& text, size_t at) {
+    if (at >= text.size() || text[at] != '@') return 0;
+    if (at > 0 && IsMentionNameByte(static_cast<unsigned char>(text[at - 1]))) return 0;
+    size_t e = at + 1;
+    while (e < text.size()) {
+        const unsigned char c = static_cast<unsigned char>(text[e]);
+        if (IsMentionNameByte(c)) {
+            ++e;
+        } else if (c == '.' && e + 1 < text.size() && IsMentionNameByte(static_cast<unsigned char>(text[e + 1]))) {
+            ++e; // "@gab.silva" continua; "@gab." para antes do ponto
+        } else {
+            break;
+        }
+    }
+    return e > at + 1 ? e - at : 0;
+}
+
 // ---------------------------------------------------------------------------
 // Enquete
 // ---------------------------------------------------------------------------

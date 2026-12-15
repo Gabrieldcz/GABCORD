@@ -5091,17 +5091,13 @@ void AppUI::RenderFormattedChatText(const std::string& content_in, const GuildIn
                     continue;
                 }
             }
-            if (line[i] == '@' && (i == 0 || std::isspace(static_cast<unsigned char>(line[i - 1])))) {
-                size_t end = i + 1;
-                while (end < line.size()) {
-                    unsigned char ch = static_cast<unsigned char>(line[end]);
-                    if (std::isalnum(ch) || ch == '_' || ch == '-' || ch == '.' || ch >= 0x80) ++end;
-                    else break;
-                }
-                if (end > i + 1) {
+            if (line[i] == '@') {
+                // Mesmas regras do aviso de menção: "@gab." destaca só "@gab" e "(@gab)" também vira pílula
+                const size_t mlen = MentionTokenLength(line, i);
+                if (mlen > 0) {
                     flush_plain();
-                    segs.push_back({SegKind::Mention, line.substr(i, end - i)});
-                    i = end;
+                    segs.push_back({SegKind::Mention, line.substr(i, mlen)});
+                    i += mlen;
                     continue;
                 }
             }

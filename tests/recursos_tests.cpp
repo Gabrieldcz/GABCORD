@@ -47,6 +47,14 @@ void TestMentions() {
            "Menção: @everyone, @here, handle; sem arroba nunca");
 }
 
+void TestMentionToken() {
+    RCHECK(MentionTokenLength("chama o @gab.", 8) == 4, "Pílula de menção: ponto final fica fora (@gab.)");
+    RCHECK(MentionTokenLength("(@gab)", 1) == 4, "Pílula de menção: (@gab) vira menção");
+    RCHECK(MentionTokenLength("@gab.silva oi", 0) == 10, "Pílula de menção: @gab.silva é um nome só");
+    RCHECK(MentionTokenLength("email@gab.com", 5) == 0, "Pílula de menção: e-mail não vira menção");
+    RCHECK(MentionTokenLength("@ sozinho", 0) == 0, "Pílula de menção: @ sozinho não vira menção");
+}
+
 void TestPollParser() {
     PollSpec ps;
     std::string err;
@@ -280,6 +288,7 @@ int RunRecursosTests() {
     TestPollParser();
     TestSpoilers();
     TestEllipsize();
+    TestMentionToken();
     TestChatLinks();
     TestEmojiAndActivity();
     TestGameDetection();
