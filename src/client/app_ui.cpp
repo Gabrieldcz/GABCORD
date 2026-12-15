@@ -5513,7 +5513,12 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     std::string self_u_low = core_->Config().username;
     for (char& c : self_u_low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
-    uint32_t prev_author = UINT32_MAX;
+    // Autor pela conta (o id de peer muda a cada conexão e pode ser reaproveitado por outra pessoa)
+    auto author_key_of = [](const ChatMessage& cm) -> uint64_t {
+        return cm.author_account_id != 0 ? cm.author_account_id
+                                         : (0x8000000000000000ull | static_cast<uint64_t>(cm.author_id));
+    };
+    uint64_t prev_author = UINT64_MAX;
     int64_t prev_ts = 0;
     int64_t prev_day = -1;
     const int64_t now_epoch_chat = NowEpochMs();
@@ -5576,7 +5581,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         int64_t cur_day = LocalDayKey(m.timestamp_ms);
         if (m.timestamp_ms > 0 && cur_day != prev_day) {
             prev_day = cur_day;
-            prev_author = UINT32_MAX; // Sempre mostra o cabeçalho completo depois do separador de data
+            prev_author = UINT64_MAX; // Sempre mostra o cabeçalho completo depois do separador de data
             ImGui::Dummy(ImVec2(0, S(8.0f)));
             ImVec2 dp = ImGui::GetCursorScreenPos();
             std::string dlabel = FormatDateDayLabel(m.timestamp_ms, today_day_key, yesterday_day_key);
@@ -5597,7 +5602,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
         if (!new_divider_drawn && new_msgs_after_id_ != 0 && m.id > new_msgs_after_id_ && search_filter_low.empty()) {
             new_divider_drawn = true;
-            prev_author = UINT32_MAX;
+            prev_author = UINT64_MAX;
             ImGui::Dummy(ImVec2(0, S(6.0f)));
             ImVec2 np = ImGui::GetCursorScreenPos();
             if (font_small_) ImGui::PushFont(font_small_);
@@ -5614,7 +5619,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         if (head_grew && m.id == last_chat_head_id_) old_head_new_y = ImGui::GetCursorPosY();
 
         // Nunca agrupa respostas, para o cabeçalho da resposta sempre aparecer claramente
-        bool grouped = (m.reply_to_id == 0 && m.author_id == prev_author && (m.timestamp_ms - prev_ts) < 180000);
+        bool grouped = (m.reply_to_id == 0 && author_key_of(m) == prev_author && (m.timestamp_ms - prev_ts) < 180000);
         if (!grouped) ImGui::Dummy(ImVec2(0, S(8.0f)));
 
         ImGui::PushID(static_cast<int>(m.id & 0x7FFFFFFFu));
@@ -6353,7 +6358,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
         ImGui::PopID();
 
-        prev_author = m.author_id;
+        prev_author = author_key_of(m);
         prev_ts = m.timestamp_ms;
     }
     ImGui::PopID(); // "##msg_rows"
