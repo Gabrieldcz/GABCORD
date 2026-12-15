@@ -1735,6 +1735,7 @@ void AudioEngine::RenderLoop() {
         HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
         uint32_t last_active_audio_ms = NowSteadyMs();
         bool dev_failed = false; // a saída deu erro (fone desconectado, driver travou): reabre com uma pausa curta
+        float applied_master_vol = -1.0f; // volume geral do último quadro (mudança vira rampa); < 0 = ainda nenhum
 
         while (running_.load() && !restart_render_.load()) {
             UINT32 padding = 0;
@@ -1919,12 +1920,20 @@ void AudioEngine::RenderLoop() {
             }
             if (frame_had_audio) {
                 auto* dst = reinterpret_cast<float*>(out_buf);
-                for (int i = 0; i < kAudioFrameSamples * 2; ++i) {
+                // Volume geral em rampa ao longo do quadro: arrastar o controle de saída estalava como o por pessoa
+                const float g0 = (applied_master_vol < 0.0f) ? master_vol : applied_master_vol;
+                const float g_step = (master_vol - g0) / static_cast<float>(kAudioFrameSamples);
+                float g = g0;
+                for (int i = 0; i < kAudioFrameSamples; ++i) {
+                    g += g_step;
                     // Satura suave acima de 0,90 e encosta em 0,99 (sem o degrau que estalava nos picos)
-                    dst[i] = SoftClipSample(mix_stereo[i] * master_vol, 0.90f, 0.99f);
+                    dst[i * 2] = SoftClipSample(mix_stereo[i * 2] * g, 0.90f, 0.99f);
+                    dst[i * 2 + 1] = SoftClipSample(mix_stereo[i * 2 + 1] * g, 0.90f, 0.99f);
                 }
+                applied_master_vol = master_vol;
                 render_client->ReleaseBuffer(kAudioFrameSamples, 0);
             } else {
+                applied_master_vol = master_vol; // em silêncio a mudança não se ouve: a próxima fala já sai no valor novo
                 // Dica de quadro silencioso com zero CPU para o Windows Audio Engine (pula o loop float de 1920 amostras!)
                 render_client->ReleaseBuffer(kAudioFrameSamples, AUDCLNT_BUFFERFLAGS_SILENT);
             }
