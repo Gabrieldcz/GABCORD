@@ -3,6 +3,7 @@
 
 #include "client/client_config.hpp"
 #include "common/app_version.hpp"
+#include "common/net_socket.hpp"
 #include "common/protocol.hpp"
 
 #include <nlohmann/json.hpp>
@@ -98,6 +99,33 @@ void TestConfigLoadWithNulls() {
     std::filesystem::remove(f, ec);
 }
 
+void TestSendFrameWithBadUtf8() {
+    WinsockGuard wsa;
+    TcpSocket listener;
+    uint16_t port = 0;
+    bool sent = false, got = false, threw = false;
+    std::string text;
+    if (listener.Listen(0, "127.0.0.1") && (port = listener.BoundPort()) != 0) {
+        TcpSocket cli;
+        if (cli.Connect("127.0.0.1", port, 2000)) {
+            TcpSocket srv;
+            if (listener.Accept(srv, nullptr, 2000)) {
+                try {
+                    // "ã" partido no meio: antes o dump() lançava e derrubava quem mandou
+                    sent = cli.SendJsonFrame(nlohmann::json{{"type", "chat"}, {"text", std::string("ol\xC3")}});
+                } catch (...) {
+                    threw = true;
+                }
+                nlohmann::json in;
+                got = srv.RecvJsonFrame(in, 2000) == 1;
+                if (got) text = in.value("text", std::string{});
+            }
+        }
+    }
+    NCHECK(!threw && sent && got && text.rfind("ol", 0) == 0 && IsValidUtf8(text),
+           "Quadro TCP: texto com UTF-8 quebrado é enviado (caractere trocado) em vez de derrubar o app");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -108,5 +136,6 @@ int RunNucleoTests() {
     TestCompareVersionsHuge();
     TestPeerInfoUtf8Cut();
     TestConfigLoadWithNulls();
+    TestSendFrameWithBadUtf8();
     return g_nuc_failures;
 }
