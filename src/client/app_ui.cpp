@@ -3923,9 +3923,13 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
         ldl->AddText(ImVec2(thp.x + S(22.0f), thp.y + std::round((S(28.0f) - ImGui::GetTextLineHeight()) * 0.5f)),
                      tcat_col, "CANAIS DE TEXTO");
         if (font_small_) ImGui::PopFont();
+        // Só para quem pode criar: os outros preenchiam tudo para o servidor recusar no fim
+        const bool can_add_channel = GuildMemberHasPermission(*active_guild, snap.self_account.account_id,
+                                                              snap.self_account.is_app_owner, Perm_ManageChannels);
         ImGui::SameLine(list_avail_w - S(36.0f));
         ImGui::SetCursorPosY(cat_y);
-        if (icons::IconButton("##add_tch", ImVec2(S(28.0f), S(28.0f)), 0, kColHoverRow,
+        if (!can_add_channel) ImGui::Dummy(ImVec2(S(28.0f), S(28.0f)));
+        else if (icons::IconButton("##add_tch", ImVec2(S(28.0f), S(28.0f)), 0, kColHoverRow,
                               [this](ImDrawList* d, ImVec2 c, bool h) {
                                   icons::DrawPlus(d, c, S(15.0f), h ? kColTextPrimary : kColTextMuted);
                               }, "Criar canal de texto", S(6.0f))) {
@@ -4028,7 +4032,8 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
         if (font_small_) ImGui::PopFont();
         ImGui::SameLine(list_avail_w - S(36.0f));
         ImGui::SetCursorPosY(vy);
-        if (icons::IconButton("##add_vch", ImVec2(S(28.0f), S(28.0f)), 0, kColHoverRow,
+        if (!can_add_channel) ImGui::Dummy(ImVec2(S(28.0f), S(28.0f)));
+        else if (icons::IconButton("##add_vch", ImVec2(S(28.0f), S(28.0f)), 0, kColHoverRow,
                               [this](ImDrawList* d, ImVec2 c, bool h) {
                                   icons::DrawPlus(d, c, S(15.0f), h ? kColTextPrimary : kColTextMuted);
                               }, "Criar canal de voz", S(6.0f))) {
