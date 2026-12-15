@@ -145,8 +145,9 @@ void AppUI::RenderBotNowPlayingCard(const PeerInfo& bot, const ClientSnapshot& s
     if (ImGui::Button("Parar", ImVec2(bw, 0))) core_->SendBotControl(guild_id, "stop");
     ui::PopDangerBtn();
     int vol = bot_vol_drag_ >= 0 ? bot_vol_drag_ : bot.np_volume;
-    ImGui::SetNextItemWidth(inner);
-    if (ImGui::SliderInt("##npvol", &vol, 0, 200, "Volume %d%%")) bot_vol_drag_ = vol;
+    // O valor fica ao lado do trilho: dentro dele a bolinha cobre
+    ImGui::SetNextItemWidth(inner - ImGui::CalcTextSize("Som 200%").x - S(8.0f));
+    if (ImGui::SliderInt("##npvol", &vol, 0, 200, "")) bot_vol_drag_ = vol;
     if (ImGui::IsItemDeactivatedAfterEdit()) {
         core_->SendBotControl(guild_id, "volume", vol); // manda só ao soltar (não inunda o servidor)
         bot_vol_drag_ = vol;
@@ -155,6 +156,9 @@ void AppUI::RenderBotNowPlayingCard(const PeerInfo& bot, const ClientSnapshot& s
                (bot.np_volume == bot_vol_drag_ || NowSteadyMs() - bot_vol_hold_ms_ > 2000u)) {
         bot_vol_drag_ = -1; // o servidor confirmou (ou não respondeu): volta a seguir o volume dele
     }
+    ImGui::SameLine(0.0f, S(8.0f));
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("Som %d%%", vol);
     ImGui::EndDisabled();
     if (!can_ctl && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_ChildWindows)) {
         ImGui::SetTooltip("Entre na call do GABBOT para controlar a música");
@@ -270,16 +274,22 @@ void AppUI::RenderExtrasSettings() {
     if (e.auto_away) {
         int mins = static_cast<int>(e.auto_away_minutes);
         ImGui::SetNextItemWidth(S(260.0f));
-        if (ImGui::SliderInt("##away_min", &mins, 5, 60, "depois de %d min sem mexer")) {
+        if (ImGui::SliderInt("##away_min", &mins, 5, 60, "")) {
             e.auto_away_minutes = static_cast<uint32_t>(mins);
             changed = true;
         }
+        ImGui::SameLine(0.0f, S(10.0f));
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("depois de %d min sem mexer", mins);
         hint("Volta para Online sozinho quando você mexer no mouse ou no teclado. Com jogo aberto não fica ausente.");
     }
 
     section("VOZ (APERTAR PARA FALAR)");
     ImGui::SetNextItemWidth(S(260.0f));
-    changed |= ImGui::SliderInt("##ptt_rel", &e.ptt_release_ms, 0, 1000, "continua %d ms depois de soltar");
+    changed |= ImGui::SliderInt("##ptt_rel", &e.ptt_release_ms, 0, 1000, "");
+    ImGui::SameLine(0.0f, S(10.0f));
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("continua %d ms depois de soltar", e.ptt_release_ms);
     changed |= ImGui::Checkbox("Bipe ao apertar e soltar a tecla", &e.ptt_beep);
     hint("Segurar um pouquinho depois de soltar evita cortar o fim da frase. Só vale quando \"Apertar para falar\" está ligado em Voz e Áudio.");
 
