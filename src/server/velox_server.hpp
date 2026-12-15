@@ -264,6 +264,7 @@ private:
     void HandleAuthRegister(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg);
     void HandleAuthResendCode(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg);
     void HandleAuthGoogle(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg);
+    void HandleAuthLogin(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg);
     void HandleDisconnect(const std::shared_ptr<ClientSession>& session);
 
     bool SendToClient(const std::shared_ptr<ClientSession>& session, const nlohmann::json& j);

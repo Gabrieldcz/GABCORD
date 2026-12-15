@@ -2907,6 +2907,59 @@ void VeloxServer::HandleAuthResendCode(const std::shared_ptr<ClientSession>& ses
     });
 }
 
+void VeloxServer::HandleAuthLogin(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
+    const std::string email_or_handle = NormalizeEmail(msg.value("email", std::string{}));
+    const std::string handle_key = NormalizeHandle(msg.value("email", std::string{}));
+    const std::string password = msg.value("password", std::string{});
+    auto bad_login = [&]() {
+        SendToClient(session, nlohmann::json{
+            {"type", "auth_result"}, {"ok", false}, {"needs_verification", false},
+            {"message", "E-mail ou senha inválidos."}
+        });
+    };
+
+    // 1. Acha a conta e copia o hash da senha (rápido, na trava)
+    uint64_t aid = 0;
+    std::string stored_hash;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        for (const auto& [id, acc] : accounts_) {
+            if (acc.email == email_or_handle || (!handle_key.empty() && acc.handle == handle_key)) {
+                aid = id;
+                stored_hash = acc.password_hash;
+                break;
+            }
+        }
+    }
+    // 2. PBKDF2 de 100 mil voltas FORA de state_mtx_ (na VM de 1/8 de OCPU leva quase 1 s: antes travava chat e voz)
+    if (aid == 0 || stored_hash.empty() || !VerifyPasswordPbkdf2(password, stored_hash)) {
+        bad_login();
+        return;
+    }
+
+    // 3. Confirma que a conta não mudou de senha nesse meio-tempo e completa o login
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    auto it = accounts_.find(aid);
+    if (it == accounts_.end() || it->second.password_hash != stored_hash) {
+        bad_login();
+        return;
+    }
+    StoredAccount& found = it->second;
+    if (!found.email_verified) {
+        SendToClient(session, nlohmann::json{
+            {"type", "auth_result"}, {"ok", false}, {"needs_verification", true},
+            {"email", found.email},
+            {"message", "Confirme o código de 6 dígitos enviado para " + found.email + "."}
+        });
+        return;
+    }
+
+    std::string raw_tok = GenerateRandomHexToken(32);
+    found.session_token_hash = Sha256Hex(raw_tok);
+    SaveAccountsLocked();
+    CompleteAuthenticatedLoginLocked(session, found, raw_tok);
+}
+
 void VeloxServer::HandleAuthGoogle(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
     const std::string access_token = msg.value("access_token", std::string{});
     const std::string desired_handle = NormalizeHandle(msg.value("desired_handle", std::string{}));
@@ -3341,6 +3394,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     if (type == "auth_register") { HandleAuthRegister(session, msg); return; }
     if (type == "auth_resend_code") { HandleAuthResendCode(session, msg); return; }
     if (type == "auth_google") { HandleAuthGoogle(session, msg); return; }
+    if (type == "auth_login") { HandleAuthLogin(session, msg); return; }
 
     std::lock_guard<std::mutex> lk(state_mtx_);
 
@@ -3381,41 +3435,6 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         found->email_verified = true;
         found->pending_code_hash.clear();
         found->failed_code_attempts = 0;
-        std::string raw_tok = GenerateRandomHexToken(32);
-        found->session_token_hash = Sha256Hex(raw_tok);
-        SaveAccountsLocked();
-        CompleteAuthenticatedLoginLocked(session, *found, raw_tok);
-        return;
-    }
-
-    if (type == "auth_login") {
-        std::string email_or_handle = NormalizeEmail(msg.value("email", std::string{}));
-        std::string handle_key = NormalizeHandle(msg.value("email", std::string{}));
-        std::string password = msg.value("password", std::string{});
-
-        StoredAccount* found = nullptr;
-        for (auto& [id, acc] : accounts_) {
-            if (acc.email == email_or_handle || (!handle_key.empty() && acc.handle == handle_key)) {
-                found = &acc;
-                break;
-            }
-        }
-        if (!found || found->password_hash.empty() || !VerifyPasswordPbkdf2(password, found->password_hash)) {
-            SendToClient(session, nlohmann::json{
-                {"type", "auth_result"}, {"ok", false}, {"needs_verification", false},
-                {"message", "E-mail ou senha inválidos."}
-            });
-            return;
-        }
-        if (!found->email_verified) {
-            SendToClient(session, nlohmann::json{
-                {"type", "auth_result"}, {"ok", false}, {"needs_verification", true},
-                {"email", found->email},
-                {"message", "Confirme o código de 6 dígitos enviado para " + found->email + "."}
-            });
-            return;
-        }
-
         std::string raw_tok = GenerateRandomHexToken(32);
         found->session_token_hash = Sha256Hex(raw_tok);
         SaveAccountsLocked();

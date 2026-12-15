@@ -6142,6 +6142,31 @@ void TestServerRev2() {
             CHECK(calma, "Rev2: tentativas de login em loop são barradas pelo limite de pedidos");
         }
 
+        // 3. A senha (PBKDF2) é conferida fora da trava geral: logins errados em sequência não seguram o chat
+        {
+            std::string h;
+            const auto t0 = std::chrono::steady_clock::now();
+            HashPasswordPbkdf2("medindo", h);
+            const double pbkdf2_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            AudioTestClient brute;
+            bool ok = ConnectTls(brute.tcp, "127.0.0.1", server.TcpPort(), 2000);
+            for (int i = 0; ok && i < 12; ++i) {
+                brute.tcp.SendJsonFrame({{"type", "auth_login"}, {"email", "bia@rev2.test"}, {"password", "x" + std::to_string(i)}});
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(std::max(5.0, pbkdf2_ms))));
+            b.DropBacklog();
+            const auto t1 = std::chrono::steady_clock::now();
+            own.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "sem travar"}});
+            const bool got = b.WaitFor(chat_with("sem travar"), 5000);
+            const double chat_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+            std::printf("  PBKDF2 %.0f ms; chat durante 12 logins errados: %.0f ms\n", pbkdf2_ms, chat_ms);
+            CHECK(ok && got && chat_ms < std::max(150.0, 4.0 * pbkdf2_ms),
+                  "Rev2: logins errados em sequência não travam o chat dos outros");
+            int answers = 0;
+            while (brute.WaitType("auth_result", 3000)) if (++answers == 12) break;
+            CHECK(answers == 12, "Rev2: cada login errado recebe a resposta \"senha inválida\"");
+        }
+
         server.Stop();
     }
     cleanup();
