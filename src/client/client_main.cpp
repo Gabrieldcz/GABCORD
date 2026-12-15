@@ -838,6 +838,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     // Com um jogo em prioridade alta ocupando todos os núcleos, uma thread normal não roda: a janela congelava por
     // segundos, inclusive para voltar da bandeja. A interface gasta 1 a 2% de um núcleo e dorme o resto do tempo,
     // então passar na frente não faz falta ao jogo. As threads de som continuam acima dela.
+    // Baixar a prioridade só no trabalho pesado (refazer as letras, abrir as Configurações) foi medido e não compensa:
+    // com o núcleo tomado, 20 ms viravam 10 s de janela e atalhos parados, e o jogo ainda perdia uns 15 ms no fim.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 
     while (!done) {
