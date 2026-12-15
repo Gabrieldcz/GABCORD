@@ -212,9 +212,10 @@ int QuadrosDeVideo(int ms, bool protegido) {
         while (vivo.load()) {
             guard.Evaluate(GetTickCount());
             if (protegido) boost.Update(guard.CpuStarved());
+            const auto pronto = std::max(std::chrono::steady_clock::now(), tick);
             std::this_thread::sleep_until(tick);
             const auto agora = std::chrono::steady_clock::now();
-            const float atraso = std::chrono::duration<float, std::milli>(agora - tick).count();
+            const float atraso = std::chrono::duration<float, std::milli>(agora - pronto).count();
             tick += std::chrono::milliseconds(33);
             if (tick < agora - std::chrono::milliseconds(50)) tick = agora + std::chrono::milliseconds(33);
             volatile double x = 1.0;

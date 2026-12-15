@@ -427,8 +427,8 @@ void ClientCore::HandleCameraFragment(const UdpVideoFragmentHeader& hdr, const u
                 p.wait_keyframe = true;
                 p.kf_pacer.OnOverflow(NowSteadyMs());
             }
-            // Repete enquanto espera: o pedido vai por UDP, e um só que se perdesse deixava a câmera congelada
-            // (ela não manda quadro-chave sozinha de tempos em tempos)
+            // Repete enquanto espera: o pedido vai por UDP, e um só que se perdesse deixava a câmera congelada até o
+            // próximo quadro-chave espontâneo (que depende do encoder de quem manda)
             if (p.wait_keyframe && p.kf_pacer.ShouldRequest(NowSteadyMs())) need_pli = true;
             if (!p.wait_keyframe) {
                 p.queue.push_back(std::move(frame));

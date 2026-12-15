@@ -5730,12 +5730,13 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
         const uint64_t duration_100ns = 10000000ULL / std::max<uint32_t>(15u, active_fps);
 
         auto now = std::chrono::steady_clock::now();
+        const auto ready_at = std::max(now, next_tick); // atraso do próprio trabalho não conta como falta de CPU
         if (now < next_tick) {
             int64_t wait_us = std::chrono::duration_cast<std::chrono::microseconds>(next_tick - now).count();
             sleep_precise_us(wait_us);
             now = std::chrono::steady_clock::now();
         }
-        const float late_ms = std::chrono::duration<float, std::milli>(now - next_tick).count();
+        const float late_ms = std::chrono::duration<float, std::milli>(now - ready_at).count();
         next_tick += std::chrono::microseconds(eff_interval_us);
         if (next_tick < now - std::chrono::milliseconds(50)) {
             next_tick = now + std::chrono::microseconds(eff_interval_us);
