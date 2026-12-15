@@ -6739,8 +6739,10 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         for (const auto& item : msgs) {
             if (item.id == reaction_picker_msg_id_) { rm = &item; break; }
         }
+        // A mensagem foi apagada (ou saiu da memória) com o seletor aberto: fecha em vez de reagir no vazio
+        if (!rm) ImGui::CloseCurrentPopup();
         static constexpr const char* kQuickReacts[6] = { "like", "fire", "heart", "star", "check", "gg" };
-        for (int ri = 0; ri < 6; ++ri) {
+        for (int ri = 0; rm && ri < 6; ++ri) {
             if (ri > 0) ImGui::SameLine(0, S(6.0f));
             bool already = false;
             if (rm) {
