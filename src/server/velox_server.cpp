@@ -5799,8 +5799,18 @@ void VeloxServer::UdpLoop() {
     }
     uint32_t last_maint_ms = NowSteadyMs();
     bool punching = false;
+    // Sem CPU (a VM congela por segundos) os pacotes esperam nos 8 MB do socket e eram repassados mesmo velhos: medido
+    // com 1/8 de núcleo, a voz chegava com até 40 s de atraso e nunca alcançava o presente. Enquanto a fila não esvazia,
+    // o mais velho dela não passa de now - drained_ms: o vídeo atrasado (os pacotes grandes, que custam quase toda a
+    // CPU) sai primeiro para a voz continuar, e passando do segundo limite sai tudo. Túnel e handshake nunca saem
+    constexpr uint32_t kLateVideoMs = 400, kLateAllMs = 1500;
+    constexpr size_t kVideoSizedPacket = 600; // voz e áudio da transmissão ficam abaixo disso
+    uint32_t drained_ms = last_maint_ms, dropped = 0, dropped_log_ms = last_maint_ms - 60000u;
 
     while (running_.load()) {
+        if (const uint32_t stall = udp_stall_ms_.exchange(0); stall != 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(stall));
+        }
         // Pacote que chega acorda a thread na hora; o tempo só vale para a manutenção (abrir NAT pede rajadas rápidas).
         // Sem ninguém falando eram 50 voltas por segundo à toa
         int got = udp_socket_.RecvBatch(slots, kBatch, punching ? 20 : 150);
@@ -5871,8 +5881,20 @@ void VeloxServer::UdpLoop() {
             for (auto& db : dead_bridges) if (db) db->Stop();
         }
 
+        const uint32_t late_ms = now_ms - drained_ms;
+        if (got < kBatch) drained_ms = now_ms;
+        if (dropped != 0 && now_ms - dropped_log_ms >= 60000u) {
+            dropped_log_ms = now_ms;
+            Log("[SFU] Servidor sem CPU: " + std::to_string(dropped) + " pacote(s) atrasado(s) de voz/vídeo descartado(s).");
+            dropped = 0;
+        }
         if (got <= 0) continue;
         for (int i = 0; i < got; ++i) {
+            if (got == kBatch && late_ms >= kLateVideoMs && (late_ms >= kLateAllMs || slots[i].len >= kVideoSizedPacket) &&
+                UdpCipher::IsEnvelope(slots[i].data, slots[i].len)) {
+                ++dropped;
+                continue;
+            }
             if (slots[i].len > 0) {
                 HandleIncomingUdpDatagram(slots[i].data, slots[i].len, slots[i].from);
             }

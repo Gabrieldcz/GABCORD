@@ -7368,6 +7368,44 @@ void TestServerCompat() {
     const bool cam_pli = pli_ok(pc, cel, kPliFlagCamera);
     CHECK(cam && cam_pli && video_ok(cel, pc, kVideoKindCamera, 480, 640), "Compat: PC vê a câmera do celular e pede quadro-chave dela");
 
+    // O servidor fica sem CPU com a call andando: a fila velha não pode ser repassada com segundos de atraso
+    auto burst = [&](int n) { // voz e tela do PC ao mesmo tempo
+        const uint8_t opus[80] = {0x78};
+        const std::vector<uint8_t> frag(1200, 0x67);
+        for (int i = 0; i < n; ++i) {
+            std::vector<uint8_t> p;
+            UdpAudioPacketHeader h;
+            h.payload_len = sizeof(opus); h.sender_id = pc.pid; h.udp_token = pc.tok; h.seq = static_cast<uint32_t>(100 + i);
+            SerializeUdpAudio(h, opus, sizeof(opus), p);
+            pc.udp.SendTo(p.data(), p.size(), srv);
+            UdpVideoFragmentHeader v;
+            v.sender_id = pc.pid; v.udp_token = pc.tok; v.frame_id = static_cast<uint32_t>(100 + i); v.frag_count = 1; v.width = 1280; v.height = 720;
+            SerializeUdpVideoFragment(v, frag.data(), frag.size(), p);
+            pc.udp.SendTo(p.data(), p.size(), srv);
+        }
+    };
+    auto arrived = [&](int& voice_n, int& video_n) {
+        voice_n = video_n = 0;
+        count(cel, [&](const uint8_t* p, size_t) { voice_n += p[0] == 4; video_n += p[0] == 6; return false; }, 1);
+    };
+    int voice_n = 0, video_n = 0;
+    burst(100);
+    arrived(voice_n, video_n);
+    CHECK(voice_n == 100 && video_n == 100, "Sem CPU: com o servidor folgado passa tudo");
+    for (const uint32_t stall : {700u, 2500u}) {
+        server.StallUdpForTesting(stall);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        burst(160); // 320 pacotes: 10 lotes cheios
+        std::this_thread::sleep_for(std::chrono::milliseconds(stall));
+        arrived(voice_n, video_n);
+        std::printf("       parada de %u ms: voz %d, video %d de 160\n", stall, voice_n, video_n);
+        if (stall < 1500) CHECK(voice_n == 160 && video_n <= 16, "Sem CPU: parada curta passa a voz e descarta o vídeo velho");
+        else CHECK(voice_n <= 16 && video_n <= 16, "Sem CPU: parada longa não repassa nada velho");
+        burst(50);
+        arrived(voice_n, video_n);
+        CHECK(voice_n == 50 && video_n == 50, "Sem CPU: logo depois tudo volta a passar");
+    }
+
     cel.tcp.SendJsonFrame({{"type", "leave_voice"}});
     CHECK(pc.WaitFor([&](const nlohmann::json& j) { return j.value("type", std::string{}) == "peer_update" && j["peer"].value("id", 0u) == cel.pid &&
                                                             j["peer"].value("voice_channel_id", uint64_t{1}) == 0; }, 3000),

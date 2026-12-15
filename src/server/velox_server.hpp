@@ -96,6 +96,7 @@ public:
     static size_t CleanupOrphanUploads(const std::string& dir_utf8, const std::unordered_set<std::string>* known_ids);
     // Token do Supabase que nem vale a pena consultar: não tem o formato de um JWT ou já venceu (2 min de tolerância)
     static bool IsHopelessSupabaseToken(const std::string& token, uint64_t now_ms);
+    void StallUdpForTesting(uint32_t ms) { udp_stall_ms_.store(ms); } // a thread do UDP para uma vez, como a VM sem CPU
     void SetUdpSilenceForTesting(uint32_t ms) { udp_silence_ms_.store(ms); }
     ServerStats GetStats() const;
     size_t MediaBlobsBytes() const;
@@ -539,6 +540,7 @@ private:
     uint32_t last_accounts_fail_ms_ = 0;
     bool state_flush_asap_ = false;           // alguém pediu gravação "já" (SaveStateLocked)
     uint32_t state_dirty_since_ms_ = 0;
+    std::atomic<uint32_t> udp_stall_ms_{0};
     mutable size_t last_state_bytes_ = 0;     // tamanho do último estado montado: reserva o texto de uma vez
     uint32_t state_flush_gap_ms_ = 1500;      // espera antes de gravar o chat; cresce quando a gravação fica cara
     // O que está no disco agora (tamanho e hash): conteúdo igual não é gravado de novo. Protegidos por disk_io_mtx_
