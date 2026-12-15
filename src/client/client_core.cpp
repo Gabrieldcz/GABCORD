@@ -1,4 +1,5 @@
 #include "client/client_core.hpp"
+#include "audio/realtime_thread.hpp"
 #include "client/media_cache.hpp"
 #include "common/app_paths.hpp"
 #include "common/global_keys.hpp"
@@ -5122,7 +5123,9 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
 }
 
 void ClientCore::UdpRecvLoop() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    // Toda voz que chega passa por aqui: em ABOVE_NORMAL um jogo em prioridade Alta segurava esta thread por
+    // centenas de ms e a voz dos outros sumia e voltava em rajada, mesmo com a saída de som em dia
+    const RealtimeThreadScope realtime(RealtimeThreadScope::Use::Network);
     std::vector<uint8_t> buf(kMaxUdpDatagramBytes + 64);
     VideoReassembler reassembler;
     uint32_t active_watch_id = 0;

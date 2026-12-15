@@ -3,6 +3,7 @@
 // UDP local. Mede buracos na saída, quadros inventados/perdidos e atraso. O volume geral fica em 0: não sai som.
 
 #include "audio/audio_dsp.hpp"
+#include "audio/realtime_thread.hpp"
 #include "audio/wasapi_audio.hpp"
 
 #include <winsock2.h>
@@ -137,7 +138,7 @@ AudioEngine::Health RodaCenario(const char* nome, int ms, bool com_jogo) {
     });
     // Recepção igual à do app (ClientCore::UdpRecvLoop)
     std::thread recepcao([&] {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        const RealtimeThreadScope realtime(RealtimeThreadScope::Use::Network);
         uint8_t buf[1400];
         while (vivo.load()) {
             const int n = recv(rx, reinterpret_cast<char*>(buf), sizeof(buf), 0);
@@ -186,11 +187,11 @@ AudioEngine::Health RodaCenario(const char* nome, int ms, bool com_jogo) {
     closesocket(tx);
     eng.Stop();
 
-    const uint32_t total = h.voice_ok + h.voice_concealed + h.voice_missing;
-    std::printf("  %-22s voz: %u de verdade, %u inventados, %u sem som (%.1f%% ruins) | fila máx %u ms | saída: %u quadros, "
+    const uint32_t esperados = static_cast<uint32_t>(kPessoas * ms / 20); // o que as pessoas falaram de fato
+    std::printf("  %-22s voz: %u de verdade, %u inventados, %u sem som (tocou %.1f%% do que foi falado) | fila máx %u ms | saída: %u quadros, "
                 "%u buracos, maior espera %u ms | microfone: %u quadros, %u cortes\n",
                 nome, h.voice_ok, h.voice_concealed, h.voice_missing,
-                total ? 100.0 * (h.voice_concealed + h.voice_missing) / total : 100.0, h.voice_backlog_max * 20u,
+                100.0 * h.voice_ok / std::max(1u, esperados), h.voice_backlog_max * 20u,
                 h.render_frames, h.render_underruns, h.render_max_gap_ms, h.capture_frames, h.capture_glitches);
     return h;
 }
@@ -227,9 +228,9 @@ int RunCargaTests(int ms) {
     const auto folga = RodaCenario("PC folgado", ms / 2, false);
     const auto carga = RodaCenario("jogo comendo tudo", ms, true);
     (void)folga;
-    const uint32_t total = carga.voice_ok + carga.voice_concealed + carga.voice_missing;
-    CCHECK(total > 0 && (carga.voice_concealed + carga.voice_missing) * 50u <= total,
-           "Com a CPU tomada, no máximo 2% da voz recebida sai inventada ou muda");
+    CCHECK(carga.voice_ok * 100u >= static_cast<uint32_t>(kPessoas * ms / 20) * 98u,
+           "Com a CPU tomada, pelo menos 98% do que foi falado toca do pacote de verdade");
+    CCHECK(carga.voice_backlog_max <= 6, "Com a CPU tomada, a voz não acumula mais que 120 ms de fila");
     CCHECK(carga.render_underruns <= 1, "Com a CPU tomada, a saída não seca");
     WSACleanup();
     return g_carga_failures;
