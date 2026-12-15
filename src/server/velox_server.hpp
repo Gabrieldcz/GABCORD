@@ -277,7 +277,8 @@ private:
     void NotifyStreamerViewerCountLocked(uint32_t streamer_id);
     // Tira a sessão da call (moderação, saída, outro aparelho, canal apagado): transmissão, quem assiste e contagem
     void LeaveVoiceLocked(ClientSession& s);
-    void BroadcastStateSyncLocked();
+    // except_peer_id: quem acabou de receber o welcome já tem o estado atual (0 = manda para todos)
+    void BroadcastStateSyncLocked(uint32_t except_peer_id = 0);
     void BroadcastPeerUpdateLocked(const PeerInfo& peer);
     void BroadcastToGuildMembersLocked(uint64_t guild_id, const nlohmann::json& j, uint32_t exclude_peer_id = 0);
     bool UpsertGuildMemberLocked(StoredGuild& sg, const PeerInfo& info);

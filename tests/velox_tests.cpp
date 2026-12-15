@@ -6521,6 +6521,18 @@ void TestServerLeveza() {
                   "Leve: servidor dedicado não guarda fila da nuvem que ninguém esvazia");
         }
 
+        // 2. Quem acabou de entrar já recebeu tudo no welcome: o state_sync vai só para os outros
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            b.WaitType("nada", 100);
+            b.DropBacklog();
+            AudioTestClient n;
+            CHECK(ConnectAudioTestClient(n, server.TcpPort(), "Novata"), "Leve: terceira pessoa conecta");
+            const bool others = b.WaitType("state_sync", 2000);
+            const bool self_dup = n.WaitType("state_sync", 400);
+            CHECK(others && !self_dup, "Leve: welcome não é seguido de um state_sync repetido para a mesma pessoa");
+        }
+
         server.Stop();
     }
     cleanup();

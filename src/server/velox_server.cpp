@@ -701,7 +701,7 @@ void VeloxServer::CompleteAuthenticatedLoginLocked(const std::shared_ptr<ClientS
     for (uint64_t fid : acc.friends) {
         PushFriendsSyncForAccountLocked(fid);
     }
-    BroadcastStateSyncLocked();
+    BroadcastStateSyncLocked(session->peer_id); // o welcome dele já levou tudo isto
 }
 
 void VeloxServer::Log(const std::string& msg) {
@@ -1975,13 +1975,13 @@ std::vector<PeerInfo> VeloxServer::SnapshotPeersLocked() const {
     return out;
 }
 
-void VeloxServer::BroadcastStateSyncLocked() {
+void VeloxServer::BroadcastStateSyncLocked(uint32_t except_peer_id) {
     // Quem enxerga o mesmo conjunto de servidores recebe exatamente o mesmo quadro: serializa uma vez por grupo
     const nlohmann::json peers = SnapshotPeersLocked();
     std::unordered_map<std::string, std::shared_ptr<const std::string>> by_view;
     for (const auto& [id, s] : sessions_) {
         // Conexão sem login não recebe a lista de grupos (nome, canais, membros, convite) nem a de pessoas
-        if (!ReceivesBroadcastsLocked(*s)) continue;
+        if (!ReceivesBroadcastsLocked(*s) || (except_peer_id != 0 && id == except_peer_id)) continue;
         std::vector<GuildInfo> vis = VisibleGuildsForLocked(*s);
         std::string key;
         key.reserve(vis.size() * 8);
@@ -3367,7 +3367,7 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
     };
     SendToClient(session, welcome);
     SendUpdateOfferLocked(session);
-    BroadcastStateSyncLocked();
+    BroadcastStateSyncLocked(session->peer_id); // o welcome dele já levou tudo isto
     Log("[Server] Conectado: " + session->info.username + " (#" + std::to_string(session->peer_id) + ")" +
         (session->info.is_app_owner ? " [DONO DO APP]" : "") +
         " v" + (session->app_version.empty() ? std::string("1.1") : session->app_version));
