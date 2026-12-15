@@ -1564,8 +1564,10 @@ bool SupabaseUpsertCloudGuild(const AuthServerConfig& cfg,
 bool SupabaseFetchCloudGuild(const AuthServerConfig& cfg,
                              const std::string& access_token,
                              const std::string& invite_code,
-                             CloudGuildRecord& out_guild) {
+                             CloudGuildRecord& out_guild,
+                             bool* out_not_found) {
     out_guild = CloudGuildRecord{};
+    if (out_not_found) *out_not_found = false;
     if (!cfg.HasSupabaseConfigured() || access_token.empty() || invite_code.empty()) return false;
     SbHttpResp hr = SupabaseHttp(cfg, "GET",
                                  "/rest/v1/cloud_guilds?invite_code=eq." + UrlEnc(invite_code) + "&select=*",
@@ -1573,7 +1575,11 @@ bool SupabaseFetchCloudGuild(const AuthServerConfig& cfg,
     if (!hr.ok || hr.status != 200) return false;
     try {
         auto arr = nlohmann::json::parse(hr.body);
-        if (!arr.is_array() || arr.empty() || !arr[0].is_object()) return false;
+        if (arr.is_array() && arr.empty()) {
+            if (out_not_found) *out_not_found = true;
+            return false;
+        }
+        if (!arr.is_array() || !arr[0].is_object()) return false;
         const auto& r = arr[0];
         out_guild.invite_code   = r.value("invite_code", std::string{});
         out_guild.owner_user_id = r.value("owner_user_id", std::string{});
@@ -1583,6 +1589,8 @@ bool SupabaseFetchCloudGuild(const AuthServerConfig& cfg,
         if (r.contains("state_json") && r["state_json"].is_object()) {
             out_guild.state_json = r["state_json"].dump();
         }
+        // Linha sem estado utilizável conta como ausente: quem chama pode semear de novo e consertar
+        if (out_guild.state_json.empty() && out_not_found) *out_not_found = true;
         return !out_guild.invite_code.empty() && !out_guild.state_json.empty();
     } catch (...) {
         return false;

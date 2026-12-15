@@ -4,6 +4,7 @@
 
 #include "client/client_core.hpp"
 #include "common/global_keys.hpp"
+#include "common/app_paths.hpp"
 #include "common/chat_extras.hpp"
 
 #include <windows.h>

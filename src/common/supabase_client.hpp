@@ -264,10 +264,14 @@ bool SupabaseUpsertCloudGuild(const AuthServerConfig& cfg,
                               const CloudGuildRecord& guild);
 
 // Busca o snapshot do estado 24/7 da guild pelo invite_code.
+// out_not_found (opcional) só fica true quando o Supabase respondeu e a guild não existe lá (ou está sem
+// estado); falha de rede ou resposta ruim deixam false (quem chama não deve tratar como "guild nova" e
+// semear por cima)
 bool SupabaseFetchCloudGuild(const AuthServerConfig& cfg,
                              const std::string& access_token,
                              const std::string& invite_code,
-                             CloudGuildRecord& out_guild);
+                             CloudGuildRecord& out_guild,
+                             bool* out_not_found = nullptr);
 
 // Verificação leve em lote de quais invite_codes salvos têm snapshots de guild 24/7 na nuvem prontos para acordar.
 bool SupabaseCheckCloudGuildsExist(const AuthServerConfig& cfg,
