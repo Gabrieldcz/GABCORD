@@ -317,6 +317,11 @@ bool ClientConfig::Load(const std::string& path) {
 }
 
 bool ClientConfig::Save(const std::string& path) const {
+    const std::string text = ToText();
+    return !text.empty() && WriteFileAtomicUtf8(path.empty() ? GetClientConfigPath() : path, text);
+}
+
+std::string ClientConfig::ToText() const {
     try {
         nlohmann::json j;
         j["username"] = username;
@@ -405,11 +410,10 @@ bool ClientConfig::Save(const std::string& path) const {
             {"fps", camera.fps}
         };
 
-        const std::string resolved = path.empty() ? GetClientConfigPath() : path;
         // replace: um texto com UTF-8 quebrado fazia o dump lançar e o client.json nunca mais era gravado
-        return WriteFileAtomicUtf8(resolved, j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace));
+        return j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
     } catch (...) {
-        return false;
+        return {};
     }
 }
 

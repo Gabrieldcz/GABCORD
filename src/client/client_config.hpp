@@ -86,6 +86,7 @@ struct ClientConfig {
     void RemoveSavedServer(const std::string& link);
     bool Load(const std::string& path = "");
     bool Save(const std::string& path = "") const;
+    std::string ToText() const; // o conteúdo que o Save grava; vazio se algo deu errado
 };
 
 } // namespace velox

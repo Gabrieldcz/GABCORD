@@ -1,6 +1,7 @@
 // Testes das correções do núcleo do cliente e da rede (versões, protocolo, config, cache).
 // Rodam junto com a suíte toda ou sozinhos com --nucleo-only. Nenhum deles fala com a internet.
 
+#include "client/background_writer.hpp"
 #include "client/client_config.hpp"
 #include "client/cloud_poll_policy.hpp"
 #include "client/link_watchdog.hpp"
@@ -18,6 +19,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -432,6 +434,35 @@ void TestUdpBatchDrainsQueue() {
            "UDP em lote: esvazia a fila de uma vez, em ordem, sem esperar por mais");
 }
 
+void TestBackgroundWriter() {
+    std::error_code ec;
+    const auto f = std::filesystem::temp_directory_path(ec) / "gabcord_bgwriter_test.txt";
+    std::filesystem::remove(f, ec);
+    auto read = [&] {
+        std::ifstream in(f, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    BackgroundFileWriter w;
+    for (int i = 0; i <= 200; ++i) w.Post(f.string(), "versao " + std::to_string(i));
+    w.Stop();
+    const uint32_t first = w.WritesDone();
+    NCHECK(read() == "versao 200" && first >= 1 && first <= 201, "Gravação de fundo: fica a versão mais nova, gravada antes de encerrar");
+    w.Post(f.string(), "versao 200");
+    w.Stop();
+    NCHECK(w.WritesDone() == first, "Gravação de fundo: texto igual ao do disco não é regravado");
+    w.Post(f.string(), "outra");
+    w.Stop();
+    NCHECK(read() == "outra" && w.WritesDone() == first + 1, "Gravação de fundo: volta a gravar quando muda");
+    std::filesystem::remove(f, ec);
+
+    ClientConfig c;
+    c.username = "Gabriel";
+    const std::string a = c.ToText();
+    c.username = "Outro";
+    NCHECK(!a.empty() && a != c.ToText() && a.find("Gabriel") != std::string::npos,
+           "Config: o texto gravado em segundo plano é o mesmo do Save");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -457,5 +488,6 @@ int RunNucleoTests() {
     TestLinkWatchdog();
     TestHalfSentFrameClosesLink();
     TestUdpBatchDrainsQueue();
+    TestBackgroundWriter();
     return g_nuc_failures;
 }

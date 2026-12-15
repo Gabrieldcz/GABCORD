@@ -226,6 +226,7 @@ void ClientCore::Shutdown() {
     audio_.Stop();
     ShutdownExtras();
     // Todas as threads já pararam: aplica o que ficou na fila e grava de uma vez
+    file_writer_.Stop();
     ApplyPendingConfigEdits();
     if (config_loaded_) WriteConfigNow();
 }
@@ -6239,7 +6240,12 @@ void ClientCore::TickUi() {
 
     // Mudanças de config pedidas pelas threads de fundo + gravação pendente (fora de qualquer trava)
     ApplyPendingConfigEdits();
-    if (config_dirty_.load(std::memory_order_acquire) && config_loaded_) WriteConfigNow();
+    // Arrastar um controle suja o config a cada quadro: no máximo uma gravação a cada 0,5 s, e em outra thread
+    if (config_loaded_ && config_dirty_.load(std::memory_order_acquire) && (now_ms - config_posted_ms_) >= 500u) {
+        config_posted_ms_ = now_ms;
+        config_dirty_.store(false, std::memory_order_release);
+        file_writer_.Post(GetClientConfigPath(), config_.ToText());
+    }
 
     RestoreMediaAfterReconnect();
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/wasapi_audio.hpp"
+#include "client/background_writer.hpp"
 #include "client/app_updater.hpp"
 #include "client/client_config.hpp"
 #include "client/client_extras_config.hpp"
@@ -542,6 +543,8 @@ private:
     bool config_loaded_ = false;
     mutable std::recursive_mutex config_mtx_;
     mutable std::mutex config_write_mtx_; // uma gravação do arquivo por vez
+    BackgroundFileWriter file_writer_;
+    uint32_t config_posted_ms_ = 0;       // só a thread da interface usa
     std::mutex config_edits_mtx_;
     std::vector<std::function<void(ClientConfig&)>> config_edits_;
     mutable std::atomic<bool> config_dirty_{false};
