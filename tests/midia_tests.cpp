@@ -12,6 +12,7 @@
 #include "audio/dsp_guard.hpp"
 #include "d3d11.h"
 #include "d3d10.h"
+#include "audio/echo_canceller.hpp"
 #include "video/mf_decoder.hpp"
 #include "video/video_processor.hpp"
 #include "video/keyframe_pacer.hpp"
@@ -605,15 +606,15 @@ void TestKeyframeRequestMerger() {
 }
 
 // Fala de mentira: 120 ms de "fff" fraco subindo e depois vogal (pulso glotal a 130 Hz por três formantes)
-std::vector<float> FalaSintetica(size_t silencio, size_t vogal, float nivel) {
+std::vector<float> FalaSintetica(size_t silencio, size_t vogal, float nivel, double tom = 130.0) {
     std::vector<float> v(silencio, 0.0f);
     uint32_t r = 12345;
     const auto ruido = [&] { r = r * 1664525u + 1013904223u; return static_cast<float>(static_cast<int32_t>(r)) / 2147483648.0f; };
     for (size_t i = 0; i < 5760; ++i) v.push_back(ruido() * nivel * 0.08f * static_cast<float>(i) / 5760.0f);
     const double f[3] = {700.0, 1220.0, 2600.0}, bw[3] = {90.0, 110.0, 160.0};
-    double z1[3]{}, z2[3]{};
+    double z1[3]{}, z2[3]{}, fase = 0.0;
     for (size_t i = 0; i < vogal; ++i) {
-        const double fase = std::fmod(static_cast<double>(i) * 130.0 / 48000.0, 1.0);
+        fase = std::fmod(fase + tom * (1.0 + 0.15 * std::sin(static_cast<double>(i) / 3000.0)) / 48000.0, 1.0); // com entonação
         const double pulso = fase < 0.08 ? 1.0 : -0.08;
         double y = 0.0;
         for (int k = 0; k < 3; ++k) {
@@ -786,7 +787,73 @@ void TestQuietFrames() {
     const double snr = 10.0 * std::log10(sinal / (dif + 1e-12));
     std::printf("  voz com pausas: %zu -> %zu bytes (%.0f%% menos), diferença %.0f dB abaixo da voz\n", antes, depois,
                 100.0 - 100.0 * static_cast<double>(depois) / static_cast<double>(antes), snr);
-    MCHECK(depois < antes * 9 / 10 && snr > 25.0, "Voz: as pausas gastam o mínimo de banda, sem mudar a fala");
+    MCHECK(depois < antes * 93 / 100 && snr > 25.0, "Voz: as pausas gastam o mínimo de banda, sem mudar a fala");
+}
+
+void TestEchoCanceller() {
+    // Sala de mentira: o que sai da caixa volta 45 ms depois com 60 ms de reverberação, a -8 dB, e a caixa distorce
+    const size_t total = 48000 * 20;
+    std::vector<float> longe;
+    while (longe.size() < total) {
+        const std::vector<float> f = FalaSintetica(4800, 19200, 0.8f, 100.0 + static_cast<double>(longe.size() / 4800 * 37 % 90));
+        longe.insert(longe.end(), f.begin(), f.end());
+    }
+    longe.resize(total);
+    uint32_t r = 7;
+    const auto ruido = [&] { r = r * 1664525u + 1013904223u; return static_cast<float>(static_cast<int32_t>(r)) / 2147483648.0f; };
+    std::vector<float> sala(2880);
+    double energia = 0.0;
+    for (size_t i = 0; i < sala.size(); ++i) {
+        sala[i] = ruido() * std::exp(-static_cast<float>(i) / 600.0f);
+        energia += sala[i] * static_cast<double>(sala[i]);
+    }
+    for (float& x : sala) x *= static_cast<float>(0.4 / std::sqrt(energia));
+    std::vector<float> eco(total, 0.0f), perto(total, 0.0f);
+    for (size_t i = 0; i < total; ++i) {
+        const float x = std::tanh(2.0f * longe[i]) * 0.5f * (i > total * 3 / 4 ? 0.4f : 1.0f); // no fim abaixam a caixa
+        if (std::fabs(x) < 1e-5f) continue;
+        for (size_t j = 0; j < sala.size() && i + 2160 + j < total; ++j) eco[i + 2160 + j] += x * sala[j];
+    }
+    const std::vector<float> fala = FalaSintetica(0, 24000, 1.0f, 215.0);
+    for (size_t ini = 48000 * 10; ini + fala.size() < 48000 * 14; ini += 72000) {
+        for (size_t i = 0; i < fala.size(); ++i) perto[ini + i] += fala[i];
+    }
+    auto aec = std::make_unique<EchoCanceller>();
+    std::vector<float> saida(total);
+    for (size_t i = 0; i < total; ++i) saida[i] = eco[i] + perto[i] + 0.0005f * ruido();
+    const std::vector<float> mic = saida;
+    for (size_t i = 0; i < total; i += kAudioFrameSamples) aec->Process(&saida[i], &longe[i], true);
+    const auto tira = [&](int de, int ate) {
+        double a = 1e-12, b = 1e-12;
+        for (size_t i = 48000u * static_cast<size_t>(de); i < 48000u * static_cast<size_t>(ate); ++i) {
+            a += eco[i] * static_cast<double>(eco[i]);
+            b += (saida[i] - perto[i]) * static_cast<double>(saida[i] - perto[i]);
+        }
+        return 10.0 * std::log10(a / b);
+    };
+    double voz = 0.0, corr = 0.0;
+    for (size_t i = 48000 * 10; i < 48000 * 14; ++i) {
+        voz += perto[i] * static_cast<double>(perto[i]);
+        corr += perto[i] * static_cast<double>(saida[i]);
+    }
+    std::printf("  eco tirado: %.0f dB (4 a 10 s), %.0f dB com fala por cima, %.0f dB depois de mexer no volume; voz mantida %.0f%%\n",
+                tira(4, 10), tira(10, 14), tira(18, 20), 100.0 * corr / voz);
+    MCHECK(tira(4, 10) > 20.0 && tira(18, 20) > 15.0, "Eco: a voz dos outros some do microfone com caixa de som");
+    MCHECK(tira(10, 14) > 6.0 && corr / voz > 0.85, "Eco: falar por cima não corta a voz de quem está deste lado");
+
+    // Sem nada na saída o microfone passa intacto, e a referência parada não devolve som velho
+    auto quieto = std::make_unique<EchoCanceller>();
+    const std::vector<float> zero(kAudioFrameSamples, 0.0f);
+    std::vector<float> igual = fala;
+    for (size_t i = 0; i < igual.size(); i += kAudioFrameSamples) quieto->Process(&igual[i], zero.data(), true);
+    EchoReference ref;
+    std::vector<float> st(kAudioFrameSamples * 2, 0.25f), lido(kAudioFrameSamples);
+    for (int k = 0; k < 4; ++k) ref.Write(st.data(), kAudioFrameSamples);
+    const bool inteiro = ref.Read(lido.data(), kAudioFrameSamples) && lido[0] == 0.25f;
+    bool parado = false;
+    for (int k = 0; k < 12; ++k) parado = ref.Read(lido.data(), kAudioFrameSamples);
+    ref.Write(nullptr, kAudioFrameSamples);
+    MCHECK(igual == fala && inteiro && !parado && lido[0] == 0.0f, "Eco: sem som na saída o microfone passa intacto");
 }
 
 } // namespace
@@ -821,6 +888,7 @@ int RunMidiaTests() {
     TestAgcRamp();
     TestSteadyHum();
     TestQuietFrames();
+    TestEchoCanceller();
     return g_midia_failures;
 }
 

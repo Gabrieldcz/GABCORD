@@ -1212,6 +1212,15 @@ void AudioEngine::CaptureLoop() {
         int trailing_silence = 0;
         int muted_speech_frames = 0;
         QuietFrameSaver quiet_saver;
+        // O cancelamento do Windows depende do driver e muitas vezes não faz nada; o nosso tira o que sobrar
+        std::unique_ptr<EchoCanceller> echo_canceller;
+        std::vector<float> echo_frame;
+        if (echo_cancel) {
+            echo_canceller = std::make_unique<EchoCanceller>();
+            echo_frame.resize(kAudioFrameSamples);
+            echo_ref_.Unsync();
+        }
+        echo_ref_on_.store(echo_cancel, std::memory_order_relaxed);
         int unsent_frames = 0; // quadros seguidos que ficaram sem transmitir (gate fechado)
         uint32_t burst_frames = 0; // quadros tratados sem a fila do aparelho esvaziar (= atraso acumulado)
         bool was_muted = false;
@@ -1309,6 +1318,10 @@ void AudioEngine::CaptureLoop() {
                     bool voice_active = false;
                     const bool rec_voice_note = voice_note_recording_.load(std::memory_order_acquire);
                     bool is_muted = !rec_voice_note && (muted_.load() || deafened_.load());
+                    if (echo_canceller) { // também no mudo, para não ter de reaprender a sala ao voltar
+                        const bool whole = echo_ref_.Read(echo_frame.data(), kAudioFrameSamples);
+                        echo_canceller->Process(frame, echo_frame.data(), whole);
+                    }
                     if (is_muted) {
                         // Detector leve de "falando enquanto mutado" (nunca transmite nenhum pacote!)
                         if (muted_.load() && !deafened_.load()) {
@@ -2059,10 +2072,12 @@ void AudioEngine::RenderLoop() {
                     dst[i * 2 + 1] = SoftClipSample(mix_stereo[i * 2 + 1] * g, 0.90f, 0.99f);
                 }
                 applied_master_vol = master_vol;
+                if (echo_ref_on_.load(std::memory_order_relaxed)) echo_ref_.Write(dst, kAudioFrameSamples);
                 render_client->ReleaseBuffer(kAudioFrameSamples, 0);
             } else {
                 applied_master_vol = master_vol; // em silêncio a mudança não se ouve: a próxima fala já sai no valor novo
                 // Dica de quadro silencioso com zero CPU para o Windows Audio Engine (pula o loop float de 1920 amostras!)
+                if (echo_ref_on_.load(std::memory_order_relaxed)) echo_ref_.Write(nullptr, kAudioFrameSamples);
                 render_client->ReleaseBuffer(kAudioFrameSamples, AUDCLNT_BUFFERFLAGS_SILENT);
             }
         }

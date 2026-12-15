@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/audio_dsp.hpp"
+#include "audio/echo_canceller.hpp"
 #include "audio/dsp_guard.hpp"
 #include "audio/jitter_buffer.hpp"
 #include "audio/recent_voice_table.hpp"
@@ -219,6 +220,8 @@ private:
     std::atomic<bool> speaking_while_muted_{false};
     std::atomic<uint32_t> device_topology_version_{1};
     std::atomic<uint32_t> net_jitter_ms_{0};
+    EchoReference echo_ref_;              // o que foi para o alto-falante, para o cancelamento de eco
+    std::atomic<bool> echo_ref_on_{false};
     std::atomic<uint8_t> net_loss_pct_{0};
     std::atomic<bool> net_relay_mode_{false};
 
