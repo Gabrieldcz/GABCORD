@@ -6400,7 +6400,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 }
             }
 
-            if (IsVoiceAudioFilename(att.filename)) {
+            const bool is_music = IsChatMusicFilename(att.filename) && att.size_bytes <= kChatMusicMaxBytes;
+            if (IsVoiceAudioFilename(att.filename) || is_music) {
                 // Card caprichado de mensagem de voz inline estilo Discord/WhatsApp (download automático em 1 clique + forma de onda interativa de 32 barras!)
                 auto format_mmss = [](uint32_t ms) -> std::string {
                     uint32_t sec = (ms + 499u) / 1000u;
@@ -6535,6 +6536,9 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 // Linha de metadados embaixo (duração / tempo de reprodução ao vivo)
                 if (font_small_) ImGui::PushFont(font_small_);
                 std::string vmeta;
+                // Áudio gravado no app não precisa do nome do arquivo; música e o resto, sim
+                std::string vtitle = "Mensagem de áudio";
+                if (is_music || att.filename.rfind("audio_", 0) != 0) vtitle = TruncateToWidth(att.filename, wave_w - S(150.0f));
                 if (active_dl) {
                     char pb[48];
                     std::snprintf(pb, sizeof(pb), "Carregando áudio... %.0f%%", dl_prog * 100.0f);
@@ -6543,12 +6547,12 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                     if (is_this_active) {
                         vmeta = format_mmss(vp_state.position_ms) + " / " + format_mmss(vinfo.duration_ms);
                     } else {
-                        vmeta = "Mensagem de áudio  •  " + format_mmss(vinfo.duration_ms);
+                        vmeta = vtitle + "  •  " + format_mmss(vinfo.duration_ms);
                     }
                 } else if (vfailed) {
-                    vmeta = "Áudio em outro formato  •  Clique para abrir no Windows";
+                    vmeta = (is_music ? vtitle : std::string("Áudio em outro formato")) + "  •  Clique para abrir no Windows";
                 } else {
-                    vmeta = "Mensagem de áudio  •  " + FormatHumanBytes(att.size_bytes) + "  •  Clique para ouvir";
+                    vmeta = vtitle + "  •  " + (local_dl.empty() ? FormatHumanBytes(att.size_bytes) + "  •  Clique para ouvir" : std::string("Abrindo..."));
                 }
                 std::string vm_trunc = TruncateToWidth(vmeta, wave_w);
                 dl->AddText(ImVec2(wave_x0, vp0.y + S(42.0f)), is_this_playing ? kColTextPrimary : kColTextMuted, vm_trunc.c_str());

@@ -1,5 +1,7 @@
 #include "client/voice_note_cache.hpp"
 
+#include "audio/soundboard.hpp"
+
 #include <windows.h>
 
 #include <algorithm>
@@ -71,7 +73,16 @@ void VoiceNoteCache::Push(Job job) {
 
 void VoiceNoteCache::Run(const Job& job) {
     DecodedVoiceNote d;
-    const bool ok = LoadVoiceNoteWavFile(job.path, d);
+    bool ok = LoadVoiceNoteWavFile(job.path, d);
+    if (!ok) {
+        // Música, ou WAV num formato incomum: o Windows abre. Passou do limite de tempo, melhor o tocador do Windows
+        // do que parar no meio
+        std::string err;
+        ok = DecodeAudioFileToMono48k(job.path, kChatMusicMaxMs, d.pcm_48k_mono, err, kChatMusicMaxBytes) &&
+             d.pcm_48k_mono.size() < static_cast<size_t>(kChatMusicMaxMs) * 48u;
+        if (ok) MeasureVoiceNote(d);
+        else d = {};
+    }
     std::lock_guard<std::mutex> lk(mtx_);
     const auto it = entries_.find(job.id);
     if (it != entries_.end() && it->second.path == job.path) {

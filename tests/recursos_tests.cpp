@@ -1254,6 +1254,16 @@ static void TestVoiceNotes() {
     c.Get("x", (dir / "sumiu.wav").string());
     RCHECK(wait([&] { return c.Get("r", ruim).state == St::Failed && c.Get("x", (dir / "sumiu.wav").string()).state == St::Failed; }),
            "Áudio: arquivo quebrado ou sumido não fica carregando para sempre");
+    // WAV de 8 bits: o leitor do app não conhece, o do Windows sim (o mesmo caminho do .mp3)
+    std::vector<uint8_t> w8 = {'R','I','F','F',0,0,0,0,'W','A','V','E','f','m','t',' ',16,0,0,0,1,0,1,0,0x40,0x1F,0,0,0x40,0x1F,0,0,1,0,8,0,'d','a','t','a',0x80,0x3E,0,0};
+    for (int i = 0; i < 16000; ++i) w8.push_back(static_cast<uint8_t>(128 + 90 * std::sin(i * 0.3)));
+    w8[4] = static_cast<uint8_t>((w8.size() - 8) & 0xFF); w8[5] = static_cast<uint8_t>((w8.size() - 8) >> 8);
+    const std::string oito = save("oito.mp3", w8);
+    c.Get("8", oito);
+    RCHECK(wait([&] { return c.Get("8", oito).state == St::Ready; }) && c.Get("8", oito).duration_ms > 1900 && c.Get("8", oito).duration_ms < 2100,
+           "Áudio: formato que só o Windows conhece também toca");
+    RCHECK(IsChatMusicFilename("Forró do bom.MP3") && IsChatMusicFilename("a.m4a") && !IsChatMusicFilename("a.wav") && !IsChatMusicFilename("mp3"),
+           "Áudio: reconhece música pelo nome");
     VoiceNoteCache::Playable p;
     c.RequestPlay("r", ruim, 0.0f);
     c.RequestPlay("a", bom, 0.5f);

@@ -907,6 +907,8 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
                       msg(1, "audio_ok.wav", &wav);
                       msg(3, "audio_nuvem.wav", nullptr);
                       msg(4, "audio_ruim.wav", &ruim);
+                      msg(2, "forró da firma (ao vivo no sítio do Zé).mp3", &wav);
+                      msg(5, "podcast.mp3", nullptr);
                       v.core.cached_channel_msgs_.clear();
                       v.core.BumpStateVersion();
                   }});

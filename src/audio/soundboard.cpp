@@ -399,14 +399,14 @@ bool DecodeSoundClip(const uint8_t* data, size_t len, std::vector<float>& out) {
 // ------------------------------------------------------------------------------------------------
 // Arquivo de áudio -> mono 48 kHz (Media Foundation Source Reader)
 // ------------------------------------------------------------------------------------------------
-bool DecodeAudioFileToMono48k(const std::string& utf8_path, uint32_t max_ms, std::vector<float>& out, std::string& err) {
+bool DecodeAudioFileToMono48k(const std::string& utf8_path, uint32_t max_ms, std::vector<float>& out, std::string& err, uint64_t max_bytes) {
     out.clear();
     err.clear();
     std::error_code ec;
     const std::filesystem::path p = PathFromUtf8(utf8_path);
     const auto fsize = std::filesystem::file_size(p, ec);
     if (ec) { err = "Não consegui abrir o arquivo."; return false; }
-    if (fsize > kSoundFileMaxBytes) { err = "O arquivo passa de 500 KB."; return false; }
+    if (fsize > max_bytes) { err = "O arquivo passa de " + std::to_string(max_bytes / 1024) + " KB."; return false; }
 
     const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool co_ok = SUCCEEDED(co);
@@ -446,7 +446,7 @@ bool DecodeAudioFileToMono48k(const std::string& utf8_path, uint32_t max_ms, std
         // Lê até um pouco mais que o limite (o silêncio do começo ainda vai ser cortado)
         const size_t max_src = static_cast<size_t>(rate) * (max_ms + 3000u) / 1000u;
         std::vector<float> mono;
-        mono.reserve(max_src);
+        mono.reserve(std::min<size_t>(max_src, static_cast<size_t>(rate) * 10u));
         for (;;) {
             DWORD flags = 0;
             IMFSample* sample = nullptr;

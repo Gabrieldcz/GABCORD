@@ -4368,7 +4368,7 @@ void ClientCore::StartDownloadStreamWorker(const std::string& req_id, const std:
         }
         {
             // Áudio do chat baixa para tocar na hora: o próprio cartão já mostra que ficou pronto
-            const bool quiet = IsVoiceAudioFilename(tr->info.filename) && tr->info.local_path.rfind(GetDownloadsDirUtf8(), 0) == 0;
+            const bool quiet = (IsVoiceAudioFilename(tr->info.filename) || IsChatMusicFilename(tr->info.filename)) && tr->info.local_path.rfind(GetDownloadsDirUtf8(), 0) == 0;
             std::lock_guard<std::mutex> lk(state_mtx_);
             if (!quiet) pending_notifications_.push_back("Download concluído: " + tr->info.filename);
         }
