@@ -6,6 +6,8 @@
 //   gabcord_tests.exe --ui-bench [cena] [quadros]        custo por quadro (CPU, vértices, desenhos, alocações)
 //   gabcord_tests.exe --ui-diff <pastaA> <pastaB>        compara PNGs de mesmo nome e diz quanto mudou
 //   gabcord_tests.exe --ui-cenas                         lista as cenas
+//   gabcord_tests.exe --ui-testes                        mouse e teclado de mentira em cada tela (roda na suíte)
+//   gabcord_tests.exe --ui-itens <cena> [escala]         nome e posição de cada botão e campo da cena
 //
 // [cena] aceita um pedaço do nome ("chat" pega chat, chat-call...). Para criar uma cena nova, acrescente em Cenas().
 
@@ -737,6 +739,11 @@ struct UiVitrine {
         ImGui::DestroyContext(ig);
         return ok;
     }
+
+    // ---- Testes com mouse e teclado e verificação de layout (ui_interacao.inl) ----
+    struct Sessao;
+    static int TestaInteracao(Alvo& a);
+    static int ListaItens(Alvo& a, const Cena& c, float escala);
 };
 
 float UiVitrine::s_escala = 1.0f;
@@ -1090,6 +1097,8 @@ int Compara(const std::string& a, const std::string& b) {
 
 } // namespace velox
 
+#include "ui_interacao.inl"
+
 int RunUiVitrine(int argc, char** argv) {
     using namespace velox;
     SetConsoleOutputCP(CP_UTF8);
@@ -1115,6 +1124,10 @@ int RunUiVitrine(int argc, char** argv) {
     int rc = 2;
     if (modo == "--ui-png" && !p1.empty()) {
         rc = SalvaTudo(p1, p2, p3);
+    } else if (modo == "--ui-testes") {
+        rc = RunInterfaceTests() == 0 ? 0 : 1;
+    } else if (modo == "--ui-itens") {
+        rc = ListaItensDaCena(p1, p2);
     } else if (modo == "--ui-bench") {
         rc = Mede(p1, p2.empty() ? 400 : std::max(10, std::atoi(p2.c_str())));
     } else {
