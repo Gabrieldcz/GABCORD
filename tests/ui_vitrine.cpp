@@ -411,6 +411,29 @@ struct UiVitrine {
         msg(12, "fechou então, até já!", 0);
     }
 
+    // Uma mensagem de cada formatação
+    void Formatacao() {
+        auto& ms = core.messages_[kCanalGeral];
+        const char* textos[] = {
+            "**negrito**, *itálico*, ***os dois***, ~~riscado~~ e `código`, com **emoji 🔥 no negrito**.",
+            "> citação de uma linha\n> e a segunda, com *itálico* e https://exemplo.com\nresposta embaixo, fora da citação",
+            "```cpp\nint main() {\n    return 0; // **aqui nada muda**\n}\n```",
+            "antes ||o **assassino** é o mordomo|| depois",
+            "aberto: ||o **assassino** é o mordomo|| depois",
+            "@everyone link comprido: https://exemplo.com/um/caminho/bem/comprido/que/nao/cabe/em/uma/linha/so/de/jeito/nenhum/mesmo?com=parametros&e=mais 2*3*4 = 24",
+        };
+        for (const char* s : textos) {
+            ChatMessage m = ms.back();
+            m.edited = false;
+            m.id = ms.back().id + 1;
+            m.content = s;
+            m.timestamp_ms += 1000;
+            ms.push_back(std::move(m));
+        }
+        ui.revealed_spoilers_.insert(ms.back().id - 1);
+        core.BumpStateVersion();
+    }
+
     // Canal no teto da memória: 2000 mensagens, uma foto a cada 25 (16 fotos diferentes), para medir a leveza do feed
     void CanalLongo() {
         std::vector<std::string> fotos;
@@ -760,6 +783,7 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
             v.ui.focus_chat_input_ = true;
         };
     };
+    cs.push_back({"chat-formatacao", [logado](UiVitrine& v) { logado(v); v.Formatacao(); }, nullptr});
     cs.push_back({"chat-texto-comprido", logado, escreve(
         "essa mensagem de uma linha só é bem mais comprida do que o campo, então o pedaço final dela precisa continuar "
         "aparecendo enquanto se digita: FIM")});
