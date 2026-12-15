@@ -297,8 +297,10 @@ bool DrawAccentSwatchRow(const char* id_prefix, uint32_t& selected_rgb, float sc
     const float r_outer = sz * 0.5f;
     const float r_inner = sz * 0.36f;
 
+    const float right_x = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
     for (int i = 0; i < 8; ++i) {
-        if (i > 0) ImGui::SameLine(0, gap);
+        // Janela estreita com zoom: as últimas cores descem para outra linha em vez de ficar cortadas na borda
+        if (i > 0 && ImGui::GetItemRectMax().x + gap + sz <= right_x) ImGui::SameLine(0, gap);
         ImGui::PushID(id_prefix);
         ImGui::PushID(i);
         ImVec2 p = ImGui::GetCursorScreenPos();
