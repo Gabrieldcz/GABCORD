@@ -49,6 +49,8 @@ public:
     bool WantsActiveAnimation() const { return wants_active_anim_; }
     // Mudou algo que a tela mostra desde o último Render (estado, alguém começou ou parou de falar)?
     bool HasUndrawnChange() const;
+    // Quanto falta para a próxima mudança com hora marcada (0xFFFFFFFF = nenhuma)
+    uint32_t MsUntilRedrawDue() const;
 
 private:
     friend struct UiVitrine; // tests/ui_vitrine.cpp: abre cada tela para o PNG e a medida
@@ -208,6 +210,9 @@ private:
     std::shared_ptr<const ClientSnapshot> drawn_snap_; // estado mostrado no último quadro
     bool drawn_speaking_ = false;
     bool AnyoneSpeaking(const ClientSnapshot& snap) const;
+    void AskRedrawIn(uint32_t ms); // vale para o próximo quadro; o menor pedido ganha
+    bool redraw_asked_ = false;
+    uint32_t redraw_due_ms_ = 0;
     uint32_t last_rendered_stream_key_ = 0;
     uint64_t last_active_voice_channel_id_ = 0; // detecta a saída da call por fora (expulso, queda, outro aparelho)
     uint32_t last_audio_topo_ver_ = 0;

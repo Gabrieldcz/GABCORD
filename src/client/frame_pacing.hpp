@@ -15,6 +15,7 @@ struct FramePace {
     bool animating = false;   // tem algo se mexendo na tela
     bool low_power = false;   // modo leve
     bool focused = true;      // a janela em primeiro plano é a nossa
+    uint32_t due_in_ms = 0xFFFFFFFFu; // a tela tem hora marcada para mudar (aviso some, GIF troca de quadro)
     uint32_t since_input_ms = 0xFFFFFFFFu;
     uint32_t since_draw_ms = 0;
 };
@@ -42,7 +43,10 @@ inline uint32_t FrameIntervalMs(const FramePace& p) {
 // Quanto falta para o próximo quadro (0 = desenha agora)
 inline uint32_t MsUntilNextFrame(const FramePace& p) {
     const uint32_t iv = FrameIntervalMs(p);
-    return p.since_draw_ms >= iv ? 0u : iv - p.since_draw_ms;
+    const uint32_t wait = p.since_draw_ms >= iv ? 0u : iv - p.since_draw_ms;
+    if (p.due_in_ms >= wait) return wait;
+    const uint32_t min_iv = p.focused ? 15u : 60u;
+    return std::max(p.due_in_ms, p.since_draw_ms >= min_iv ? 0u : min_iv - p.since_draw_ms);
 }
 
 } // namespace velox

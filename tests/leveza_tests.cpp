@@ -63,6 +63,14 @@ void TestFramePacing() {
     after.since_input_ms = 60;
     after.since_draw_ms = 16;
     LCHECK(MsUntilNextFrame(after) == 0, "logo depois do clique segue a 60 quadros por segundo");
+    FramePace toast;
+    toast.since_draw_ms = 100;
+    toast.due_in_ms = 200;
+    LCHECK(MsUntilNextFrame(toast) == 200, "aviso na tela: dorme até a hora de ele sumir");
+    toast.due_in_ms = 0;
+    toast.focused = false;
+    toast.since_draw_ms = 20;
+    LCHECK(MsUntilNextFrame(toast) == 40, "hora marcada não fura o teto da janela sem foco");
     const int hover = FramesPerMinute([](FramePace& p, uint32_t) { p.hover = true; });
     LCHECK(hover <= 4000 && hover >= 3600, "mouse passeando num monitor de 144 Hz: %d quadros por minuto", hover);
     const int drag = FramesPerMinute([](FramePace& p, uint32_t) { p.input = true; });

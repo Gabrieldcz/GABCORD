@@ -28,6 +28,7 @@ constexpr float kBaseRailW = 76.0f;
 constexpr float kBaseSidebarW = 278.0f;
 constexpr float kBaseMemberListW = 264.0f;
 constexpr float kBaseHeaderH = 56.0f;
+constexpr uint32_t kToastFadeMs = 300; // o aviso some desbotando neste tempo
 
 // ============================================================================
 // Sistema dinâmico de profundidade que segue o tema (4 temas selecionados, L0..L4 + texto WCAG AA/AAA)
@@ -2447,7 +2448,7 @@ void AppUI::RenderToast(const ImGuiViewport* vp) {
     if (now >= toast_until_ms_) return;
 
     uint32_t rem = toast_until_ms_ - now;
-    float alpha = (rem < 300u) ? (static_cast<float>(rem) / 300.0f) : 1.0f;
+    float alpha = (rem < kToastFadeMs) ? (static_cast<float>(rem) / static_cast<float>(kToastFadeMs)) : 1.0f;
     uint8_t a255 = static_cast<uint8_t>(std::clamp(alpha, 0.0f, 1.0f) * 255.0f);
 
     ImU32 stripe = kColBlurple;
@@ -2967,6 +2968,18 @@ bool AppUI::AnyoneSpeaking(const ClientSnapshot& snap) const {
     return false;
 }
 
+void AppUI::AskRedrawIn(uint32_t ms) {
+    const uint32_t due = NowSteadyMs() + ms;
+    if (!redraw_asked_ || static_cast<int32_t>(due - redraw_due_ms_) < 0) redraw_due_ms_ = due;
+    redraw_asked_ = true;
+}
+
+uint32_t AppUI::MsUntilRedrawDue() const {
+    if (!redraw_asked_) return 0xFFFFFFFFu;
+    const int32_t left = static_cast<int32_t>(redraw_due_ms_ - NowSteadyMs());
+    return left > 0 ? static_cast<uint32_t>(left) : 0u;
+}
+
 bool AppUI::HasUndrawnChange() const {
     if (!core_) return false;
     const std::shared_ptr<const ClientSnapshot> snap = core_->GetSnapshotPtr();
@@ -3082,15 +3095,21 @@ void AppUI::Render() {
                          any_rail_animating_ ||
                          core_->Audio().IsVoiceNoteRecording() ||
                          core_->Audio().GetVoiceNotePlaybackState().playing ||
-                         (now_anim_ms < toast_until_ms_) ||
-                         (now_anim_ms < copied_btn_until_ms_) ||
-                         (now_anim_ms < copied_code_until_ms_) ||
+                         (now_anim_ms < toast_until_ms_ && toast_until_ms_ - now_anim_ms <= kToastFadeMs) ||
                          (snap.conn_state == ConnectionState::Connecting) ||
                          // Configurações: só o medidor do microfone e a gravação de atalho precisam de quadro direto
                          (settings_was_open_ && (settings_section_ == 0 || capturing_mute_key_ || capturing_deafen_key_ ||
                                                  capturing_leave_key_)) ||
                          media_cache_.HasActiveAnimatedEntries();
     any_rail_animating_ = false;
+    // Aviso na tela e "Copiado!" ficam parados até a hora de sumir: um quadro marcado em vez de redesenhar sem parar
+    redraw_asked_ = false;
+    if (now_anim_ms < toast_until_ms_) {
+        const uint32_t rem = toast_until_ms_ - now_anim_ms;
+        AskRedrawIn(rem > kToastFadeMs ? rem - kToastFadeMs : rem);
+    }
+    if (now_anim_ms < copied_btn_until_ms_) AskRedrawIn(copied_btn_until_ms_ - now_anim_ms);
+    if (now_anim_ms < copied_code_until_ms_) AskRedrawIn(copied_code_until_ms_ - now_anim_ms);
 
     const GuildInfo* active_guild = nullptr;
     if (snap.conn_state == ConnectionState::Connected) {
