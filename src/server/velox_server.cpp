@@ -816,11 +816,31 @@ void VeloxServer::CreateDefaultGuildIfEmptyLocked(uint32_t accent_color, bool en
     guilds_[g.info.id] = std::move(g);
 }
 
-void VeloxServer::LoadState() {
-    if (state_file_.empty()) return;
-    LoadJsonFileWithBackup(state_file_, "Estado do servidor",
-                           [this](const nlohmann::json& root) { return ApplyStateJson(root); },
-                           [this](const std::string& m) { Log(m); });
+bool VeloxServer::LoadState() {
+    if (state_file_.empty()) return false;
+    return LoadJsonFileWithBackup(state_file_, "Estado do servidor",
+                                  [this](const nlohmann::json& root) { return ApplyStateJson(root); },
+                                  [this](const std::string& m) { Log(m); });
+}
+
+size_t VeloxServer::CleanupOrphanUploads(const std::string& dir_utf8, const std::unordered_set<std::string>* known_ids) {
+    size_t removed = 0;
+    std::error_code ec;
+    const auto now = std::filesystem::file_time_type::clock::now();
+    for (std::filesystem::directory_iterator it(PathFromUtf8(dir_utf8), ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code fec;
+        if (!it->is_regular_file(fec)) continue;
+        const std::string ext = it->path().extension().string();
+        const bool part = ext == ".part";
+        if (!part && (ext != ".bin" || !known_ids)) continue;
+        const std::string id = it->path().stem().string();
+        if (id.size() != 32 || id.find_first_not_of("0123456789abcdef") != std::string::npos) continue;
+        if (!part && known_ids->count(id) > 0) continue;
+        const auto written = it->last_write_time(fec);
+        if (fec || now - written < (part ? std::chrono::hours(1) : std::chrono::hours(24 * 7))) continue;
+        if (std::filesystem::remove(it->path(), fec)) ++removed;
+    }
+    return removed;
 }
 
 bool VeloxServer::ApplyStateJson(const nlohmann::json& root) {
@@ -1550,8 +1570,18 @@ bool VeloxServer::Start(uint16_t port, const std::string& state_file, const std:
     }
     if (!start_empty) {
         LoadAccounts();
-        LoadState();
+        const bool loaded = LoadState();
         std::lock_guard<std::mutex> lk(state_mtx_);
+        {
+            // No PC a pasta de arquivos é dividida entre servidores com estados diferentes: lá só saem os .part
+            std::unordered_set<std::string> ids;
+#ifndef _WIN32
+            if (loaded) for (const auto& [fid, rec] : stored_files_) ids.insert(fid);
+#endif
+            (void)loaded;
+            const size_t n = CleanupOrphanUploads(GetServerFilesDirUtf8(), ids.empty() ? nullptr : &ids);
+            if (n > 0) Log("[Server] " + std::to_string(n) + " arquivo(s) abandonado(s) apagado(s) do disco.");
+        }
         CreateDefaultGuildIfEmptyLocked(default_accent_color, ensure_named_guild);
         if (single_guild_mode_ && !guilds_.empty()) {
             uint64_t keep_id = UINT64_MAX;

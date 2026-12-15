@@ -6700,6 +6700,34 @@ void TestServerLeveza() {
             CHECK(w1 && reacted && t1 == t2 && save_with("mudou mesmo"), "Leve: estado igual não é gravado de novo no disco");
         }
 
+        // 8. Sobras de envios interrompidos saem do disco; arquivo em uso, recente ou de outro programa fica
+        {
+            namespace fs = std::filesystem;
+            const fs::path d = "velox_test_leve_orfaos";
+            std::error_code ec;
+            fs::remove_all(d, ec);
+            fs::create_directories(d, ec);
+            auto mk = [&](const std::string& name, int hours_old) {
+                { std::ofstream f(d / name, std::ios::binary); f << "x"; }
+                fs::last_write_time(d / name, fs::file_time_type::clock::now() - std::chrono::hours(hours_old), ec);
+            };
+            const std::string i1(32, 'a'), i2(32, 'b'), i3(32, 'c'), i4(32, 'd');
+            mk(i1 + ".part", 5);
+            mk(i2 + ".part", 0);
+            mk(i1 + ".bin", 24 * 30);
+            mk(i3 + ".bin", 24 * 30);
+            mk(i4 + ".bin", 24);
+            mk("foto.bin", 24 * 30);
+            const size_t only_part = VeloxServer::CleanupOrphanUploads(d.string(), nullptr);
+            const std::unordered_set<std::string> known{i1};
+            const size_t with_bins = VeloxServer::CleanupOrphanUploads(d.string(), &known);
+            CHECK(only_part == 1 && with_bins == 1 && !fs::exists(d / (i1 + ".part")) && !fs::exists(d / (i3 + ".bin")) &&
+                      fs::exists(d / (i2 + ".part")) && fs::exists(d / (i1 + ".bin")) && fs::exists(d / (i4 + ".bin")) &&
+                      fs::exists(d / "foto.bin"),
+                  "Leve: só sobras antigas de envio são apagadas do disco");
+            fs::remove_all(d, ec);
+        }
+
         server.Stop();
     }
     cleanup();

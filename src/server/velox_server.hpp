@@ -87,6 +87,9 @@ public:
     std::string TlsPin() const { return tls_pin_; }
     // SÓ para os testes automatizados: permite sessões sem login (em produção fica sempre desligado)
     void SetAllowGuestsForTesting(bool allow) { allow_guests_for_testing_ = allow; }
+    // Apaga da pasta de arquivos os envios interrompidos (.part parado há 1 h) e, se known_ids vier, os .bin que nenhuma
+    // mensagem usa há mais de 7 dias. Só mexe em nomes gerados pelo servidor. Devolve quantos apagou
+    static size_t CleanupOrphanUploads(const std::string& dir_utf8, const std::unordered_set<std::string>* known_ids);
     void SetUdpSilenceForTesting(uint32_t ms) { udp_silence_ms_.store(ms); }
     ServerStats GetStats() const;
     size_t MediaBlobsBytes() const;
@@ -339,7 +342,7 @@ private:
     size_t CountPendingTransfersLocked(uint32_t peer_id, bool uploads);
     static constexpr size_t kMaxPendingUploadsPerSession = 16;
     static constexpr size_t kMaxPendingDownloadsPerSession = 32;
-    void LoadState();
+    bool LoadState(); // true = carregou do arquivo (ou da cópia de segurança)
     bool ApplyStateJson(const nlohmann::json& root);
     nlohmann::json BuildStateJsonLocked() const;
     static std::string DumpStateJson(const nlohmann::json& root);
