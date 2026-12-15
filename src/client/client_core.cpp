@@ -2,7 +2,7 @@
 #include "client/profile_merge.hpp"
 #include "client/link_watchdog.hpp"
 #include "client/cloud_poll_policy.hpp"
-#include "audio/realtime_thread.hpp"
+#include "common/realtime_thread.hpp"
 #include "video/video_load_guard.hpp"
 #include "client/media_cache.hpp"
 #include "common/app_paths.hpp"
@@ -5952,6 +5952,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
             // Sem ninguém assistindo: dorme até alguém chegar (antes acordava ~28x/s)
             period_off();
             cpu_boost.Release();
+            load_guard.Pause();
             {
                 std::unique_lock<std::mutex> wlk(stream_wake_mtx_);
                 stream_wake_cv_.wait_for(wlk, std::chrono::milliseconds(1000), [&] {

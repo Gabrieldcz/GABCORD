@@ -175,6 +175,8 @@ struct SbHttpResp {
 };
 
 SupabaseMockFn g_http_mock; // só os testes preenchem
+std::atomic<bool> g_real_network{true};
+std::atomic<int> g_real_network_blocked{0};
 
 // Uma sessão e uma conexão só por endereço, abertas uma vez e usadas por todas as threads (o WinHTTP permite).
 // Assim ele guarda a conexão TLS aberta e os pedidos seguintes não repetem o aperto de mão (~4 KB e ~3 idas e voltas).
@@ -216,6 +218,10 @@ SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
     }
     std::string base_url = cfg.EffectiveSupabaseUrl();
     std::string anon_key = cfg.EffectiveSupabaseAnonKey();
+    if (!SupabaseUrlAllowed(base_url)) {
+        res.error = "Supabase de verdade bloqueado nos testes.";
+        return res;
+    }
     if (base_url.empty() || anon_key.empty()) {
         res.error = "Supabase não configurado.";
         return res;
@@ -383,10 +389,179 @@ void ParseQueryString(const std::string& qs, std::unordered_map<std::string, std
     }
 }
 
+// ---------------------------------------------------------------------------
+// Retorno do navegador em 127.0.0.1 (confirmação de e-mail e login com Google)
+// ---------------------------------------------------------------------------
+
+struct LoopbackRequest {
+    std::string method, route, host, origin, secret, fetch_mode, fetch_dest;
+    std::unordered_map<std::string, std::string> params; // da URL; no POST, do corpo
+};
+
+// Lê um pedido HTTP inteiro (pode chegar em pedaços). Cabeçalho ou corpo grande demais, ou lento demais: recusa
+bool ReadLoopbackRequest(SOCKET cli, LoopbackRequest& out) {
+    DWORD rto = 3000;
+    setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::string raw;
+    size_t head_end = std::string::npos, body_len = 0;
+    while (head_end == std::string::npos || raw.size() < head_end + 4 + body_len) {
+        if (raw.size() > 65536 || std::chrono::steady_clock::now() >= deadline) return false;
+        char buf[8192];
+        const int n = recv(cli, buf, sizeof(buf), 0);
+        if (n <= 0) return false;
+        raw.append(buf, static_cast<size_t>(n));
+        if (head_end != std::string::npos || (head_end = raw.find("\r\n\r\n")) == std::string::npos) continue;
+
+        const size_t line_end = raw.find("\r\n");
+        const std::string first = raw.substr(0, line_end);
+        const size_t sp1 = first.find(' ');
+        const size_t sp2 = sp1 == std::string::npos ? std::string::npos : first.find(' ', sp1 + 1);
+        if (sp2 == std::string::npos) return false;
+        out.method = first.substr(0, sp1);
+        out.route = first.substr(sp1 + 1, sp2 - sp1 - 1);
+        const size_t q = out.route.find('?');
+        if (q != std::string::npos) {
+            ParseQueryString(out.route.substr(q + 1), out.params);
+            out.route.resize(q);
+        }
+        for (size_t at = line_end; at < head_end;) {
+            at += 2;
+            const size_t end = raw.find("\r\n", at);
+            const size_t colon = raw.find(':', at);
+            if (colon < end) {
+                std::string name = raw.substr(at, colon - at);
+                for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                size_t v = colon + 1;
+                while (v < end && raw[v] == ' ') ++v;
+                const std::string value = raw.substr(v, end - v);
+                if (name == "host") out.host = value;
+                else if (name == "origin") out.origin = value;
+                else if (name == "x-gabcord-segredo") out.secret = value;
+                else if (name == "sec-fetch-mode") out.fetch_mode = value;
+                else if (name == "sec-fetch-dest") out.fetch_dest = value;
+                else if (name == "content-length") body_len = std::strtoul(value.c_str(), nullptr, 10);
+            }
+            at = end;
+        }
+        if (body_len > 65536) return false;
+    }
+    if (out.method == "POST") {
+        out.params.clear(); // token só vale no corpo: na URL ele ficaria no histórico
+        ParseQueryString(raw.substr(head_end + 4, body_len), out.params);
+    }
+    return true;
+}
+
+struct LoopbackResult {
+    std::string code, access_token, refresh_token, error;
+};
+
+std::string LoopbackPage(const std::string& title, const std::string& text, const std::string& script = "") {
+    return "<!doctype html><html><head><meta charset='utf-8'><title>GABCORD</title></head>"
+           "<body style='background:#121214;color:#F2F3F5;font-family:Segoe UI,sans-serif;display:flex;"
+           "align-items:center;justify-content:center;height:100vh;margin:0'>"
+           "<div style='background:#1E1F24;padding:32px 40px;border-radius:14px;text-align:center;"
+           "border:1px solid #2E3038'><h2 id='t' style='margin:0 0 8px'>" + title + "</h2>"
+           "<p id='p' style='color:#949BA4;margin:0'>" + text + "</p></div>" + script + "</body></html>";
+}
+
+// Espera o navegador voltar do login. Aceita ?code=... (PKCE) e #access_token=... (a parte depois do # só a página
+// enxerga, então ela repassa por POST /token).
+// Qualquer site aberto no navegador alcança esta porta: sem conferir nada, ele mandava a sessão de OUTRA conta para
+// cá e a pessoa passava a usar (e a escrever em) uma conta que não é a dela. Por isso o /token só aceita a página
+// que este app acabou de servir: segredo sorteado a cada login, Origin e Host daqui.
+LoopbackResult WaitLoopbackCallback(SOCKET listener, uint16_t port, std::atomic<bool>& cancel_flag, int timeout_seconds,
+                                    bool email_confirm) {
+    LoopbackResult res;
+    uint8_t raw_secret[32]{};
+    if (!CryptoRandomBytes(raw_secret, sizeof(raw_secret))) return res;
+    const std::string secret = Base64UrlNoPad(raw_secret, sizeof(raw_secret));
+    const std::string here = "127.0.0.1:" + std::to_string(port), here_name = "localhost:" + std::to_string(port);
+    const std::string done_title = email_confirm ? "E-mail confirmado!" : "Login concluído!";
+    const std::string done_text = "Pode fechar esta aba e voltar para o GABCORD.";
+    const std::string bridge = LoopbackPage(
+        email_confirm ? "Confirmando sua conta..." : "Finalizando login...", "Conectando sua conta ao GABCORD.",
+        "<script>const h=location.hash.replace(/^#/,''),m=(t,p)=>{document.getElementById('t').textContent=t;"
+        "document.getElementById('p').textContent=p;};history.replaceState(null,'','/callback');"
+        "if(h){fetch('/token',{method:'POST',headers:{'X-Gabcord-Segredo':'" + secret + "',"
+        "'Content-Type':'application/x-www-form-urlencoded'},body:h}).then(r=>r.ok?m('" + done_title + "','" + done_text + "')"
+        ":m('Não deu certo','Volte ao GABCORD e tente de novo.'));}else{" +
+        (email_confirm ? "m('" + done_title + "','Volte ao GABCORD e clique em Entrar.');" : std::string{}) + "}</script>");
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds);
+    while (!cancel_flag.load() && std::chrono::steady_clock::now() < deadline) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(listener, &rfds);
+        timeval tv{0, 200000};
+        if (select(0, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+        SOCKET cli = accept(listener, nullptr, nullptr);
+        if (cli == INVALID_SOCKET) continue;
+
+        const auto reply = [&](const char* status, const std::string& body) {
+            const std::string resp = std::string("HTTP/1.1 ") + status + "\r\nContent-Type: text/html; charset=utf-8\r\n"
+                                     "Cache-Control: no-store\r\nX-Frame-Options: DENY\r\nContent-Length: " +
+                                     std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            send(cli, resp.data(), static_cast<int>(resp.size()), 0);
+        };
+        LoopbackRequest rq;
+        if (!ReadLoopbackRequest(cli, rq)) {
+            closesocket(cli);
+            continue;
+        }
+        // Host com outro nome = site que apontou o próprio domínio para 127.0.0.1 para conseguir ler a página
+        const bool host_ok = rq.host == here || rq.host == here_name;
+        bool done = false;
+        if (host_ok && rq.method == "GET" && rq.route == "/callback" &&
+            (rq.fetch_mode.empty() || rq.fetch_mode == "navigate") && (rq.fetch_dest.empty() || rq.fetch_dest == "document")) {
+            // Só a aba indo para cá; imagem ou quadro escondido noutra página não cancela o login da pessoa
+            if (rq.params.count("error")) {
+                res.error = rq.params.count("error_description") ? rq.params["error_description"] : rq.params["error"];
+                reply("200 OK", LoopbackPage("Login não concluído", "Volte ao GABCORD e tente de novo."));
+                done = true;
+            } else if (!email_confirm && !rq.params["code"].empty()) {
+                res.code = rq.params["code"];
+                reply("200 OK", LoopbackPage(done_title, done_text));
+                done = true;
+            } else {
+                reply("200 OK", bridge);
+            }
+        } else if (host_ok && rq.method == "POST" && rq.route == "/token" && rq.secret == secret &&
+                   (rq.origin.empty() || rq.origin == "http://" + rq.host)) {
+            res.access_token = rq.params["access_token"];
+            res.refresh_token = rq.params["refresh_token"];
+            if (rq.params.count("error")) {
+                res.error = rq.params.count("error_description") ? rq.params["error_description"] : rq.params["error"];
+            }
+            reply("200 OK", "OK");
+            done = !res.access_token.empty() || !res.error.empty();
+        } else if (rq.route == "/callback" || rq.route == "/token") {
+            reply("403 Forbidden", "");
+        } else {
+            reply("404 Not Found", "");
+        }
+        closesocket(cli);
+        if (done) break;
+    }
+    return res;
+}
+
 } // namespace
 
 void SetSupabaseMockForTests(SupabaseMockFn fn) {
     g_http_mock = std::move(fn);
+}
+
+int AllowRealSupabaseForTests(bool allow) {
+    g_real_network.store(allow);
+    return g_real_network_blocked.load();
+}
+
+bool SupabaseUrlAllowed(const std::string& url) {
+    if (g_real_network.load(std::memory_order_relaxed) || url.find("://127.0.0.1:") != std::string::npos) return true;
+    g_real_network_blocked.fetch_add(1);
+    return false;
 }
 
 uint64_t UuidToAccountId(const std::string& uuid) {
@@ -725,104 +900,12 @@ SupabaseAuthResult SupabaseWaitEmailConfirmCallback(const AuthServerConfig& cfg,
         return out;
     }
 
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::max(30, timeout_seconds));
-    std::string imp_access_token;
-    std::string imp_refresh_token;
-    std::string cb_error;
-
-    const std::string done_html =
-        "<!doctype html><html><head><meta charset='utf-8'><title>GABCORD</title></head>"
-        "<body style='background:#121214;color:#F2F3F5;font-family:Segoe UI,sans-serif;display:flex;"
-        "align-items:center;justify-content:center;height:100vh;margin:0'>"
-        "<div style='background:#1E1F24;padding:32px 40px;border-radius:14px;text-align:center;"
-        "border:1px solid #2E3038'><h2 style='margin:0 0 8px'>E-mail confirmado!</h2>"
-        "<p style='color:#949BA4;margin:0'>Pode fechar esta aba e voltar para o GABCORD.</p></div></body></html>";
-
-    const std::string hash_bridge_html =
-        "<!doctype html><html><head><meta charset='utf-8'><title>GABCORD</title></head>"
-        "<body style='background:#121214;color:#F2F3F5;font-family:Segoe UI,sans-serif;display:flex;"
-        "align-items:center;justify-content:center;height:100vh;margin:0'>"
-        "<div id='box' style='background:#1E1F24;padding:32px 40px;border-radius:14px;text-align:center;"
-        "border:1px solid #2E3038'><h2 style='margin:0 0 8px'>Confirmando sua conta...</h2>"
-        "<p style='color:#949BA4;margin:0'>Conectando sua conta ao GABCORD.</p></div>"
-        "<script>const h=window.location.hash.replace(/^#/,'');"
-        "if(h){fetch('/token?'+h).then(()=>{document.getElementById('box').innerHTML="
-        "'<h2 style=\"margin:0 0 8px\">E-mail confirmado!</h2><p style=\"color:#949BA4;margin:0\">Pode fechar esta aba e voltar para o GABCORD.</p>';});}"
-        "else{document.getElementById('box').innerHTML="
-        "'<h2 style=\"margin:0 0 8px\">E-mail confirmado!</h2><p style=\"color:#949BA4;margin:0\">Volte ao GABCORD e clique em Entrar.</p>';}"
-        "</script></body></html>";
-
-    while (!cancel_flag.load() && std::chrono::steady_clock::now() < deadline) {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(listener, &rfds);
-        timeval tv{0, 200000};
-        if (select(0, &rfds, nullptr, nullptr, &tv) <= 0) continue;
-
-        SOCKET cli = accept(listener, nullptr, nullptr);
-        if (cli == INVALID_SOCKET) continue;
-
-        DWORD rto = 3000;
-        setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
-        char req[8192]{};
-        int n = recv(cli, req, sizeof(req) - 1, 0);
-        if (n <= 0) { closesocket(cli); continue; }
-
-        std::string req_s(req, static_cast<size_t>(n));
-        auto line_end = req_s.find("\r\n");
-        std::string first = (line_end != std::string::npos) ? req_s.substr(0, line_end) : req_s;
-        auto sp1 = first.find(' ');
-        auto sp2 = (sp1 != std::string::npos) ? first.find(' ', sp1 + 1) : std::string::npos;
-        std::string target = (sp1 != std::string::npos && sp2 != std::string::npos)
-                                 ? first.substr(sp1 + 1, sp2 - sp1 - 1)
-                                 : std::string{};
-
-        std::string route = target;
-        std::unordered_map<std::string, std::string> params;
-        auto qpos = target.find('?');
-        if (qpos != std::string::npos) {
-            route = target.substr(0, qpos);
-            ParseQueryString(target.substr(qpos + 1), params);
-        }
-
-        auto send_http = [&](const std::string& body_html) {
-            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " +
-                               std::to_string(body_html.size()) + "\r\nConnection: close\r\n\r\n" + body_html;
-            send(cli, resp.data(), static_cast<int>(resp.size()), 0);
-        };
-
-        if (route == "/callback") {
-            if (params.count("error")) {
-                cb_error = params.count("error_description") ? params["error_description"] : params["error"];
-                send_http(done_html);
-                closesocket(cli);
-                break;
-            }
-            send_http(hash_bridge_html);
-            closesocket(cli);
-            continue;
-        }
-        if (route == "/token") {
-            if (params.count("access_token")) imp_access_token = params["access_token"];
-            if (params.count("refresh_token")) imp_refresh_token = params["refresh_token"];
-            if (params.count("error")) cb_error = params["error"];
-            send_http("OK");
-            closesocket(cli);
-            if (!imp_access_token.empty() || !cb_error.empty()) break;
-            continue;
-        }
-
-        send_http("OK");
-        closesocket(cli);
-    }
+    const LoopbackResult cb = WaitLoopbackCallback(listener, kSupabaseOAuthPreferredPort, cancel_flag, std::max(30, timeout_seconds), true);
     closesocket(listener);
+    if (cancel_flag.load() || !cb.error.empty() || cb.access_token.empty()) return out;
 
-    if (cancel_flag.load() || !cb_error.empty() || imp_access_token.empty()) {
-        return out;
-    }
-
-    out = SupabaseVerifyAccessToken(cfg, imp_access_token);
-    out.refresh_token = imp_refresh_token;
+    out = SupabaseVerifyAccessToken(cfg, cb.access_token);
+    out.refresh_token = cb.refresh_token;
     if (out.ok) {
         out.email_verified = true;
         out.is_app_owner = false;
@@ -899,114 +982,21 @@ SupabaseAuthResult SupabaseSignInWithGoogle(const AuthServerConfig& cfg,
         "&prompt=select_account";
 
     // 3. Abre o navegador padrão do usuário direto no seletor de contas do Google!
-    std::wstring wurl = ToWide(auth_url);
-    ShellExecuteW(nullptr, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (g_http_mock) {
+        g_http_mock("ABRIR", auth_url, ""); // teste: quem finge ser o navegador é ele
+    } else {
+        ShellExecuteW(nullptr, L"open", ToWide(auth_url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
 
     // 4. Espera o callback (trata sem emendas TANTO o ?code=... do PKCE QUANTO o #access_token=... implícito!)
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::max(20, timeout_seconds));
-    std::string pkce_code;
-    std::string imp_access_token;
-    std::string imp_refresh_token;
-    std::string cb_error;
-
-    const std::string done_html =
-        "<!doctype html><html><head><meta charset='utf-8'><title>GABCORD</title></head>"
-        "<body style='background:#121214;color:#F2F3F5;font-family:Segoe UI,sans-serif;display:flex;"
-        "align-items:center;justify-content:center;height:100vh;margin:0'>"
-        "<div style='background:#1E1F24;padding:32px 40px;border-radius:14px;text-align:center;"
-        "border:1px solid #2E3038'><h2 style='margin:0 0 8px'>Login concluído!</h2>"
-        "<p style='color:#949BA4;margin:0'>Pode fechar esta aba e voltar para o GABCORD.</p></div></body></html>";
-
-    const std::string hash_bridge_html =
-        "<!doctype html><html><head><meta charset='utf-8'><title>GABCORD</title></head>"
-        "<body style='background:#121214;color:#F2F3F5;font-family:Segoe UI,sans-serif;display:flex;"
-        "align-items:center;justify-content:center;height:100vh;margin:0'>"
-        "<div id='box' style='background:#1E1F24;padding:32px 40px;border-radius:14px;text-align:center;"
-        "border:1px solid #2E3038'><h2 style='margin:0 0 8px'>Finalizando login...</h2>"
-        "<p style='color:#949BA4;margin:0'>Conectando sua conta ao GABCORD.</p></div>"
-        "<script>const h=window.location.hash.replace(/^#/,'');"
-        "if(h){fetch('/token?'+h).then(()=>{document.getElementById('box').innerHTML="
-        "'<h2 style=\"margin:0 0 8px\">Login concluído!</h2><p style=\"color:#949BA4;margin:0\">Pode fechar esta aba e voltar para o GABCORD.</p>';});}"
-        "</script></body></html>";
-
-    while (!cancel_flag.load() && std::chrono::steady_clock::now() < deadline) {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(listener, &rfds);
-        timeval tv{0, 200000};
-        if (select(0, &rfds, nullptr, nullptr, &tv) <= 0) continue;
-
-        SOCKET cli = accept(listener, nullptr, nullptr);
-        if (cli == INVALID_SOCKET) continue;
-
-        DWORD rto = 3000;
-        setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
-        char req[8192]{};
-        int n = recv(cli, req, sizeof(req) - 1, 0);
-        if (n <= 0) { closesocket(cli); continue; }
-
-        std::string req_s(req, static_cast<size_t>(n));
-        auto line_end = req_s.find("\r\n");
-        std::string first = (line_end != std::string::npos) ? req_s.substr(0, line_end) : req_s;
-
-        auto sp1 = first.find(' ');
-        auto sp2 = (sp1 != std::string::npos) ? first.find(' ', sp1 + 1) : std::string::npos;
-        std::string target = (sp1 != std::string::npos && sp2 != std::string::npos)
-                                 ? first.substr(sp1 + 1, sp2 - sp1 - 1)
-                                 : std::string{};
-
-        std::string route = target;
-        std::unordered_map<std::string, std::string> params;
-        auto qpos = target.find('?');
-        if (qpos != std::string::npos) {
-            route = target.substr(0, qpos);
-            ParseQueryString(target.substr(qpos + 1), params);
-        }
-
-        auto send_http = [&](const std::string& body_html) {
-            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " +
-                               std::to_string(body_html.size()) + "\r\nConnection: close\r\n\r\n" + body_html;
-            send(cli, resp.data(), static_cast<int>(resp.size()), 0);
-        };
-
-        if (route == "/callback") {
-            if (params.count("error")) {
-                cb_error = params.count("error_description") ? params["error_description"] : params["error"];
-                send_http(done_html);
-                closesocket(cli);
-                break;
-            }
-            if (params.count("code") && !params["code"].empty()) {
-                pkce_code = params["code"];
-                send_http(done_html);
-                closesocket(cli);
-                break;
-            }
-            // Sem code na query -> ponte para o fragmento de hash implícito (#access_token=...)
-            send_http(hash_bridge_html);
-            closesocket(cli);
-            continue;
-        }
-        if (route == "/token") {
-            if (params.count("access_token")) imp_access_token = params["access_token"];
-            if (params.count("refresh_token")) imp_refresh_token = params["refresh_token"];
-            if (params.count("error")) cb_error = params["error"];
-            send_http("OK");
-            closesocket(cli);
-            if (!imp_access_token.empty() || !cb_error.empty()) break;
-            continue;
-        }
-
-        send_http("OK");
-        closesocket(cli);
-    }
+    const LoopbackResult cb = WaitLoopbackCallback(listener, port, cancel_flag, std::max(20, timeout_seconds), false);
     closesocket(listener);
 
     if (cancel_flag.load()) { out.error = "Login Google cancelado."; return out; }
-    if (!cb_error.empty()) { out.error = "Login Google recusado: " + cb_error; return out; }
+    if (!cb.error.empty()) { out.error = "Login Google recusado: " + cb.error; return out; }
 
-    if (!pkce_code.empty()) {
-        nlohmann::json body{{"auth_code", pkce_code}, {"code_verifier", code_verifier}};
+    if (!cb.code.empty()) {
+        nlohmann::json body{{"auth_code", cb.code}, {"code_verifier", code_verifier}};
         SbHttpResp hr = SupabaseHttp(cfg, "POST", "/auth/v1/token?grant_type=pkce", body.dump());
         out.http_status = hr.status;
         if (!hr.ok || hr.status < 200 || hr.status >= 300) {
@@ -1032,9 +1022,9 @@ SupabaseAuthResult SupabaseSignInWithGoogle(const AuthServerConfig& cfg,
         }
     }
 
-    if (!imp_access_token.empty()) {
-        out = SupabaseVerifyAccessToken(cfg, imp_access_token);
-        out.refresh_token = imp_refresh_token;
+    if (!cb.access_token.empty()) {
+        out = SupabaseVerifyAccessToken(cfg, cb.access_token);
+        out.refresh_token = cb.refresh_token;
         out.has_google = true;
         if (out.ok) {
             SupabaseFetchOwnProfile(cfg, out.access_token, out);

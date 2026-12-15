@@ -143,7 +143,7 @@ if(WIN32)
         src/common/global_keys.cpp
     )
     target_include_directories(velox_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(velox_common PUBLIC mbedtls mbedx509 mbedcrypto nlohmann_json::nlohmann_json ws2_32 iphlpapi advapi32 bcrypt winhttp secur32 crypt32 shell32 ole32)
+    target_link_libraries(velox_common PUBLIC mbedtls mbedx509 mbedcrypto nlohmann_json::nlohmann_json ws2_32 iphlpapi advapi32 avrt bcrypt winhttp secur32 crypt32 shell32 ole32)
 else()
     find_package(OpenSSL REQUIRED)
     find_package(CURL REQUIRED)
@@ -276,6 +276,7 @@ add_executable(gabcord_tests
     tests/queda.cpp
     tests/carga_tests.cpp
     tests/nucleo_tests.cpp
+    tests/filho_tests.cpp
     tests/rede_tests.cpp
     tests/ui_vitrine.cpp
     src/client/app_ui.cpp

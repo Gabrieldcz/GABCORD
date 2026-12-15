@@ -142,6 +142,63 @@ bool Sha256OfFile(const std::wstring& path, std::string& out_hex) {
     return ok && sha.FinalHex(out_hex);
 }
 
+bool UpdateFile::Open(const std::string& dest_utf8, std::string& err) {
+    Discard();
+    dest_ = Utf8ToWide(dest_utf8);
+    part_ = dest_ + L".part";
+    sha_.Init();
+    HANDLE h = CreateFileW(part_.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        file_ = h;
+        return true;
+    }
+    const DWORD e = GetLastError();
+    part_.clear();
+    err = (e == ERROR_DISK_FULL) ? "Disco cheio: libere espaço para baixar a atualização."
+                                 : "Não foi possível salvar a atualização na pasta de dados do GABCORD (erro " +
+                                       std::to_string(e) + ").";
+    return false;
+}
+
+bool UpdateFile::Write(const void* data, size_t len, std::string& err) {
+    DWORD wn = 0;
+    if (file_ && WriteFile(file_, data, static_cast<DWORD>(len), &wn, nullptr) && wn == len) {
+        sha_.Update(static_cast<const uint8_t*>(data), len);
+        return true;
+    }
+    err = (GetLastError() == ERROR_DISK_FULL) ? "Disco cheio: libere espaço para baixar a atualização."
+                                              : "Falha ao gravar a atualização no disco.";
+    return false;
+}
+
+bool UpdateFile::Commit(const std::string& expected_sha256, std::string& err) {
+    std::string sha;
+    if (!file_ || !sha_.FinalHex(sha)) {
+        err = "O download da atualização foi interrompido.";
+    } else if (sha != expected_sha256) {
+        err = "A atualização baixada não confere (SHA-256 diferente) e foi descartada.";
+    } else if (!FlushFileBuffers(file_)) {
+        err = "Falha ao gravar a atualização no disco.";
+    } else {
+        CloseHandle(file_);
+        file_ = nullptr;
+        if (MoveWithRetry(part_, dest_, MOVEFILE_REPLACE_EXISTING)) {
+            part_.clear();
+            return true;
+        }
+        err = "Não foi possível preparar a atualização (o antivírus pode estar segurando o arquivo).";
+    }
+    Discard();
+    return false;
+}
+
+void UpdateFile::Discard() {
+    if (file_) CloseHandle(file_);
+    file_ = nullptr;
+    if (!part_.empty()) DeleteFileW(part_.c_str());
+    part_.clear();
+}
+
 bool DownloadVerifiedUpdate(const std::string& url, const std::string& expected_sha256,
                             const std::string& dest_path_utf8, std::atomic<int>& progress_pct,
                             std::string& err, UpdateDownloadCancel* cancel) {
@@ -219,72 +276,28 @@ bool DownloadVerifiedUpdate(const std::string& url, const std::string& expected_
     }
     if (total > kMaxUpdateBytes) { err = "Arquivo de atualização grande demais."; close_all(); return false; }
 
-    const std::wstring wdest = Utf8ToWide(dest_path_utf8);
-    const std::wstring wtmp = wdest + L".part";
-    HANDLE fh = CreateFileW(wtmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (fh == INVALID_HANDLE_VALUE) {
-        const DWORD e = GetLastError();
-        err = (e == ERROR_DISK_FULL) ? "Disco cheio: libere espaço para baixar a atualização."
-                                     : "Não foi possível salvar a atualização na pasta de dados do GABCORD (erro " +
-                                           std::to_string(e) + ").";
-        close_all();
-        return false;
-    }
-
-    StreamingSha256 sha;
-    sha.Init();
+    UpdateFile file;
+    bool ok = file.Open(dest_path_utf8, err);
     std::vector<uint8_t> buf(256 * 1024);
     uint64_t got = 0;
-    bool ok = true;
-    std::string fail_msg;
-    for (;;) {
-        if (cancelled()) { ok = false; fail_msg = "Atualização cancelada."; break; }
+    while (ok) {
+        if (cancelled()) { ok = false; err = "Atualização cancelada."; break; }
         DWORD rn = 0;
         if (!WinHttpReadData(req, buf.data(), static_cast<DWORD>(buf.size()), &rn)) {
             ok = false;
-            fail_msg = cancelled() ? "Atualização cancelada."
-                                   : "A conexão caiu no meio do download da atualização. Tente de novo.";
+            err = cancelled() ? "Atualização cancelada."
+                              : "A conexão caiu no meio do download da atualização. Tente de novo.";
             break;
         }
         if (rn == 0) break;
         got += rn;
-        if (got > kMaxUpdateBytes) { ok = false; fail_msg = "Arquivo de atualização grande demais."; break; }
-        sha.Update(buf.data(), rn);
-        DWORD wn = 0;
-        if (!WriteFile(fh, buf.data(), rn, &wn, nullptr) || wn != rn) {
-            const DWORD e = GetLastError();
-            ok = false;
-            fail_msg = (e == ERROR_DISK_FULL) ? "Disco cheio: libere espaço para baixar a atualização."
-                                              : "Falha ao gravar a atualização no disco.";
-            break;
-        }
+        if (got > kMaxUpdateBytes) { ok = false; err = "Arquivo de atualização grande demais."; break; }
+        ok = file.Write(buf.data(), rn, err);
         if (total > 0) progress_pct.store(static_cast<int>(got * 99 / total));
     }
-    // Garante o conteúdo no disco antes de a troca de nome valer: queda de energia logo depois de atualizar deixava
-    // um GABCORD.exe do tamanho certo e cheio de zeros, que não abre nunca mais
-    if (ok && !FlushFileBuffers(fh)) {
-        ok = false;
-        fail_msg = "Falha ao gravar a atualização no disco.";
-    }
-    CloseHandle(fh);
     close_all();
-    if (ok && total > 0 && got != total) { ok = false; fail_msg = "O download da atualização veio incompleto. Tente de novo."; }
-    std::string got_sha;
-    if (!ok || !sha.FinalHex(got_sha)) {
-        DeleteFileW(wtmp.c_str());
-        err = fail_msg.empty() ? "O download da atualização foi interrompido." : fail_msg;
-        return false;
-    }
-    if (got_sha != expected_sha256) {
-        DeleteFileW(wtmp.c_str());
-        err = "A atualização baixada não confere (SHA-256 diferente) e foi descartada.";
-        return false;
-    }
-    if (!MoveWithRetry(wtmp, wdest, MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(wtmp.c_str());
-        err = "Não foi possível preparar a atualização (o antivírus pode estar segurando o arquivo).";
-        return false;
-    }
+    if (ok && total > 0 && got != total) { ok = false; err = "O download da atualização veio incompleto. Tente de novo."; }
+    if (!ok || !file.Commit(expected_sha256, err)) return false;
     progress_pct.store(100);
     return true;
 }

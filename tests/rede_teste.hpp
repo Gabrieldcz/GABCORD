@@ -29,6 +29,7 @@ struct RedeTeste {
         c.ApplySupabaseAuthResult(r, silencioso);
         c.auto_resume_pending_.store(false); // nenhum teste conecta no servidor de verdade
     }
+    static void ConfigCarregada(ClientCore& c) { c.config_loaded_ = true; } // só com a pasta de dados trocada
     static void Edita(ClientCore& c, std::function<void(ClientConfig&)> fn) { c.EditConfig(std::move(fn)); }
     static void AplicaEdicoes(ClientCore& c) { c.ApplyPendingConfigEdits(); }
     // Servidor do tamanho do GABCORD de verdade, com folga: 40 membros, 12 online, 25 amigos

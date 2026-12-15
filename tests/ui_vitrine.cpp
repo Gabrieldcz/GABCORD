@@ -564,6 +564,7 @@ struct UiVitrine {
         float h = 780.0f;
     };
     static std::vector<Cena> Cenas();
+    static int Testa();
 
     static float s_escala;
     // Posição em pixels de 100%
@@ -740,6 +741,66 @@ struct UiVitrine {
 };
 
 float UiVitrine::s_escala = 1.0f;
+
+// Estado que a interface tem que largar na hora certa, quadro a quadro
+int UiVitrine::Testa() {
+    UiVitrine::Alvo alvo;
+    if (!alvo.Cria()) return 1;
+    int falhas = 0;
+    const auto confere = [&](bool ok, const char* nome) {
+        std::printf("  %s %s\n", ok ? "[PASS]" : "[FAIL]", nome);
+        if (!ok) ++falhas;
+    };
+
+    bool mesma_conta = false, outra_conta = false;
+    const auto logado = [](UiVitrine& v, bool sim, const char* conta) {
+        v.core.authenticated_ = sim;
+        if (sim) v.core.config_.profile_uuid = conta;
+        v.core.BumpStateVersion();
+    };
+    UiVitrine::Roda(alvo, {"rascunho", [&](UiVitrine& v) {
+        v.MontaLogado();
+        logado(v, true, "ana");
+    }, [&](UiVitrine& v, int q) {
+        if (q == 5) {
+            std::snprintf(v.ui.buf_chat_input_, sizeof(v.ui.buf_chat_input_), "segredo da Ana");
+            v.ui.chat_drafts_[7002] = "outro segredo";
+            v.ui.replying_to_msg_id_ = v.core.messages_[kCanalGeral].back().id;
+        }
+        if (q == 8) logado(v, false, ""); // a sessão expirou: ninguém clicou em "Sair"
+        if (q == 12) logado(v, true, "ana");
+        if (q == 15) mesma_conta = std::string(v.ui.buf_chat_input_) == "segredo da Ana" && v.ui.chat_drafts_.count(7002) == 1;
+        if (q == 16) logado(v, false, "");
+        if (q == 20) logado(v, true, "beto");
+        if (q == 23) outra_conta = v.ui.buf_chat_input_[0] == '\0' && v.ui.chat_drafts_.empty() && v.ui.replying_to_msg_id_ == 0;
+    }}, 1.0f, 0, nullptr, nullptr);
+    confere(mesma_conta, "Rascunho: a mesma conta volta e encontra o que estava escrevendo");
+    confere(outra_conta, "Rascunho: outra conta no mesmo PC não vê o texto da anterior, mesmo com a sessão expirada");
+
+    bool fechou = false, solto = false, botao_fecha = false;
+    UiVitrine::Roda(alvo, {"soundboard", [](UiVitrine& v) {
+        v.MontaLogado();
+        v.EntraNaCall(true);
+    }, [&](UiVitrine& v, int q) {
+        const auto clica = [q](int quando, float x, float y) { // mexe, aperta e solta
+            if (q == quando) UiVitrine::Mouse(x, y);
+            if (q == quando + 1 || q == quando + 2) ImGui::GetIO().AddMouseButtonEvent(0, q == quando + 1);
+        };
+        if (q == 1) v.ui.viewing_voice_stage_ = true;
+        if (q == 2) v.ui.sb_panel_open_ = v.ui.sb_add_mode_ = v.ui.sb_add_sending_ = true; // som enviado, resposta não veio
+        if (q == 8) fechou = v.ui.sb_panel_open_;
+        clica(9, 560.0f, 560.0f);
+        if (q == 14) fechou = fechou && !v.ui.sb_panel_open_;
+        clica(26, 1044.0f, 744.0f);
+        if (q == 31) solto = v.ui.sb_panel_open_ && !v.ui.sb_add_mode_ && !v.ui.sb_add_sending_;
+        clica(32, 1044.0f, 744.0f);
+        if (q == 38) botao_fecha = solto && !v.ui.sb_panel_open_;
+    }}, 1.0f, 0, nullptr, nullptr);
+    confere(fechou, "Soundboard: clicar fora fecha o painel");
+    confere(solto, "Soundboard: envio sem resposta não trava o botão de enviar na abertura seguinte");
+    confere(botao_fecha, "Soundboard: o botão também fecha o painel");
+    return falhas;
+}
 
 std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
     std::vector<Cena> cs;
@@ -1113,7 +1174,9 @@ int RunUiVitrine(int argc, char** argv) {
     ImGui::SetAllocatorFunctions(ImGuiAlloc, ImGuiFree);
 
     int rc = 2;
-    if (modo == "--ui-png" && !p1.empty()) {
+    if (modo == "--ui-testes") {
+        rc = UiVitrine::Testa();
+    } else if (modo == "--ui-png" && !p1.empty()) {
         rc = SalvaTudo(p1, p2, p3);
     } else if (modo == "--ui-bench") {
         rc = Mede(p1, p2.empty() ? 400 : std::max(10, std::atoi(p2.c_str())));
