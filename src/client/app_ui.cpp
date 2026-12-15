@@ -10799,10 +10799,14 @@ bool AppUI::RenderCameraFocus(const ClientSnapshot& snap) {
         return false;
     }
     const bool is_self = (camera_focus_key_ == ClientCore::kLocalCameraKey);
-    std::string name = "Você";
+    // Antes começava em "Você" para todo mundo: câmera de alguém sem nome (ou ainda fora da lista) aparecia como sua
+    std::string name = is_self ? "Você" : "Participante";
     if (!is_self) {
         for (const auto& p : snap.peers) {
-            if (p.id == camera_focus_key_) { name = p.username; break; }
+            if (p.id == camera_focus_key_) {
+                if (!p.username.empty()) name = p.username;
+                break;
+            }
         }
     }
 
@@ -10831,6 +10835,7 @@ bool AppUI::RenderCameraFocus(const ClientSnapshot& snap) {
     dl->AddRect(p0, p1, kColBorderElev, S(14.0f), 0, 1.0f);
 
     if (font_semibold_) ImGui::PushFont(font_semibold_);
+    name = TruncateToWidth(name, std::max(S(40.0f), dw - S(48.0f))); // nome comprido não passa da borda do vídeo
     const ImVec2 ns = ImGui::CalcTextSize(name.c_str());
     const ImVec2 n0(p0.x + S(14.0f), p1.y - ns.y - S(24.0f));
     const ImVec2 n1(n0.x + ns.x + S(20.0f), n0.y + ns.y + S(10.0f));
