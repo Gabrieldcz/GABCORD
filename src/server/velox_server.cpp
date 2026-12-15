@@ -449,7 +449,28 @@ bool VeloxServer::ApplyAccountsJson(const nlohmann::json& root) {
 }
 
 void VeloxServer::SaveAccountsLocked() {
-    if (accounts_file_.empty()) return;
+    // Só marca: a thread de manutenção grava em até ~100 ms, fora da trava. Antes cada login, perfil ou amizade
+    // esperava o disco (fsync) com a trava principal na mão, e ninguém mais era atendido nesse tempo
+    if (!accounts_file_.empty()) accounts_dirty_ = true;
+}
+
+void VeloxServer::FlushAccountsIfNeeded() {
+    std::string payload;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (!accounts_dirty_ || accounts_file_.empty()) return;
+        if (NowSteadyMs() - last_accounts_fail_ms_ < 1500u) return; // a última falhou: tenta de novo com calma
+        payload = BuildAccountsJsonLocked();
+        accounts_dirty_ = false;
+    }
+    if (!payload.empty() && !WriteAccountsFileToDisk(payload)) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        accounts_dirty_ = true;
+        last_accounts_fail_ms_ = NowSteadyMs();
+    }
+}
+
+std::string VeloxServer::BuildAccountsJsonLocked() {
     try {
         nlohmann::json root;
         root["next_account_id"] = next_account_id_;
@@ -481,22 +502,26 @@ void VeloxServer::SaveAccountsLocked() {
         }
         root["accounts"] = std::move(arr);
 
-        const std::string payload = root.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
-        std::lock_guard<std::mutex> dlk(disk_io_mtx_);
-        const uint32_t now_ms = NowSteadyMs();
-        if (now_ms - last_accounts_backup_ms_ >= kBackupEveryMs) {
-            // O arquivo atual foi gravado por nós (é bom): vira a cópia de segurança antes de ser trocado
-            last_accounts_backup_ms_ = now_ms;
-            std::error_code ec;
-            std::filesystem::copy_file(PathFromUtf8(accounts_file_), PathFromUtf8(accounts_file_ + ".bak"),
-                                       std::filesystem::copy_options::overwrite_existing, ec);
-        }
-        if (!WriteFileAtomicUtf8(accounts_file_, payload)) {
-            Log("[Server] ERRO: não consegui gravar o arquivo de contas (" + accounts_file_ + ").");
-        }
+        return root.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
     } catch (const std::exception& e) {
         Log(std::string("[Server] ERRO ao montar o arquivo de contas: ") + e.what());
+        return {};
     }
+}
+
+bool VeloxServer::WriteAccountsFileToDisk(const std::string& payload) {
+    std::lock_guard<std::mutex> dlk(disk_io_mtx_);
+    const uint32_t now_ms = NowSteadyMs();
+    if (now_ms - last_accounts_backup_ms_ >= kBackupEveryMs) {
+        // O arquivo atual foi gravado por nós (é bom): vira a cópia de segurança antes de ser trocado
+        last_accounts_backup_ms_ = now_ms;
+        std::error_code ec;
+        std::filesystem::copy_file(PathFromUtf8(accounts_file_), PathFromUtf8(accounts_file_ + ".bak"),
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+    }
+    if (WriteFileAtomicUtf8(accounts_file_, payload)) return true;
+    Log("[Server] ERRO: não consegui gravar o arquivo de contas (" + accounts_file_ + ").");
+    return false;
 }
 
 void VeloxServer::SendFriendsSyncLocked(const std::shared_ptr<ClientSession>& session) {
@@ -1834,7 +1859,11 @@ void VeloxServer::Stop() {
         conn_workers_.clear();
         pending_transfers_.clear();
         if (!guilds_.empty() || state_dirty_) SaveStateNowLocked();
-        if (!accounts_.empty()) SaveAccountsLocked();
+        if (!accounts_.empty() || accounts_dirty_) {
+            const std::string payload = BuildAccountsJsonLocked();
+            if (!payload.empty() && !accounts_file_.empty()) WriteAccountsFileToDisk(payload);
+            accounts_dirty_ = false;
+        }
     }
 
     for (auto& s : to_join) {
@@ -2275,6 +2304,7 @@ void VeloxServer::AcceptLoop() {
             FlushPendingStateSync();
             // Gravação do estado fora da trava (pedidos "já" saem em até ~100 ms; o resto com 1,5 s de atraso)
             FlushDeferredStateIfNeeded(false);
+            FlushAccountsIfNeeded();
         }
         if (!accepted) continue;
         if (!running_.load()) break;

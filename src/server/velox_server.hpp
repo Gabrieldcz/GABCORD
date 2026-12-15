@@ -352,6 +352,9 @@ private:
     void LoadAccounts();
     bool ApplyAccountsJson(const nlohmann::json& root);
     void SaveAccountsLocked();
+    void FlushAccountsIfNeeded();
+    std::string BuildAccountsJsonLocked();
+    bool WriteAccountsFileToDisk(const std::string& payload);
     void MarkGuildCloudDirtyLocked(uint64_t guild_id);
     void QueueCloudMessageDirtyLocked(uint64_t guild_id, uint64_t channel_id,
                                       const ChatMessage& msg, bool deleted = false);
@@ -502,6 +505,8 @@ private:
     // Persistência do estado fora do lock, com debounce
     std::mutex disk_io_mtx_;
     bool state_dirty_ = false;
+    bool accounts_dirty_ = false;             // contas mudaram: FlushAccountsIfNeeded grava
+    uint32_t last_accounts_fail_ms_ = 0;
     bool state_flush_asap_ = false;           // alguém pediu gravação "já" (SaveStateLocked)
     uint32_t state_dirty_since_ms_ = 0;
     uint32_t last_state_backup_ms_ = 0;       // protegido por disk_io_mtx_
