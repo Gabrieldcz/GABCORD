@@ -2710,6 +2710,14 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
         net_running_.store(true);
         udp_thread_ = std::thread(&ClientCore::UdpRecvLoop, this);
     }
+    control_out_.Start(
+        [this](const nlohmann::json& j) { return tcp_.SendJsonFrame(j); },
+        [this](const nlohmann::json& j) {
+            // Mensagem de chat que não saiu volta para a interface poder oferecer o reenvio
+            if (j.value("type", std::string{}) != "send_message") return;
+            NoteFailedSend(j.value("guild_id", uint64_t{0}), j.value("channel_id", uint64_t{0}),
+                           j.value("content", std::string{}), j.value("reply_to_id", uint64_t{0}));
+        });
     tcp_thread_ = std::thread(&ClientCore::TcpRecvLoop, this);
 
     if (auth_handshake_only) {
@@ -2759,7 +2767,9 @@ void ClientCore::Disconnect(bool preserve_voice_resume) {
     net_running_.store(false);
     relay_mode_.store(false);
     relay_rx_cv_.notify_all();
+    control_out_.Drain(200); // a última mensagem antes de fechar o app ainda sai
     tcp_.Close();
+    control_out_.Stop();
     udp_.WakeRecv(); // tira o RecvFrom da espera longa
     udp_.Close();
 
@@ -2901,8 +2911,7 @@ std::string ClientCore::BuildShareableInviteLink(uint64_t guild_id) const {
 
 bool ClientCore::SendControl(const nlohmann::json& j) {
     if (!tcp_.IsValid()) return false;
-    std::lock_guard<std::mutex> lk(tcp_send_mtx_);
-    return tcp_.SendJsonFrame(j);
+    return control_out_.Push(j);
 }
 
 void ClientCore::EnsureAuthBackendConnected() {

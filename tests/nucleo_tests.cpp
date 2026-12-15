@@ -4,6 +4,7 @@
 #include "client/background_writer.hpp"
 #include "client/client_config.hpp"
 #include "client/cloud_poll_policy.hpp"
+#include "client/control_sender.hpp"
 #include "client/link_watchdog.hpp"
 #include "client/media_cache.hpp"
 #include "common/app_version.hpp"
@@ -20,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -463,6 +465,42 @@ void TestBackgroundWriter() {
            "Config: o texto gravado em segundo plano é o mesmo do Save");
 }
 
+void TestControlSender() {
+    std::vector<int> sent, lost;
+    std::mutex m;
+    int fail_at = -1;
+    auto send = [&](const nlohmann::json& j) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5)); // rede lenta
+        std::lock_guard<std::mutex> lk(m);
+        if (j["n"] == fail_at) return false;
+        sent.push_back(j["n"]);
+        return true;
+    };
+    auto on_lost = [&](const nlohmann::json& j) {
+        std::lock_guard<std::mutex> lk(m);
+        lost.push_back(j["n"]);
+    };
+    ControlSender s;
+    NCHECK(!s.Push({{"n", 0}}), "Envio: sem conexão a mensagem é recusada");
+    s.Start(send, on_lost);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 10; ++i) s.Push({{"n", i}});
+    const auto push_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    s.Drain(5000);
+    s.Stop();
+    NCHECK(sent == std::vector<int>({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) && lost.empty() && push_ms < 40,
+           "Envio: sai tudo em ordem e quem pediu não espera a rede");
+    sent.clear();
+    fail_at = 2;
+    s.Start(send, on_lost);
+    for (int i = 0; i < 5; ++i) s.Push({{"n", i}});
+    s.Drain(5000);
+    const bool refused = !s.Push({{"n", 9}});
+    s.Stop();
+    NCHECK(sent == std::vector<int>({0, 1}) && lost == std::vector<int>({2, 3, 4}) && refused,
+           "Envio: a conexão cai no meio e tudo que não saiu é avisado");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -489,5 +527,6 @@ int RunNucleoTests() {
     TestHalfSentFrameClosesLink();
     TestUdpBatchDrainsQueue();
     TestBackgroundWriter();
+    TestControlSender();
     return g_nuc_failures;
 }

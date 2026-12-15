@@ -4,6 +4,7 @@
 #include "client/background_writer.hpp"
 #include "client/app_updater.hpp"
 #include "client/client_config.hpp"
+#include "client/control_sender.hpp"
 #include "client/client_extras_config.hpp"
 #include "common/chat_extras.hpp"
 #include "common/auth_crypto.hpp"
@@ -709,7 +710,7 @@ private:
     std::thread connect_thread_;
     std::atomic<bool> net_running_{false};
     TcpSocket tcp_;
-    std::mutex tcp_send_mtx_;
+    ControlSender control_out_;
     UdpSocket udp_;
     std::mutex udp_send_mtx_;
     std::mutex udp_cipher_mtx_;
