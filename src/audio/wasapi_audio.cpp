@@ -779,9 +779,9 @@ void AudioEngine::PlaySoundCue(SoundCue cue, float gain) {
     bool enabled = true;
     {
         std::lock_guard<std::mutex> lk(settings_mtx_);
-        enabled = settings_.call_sounds_enabled;
+        enabled = settings_.call_sounds_enabled && settings_.call_sounds_volume > 0.001f;
     }
-    if (!enabled) return;
+    if (!enabled) return; // volume zero também não acorda a saída à toa
     sfx_.Play(cue, gain);
     if (render_standby_.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> wlk(wake_mtx_);
@@ -1824,6 +1824,10 @@ void AudioEngine::RenderLoop() {
             if (sfx_active) {
                 frame_had_audio = true;
                 sfx_.MixInto(mix_stereo.data(), kAudioFrameSamples, sfx_vol);
+            } else if (sfx_.HasActiveVoices()) {
+                // Sons de call desligados ou volume zero: descarta o que estava na fila. Sem isso as vozes
+                // nunca terminavam e o needs_render() deixava a saída WASAPI acordada para sempre fora da call.
+                sfx_.Clear();
             }
 
             // 4b. Soundboard: o efeito que você mandou para a call, para você também ouvir
