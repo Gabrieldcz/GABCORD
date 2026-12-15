@@ -1,0 +1,76 @@
+#pragma once
+
+// Prioridade das threads que não podem esperar a vez (som e recepção da rede). Um jogo em prioridade Alta
+// num PC fraco ocupa todos os núcleos e qualquer thread comum passa centenas de ms sem rodar.
+
+#include <windows.h>
+#include <avrt.h>
+
+#include <mutex>
+
+namespace velox {
+
+enum class RealtimeLevel {
+    None = 0,     // nada deu certo: prioridade normal
+    TimeCritical, // plano B: prioridade máxima da classe do processo (acima de um jogo em prioridade Alta)
+    Mmcss,        // serviço de multimídia do Windows (reserva CPU para o som mesmo com tudo ocupado)
+};
+
+// true na thread que está dentro de um RealtimeThreadScope
+inline bool& ThisThreadIsRealtime() {
+    static thread_local bool rt = false;
+    return rt;
+}
+
+// Sobe a prioridade da thread atual enquanto existir. Tenta o MMCSS ("Pro Audio" para som, "Games" para rede) e,
+// se o serviço estiver parado, sem vagas ou sem a tarefa no registro (comum em Windows "enxuto"), usa TIME_CRITICAL.
+class RealtimeThreadScope {
+public:
+    enum class Use { Audio, Network };
+
+    explicit RealtimeThreadScope(Use use, bool allow_mmcss = true)
+        : prev_priority_(GetThreadPriority(GetCurrentThread())), was_realtime_(ThisThreadIsRealtime()) {
+        if (allow_mmcss) {
+            const wchar_t* tasks[2] = {L"Pro Audio", L"Games"};
+            if (use == Use::Network) tasks[0] = L"Games";
+            for (const wchar_t* t : tasks) {
+                DWORD idx = 0;
+                mmcss_ = AvSetMmThreadCharacteristicsW(t, &idx);
+                if (mmcss_) break;
+            }
+        }
+        if (mmcss_) {
+            if (use == Use::Audio) AvSetMmThreadPriority(mmcss_, AVRT_PRIORITY_HIGH);
+            level_ = RealtimeLevel::Mmcss;
+        } else if (SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL)) {
+            level_ = RealtimeLevel::TimeCritical;
+        }
+        // Janela minimizada atrás do jogo: o Windows 11 põe o processo em modo econômico (EcoQoS) e a thread
+        // cairia nos núcleos lentos em clock baixo. A voz fica de fora disso.
+        THREAD_POWER_THROTTLING_STATE pt{};
+        pt.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+        pt.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+        pt.StateMask = 0;
+        SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &pt, sizeof(pt));
+        ThisThreadIsRealtime() = level_ != RealtimeLevel::None;
+    }
+
+    ~RealtimeThreadScope() {
+        if (mmcss_) AvRevertMmThreadCharacteristics(mmcss_);
+        if (level_ == RealtimeLevel::TimeCritical) SetThreadPriority(GetCurrentThread(), prev_priority_);
+        ThisThreadIsRealtime() = was_realtime_;
+    }
+
+    RealtimeThreadScope(const RealtimeThreadScope&) = delete;
+    RealtimeThreadScope& operator=(const RealtimeThreadScope&) = delete;
+
+    RealtimeLevel Level() const { return level_; }
+
+private:
+    HANDLE mmcss_ = nullptr;
+    int prev_priority_ = THREAD_PRIORITY_NORMAL;
+    bool was_realtime_ = false;
+    RealtimeLevel level_ = RealtimeLevel::None;
+};
+
+} // namespace velox

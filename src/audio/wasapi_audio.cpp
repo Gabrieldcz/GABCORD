@@ -1,4 +1,5 @@
 #include "audio/wasapi_audio.hpp"
+#include "audio/realtime_thread.hpp"
 #include "audio/voice_note.hpp"
 #include "common/app_paths.hpp"
 #include "common/global_keys.hpp"
@@ -1187,8 +1188,7 @@ void AudioEngine::CaptureLoop() {
             continue;
         }
 
-        DWORD task_idx = 0;
-        HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
+        auto realtime = std::make_unique<RealtimeThreadScope>(RealtimeThreadScope::Use::Audio);
 
         pcm_accum.clear();
         dsp->Reset();
@@ -1388,7 +1388,7 @@ void AudioEngine::CaptureLoop() {
             }
         }
 
-        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+        realtime.reset();
         client->Stop();
         if (own_fmt && actual_fmt) CoTaskMemFree(actual_fmt);
         if (cap_event) CloseHandle(cap_event);
@@ -1403,8 +1403,7 @@ void AudioEngine::CaptureLoop() {
 void AudioEngine::LoopbackLoop() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     EnableAudioThreadFlushToZero();
-    DWORD task_idx = 0;
-    HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
+    const RealtimeThreadScope realtime(RealtimeThreadScope::Use::Audio);
 
     OpusCodec encoder;
     encoder.InitEncoder(2, 160000, true); // Áudio de jogo/sistema estéreo nítido a 160 kbps
@@ -1600,7 +1599,6 @@ void AudioEngine::LoopbackLoop() {
     }
 
     loopback_process_excluded_.store(false, std::memory_order_release);
-    if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
     CoUninitialize();
 }
 
@@ -1773,8 +1771,7 @@ void AudioEngine::RenderLoop() {
             continue;
         }
 
-        DWORD task_idx = 0;
-        HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
+        auto realtime = std::make_unique<RealtimeThreadScope>(RealtimeThreadScope::Use::Audio);
         uint32_t last_active_audio_ms = NowSteadyMs();
         bool dev_failed = false; // a saída deu erro (fone desconectado, driver travou): reabre com uma pausa curta
         bool wrote_any = false;
@@ -2000,7 +1997,7 @@ void AudioEngine::RenderLoop() {
             }
         }
 
-        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+        realtime.reset();
         client->Stop();
         if (ren_event) CloseHandle(ren_event);
         if (dev_failed && running_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(150));

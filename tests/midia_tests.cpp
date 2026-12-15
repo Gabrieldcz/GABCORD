@@ -5,6 +5,7 @@
 #include "audio/sound_effects.hpp"
 #include "audio/soundboard.hpp"
 #include "audio/voice_note.hpp"
+#include "audio/realtime_thread.hpp"
 #include "video/mf_decoder.hpp"
 #include "video/mf_encoder.hpp"
 
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <memory>
+#include <thread>
 #include <vector>
 
 using namespace velox;
@@ -247,6 +249,26 @@ void TestSoundboardVoiceStealFades() {
            "Soundboard: 5º som substitui o mais antigo em rampa (sem clique)");
 }
 
+void TestRealtimeThreadScope() {
+    // A thread de som nunca fica em prioridade comum: com MMCSS ou, sem ele, no plano B (TIME_CRITICAL)
+    bool ok = false, plano_b = false, voltou = false, marca = false;
+    std::thread([&] {
+        {
+            RealtimeThreadScope rt(RealtimeThreadScope::Use::Audio);
+            ok = rt.Level() != RealtimeLevel::None;
+        }
+        {
+            RealtimeThreadScope rt(RealtimeThreadScope::Use::Audio, false);
+            plano_b = rt.Level() == RealtimeLevel::TimeCritical &&
+                      GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_TIME_CRITICAL;
+            marca = ThisThreadIsRealtime();
+        }
+        voltou = GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL && !ThisThreadIsRealtime();
+    }).join();
+    MCHECK(ok && plano_b && marca, "Prioridade de som: MMCSS ou plano B quando o serviço não está disponível");
+    MCHECK(voltou, "Prioridade de som: a thread volta ao normal quando o som para");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -261,6 +283,7 @@ int RunMidiaTests() {
     TestSoundCueBurstDoesNotStack();
     TestGainRamp();
     TestSoundboardVoiceStealFades();
+    TestRealtimeThreadScope();
     return g_midia_failures;
 }
 
