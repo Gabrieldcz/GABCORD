@@ -271,6 +271,7 @@ add_executable(gabcord_tests
     tests/recursos_tests.cpp
     tests/nucleo_tests.cpp
     tests/ui_vitrine.cpp
+    tests/leveza_tests.cpp
     src/client/app_ui.cpp
     src/client/app_ui_soundboard.cpp
     src/client/app_ui_extras.cpp

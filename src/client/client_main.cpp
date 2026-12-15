@@ -1,6 +1,7 @@
 #include "client/app_ui.hpp"
 #include "client/app_updater.hpp"
 #include "client/client_core.hpp"
+#include "client/frame_pacing.hpp"
 #include "client/theme_icon_gen.hpp"
 #include "common/app_paths.hpp"
 #include "common/app_version.hpp"
@@ -60,6 +61,7 @@ UINT g_resize_w = 0;
 UINT g_resize_h = 0;
 UINT g_pending_dpi = 0;
 DWORD g_last_input_tick = 0;
+bool g_redraw_requested = true; // clique, tecla, roda, mouse ou evento da janela ainda não desenhado
 bool g_force_exit = false;
 bool g_tray_installed = false;
 bool g_shown_tray_hint = false;
@@ -669,27 +671,25 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     }
 
     bool done = false;
-    uint64_t last_rendered_state_ver = 0;
     bool was_background = false;
     bool did_startup_dxgi_trim = false;
     const DWORD startup_tick = GetTickCount();
     DWORD last_render_tick = 0;
+    DWORD last_ui_tick = 0;
     bool woke_by_video = false;
     DWORD d3d_retry_tick = 0; // device perdido e a recriação falhou: tenta de novo a cada ~1 s
 
     while (!done) {
         MSG msg;
-        bool only_raw_input = true; // acordou só por tecla de outro app (Raw Input)?
-        bool any_msg = false;
         while (PeekMessageW(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
-            any_msg = true;
-            if (msg.message != WM_INPUT) only_raw_input = false;
+            // Teclas do jogo em foco chegam aqui por Raw Input, e o aviso de estado novo só acorda o laço:
+            // nenhum dos dois pede redesenho por si
+            if (msg.message != WM_INPUT && msg.message != WM_STATE_WAKE && msg.message != WM_TRAYICON) g_redraw_requested = true;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
             if (msg.message == WM_QUIT) done = true;
         }
         if (done) break;
-        if (!any_msg) only_raw_input = false;
 
         {
             std::string ext;
@@ -782,6 +782,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             }
             g_swapchain_occluded = false;
         }
+        if (was_background) g_redraw_requested = true;
         was_background = false;
         core.SetWindowVisible(true);
 
@@ -797,6 +798,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         }
 
         auto recover_d3d_device = [&]() {
+            g_redraw_requested = true;
             velox::AppendAppLog("[D3D11] Device lost/reset detectado (Alt-Tab/troca de resolução) — recuperando sem fechar a call...");
             ui.OnDeviceLost();
             ImGui_ImplDX11_Shutdown();
@@ -820,6 +822,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         if (d3d_retry_tick != 0) {
             if (static_cast<int32_t>(GetTickCount() - d3d_retry_tick) >= 0) {
                 if (CreateDeviceD3D(hwnd)) {
+                    g_redraw_requested = true;
                     ImGui_ImplDX11_Init(g_d3d_device, g_d3d_ctx);
                     ui.OnDeviceRestored(g_d3d_device, g_d3d_ctx);
                     g_resize_w = g_resize_h = 0;
@@ -842,6 +845,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             CleanupRenderTarget();
             HRESULT rhr = g_swap_chain ? g_swap_chain->ResizeBuffers(0, g_resize_w, g_resize_h, DXGI_FORMAT_UNKNOWN, g_swapchain_flags) : E_FAIL;
             g_resize_w = g_resize_h = 0;
+            g_redraw_requested = true;
             if (rhr == DXGI_ERROR_DEVICE_REMOVED || rhr == DXGI_ERROR_DEVICE_RESET) {
                 recover_d3d_device();
                 continue;
@@ -858,17 +862,36 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             }
         }
 
-        const uint64_t cur_state_ver = core.StateVersion();
-        // Janela visível mas outro app em foco (jogo): cada tecla do jogo chega aqui por Raw Input.
-        // Sem mudança de estado nem animação, não redesenha por causa dela (só processa os atalhos)
-        const DWORD since_render = GetTickCount() - last_render_tick;
-        if (only_raw_input && !ui.WantsHighFps() && !ui.WantsActiveAnimation() &&
-            cur_state_ver == last_rendered_state_ver && ImGui::GetFrameCount() >= 3 && since_render < 400u) {
-            core.TickUi();
-            MsgWaitForMultipleObjects(0, nullptr, FALSE, 400u - since_render, QS_ALLINPUT);
-            continue;
+        // Só desenha quando algo muda (client/frame_pacing.hpp). Enquanto isso o TickUi segue no ritmo dele:
+        // atalhos, aviso de "está falando" e reconexão não dependem de a tela ser redesenhada.
+        if (ImGui::GetFrameCount() >= 4 && !woke_by_video) { // os 3 primeiros quadros assentam o layout sem dormir
+            const DWORD now_tick = GetTickCount();
+            velox::FramePace pace;
+            pace.input = g_redraw_requested;
+            pace.changed = ui.HasUndrawnChange();
+            pace.video = ui.WantsHighFps();
+            pace.animating = ui.WantsActiveAnimation();
+            pace.low_power = core.Config().low_power_mode;
+            pace.since_input_ms = now_tick - g_last_input_tick;
+            pace.since_draw_ms = now_tick - last_render_tick;
+            const uint32_t wait_ms = velox::MsUntilNextFrame(pace);
+            if (wait_ms > 0) {
+                const uint32_t tick_ms = in_voice_call ? velox::kPaceTickCallMs : velox::kPaceTickIdleMs;
+                const uint32_t since_tick = now_tick - last_ui_tick;
+                if (since_tick >= tick_ms) {
+                    last_ui_tick = now_tick;
+                    core.TickUi();
+                    continue; // o tick pode ter mudado alguma coisa: decide de novo
+                }
+                HANDLE vev = pace.video ? core.VideoFrameEvent() : nullptr;
+                const DWORD wr = MsgWaitForMultipleObjects(vev ? 1u : 0u, vev ? &vev : nullptr, FALSE,
+                                                           std::min(wait_ms, tick_ms - since_tick), QS_ALLINPUT);
+                woke_by_video = (vev && wr == WAIT_OBJECT_0);
+                continue;
+            }
         }
-        last_render_tick = GetTickCount();
+        g_redraw_requested = false;
+        last_render_tick = last_ui_tick = GetTickCount(); // o Render já chama o TickUi
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
@@ -887,54 +910,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         g_d3d_ctx->ClearRenderTargetView(g_main_rtv, clear_col);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 
-        HRESULT phr = S_OK;
-        const bool high_fps = ui.WantsHighFps();
-        const bool low_power = core.Config().low_power_mode;
-        if (high_fps) {
-            // Assistindo stream: quadro de vídeo novo sai na hora (sem esperar o vsync, menor atraso);
-            // o resto (mouse, animação) vai no vsync, que já limita à taxa do monitor
-            if (g_allow_tearing && woke_by_video) {
-                phr = g_swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING);
-            } else {
-                phr = g_swap_chain->Present(1, 0);
-            }
-            woke_by_video = false;
-            if (phr == S_OK) {
-                // Antes redesenhava ~200 vezes por segundo sem parar. Agora dorme até chegar quadro novo do
-                // stream (no ritmo do stream), entrada do usuário, ou 100 ms (contadores da telemetria)
-                HANDLE vev = core.VideoFrameEvent();
-                const DWORD since_in = GetTickCount() - g_last_input_tick;
-                const DWORD wait_ms = (since_in < 150u) ? 16u : 100u;
-                const DWORD wr = MsgWaitForMultipleObjects(vev ? 1u : 0u, vev ? &vev : nullptr, FALSE, wait_ms, QS_ALLINPUT);
-                woke_by_video = (vev && wr == WAIT_OBJECT_0);
-            }
-        } else {
-            phr = g_swap_chain->Present(1, 0);
-        }
-
+        // Assistindo stream: quadro de vídeo novo sai na hora (sem esperar o vsync, menor atraso);
+        // o resto (mouse, animação) vai no vsync, que já limita à taxa do monitor
+        const bool now_without_vsync = woke_by_video && g_allow_tearing && ui.WantsHighFps();
+        woke_by_video = false;
+        const HRESULT phr = now_without_vsync ? g_swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING)
+                                              : g_swap_chain->Present(1, 0);
         if (phr == DXGI_STATUS_OCCLUDED) {
             g_swapchain_occluded = true;
         } else if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
             recover_d3d_device();
-        } else if (!high_fps) {
-            // Pacing de quadros adaptativo orientado a eventos:
-            // - Sempre deixa os 3 primeiros quadros de layout assentarem sem dormir
-            // - Desperta em 0ms com qualquer evento de mouse/teclado/janela OU atualização de estado de rede recebida (WM_STATE_WAKE)
-            // - Sono profundo de 350-450ms quando totalmente ocioso (~2 FPS / 0.00% de CPU / ~0% de GPU!)
-            const DWORD since_input = GetTickCount() - g_last_input_tick;
-            const bool state_changed = (cur_state_ver != last_rendered_state_ver);
-            last_rendered_state_ver = cur_state_ver;
-            if (!state_changed && ImGui::GetFrameCount() >= 3) {
-                if (since_input > 450u && !ui.WantsActiveAnimation()) {
-                    DWORD idle_wait = low_power ? 450u : (in_voice_call ? 250u : 400u);
-                    MsgWaitForMultipleObjects(0, nullptr, FALSE, idle_wait, QS_ALLINPUT);
-                } else if (low_power || ui.WantsActiveAnimation()) {
-                    DWORD wait_ms = low_power ? 32u : 28u;
-                    if (since_input > 120u) {
-                        MsgWaitForMultipleObjects(0, nullptr, FALSE, wait_ms, QS_ALLINPUT);
-                    }
-                }
-            }
         }
     }
 

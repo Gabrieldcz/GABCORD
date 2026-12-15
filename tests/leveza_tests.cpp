@@ -1,0 +1,65 @@
+// Testes da leveza do app: ritmo dos quadros, segundo plano, texturas e cópias de estado.
+// Rodam na suíte completa e sozinhos com "gabcord_tests.exe --leveza-only".
+
+#include "client/frame_pacing.hpp"
+
+#include <cstdio>
+#include <functional>
+
+namespace velox {
+namespace {
+
+int g_lev_failures = 0;
+
+#define LCHECK(cond, ...) do { \
+    if (cond) { std::printf("  [PASS] "); } \
+    else { std::printf("  [FAIL] "); ++g_lev_failures; } \
+    std::printf(__VA_ARGS__); std::printf("\n"); \
+} while (0)
+
+// Simula um minuto da janela, milissegundo a milissegundo, num monitor de 144 Hz
+int FramesPerMinute(const std::function<void(FramePace&, uint32_t)>& situation) {
+    int frames = 0;
+    uint32_t last_draw = 0, last_input = 0xF0000000u;
+    for (uint32_t t = 1; t <= 60000; ++t) {
+        FramePace p;
+        situation(p, t);
+        if (p.input) last_input = t;
+        p.since_input_ms = last_input == 0xF0000000u ? 0xFFFFFFu : t - last_input;
+        p.since_draw_ms = t - last_draw;
+        if (p.since_draw_ms < 7u) continue; // vsync
+        if (MsUntilNextFrame(p) > 0) continue;
+        ++frames;
+        last_draw = t;
+    }
+    return frames;
+}
+
+void TestFramePacing() {
+    const int idle = FramesPerMinute([](FramePace&, uint32_t) {});
+    LCHECK(idle <= 120, "janela parada: %d quadros por minuto", idle);
+
+    const int speaking = FramesPerMinute([](FramePace& p, uint32_t) { p.animating = true; });
+    LCHECK(speaking >= 1700 && speaking <= 2000, "alguém falando com a janela em foco: %d quadros por minuto", speaking);
+
+    FramePace click;
+    click.input = true;
+    LCHECK(MsUntilNextFrame(click) == 0, "clique e tecla desenham na hora, mesmo logo depois de outro quadro");
+    FramePace news;
+    news.changed = true;
+    LCHECK(MsUntilNextFrame(news) == 0, "mensagem nova aparece na hora");
+    FramePace after;
+    after.since_input_ms = 60;
+    LCHECK(MsUntilNextFrame(after) == 0, "logo depois do clique segue no ritmo do monitor");
+}
+
+} // namespace
+} // namespace velox
+
+int RunLevezaTests() {
+    using namespace velox;
+    std::printf("\n=== Leveza do app: quadros, segundo plano e memória ===\n");
+    g_lev_failures = 0;
+    TestFramePacing();
+    return g_lev_failures;
+}

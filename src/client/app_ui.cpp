@@ -2957,6 +2957,22 @@ void AppUI::EnsureValidSelections(const ClientSnapshot& snap) {
     }
 }
 
+bool AppUI::AnyoneSpeaking(const ClientSnapshot& snap) const {
+    if (core_->Audio().IsLocalSpeaking() || snap.speaking_while_muted) return true;
+    if (snap.active_voice_channel_id == 0) return false;
+    for (const auto& p : snap.peers) {
+        if (p.voice_channel_id == snap.active_voice_channel_id &&
+            (p.speaking || core_->Audio().IsPeerSpeaking(p.id))) return true;
+    }
+    return false;
+}
+
+bool AppUI::HasUndrawnChange() const {
+    if (!core_) return false;
+    const std::shared_ptr<const ClientSnapshot> snap = core_->GetSnapshotPtr();
+    return snap != drawn_snap_ || AnyoneSpeaking(*snap) != drawn_speaking_;
+}
+
 void AppUI::Render() {
     if (!core_) return;
     core_->TickUi();
@@ -3052,16 +3068,9 @@ void AppUI::Render() {
         }
     }
     const uint32_t now_anim_ms = NowSteadyMs();
-    bool any_speaking = core_->Audio().IsLocalSpeaking() || snap.speaking_while_muted;
-    if (!any_speaking && snap.active_voice_channel_id != 0) {
-        for (const auto& p : snap.peers) {
-            if (p.voice_channel_id == snap.active_voice_channel_id &&
-                (p.speaking || core_->Audio().IsPeerSpeaking(p.id))) {
-                any_speaking = true;
-                break;
-            }
-        }
-    }
+    const bool any_speaking = AnyoneSpeaking(snap);
+    drawn_snap_ = snap_ptr;
+    drawn_speaking_ = any_speaking;
     bool any_typing = false;
     if (selected_text_channel_id_ != 0) {
         auto tit = snap.typing_users.find(selected_text_channel_id_);

@@ -1,0 +1,40 @@
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+
+// Ritmo dos quadros da janela: decide quando redesenhar. Sem Windows nem D3D aqui, para dar para testar
+// (tests/leveza_tests.cpp simula um minuto de cada situação e conta os quadros).
+namespace velox {
+
+struct FramePace {
+    bool changed = false;     // o estado mostrado mudou (mensagem nova, alguém falou, dispositivo sumiu...)
+    bool input = false;       // chegou clique, tecla, roda ou evento da janela desde o último quadro
+    bool video = false;       // assistindo transmissão: quadro de vídeo novo acorda a janela por conta própria
+    bool animating = false;   // tem algo se mexendo na tela
+    bool low_power = false;   // modo leve
+    uint32_t since_input_ms = 0xFFFFFFFFu;
+    uint32_t since_draw_ms = 0;
+};
+
+constexpr uint32_t kPaceTickCallMs = 45;  // de quanto em quanto tempo o TickUi roda numa call
+constexpr uint32_t kPaceTickIdleMs = 150; // e fora dela
+
+// Intervalo entre quadros nesta situação (0 = no ritmo do monitor)
+inline uint32_t FrameIntervalMs(const FramePace& p) {
+    if (p.input || p.changed) return 0;
+    if (p.video) return p.since_input_ms < 150u ? 16u : 100u; // entre um quadro de vídeo e outro: mouse e contadores
+    uint32_t iv = 500u; // parado: só o cursor do texto, o relógio da call e os contadores
+    if (p.animating) iv = p.low_power ? 40u : 30u;
+    if (p.since_input_ms < 120u) iv = p.low_power ? 32u : 0u;
+    else if (p.since_input_ms < 450u) iv = std::min(iv, 32u); // dicas com atraso, janelas assentando
+    return iv;
+}
+
+// Quanto falta para o próximo quadro (0 = desenha agora)
+inline uint32_t MsUntilNextFrame(const FramePace& p) {
+    const uint32_t iv = FrameIntervalMs(p);
+    return p.since_draw_ms >= iv ? 0u : iv - p.since_draw_ms;
+}
+
+} // namespace velox
