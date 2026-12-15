@@ -411,7 +411,15 @@ void ClientCore::StartCloudFriendsLoop() {
             // Janela visível: amigos a cada 20 s. Escondida/na bandeja: a cada 40 s (o mesmo ritmo do
             // sinal de presença, que não pode atrasar senão o usuário aparece offline)
             const uint32_t poll_interval_ms = window_visible_.load(std::memory_order_relaxed) ? 20000u : 40000u;
-            if (poll_now || last_poll_ms == 0 || (now_ms - last_poll_ms) >= poll_interval_ms) {
+            bool can_poll = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                // Deslogou: a thread termina. Logado mas ainda sem token (a renovação silenciosa da abertura
+                // falhou por falta de rede): continua viva para o passo 0 tentar de novo na hora marcada
+                if (!authenticated_) break;
+                can_poll = !cloud_access_token_.empty() && !self_account_.cloud_uuid.empty();
+            }
+            if (can_poll && (poll_now || last_poll_ms == 0 || (now_ms - last_poll_ms) >= poll_interval_ms)) {
                 AuthServerConfig cfg_copy;
                 std::string tok, uuid;
                 std::vector<std::string> saved_codes;
@@ -477,7 +485,8 @@ void ClientCore::StartCloudFriendsLoop() {
                 const uint32_t now2 = NowSteadyMs();
                 const uint32_t iv = window_visible_.load(std::memory_order_relaxed) ? 20000u : 40000u;
                 const uint32_t since = now2 - last_poll_ms;
-                wait_ms = std::min(wait_ms, since >= iv ? 250u : (iv - since));
+                // Sem token ainda não há o que consultar: quem marca o próximo acordar é a renovação
+                if (can_poll) wait_ms = std::min(wait_ms, since >= iv ? 250u : (iv - since));
                 int64_t refresh_at = 0;
                 {
                     std::lock_guard<std::mutex> lk(state_mtx_);
