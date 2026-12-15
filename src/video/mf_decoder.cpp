@@ -163,6 +163,7 @@ bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t ini
         in_type->Release();
         if (FAILED(hr)) {
             cand->Release();
+            activates[i]->ShutdownObject(); // fecha o candidato recusado de verdade, não só o ponteiro
             continue;
         }
 
@@ -173,11 +174,14 @@ bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t ini
         if (!ConfigureOutputType()) {
             mft_->Release();
             mft_ = nullptr;
+            activates[i]->ShutdownObject();
             continue;
         }
 
         mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
         mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        activate_ = activates[i];
+        activate_->AddRef();
         ok = true;
     }
 
@@ -244,6 +248,12 @@ void MfVideoDecoder::Shutdown() {
         mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         mft_->Release();
         mft_ = nullptr;
+    }
+    if (activate_) {
+        // Libera o MFT e os recursos dele (superfícies DXVA, threads) na hora, não quando o COM resolver
+        activate_->ShutdownObject();
+        activate_->Release();
+        activate_ = nullptr;
     }
     if (staging_tex_) { staging_tex_->Release(); staging_tex_ = nullptr; }
     staging_w_ = staging_h_ = 0;
