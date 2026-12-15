@@ -3,6 +3,7 @@
 
 #include "client/chat_rows.hpp"
 #include "client/client_extras_config.hpp"
+#include "client/wrapped_input.hpp"
 #include "common/chat_extras.hpp"
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"
@@ -229,6 +230,117 @@ void TestChatRowsHeights() {
     RCHECK(rows[0].height < 0.0f, "Leveza: mudar a largura invalida as alturas");
 }
 
+void TestWrapText() {
+    const CharAdvance um = [](unsigned int) { return 1.0f; };
+    const std::string t = "aaa bbb ccc";
+    auto l = WrapText(t, 7.0f, um);
+    RCHECK(l.size() == 2 && t.substr(l[0].begin, l[0].end - l[0].begin) == "aaa bbb " && l[1].end == t.size(),
+           "Quebra de linha: corta no espaço e o espaço do fim não conta");
+    l = WrapText("abcdefghij", 4.0f, um);
+    RCHECK(l.size() == 3 && l[1].begin == 4 && l[2].end == 10, "Quebra de linha: palavra maior que a linha é cortada");
+    l = WrapText("a\n\nb", 10.0f, um);
+    RCHECK(l.size() == 3 && l[1].begin == 2 && l[1].end == 3, "Quebra de linha: linha vazia continua existindo");
+    RCHECK(WrapText("", 10.0f, um).size() == 1 && WrapText("a\n", 10.0f, um).size() == 2, "Quebra de linha: vazio e Enter no fim");
+    const std::string ac = "\xC3\xA9\xC3\xA9\xC3\xA9";
+    l = WrapText(ac, 2.0f, um);
+    RCHECK(l.size() == 2 && l[0].end == 4, "Quebra de linha: nunca parte um acento");
+    l = WrapText(t, 7.0f, um);
+    RCHECK(WrapLineAt(t, l, 8) == 1 && WrapLineAt(t, l, 7) == 0 && WrapXAt(t, l[1], 10, um) == 2.0f,
+           "Quebra de linha: cursor na quebra aparece na linha de baixo");
+    RCHECK(WrapHit(t, l[1], 1.2f, um) == 9 && WrapHit(t, l[1], 50.0f, um) == 11 && WrapHit(t, l[0], -3.0f, um) == 0,
+           "Quebra de linha: clique acha a letra mais perto");
+}
+
+// O campo de verdade, com teclado e mouse simulados (sem janela nem placa de vídeo)
+void TestWrappedInput() {
+    ImGuiContext* ant = ImGui::GetCurrentContext();
+    ImGuiContext* ctx = ImGui::CreateContext();
+    ImGui::SetCurrentContext(ctx);
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(400, 300);
+    io.IniFilename = nullptr;
+    io.ConfigInputTrickleEventQueue = false;
+    unsigned char* px = nullptr;
+    int tw = 0, th = 0;
+    io.Fonts->GetTexDataAsAlpha8(&px, &tw, &th);
+
+    char buf[256] = "";
+    WrappedInputState st;
+    bool enviou = false, foco = true;
+    const auto quadro = [&]() {
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0, 0));
+        ImGui::SetNextWindowSize(ImVec2(400, 300));
+        ImGui::Begin("t", nullptr, ImGuiWindowFlags_NoDecoration);
+        if (foco) { ImGui::SetKeyboardFocusHere(); foco = false; }
+        if (InputTextWrapped("##c", buf, sizeof(buf), 100.0f, 3, ImVec2(4, 4), st)) enviou = true;
+        ImGui::End();
+        ImGui::Render();
+    };
+    const auto tecla = [&](ImGuiKey k, ImGuiKey mod = ImGuiKey_None) {
+        if (mod != ImGuiKey_None) io.AddKeyEvent(mod, true);
+        io.AddKeyEvent(k, true);
+        quadro();
+        io.AddKeyEvent(k, false);
+        if (mod != ImGuiKey_None) io.AddKeyEvent(mod, false);
+        quadro();
+    };
+    const auto digita = [&](const char* s) { io.AddInputCharactersUTF8(s); quadro(); };
+    quadro();
+    quadro();
+    RCHECK(st.active, "Campo: ganha o foco pedido");
+    digita("uma frase comprida que quebra");
+    RCHECK(st.lines.size() >= 3 && std::string(buf) == "uma frase comprida que quebra",
+           "Campo: quebra na tela sem pôr Enter no texto");
+    const int fim = st.cursor;
+    RCHECK(fim == static_cast<int>(std::string(buf).size()), "Campo: cursor no fim depois de digitar");
+    tecla(ImGuiKey_UpArrow);
+    const int acima = st.cursor;
+    RCHECK(acima < fim && WrapLineAt(buf, st.lines, static_cast<size_t>(acima)) + 2 == st.lines.size(),
+           "Campo: seta para cima sobe uma linha da tela, não o texto todo");
+    tecla(ImGuiKey_Home);
+    RCHECK(st.cursor == static_cast<int>(st.lines[st.lines.size() - 2].begin), "Campo: Home vai para o começo da linha da tela");
+    digita("X");
+    RCHECK(std::string(buf).find('X') != std::string::npos && buf[st.cursor - 1] == 'X', "Campo: digita onde o cursor está");
+    tecla(ImGuiKey_Z, ImGuiMod_Ctrl);
+    RCHECK(std::string(buf) == "uma frase comprida que quebra", "Campo: Ctrl+Z desfaz só o que foi digitado");
+    tecla(ImGuiKey_Escape);
+    RCHECK(std::string(buf) == "uma frase comprida que quebra" && !st.active, "Campo: Esc tira o foco mas não apaga a mensagem");
+    st.set_cursor = 3;
+    foco = true;
+    quadro();
+    quadro();
+    RCHECK(st.active && st.cursor == 3, "Campo: volta com o cursor na posição pedida");
+    tecla(ImGuiKey_Enter, ImGuiMod_Shift);
+    RCHECK(!enviou && std::string(buf) == "uma\n frase comprida que quebra", "Campo: Shift+Enter quebra a linha e não envia");
+    const float lh = ImGui::GetFontSize();
+    io.AddMousePosEvent(st.text_pos.x + 1.0f, st.text_pos.y + lh * 0.5f);
+    quadro();
+    io.AddMouseButtonEvent(0, true);
+    quadro();
+    RCHECK(st.cursor == 0, "Campo: clique põe o cursor na letra clicada");
+    io.AddMousePosEvent(st.text_pos.x + 200.0f, st.text_pos.y + lh * 0.5f);
+    quadro();
+    RCHECK(st.sel_start == 0 && st.sel_end == 3, "Campo: arrastar seleciona até o fim da linha");
+    io.AddMouseButtonEvent(0, false);
+    quadro();
+    digita("Z");
+    RCHECK(std::string(buf) == "Z\n frase comprida que quebra", "Campo: digitar troca a seleção");
+    st.list_count = 3;
+    const int antes = st.cursor;
+    tecla(ImGuiKey_DownArrow);
+    RCHECK(st.list_sel == 1 && st.list_moved && st.cursor == antes, "Campo: com a lista aberta a seta anda na lista");
+    tecla(ImGuiKey_UpArrow);
+    tecla(ImGuiKey_UpArrow);
+    RCHECK(st.list_sel == 2, "Campo: a lista dá a volta");
+    st.list_count = 0;
+    tecla(ImGuiKey_Enter);
+    RCHECK(enviou, "Campo: Enter envia");
+    ImGui::DestroyContext(ctx);
+    ImGui::SetCurrentContext(ant);
+}
+
 void TestChatLinks() {
     auto l = ExtractChatLinks("veja http://a.com/x e https://b.com/y.");
     RCHECK(l.size() == 2 && l[0] == "http://a.com/x" && l[1] == "https://b.com/y",
@@ -421,6 +533,8 @@ int RunRecursosTests() {
     TestInsertAtCursor();
     TestChatRowsSearch();
     TestChatRowsFacts();
+    TestWrapText();
+    TestWrappedInput();
     TestChatRowsHeights();
     TestMissingMessage();
     TestChatLinks();
