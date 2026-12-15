@@ -1,4 +1,5 @@
 #include "audio/wasapi_audio.hpp"
+#include "audio/realtime_thread.hpp"
 #include "audio/voice_note.hpp"
 #include "common/app_paths.hpp"
 #include "common/global_keys.hpp"
@@ -16,6 +17,10 @@
 #include <cmath>
 #include <cstring>
 
+#if defined(__SSE__) || defined(_M_X64) || defined(_M_IX86)
+#include <xmmintrin.h>
+#endif
+
 #ifndef AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
 #define AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM 0x80000000
 #endif
@@ -26,6 +31,20 @@
 namespace velox {
 
 namespace {
+
+// Liga flush-to-zero + denormals-are-zero na thread de áudio. Os filtros IIR (passa-altas, EQ), o RNNoise e o
+// Opus decaem para números subnormais no silêncio, e cada conta com subnormal custa ~100x mais na CPU x86:
+// picos de CPU justamente quando ninguém está falando. Para áudio esses valores (< 1e-38) são silêncio puro.
+void EnableAudioThreadFlushToZero() {
+#if defined(__SSE__) || defined(_M_X64) || defined(_M_IX86)
+    _mm_setcsr(_mm_getcsr() | 0x8040u); // FTZ (bit 15) + DAZ (bit 6)
+#endif
+}
+
+// Buffer de captura (microfone e som da tela) de 200 ms: o Windows entrega cada 10 ms assim que chegam, então o
+// tamanho não atrasa nada; é só quanto a thread pode ficar sem rodar antes de perder um pedaço da fala.
+// Com os 40 ms de antes, qualquer parada um pouco maior cortava sílabas.
+constexpr REFERENCE_TIME kCaptureBufferHns = 2000000;
 
 template <typename T>
 struct ComPtr {
@@ -533,7 +552,7 @@ std::vector<AudioDeviceInfo> AudioEngine::EnumerateDevices(bool capture) {
 bool AudioEngine::Start(const AudioEngineSettings& settings, PacketCallback on_voice_packet) {
     if (running_.load()) return true;
     {
-        std::lock_guard<std::mutex> lk(settings_mtx_);
+        const RealtimeLock lk(settings_mtx_);
         settings_ = settings;
         voice_cb_ = std::move(on_voice_packet);
         settings_version_.fetch_add(1, std::memory_order_release);
@@ -563,8 +582,9 @@ void AudioEngine::Stop() {
     capture_standby_.store(true, std::memory_order_release);
     render_standby_.store(true, std::memory_order_release);
     {
-        std::lock_guard<std::mutex> lk(playback_mtx_);
+        const RealtimeLock lk(playback_mtx_);
         peer_streams_.clear();
+        recent_voice_.Clear();
         remote_stream_audio_.reset();
         mic_test_fifo_.clear();
     }
@@ -594,7 +614,7 @@ void AudioEngine::SetMicTestEnabled(bool enabled) {
 
 void AudioEngine::NotifyDefaultDeviceChanged(bool is_capture, const std::string& new_default_id) {
     device_topology_version_.fetch_add(1, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lk(settings_mtx_);
+    const RealtimeLock lk(settings_mtx_);
     // Só reinicia quem está no padrão (escolheu "padrão" ou caiu nele porque o escolhido sumiu)
     // e só se o padrão novo não for o aparelho que já está aberto
     if (is_capture) {
@@ -614,7 +634,7 @@ void AudioEngine::NotifyDefaultDeviceChanged(bool is_capture, const std::string&
 void AudioEngine::NotifyDeviceStateChanged(const std::string& device_id) {
     device_topology_version_.fetch_add(1, std::memory_order_relaxed);
     if (device_id.empty()) return;
-    std::lock_guard<std::mutex> lk(settings_mtx_);
+    const RealtimeLock lk(settings_mtx_);
     // Reinicia só se o evento é do aparelho aberto agora, ou do escolhido que estava faltando (voltou)
     if (device_id == opened_capture_id_ ||
         (capture_device_missing_.load() && device_id == settings_.capture_device_id)) {
@@ -629,7 +649,7 @@ void AudioEngine::NotifyDeviceStateChanged(const std::string& device_id) {
 
 void AudioEngine::SetOpenedDevice(bool is_capture, const std::string& opened_id, bool fell_back) {
     {
-        std::lock_guard<std::mutex> lk(settings_mtx_);
+        const RealtimeLock lk(settings_mtx_);
         (is_capture ? opened_capture_id_ : opened_render_id_) = opened_id;
     }
     std::atomic<bool>& missing = is_capture ? capture_device_missing_ : render_device_missing_;
@@ -643,7 +663,7 @@ void AudioEngine::NotifyDeviceListChanged() {
 }
 
 void AudioEngine::UpdateSettings(const AudioEngineSettings& settings) {
-    std::lock_guard<std::mutex> lk(settings_mtx_);
+    const RealtimeLock lk(settings_mtx_);
     if (settings.capture_device_id != settings_.capture_device_id ||
         settings.echo_cancellation != settings_.echo_cancellation) {
         restart_capture_.store(true);
@@ -657,14 +677,14 @@ void AudioEngine::UpdateSettings(const AudioEngineSettings& settings) {
 }
 
 AudioEngineSettings AudioEngine::GetSettings() const {
-    std::lock_guard<std::mutex> lk(settings_mtx_);
+    const RealtimeLock lk(settings_mtx_);
     return settings_;
 }
 
 bool AudioEngine::StartLoopbackCapture(PacketCallback on_stream_audio_packet) {
     StopLoopbackCapture();
     {
-        std::lock_guard<std::mutex> lk(loopback_cb_mtx_);
+        const RealtimeLock lk(loopback_cb_mtx_);
         loopback_cb_ = std::move(on_stream_audio_packet);
     }
     loopback_running_.store(true);
@@ -680,7 +700,7 @@ void AudioEngine::StopLoopbackCapture() {
 void AudioEngine::PushRemoteVoicePacket(uint32_t peer_id, uint32_t seq, const uint8_t* opus_data, size_t len, bool stereo) {
     if (!opus_data || len == 0 || len > 1200 || deafened_.load()) return;
     {
-        std::lock_guard<std::mutex> lk(playback_mtx_);
+        const RealtimeLock lk(playback_mtx_);
         const uint32_t now_ms = NowSteadyMs();
         auto& st = peer_streams_[peer_id];
         const int want_ch = stereo ? 2 : 1;
@@ -710,7 +730,10 @@ void AudioEngine::PushRemoteVoicePacket(uint32_t peer_id, uint32_t seq, const ui
             st->next_seq = seq;
         }
 
-        if (new_talkspurt) {
+        // Fila seca e o pacote chega logo depois: não era pausa na fala, era atraso
+        const bool late = st->starved && !new_talkspurt;
+        st->starved = false;
+        if (new_talkspurt || (late && st->cushion.OnStarved(now_ms))) {
             st->prebuffering = true;
             st->prebuf_start_ms = now_ms;
         }
@@ -726,6 +749,7 @@ void AudioEngine::PushRemoteVoicePacket(uint32_t peer_id, uint32_t seq, const ui
             }
         }
         st->last_rx_ms = now_ms;
+        recent_voice_.Touch(peer_id, now_ms);
     }
     if (render_standby_.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> wlk(wake_mtx_);
@@ -745,7 +769,7 @@ AudioEngine::SoundboardResult AudioEngine::PlaySoundboard(SoundPcm pcm, uint32_t
     }
     float vol = 0.8f;
     {
-        std::lock_guard<std::mutex> lk(settings_mtx_);
+        const RealtimeLock lk(settings_mtx_);
         vol = std::clamp(settings_.soundboard_volume, 0.0f, 1.5f);
     }
     sb_send_.Play(pcm, vol);
@@ -765,7 +789,7 @@ void AudioEngine::PreviewSoundboard(SoundPcm pcm) {
     if (!pcm || pcm->empty()) return;
     float vol = 0.8f;
     {
-        std::lock_guard<std::mutex> lk(settings_mtx_);
+        const RealtimeLock lk(settings_mtx_);
         vol = std::clamp(settings_.soundboard_volume, 0.0f, 1.5f);
     }
     sb_local_.Play(std::move(pcm), vol);
@@ -778,10 +802,10 @@ void AudioEngine::PreviewSoundboard(SoundPcm pcm) {
 void AudioEngine::PlaySoundCue(SoundCue cue, float gain) {
     bool enabled = true;
     {
-        std::lock_guard<std::mutex> lk(settings_mtx_);
-        enabled = settings_.call_sounds_enabled;
+        const RealtimeLock lk(settings_mtx_);
+        enabled = settings_.call_sounds_enabled && settings_.call_sounds_volume > 0.001f;
     }
-    if (!enabled) return;
+    if (!enabled) return; // volume zero também não acorda a saída à toa
     sfx_.Play(cue, gain);
     if (render_standby_.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> wlk(wake_mtx_);
@@ -791,10 +815,13 @@ void AudioEngine::PlaySoundCue(SoundCue cue, float gain) {
 
 bool AudioEngine::StartVoiceNoteRecording() {
     if (!running_.load()) return false;
+    // Espaço para a gravação mais longa, reservado aqui e não na thread do microfone: passando de 10 s o vetor
+    // crescia lá, copiando megabytes no meio da captura. O Windows só gasta RAM do que for gravado de fato.
+    std::vector<float> pcm;
+    pcm.reserve(static_cast<size_t>(kAudioSampleRate) * (kVoiceNoteMaxDurationMs / 1000u) + static_cast<size_t>(kAudioFrameSamples));
     {
-        std::lock_guard<std::mutex> lk(voice_rec_mtx_);
-        voice_rec_pcm_.clear();
-        voice_rec_pcm_.reserve(static_cast<size_t>(kAudioSampleRate) * 10u);
+        const RealtimeLock lk(voice_rec_mtx_);
+        voice_rec_pcm_.swap(pcm);
         voice_rec_bars_.fill(0.08f);
         voice_rec_bar_cursor_ = 0;
     }
@@ -808,10 +835,10 @@ bool AudioEngine::StartVoiceNoteRecording() {
 
 void AudioEngine::CancelVoiceNoteRecording() {
     voice_note_recording_.store(false, std::memory_order_release);
+    std::vector<float> velho; // solta os megabytes fora da trava
     {
-        std::lock_guard<std::mutex> lk(voice_rec_mtx_);
-        voice_rec_pcm_.clear();
-        voice_rec_pcm_.shrink_to_fit();
+        const RealtimeLock lk(voice_rec_mtx_);
+        voice_rec_pcm_.swap(velho);
         voice_rec_bars_.fill(0.08f);
         voice_rec_bar_cursor_ = 0;
     }
@@ -830,7 +857,7 @@ bool AudioEngine::StopVoiceNoteRecording(std::vector<float>& out_pcm_48k, uint32
         cap_cv_.notify_one();
     }
     {
-        std::lock_guard<std::mutex> lk(voice_rec_mtx_);
+        const RealtimeLock lk(voice_rec_mtx_);
         out_pcm_48k.swap(voice_rec_pcm_);
         voice_rec_bars_.fill(0.08f);
         voice_rec_bar_cursor_ = 0;
@@ -845,12 +872,12 @@ bool AudioEngine::StopVoiceNoteRecording(std::vector<float>& out_pcm_48k, uint32
 
 uint32_t AudioEngine::GetVoiceNoteRecordingMs() const {
     if (!voice_note_recording_.load(std::memory_order_acquire)) return 0;
-    std::lock_guard<std::mutex> lk(voice_rec_mtx_);
+    const RealtimeLock lk(voice_rec_mtx_);
     return static_cast<uint32_t>((static_cast<uint64_t>(voice_rec_pcm_.size()) * 1000ULL) / kAudioSampleRate);
 }
 
 std::array<float, 24> AudioEngine::GetVoiceNoteLiveBars() const {
-    std::lock_guard<std::mutex> lk(voice_rec_mtx_);
+    const RealtimeLock lk(voice_rec_mtx_);
     std::array<float, 24> ordered{};
     for (size_t i = 0; i < ordered.size(); ++i) {
         ordered[i] = voice_rec_bars_[(voice_rec_bar_cursor_ + i) % ordered.size()];
@@ -862,9 +889,9 @@ bool AudioEngine::PlayVoiceNote(const std::string& id, std::vector<float> pcm_48
                                 uint32_t duration_ms, float start_progress) {
     if (id.empty() || pcm_48k_mono.empty()) return false;
     {
-        std::lock_guard<std::mutex> lk(voice_play_mtx_);
+        const RealtimeLock lk(voice_play_mtx_);
         voice_play_id_ = id;
-        voice_play_pcm_ = std::move(pcm_48k_mono);
+        voice_play_pcm_.swap(pcm_48k_mono); // o áudio anterior é solto no fim da função, fora da trava
         voice_play_duration_ms_ = std::max<uint32_t>(
             100u, duration_ms ? duration_ms
                               : static_cast<uint32_t>((static_cast<uint64_t>(voice_play_pcm_.size()) * 1000ULL) / kAudioSampleRate));
@@ -882,7 +909,7 @@ bool AudioEngine::PlayVoiceNote(const std::string& id, std::vector<float> pcm_48
 void AudioEngine::TogglePauseVoiceNote() {
     bool has_data = false;
     {
-        std::lock_guard<std::mutex> lk(voice_play_mtx_);
+        const RealtimeLock lk(voice_play_mtx_);
         has_data = !voice_play_pcm_.empty();
         if (has_data && !voice_note_playing_.load(std::memory_order_acquire) &&
             voice_play_pos_ >= voice_play_pcm_.size()) {
@@ -902,7 +929,7 @@ void AudioEngine::TogglePauseVoiceNote() {
 }
 
 void AudioEngine::SeekVoiceNote(float progress_01) {
-    std::lock_guard<std::mutex> lk(voice_play_mtx_);
+    const RealtimeLock lk(voice_play_mtx_);
     if (voice_play_pcm_.empty()) return;
     float p = std::clamp(progress_01, 0.0f, 0.999f);
     voice_play_pos_ = static_cast<size_t>(p * static_cast<float>(voice_play_pcm_.size()));
@@ -910,17 +937,17 @@ void AudioEngine::SeekVoiceNote(float progress_01) {
 
 void AudioEngine::StopVoiceNote() {
     voice_note_playing_.store(false, std::memory_order_release);
-    std::lock_guard<std::mutex> lk(voice_play_mtx_);
+    std::vector<float> velho; // soltar 2 min de áudio com a trava na mão fazia a saída de som esperar
+    const RealtimeLock lk(voice_play_mtx_);
     voice_play_id_.clear();
-    voice_play_pcm_.clear();
-    voice_play_pcm_.shrink_to_fit();
+    voice_play_pcm_.swap(velho);
     voice_play_pos_ = 0;
     voice_play_duration_ms_ = 0;
 }
 
 AudioEngine::VoiceNotePlaybackState AudioEngine::GetVoiceNotePlaybackState() const {
     VoiceNotePlaybackState st{};
-    std::lock_guard<std::mutex> lk(voice_play_mtx_);
+    const RealtimeLock lk(voice_play_mtx_);
     st.active_id = voice_play_id_;
     st.playing = voice_note_playing_.load(std::memory_order_acquire) && !voice_play_pcm_.empty();
     st.duration_ms = voice_play_duration_ms_;
@@ -941,7 +968,7 @@ void AudioEngine::SetNetworkHint(uint32_t jitter_ms, uint8_t loss_pct, bool rela
 void AudioEngine::PushRemoteStreamAudioPacket(uint32_t seq, const uint8_t* opus_data, size_t len) {
     if (!opus_data || len == 0 || len > 1200 || deafened_.load()) return;
     {
-        std::lock_guard<std::mutex> lk(playback_mtx_);
+        const RealtimeLock lk(playback_mtx_);
         const uint32_t now_ms = NowSteadyMs();
         if (!remote_stream_audio_) {
             remote_stream_audio_ = std::make_unique<PeerPlaybackState>();
@@ -976,12 +1003,12 @@ void AudioEngine::PushRemoteStreamAudioPacket(uint32_t seq, const uint8_t* opus_
 }
 
 void AudioEngine::ClearRemoteStreamAudio() {
-    std::lock_guard<std::mutex> lk(playback_mtx_);
+    const RealtimeLock lk(playback_mtx_);
     remote_stream_audio_.reset();
 }
 
 void AudioEngine::SetPeerVolume(uint32_t peer_id, float volume) {
-    std::lock_guard<std::mutex> lk(playback_mtx_);
+    const RealtimeLock lk(playback_mtx_);
     auto& st = peer_streams_[peer_id];
     if (!st) {
         st = std::make_unique<PeerPlaybackState>();
@@ -991,13 +1018,13 @@ void AudioEngine::SetPeerVolume(uint32_t peer_id, float volume) {
 }
 
 float AudioEngine::GetPeerVolume(uint32_t peer_id) const {
-    std::lock_guard<std::mutex> lk(playback_mtx_);
+    const RealtimeLock lk(playback_mtx_);
     auto it = peer_streams_.find(peer_id);
     return (it != peer_streams_.end() && it->second) ? it->second->volume : 1.0f;
 }
 
 void AudioEngine::SetPeerLocalMute(uint32_t peer_id, bool muted) {
-    std::lock_guard<std::mutex> lk(playback_mtx_);
+    const RealtimeLock lk(playback_mtx_);
     auto& st = peer_streams_[peer_id];
     if (!st) {
         st = std::make_unique<PeerPlaybackState>();
@@ -1007,20 +1034,43 @@ void AudioEngine::SetPeerLocalMute(uint32_t peer_id, bool muted) {
 }
 
 bool AudioEngine::GetPeerLocalMute(uint32_t peer_id) const {
-    std::lock_guard<std::mutex> lk(playback_mtx_);
+    const RealtimeLock lk(playback_mtx_);
     auto it = peer_streams_.find(peer_id);
     return (it != peer_streams_.end() && it->second) ? it->second->local_mute : false;
 }
 
 bool AudioEngine::IsPeerSpeaking(uint32_t peer_id) const {
-    std::lock_guard<std::mutex> lk(playback_mtx_);
-    auto it = peer_streams_.find(peer_id);
-    if (it == peer_streams_.end() || !it->second) return false;
-    return (NowSteadyMs() - it->second->last_rx_ms) < 250;
+    return recent_voice_.HeardWithin(peer_id, NowSteadyMs(), 250);
+}
+
+AudioEngine::Health AudioEngine::GetHealth() const {
+    Health h;
+    h.render_frames = health_.render_frames.load(std::memory_order_relaxed);
+    h.render_underruns = health_.render_underruns.load(std::memory_order_relaxed);
+    h.render_queue_ms = render_queue_ms_.load(std::memory_order_relaxed);
+    h.render_max_gap_ms = health_.render_max_gap_ms.load(std::memory_order_relaxed);
+    h.voice_ok = health_.voice_ok.load(std::memory_order_relaxed);
+    h.voice_concealed = health_.voice_concealed.load(std::memory_order_relaxed);
+    h.voice_missing = health_.voice_missing.load(std::memory_order_relaxed);
+    h.voice_backlog_max = health_.voice_backlog_max.load(std::memory_order_relaxed);
+    h.capture_frames = health_.capture_frames.load(std::memory_order_relaxed);
+    h.capture_cost_us = capture_cost_us_.load(std::memory_order_relaxed);
+    h.capture_guard = capture_guard_.load(std::memory_order_relaxed);
+    h.capture_glitches = health_.capture_glitches.load(std::memory_order_relaxed);
+    return h;
+}
+
+void AudioEngine::ResetHealth() {
+    for (auto* c : {&health_.render_frames, &health_.render_underruns, &health_.render_max_gap_ms, &health_.voice_ok,
+                    &health_.voice_concealed, &health_.voice_missing, &health_.voice_backlog_max, &health_.capture_frames,
+                    &health_.capture_glitches}) {
+        c->store(0, std::memory_order_relaxed);
+    }
 }
 
 void AudioEngine::CaptureLoop() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    EnableAudioThreadFlushToZero();
 
     // Inicializado sob demanda na primeira call de voz / teste de microfone, para que a inicialização ociosa não aloque nada de heap de RNNoise/Opus!
     std::unique_ptr<VoiceDsp> dsp;
@@ -1033,6 +1083,9 @@ void AudioEngine::CaptureLoop() {
     AudioEngineSettings cfg;
     PacketCallback cb;
     uint32_t cfg_version = 0;
+    DspGuard guard; // corta qualidade do microfone quando o PC não dá conta de tratar 20 ms em bem menos que 20 ms
+    int guard_level = DspGuard::kFull;
+    VoiceDspConfig dsp_cfg;
 
     while (running_.load()) {
         // Standby com zero CPU: fora de call de voz, sem teste de microfone e sem gravar mensagem de voz, libera a captura WASAPI por completo!
@@ -1059,7 +1112,7 @@ void AudioEngine::CaptureLoop() {
         if (!encoder) {
             encoder = std::make_unique<OpusCodec>();
             {
-                std::lock_guard<std::mutex> lk(settings_mtx_);
+                const RealtimeLock lk(settings_mtx_);
                 active_bitrate_kbps = settings_.voice_bitrate_kbps;
             }
             encoder->InitEncoder(1, active_bitrate_kbps * 1000, false);
@@ -1071,7 +1124,7 @@ void AudioEngine::CaptureLoop() {
         std::string dev_id;
         bool echo_cancel = false;
         {
-            std::lock_guard<std::mutex> lk(settings_mtx_);
+            const RealtimeLock lk(settings_mtx_);
             dev_id = settings_.capture_device_id;
             echo_cancel = settings_.echo_cancellation;
         }
@@ -1103,7 +1156,7 @@ void AudioEngine::CaptureLoop() {
         HRESULT hr = E_FAIL;
         if (cap_event) {
             hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                    400000, 0, &desired.Format, nullptr);
+                                    kCaptureBufferHns, 0, &desired.Format, nullptr);
             if (SUCCEEDED(hr) && SUCCEEDED(client->SetEventHandle(cap_event))) {
                 actual_fmt = &desired.Format;
                 use_event = true;
@@ -1120,14 +1173,14 @@ void AudioEngine::CaptureLoop() {
             }
         }
         if (FAILED(hr)) {
-            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 400000, 0, &desired.Format, nullptr);
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, kCaptureBufferHns, 0, &desired.Format, nullptr);
             if (SUCCEEDED(hr)) {
                 actual_fmt = &desired.Format;
             } else {
                 if (SUCCEEDED(client->GetMixFormat(&actual_fmt)) && actual_fmt) {
                     own_fmt = true;
                     if (cap_event && SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                                                  400000, 0, actual_fmt, nullptr)) &&
+                                                                  kCaptureBufferHns, 0, actual_fmt, nullptr)) &&
                         SUCCEEDED(client->SetEventHandle(cap_event))) {
                         hr = S_OK;
                         use_event = true;
@@ -1135,7 +1188,7 @@ void AudioEngine::CaptureLoop() {
                         client.Reset();
                         if (SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.Addr())))) {
                             ApplyCaptureCategory(client.ptr, echo_cancel);
-                            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 400000, 0, actual_fmt, nullptr);
+                            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, kCaptureBufferHns, 0, actual_fmt, nullptr);
                         }
                     }
                 }
@@ -1151,21 +1204,28 @@ void AudioEngine::CaptureLoop() {
             continue;
         }
 
-        DWORD task_idx = 0;
-        HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
+        auto realtime = std::make_unique<RealtimeThreadScope>(RealtimeThreadScope::Use::Audio);
 
         pcm_accum.clear();
         dsp->Reset();
         CaptureConvertState conv_state{};
         int trailing_silence = 0;
         int muted_speech_frames = 0;
+        uint32_t burst_frames = 0; // quadros tratados sem a fila do aparelho esvaziar (= atraso acumulado)
+        bool was_muted = false;
+        bool first_packet = true; // o primeiro pacote depois do Start sempre vem marcado como descontínuo
+        bool dev_failed = false; // o aparelho deu erro (desconectado, driver travou): reabre com uma pausa curta
 
-        while (running_.load() && !restart_capture_.load() &&
+        while (!dev_failed && running_.load() && !restart_capture_.load() &&
                (call_active_.load() || mic_test_.load() || voice_note_recording_.load(std::memory_order_acquire))) {
             UINT32 pkt_len = 0;
-            if (FAILED(cap_client->GetNextPacketSize(&pkt_len))) break;
+            if (FAILED(cap_client->GetNextPacketSize(&pkt_len))) {
+                dev_failed = true;
+                break;
+            }
 
             if (pkt_len == 0) {
+                burst_frames = 0;
                 if (use_event && cap_event) {
                     WaitForSingleObject(cap_event, 35);
                 } else {
@@ -1180,7 +1240,15 @@ void AudioEngine::CaptureLoop() {
                 UINT32 frames = 0;
                 DWORD buf_flags = 0;
                 hr = cap_client->GetBuffer(&data, &frames, &buf_flags, nullptr, nullptr);
-                if (FAILED(hr)) break;
+                if (FAILED(hr)) {
+                    dev_failed = true;
+                    break;
+                }
+
+                if ((buf_flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) && !first_packet) {
+                    health_.capture_glitches.fetch_add(1, std::memory_order_relaxed);
+                }
+                first_packet = false;
 
                 if ((buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
                     size_t target_frames = static_cast<size_t>(
@@ -1193,12 +1261,13 @@ void AudioEngine::CaptureLoop() {
 
                 size_t rd = 0; // quadros saem do começo sem mover a fila a cada 20 ms; compacta uma vez no fim
                 while (pcm_accum.size() - rd >= static_cast<size_t>(kAudioFrameSamples)) {
+                    const auto cost_t0 = std::chrono::steady_clock::now();
                     float* frame = pcm_accum.data() + rd;
                     const uint32_t sv = settings_version_.load(std::memory_order_acquire);
                     if (sv != cfg_version) {
-                        std::lock_guard<std::mutex> lk(settings_mtx_);
+                        const RealtimeLock lk(settings_mtx_);
                         cfg = settings_;
-                        cb = voice_cb_;
+                        if (!cb) cb = voice_cb_; // nunca muda depois do Start; recopiar perderia o destino guardado nele
                         cfg_version = sv;
                     }
                     if (cfg.voice_bitrate_kbps != active_bitrate_kbps) {
@@ -1265,9 +1334,14 @@ void AudioEngine::CaptureLoop() {
                     } else {
                         muted_speech_frames = 0;
                         speaking_while_muted_.store(false);
-                        dsp->ProcessFrame(frame, kAudioFrameSamples, cfg.dsp,
+                        if (was_muted) dsp->ResumeAfterMute();
+                        dsp_cfg = cfg.dsp;
+                        if (guard_level >= DspGuard::kNoDenoise) dsp_cfg.noise_suppression_enabled = false;
+                        dsp->ProcessFrame(frame, kAudioFrameSamples, dsp_cfg,
                                           ptt_down, level_db, voice_active);
                     }
+
+                    was_muted = is_muted;
 
                     // Soundboard: entra DEPOIS do supressor de ruído/gate (para não ser cortado) e só fora da gravação de nota de voz
                     const bool sb_active = !rec_voice_note && call_active_.load() &&
@@ -1288,7 +1362,7 @@ void AudioEngine::CaptureLoop() {
                         const float rms = static_cast<float>(std::sqrt(sq / static_cast<double>(kAudioFrameSamples)));
                         const float bar = std::clamp(0.10f + std::sqrt(std::clamp(rms * 4.5f, 0.0f, 1.0f)) * 0.90f, 0.10f, 1.0f);
                         const size_t max_rec_samples = static_cast<size_t>(kAudioSampleRate) * (kVoiceNoteMaxDurationMs / 1000u);
-                        std::lock_guard<std::mutex> rlk(voice_rec_mtx_);
+                        const RealtimeLock rlk(voice_rec_mtx_);
                         if (voice_rec_pcm_.size() + static_cast<size_t>(kAudioFrameSamples) <= max_rec_samples) {
                             voice_rec_pcm_.insert(voice_rec_pcm_.end(), frame, frame + kAudioFrameSamples);
                         }
@@ -1297,10 +1371,8 @@ void AudioEngine::CaptureLoop() {
                     }
 
                     if (!rec_voice_note && mic_test_.load() && !is_muted) {
-                        std::lock_guard<std::mutex> lk(playback_mtx_);
-                        if (mic_test_fifo_.size() < 6) {
-                            mic_test_fifo_.emplace_back(frame, frame + kAudioFrameSamples);
-                        }
+                        const RealtimeLock lk(playback_mtx_);
+                        mic_test_fifo_.Push(frame);
                     }
 
                     bool should_send = false;
@@ -1322,21 +1394,34 @@ void AudioEngine::CaptureLoop() {
                         }
                     }
 
+                    health_.capture_frames.fetch_add(1, std::memory_order_relaxed);
                     rd += static_cast<size_t>(kAudioFrameSamples);
+                    if (!is_muted) {
+                        const float cost_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - cost_t0).count();
+                        guard_level = guard.OnFrame(cost_ms, ++burst_frames * 20u, NowSteadyMs());
+                        encoder->SetComplexity(guard_level >= DspGuard::kLightCodec ? 1 : 5);
+                        const uint32_t us = static_cast<uint32_t>(cost_ms * 1000.0f);
+                        const uint32_t avg = capture_cost_us_.load(std::memory_order_relaxed);
+                        capture_cost_us_.store(avg - avg / 16u + us / 16u, std::memory_order_relaxed);
+                        capture_guard_.store(static_cast<uint32_t>(guard_level), std::memory_order_relaxed);
+                    }
                 }
                 if (rd > 0) pcm_accum.erase(pcm_accum.begin(), pcm_accum.begin() + static_cast<ptrdiff_t>(rd));
 
                 if (FAILED(cap_client->GetNextPacketSize(&pkt_len))) {
                     pkt_len = 0;
+                    dev_failed = true;
                     break;
                 }
             }
         }
 
-        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+        realtime.reset();
         client->Stop();
         if (own_fmt && actual_fmt) CoTaskMemFree(actual_fmt);
         if (cap_event) CloseHandle(cap_event);
+        // Sem a pausa, um driver que falha logo depois do Start prendia a thread num ciclo de abrir/falhar a 100% de CPU
+        if (dev_failed && running_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
 
     capture_standby_.store(true, std::memory_order_release);
@@ -1345,8 +1430,8 @@ void AudioEngine::CaptureLoop() {
 
 void AudioEngine::LoopbackLoop() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    DWORD task_idx = 0;
-    HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
+    EnableAudioThreadFlushToZero();
+    const RealtimeThreadScope realtime(RealtimeThreadScope::Use::Audio);
 
     OpusCodec encoder;
     encoder.InitEncoder(2, 160000, true); // Áudio de jogo/sistema estéreo nítido a 160 kbps
@@ -1356,13 +1441,18 @@ void AudioEngine::LoopbackLoop() {
     pcm_accum.reserve(kAudioFrameSamples * 2 * 4);
     std::vector<uint8_t> opus_out(1200);
     CaptureConvertState conv_state;
+    PacketCallback cb; // definido antes de a thread nascer; copiar a cada quadro alocava memória e perdia o estado dele
+    {
+        const RealtimeLock lk(loopback_cb_mtx_);
+        cb = loopback_cb_;
+    }
 
     while (loopback_running_.load()) {
         restart_loopback_.store(false);
         conv_state.Reset();
         std::string render_id;
         {
-            std::lock_guard<std::mutex> lk(settings_mtx_);
+            const RealtimeLock lk(settings_mtx_);
             render_id = settings_.render_device_id;
         }
 
@@ -1386,7 +1476,7 @@ void AudioEngine::LoopbackLoop() {
             DWORD base_flags = AUDCLNT_STREAMFLAGS_LOOPBACK;
             if (loop_event) {
                 hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, base_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                        0, 0, &float_fmt.Format, nullptr);
+                                        kCaptureBufferHns, 0, &float_fmt.Format, nullptr);
                 if (SUCCEEDED(hr) && SUCCEEDED(client->SetEventHandle(loop_event))) {
                     mix_fmt = &float_fmt.Format;
                     use_event = true;
@@ -1407,7 +1497,7 @@ void AudioEngine::LoopbackLoop() {
             if (!proc_excluded) {
                 client.Reset();
                 if (ActivateProcessExcludedLoopbackClient(client.Addr())) {
-                    hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, base_flags, 400000, 0, &pcm16_fmt, nullptr);
+                    hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, base_flags, kCaptureBufferHns, 0, &pcm16_fmt, nullptr);
                     if (SUCCEEDED(hr)) {
                         mix_fmt = &pcm16_fmt;
                         proc_excluded = true;
@@ -1432,7 +1522,7 @@ void AudioEngine::LoopbackLoop() {
             }
             own_mix_fmt = true;
             hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-                                    400000, 0, mix_fmt, nullptr);
+                                    kCaptureBufferHns, 0, mix_fmt, nullptr);
         }
 
         if (FAILED(hr) || FAILED(client->GetService(__uuidof(IAudioCaptureClient),
@@ -1451,9 +1541,14 @@ void AudioEngine::LoopbackLoop() {
             : "[Audio] Loopback de tela iniciado em modo legado (fallback).");
 
         pcm_accum.clear();
-        while (loopback_running_.load() && !restart_loopback_.load()) {
+        bool dev_failed = false;
+        int trailing_silence = 0; // quadros de silêncio que ainda vão depois do fim de um som
+        while (!dev_failed && loopback_running_.load() && !restart_loopback_.load()) {
             UINT32 pkt_len = 0;
-            if (FAILED(cap_client->GetNextPacketSize(&pkt_len))) break;
+            if (FAILED(cap_client->GetNextPacketSize(&pkt_len))) {
+                dev_failed = true;
+                break;
+            }
             if (pkt_len == 0) {
                 if (use_event && loop_event) {
                     WaitForSingleObject(loop_event, 25);
@@ -1467,7 +1562,10 @@ void AudioEngine::LoopbackLoop() {
                 BYTE* data = nullptr;
                 UINT32 frames = 0;
                 DWORD buf_flags = 0;
-                if (FAILED(cap_client->GetBuffer(&data, &frames, &buf_flags, nullptr, nullptr))) break;
+                if (FAILED(cap_client->GetBuffer(&data, &frames, &buf_flags, nullptr, nullptr))) {
+                    dev_failed = true;
+                    break;
+                }
 
                 if ((buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
                     size_t target_frames = static_cast<size_t>(
@@ -1491,12 +1589,18 @@ void AudioEngine::LoopbackLoop() {
                     for (size_t i = 0; i < stereo_frame_floats; ++i) {
                         peak = std::max(peak, std::fabs(pcm_accum[i]));
                     }
+                    // Depois do último quadro com som, manda mais 3 quadros de silêncio (como o microfone já faz).
+                    // Sem isso o stream parava de repente e quem assiste ouvia o PLC do Opus inventando a
+                    // continuação do som (um "zumbido" curto no fim de cada efeito do jogo).
+                    bool send_frame = false;
                     if (peak > 1e-4f) {
-                        PacketCallback cb;
-                        {
-                            std::lock_guard<std::mutex> lk(loopback_cb_mtx_);
-                            cb = loopback_cb_;
-                        }
+                        send_frame = true;
+                        trailing_silence = 3;
+                    } else if (trailing_silence > 0) {
+                        send_frame = true;
+                        --trailing_silence;
+                    }
+                    if (send_frame) {
                         if (cb) {
                             int encoded = encoder.Encode(pcm_accum.data(), kAudioFrameSamples,
                                                          opus_out.data(), static_cast<int>(opus_out.size()));
@@ -1510,6 +1614,7 @@ void AudioEngine::LoopbackLoop() {
 
                 if (FAILED(cap_client->GetNextPacketSize(&pkt_len))) {
                     pkt_len = 0;
+                    dev_failed = true;
                     break;
                 }
             }
@@ -1518,10 +1623,10 @@ void AudioEngine::LoopbackLoop() {
         client->Stop();
         if (own_mix_fmt && mix_fmt) CoTaskMemFree(mix_fmt);
         if (loop_event) CloseHandle(loop_event);
+        if (dev_failed && loopback_running_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
 
     loopback_process_excluded_.store(false, std::memory_order_release);
-    if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
     CoUninitialize();
 }
 
@@ -1533,7 +1638,10 @@ int AudioEngine::DecodeJitterFrame(PeerPlaybackState& st, float* out, size_t tar
 
     // Fila acima do alvo + 2 por ~1 s: descarta um quadro (de preferência silêncio) para a latência voltar ao alvo.
     // Só quando o quadro seguinte já chegou, para nunca trocar um quadro real por PLC.
+    st.drain.far_above = (target >= 8) ? 24u : 6u;
     const auto action = st.drain.Check(st.jitter_buf.size(), target, now_ms, force_drop_ms);
+    bool blend = false;
+    static thread_local std::array<float, static_cast<size_t>(kAudioFrameSamples) * 2> dropped;
     if (action != JitterDrainPolicy::kNone && pkt && st.jitter_buf.Contains(st.next_seq + 1)) {
         const int d = st.decoder.Decode(pkt, static_cast<int>(len), out, kAudioFrameSamples, false);
         st.jitter_buf.Erase(st.next_seq);
@@ -1544,12 +1652,25 @@ int AudioEngine::DecodeJitterFrame(PeerPlaybackState& st, float* out, size_t tar
             return d; // não era silêncio: toca normalmente e tenta de novo no próximo quadro
         }
         st.drain.OnDropped(now_ms);
+        if (d == kAudioFrameSamples) {
+            std::copy_n(out, frame_values, dropped.begin());
+            blend = true;
+        }
         pkt = st.jitter_buf.Find(st.next_seq, len);
     }
 
     int decoded = 0;
+    st.last_concealed = !pkt;
     if (pkt) {
         decoded = st.decoder.Decode(pkt, static_cast<int>(len), out, kAudioFrameSamples, false);
+        if (decoded != kAudioFrameSamples) {
+            // Pacote corrompido ou com duração diferente de 20 ms: em vez de um buraco de silêncio
+            // (estalo), o PLC do Opus inventa a continuação do som
+            decoded = st.decoder.Decode(nullptr, 0, out, kAudioFrameSamples, false);
+        }
+        if (blend && decoded == kAudioFrameSamples) {
+            JitterDrainPolicy::BlendDroppedFrame(dropped.data(), out, static_cast<size_t>(kAudioFrameSamples), st.channels);
+        }
         st.jitter_buf.Erase(st.next_seq);
         st.next_seq++;
         st.consecutive_missing = 0;
@@ -1559,7 +1680,8 @@ int AudioEngine::DecodeJitterFrame(PeerPlaybackState& st, float* out, size_t tar
         const uint8_t* next_pkt = st.jitter_buf.Find(st.next_seq + 1, nlen);
         if (next_pkt) {
             decoded = st.decoder.Decode(next_pkt, static_cast<int>(nlen), out, kAudioFrameSamples, true);
-        } else {
+        }
+        if (decoded != kAudioFrameSamples) {
             decoded = st.decoder.Decode(nullptr, 0, out, kAudioFrameSamples, false);
         }
         st.next_seq++;
@@ -1577,10 +1699,14 @@ int AudioEngine::DecodeJitterFrame(PeerPlaybackState& st, float* out, size_t tar
 
 void AudioEngine::RenderLoop() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    EnableAudioThreadFlushToZero();
 
     std::vector<float> mix_stereo(static_cast<size_t>(kAudioFrameSamples) * 2, 0.0f);
     std::vector<float> decode_mono(static_cast<size_t>(kAudioFrameSamples), 0.0f);
     std::vector<float> decode_stereo(static_cast<size_t>(kAudioFrameSamples) * 2, 0.0f);
+    // O buffer do aparelho tem espaço para a fila máxima; quanto dele é usado quem decide é a RenderQueuePolicy
+    constexpr REFERENCE_TIME kRenderBufferHns = static_cast<REFERENCE_TIME>(RenderQueuePolicy::kMaxMs + 40) * 10000;
+    RenderQueuePolicy queue; // fora do laço: trocar de fone não esquece que este PC precisa de mais folga
 
     // Registra uma vez o IMMNotificationClient COM para hot-plug ao vivo de USB / Bluetooth na captura, na renderização e no loopback
     ComPtr<IMMDeviceEnumerator> hotplug_enum;
@@ -1600,7 +1726,7 @@ void AudioEngine::RenderLoop() {
             return true;
         }
         if (!deafened_.load()) {
-            std::lock_guard<std::mutex> plk(playback_mtx_);
+            const RealtimeLock plk(playback_mtx_);
             if (!mic_test_fifo_.empty()) return true;
             if (remote_stream_audio_ && !remote_stream_audio_->jitter_buf.empty()) return true;
             for (const auto& [pid, st] : peer_streams_) {
@@ -1627,7 +1753,7 @@ void AudioEngine::RenderLoop() {
         restart_render_.store(false);
         std::string dev_id;
         {
-            std::lock_guard<std::mutex> lk(settings_mtx_);
+            const RealtimeLock lk(settings_mtx_);
             dev_id = settings_.render_device_id;
         }
 
@@ -1655,7 +1781,7 @@ void AudioEngine::RenderLoop() {
 
         if (ren_event) {
             hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                    600000, 0, &desired.Format, nullptr);
+                                    kRenderBufferHns, 0, &desired.Format, nullptr);
             if (SUCCEEDED(hr) && SUCCEEDED(client->SetEventHandle(ren_event))) {
                 use_event = true;
             } else {
@@ -1669,7 +1795,7 @@ void AudioEngine::RenderLoop() {
             }
         }
         if (FAILED(hr)) {
-            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 600000, 0, &desired.Format, nullptr);
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, kRenderBufferHns, 0, &desired.Format, nullptr);
         }
         if (FAILED(hr)) {
             if (ren_event) CloseHandle(ren_event);
@@ -1686,14 +1812,28 @@ void AudioEngine::RenderLoop() {
             continue;
         }
 
-        DWORD task_idx = 0;
-        HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
+        auto realtime = std::make_unique<RealtimeThreadScope>(RealtimeThreadScope::Use::Audio);
         uint32_t last_active_audio_ms = NowSteadyMs();
+        bool dev_failed = false; // a saída deu erro (fone desconectado, driver travou): reabre com uma pausa curta
+        bool wrote_any = false;
+        uint32_t last_write_ms = 0;
+        float applied_master_vol = -1.0f; // volume geral do último quadro (mudança vira rampa); < 0 = ainda nenhum
 
         while (running_.load() && !restart_render_.load()) {
             UINT32 padding = 0;
-            if (FAILED(client->GetCurrentPadding(&padding))) break;
-            UINT32 avail = (buf_frames > padding) ? (buf_frames - padding) : 0;
+            if (FAILED(client->GetCurrentPadding(&padding))) {
+                dev_failed = true;
+                break;
+            }
+            const uint32_t pad_now_ms = NowSteadyMs();
+            if (wrote_any && padding == 0) {
+                health_.render_underruns.fetch_add(1, std::memory_order_relaxed);
+                queue.OnUnderrun(pad_now_ms);
+            }
+            queue.OnFrame(pad_now_ms);
+            render_queue_ms_.store(queue.TargetMs(), std::memory_order_relaxed);
+            const UINT32 queue_frames = std::min<UINT32>(buf_frames, queue.TargetMs() * (kAudioSampleRate / 1000));
+            UINT32 avail = (queue_frames > padding) ? (queue_frames - padding) : 0;
 
             if (avail < static_cast<UINT32>(kAudioFrameSamples)) {
                 if (use_event && ren_event) {
@@ -1711,7 +1851,7 @@ void AudioEngine::RenderLoop() {
             bool sfx_enabled = true;
             float sfx_vol = 0.85f;
             {
-                std::lock_guard<std::mutex> lk(settings_mtx_);
+                const RealtimeLock lk(settings_mtx_);
                 master_vol = std::clamp(settings_.master_output_volume, 0.0f, 1.5f);
                 stream_vol = std::clamp(settings_.stream_output_volume, 0.0f, 1.5f);
                 sfx_enabled = settings_.call_sounds_enabled;
@@ -1722,7 +1862,7 @@ void AudioEngine::RenderLoop() {
             const uint32_t frame_now_ms = NowSteadyMs();
 
             if (!deafened_.load()) {
-                std::lock_guard<std::mutex> lk(playback_mtx_);
+                const RealtimeLock lk(playback_mtx_);
                 const uint32_t now_ms = frame_now_ms;
 
                 // Colchão adaptativo de jitter: 2 pacotes (40ms) em Direct/P2P limpo, 3 pacotes (60ms) no Relay ou em Wi-Fi com muito jitter
@@ -1734,17 +1874,24 @@ void AudioEngine::RenderLoop() {
                 // 1. Mixa todos os peers de voz ativos (com colchão adaptativo de jitter por talkspurt + lookahead do FEC in-band do Opus!)
                 for (auto& [pid, st] : peer_streams_) {
                     if (!st || st->local_mute || st->volume <= 0.001f) {
-                        if (st) st->jitter_buf.clear();
+                        if (st) {
+                            st->jitter_buf.clear();
+                            st->applied_volume = 0.0f; // ao desmutar a pessoa, a voz entra em rampa
+                        }
                         continue;
                     }
                     if (!st->seq_init) continue;
+                    if (st->jitter_buf.size() > health_.voice_backlog_max.load(std::memory_order_relaxed)) {
+                        health_.voice_backlog_max.store(static_cast<uint32_t>(st->jitter_buf.size()), std::memory_order_relaxed);
+                    }
                     if ((now_ms - st->last_rx_ms) > 400 && st->jitter_buf.empty()) continue;
 
                     // Música do bot (estéreo): colchão de ~160 ms em vez de 40 ms. Atraso não importa para
                     // música, e o servidor (VM fraca) às vezes atrasa alguns pacotes: sem folga isso vira picote
                     const bool music_peer = (st->channels == 2);
-                    const size_t peer_prebuf = music_peer ? 8u : target_prebuf;
-                    const uint32_t peer_prebuf_ms = music_peer ? 400u : max_prebuf_ms;
+                    const size_t extra = music_peer ? 0u : st->cushion.Extra();
+                    const size_t peer_prebuf = music_peer ? 8u : target_prebuf + extra;
+                    const uint32_t peer_prebuf_ms = music_peer ? 400u : max_prebuf_ms + static_cast<uint32_t>(extra) * 20u;
                     if (music_peer && !st->prebuffering && st->jitter_buf.empty() && st->consecutive_missing >= 1) {
                         // Esvaziou: em vez de inventar som (PLC soa estranho em música), espera encher de novo
                         st->prebuffering = true;
@@ -1754,6 +1901,7 @@ void AudioEngine::RenderLoop() {
                     if (st->prebuffering) {
                         if (st->jitter_buf.size() < peer_prebuf && (now_ms - st->prebuf_start_ms) < peer_prebuf_ms) {
                             frame_had_audio = true;
+                            health_.voice_missing.fetch_add(1, std::memory_order_relaxed);
                             continue;
                         }
                         st->prebuffering = false;
@@ -1766,22 +1914,29 @@ void AudioEngine::RenderLoop() {
                     // Drena até o alvo do peer: música (alvo 8) espera mais por um trecho baixo antes de forçar
                     const int decoded = DecodeJitterFrame(*st, dec_buf, peer_prebuf, music_peer ? 3000u : 1000u, now_ms);
 
+                    if (!music_peer) {
+                        if (st->last_concealed && st->jitter_buf.empty()) {
+                            st->starved = true;
+                        } else {
+                            st->cushion.OnPlayed(now_ms);
+                        }
+                    }
+                    auto& contador = (decoded != kAudioFrameSamples) ? health_.voice_missing
+                                     : st->last_concealed            ? health_.voice_concealed
+                                                                     : health_.voice_ok;
+                    contador.fetch_add(1, std::memory_order_relaxed);
                     if (decoded == kAudioFrameSamples) {
                         frame_had_audio = true;
+                        // Volume novo entra em rampa de 20 ms (arrastar o controle de volume da pessoa estalava)
                         const float v = st->volume;
-                        if (peer_stereo) {
-                            for (int i = 0; i < kAudioFrameSamples * 2; ++i) mix_stereo[i] += decode_stereo[i] * v;
-                        } else {
-                            for (int i = 0; i < kAudioFrameSamples; ++i) {
-                                float s = decode_mono[i] * v;
-                                mix_stereo[i * 2] += s;
-                                mix_stereo[i * 2 + 1] += s;
-                            }
-                        }
+                        AddStereoWithGainRamp(mix_stereo.data(), dec_buf, kAudioFrameSamples, peer_stereo ? 2 : 1,
+                                              st->applied_volume, v);
+                        st->applied_volume = v;
                     }
                 }
 
                 // 2. Mixa o áudio estéreo do compartilhamento de tela assistido (com prebuffer adaptativo + lookahead do FEC in-band do Opus!)
+                if (remote_stream_audio_ && stream_vol <= 0.001f) remote_stream_audio_->applied_volume = 0.0f;
                 if (remote_stream_audio_ && stream_vol > 0.001f && remote_stream_audio_->seq_init) {
                     auto& st = *remote_stream_audio_;
                     bool ready = true;
@@ -1799,9 +1954,9 @@ void AudioEngine::RenderLoop() {
                         const int decoded = DecodeJitterFrame(st, decode_stereo.data(), target_prebuf, 1500u, now_ms);
                         if (decoded == kAudioFrameSamples) {
                             frame_had_audio = true;
-                            for (int i = 0; i < kAudioFrameSamples * 2; ++i) {
-                                mix_stereo[i] += decode_stereo[i] * stream_vol;
-                            }
+                            AddStereoWithGainRamp(mix_stereo.data(), decode_stereo.data(), kAudioFrameSamples, 2,
+                                                  st.applied_volume, stream_vol);
+                            st.applied_volume = stream_vol;
                         }
                     }
                 }
@@ -1809,13 +1964,12 @@ void AudioEngine::RenderLoop() {
                 // 3. Mixa o retorno do teste de microfone local (se o usuário ligou "Testar Microfone" nas configurações)
                 if (!mic_test_fifo_.empty()) {
                     frame_had_audio = true;
-                    const auto& frame = mic_test_fifo_.front();
-                    size_t n = std::min<size_t>(frame.size(), kAudioFrameSamples);
-                    for (size_t i = 0; i < n; ++i) {
+                    const float* frame = mic_test_fifo_.Front();
+                    for (size_t i = 0; i < static_cast<size_t>(kAudioFrameSamples); ++i) {
                         mix_stereo[i * 2] += frame[i];
                         mix_stereo[i * 2 + 1] += frame[i];
                     }
-                    mic_test_fifo_.pop_front();
+                    mic_test_fifo_.Pop();
                 }
             }
 
@@ -1824,6 +1978,10 @@ void AudioEngine::RenderLoop() {
             if (sfx_active) {
                 frame_had_audio = true;
                 sfx_.MixInto(mix_stereo.data(), kAudioFrameSamples, sfx_vol);
+            } else if (sfx_.HasActiveVoices()) {
+                // Sons de call desligados ou volume zero: descarta o que estava na fila. Sem isso as vozes
+                // nunca terminavam e o needs_render() deixava a saída WASAPI acordada para sempre fora da call.
+                sfx_.Clear();
             }
 
             // 4b. Soundboard: o efeito que você mandou para a call, para você também ouvir
@@ -1833,7 +1991,7 @@ void AudioEngine::RenderLoop() {
 
             // 5. Mixa a reprodução da mensagem de voz inline ativa do chat
             if (voice_note_playing_.load(std::memory_order_acquire)) {
-                std::lock_guard<std::mutex> vlk(voice_play_mtx_);
+                const RealtimeLock vlk(voice_play_mtx_);
                 if (!voice_play_pcm_.empty() && voice_play_pos_ < voice_play_pcm_.size()) {
                     const size_t avail_n = std::min<size_t>(static_cast<size_t>(kAudioFrameSamples),
                                                             voice_play_pcm_.size() - voice_play_pos_);
@@ -1860,31 +2018,48 @@ void AudioEngine::RenderLoop() {
                 break;
             }
 
+            const uint32_t write_ms = NowSteadyMs();
+            if (wrote_any && (write_ms - last_write_ms) > health_.render_max_gap_ms.load(std::memory_order_relaxed)) {
+                health_.render_max_gap_ms.store(write_ms - last_write_ms, std::memory_order_relaxed);
+            }
+            wrote_any = true;
+            last_write_ms = write_ms;
+            health_.render_frames.fetch_add(1, std::memory_order_relaxed);
+
             BYTE* out_buf = nullptr;
-            if (FAILED(render_client->GetBuffer(kAudioFrameSamples, &out_buf))) break;
+            if (FAILED(render_client->GetBuffer(kAudioFrameSamples, &out_buf))) {
+                dev_failed = true;
+                break;
+            }
             if (frame_had_audio) {
                 auto* dst = reinterpret_cast<float*>(out_buf);
-                for (int i = 0; i < kAudioFrameSamples * 2; ++i) {
-                    float s = mix_stereo[i] * master_vol;
-                    if (std::fabs(s) > 0.90f) {
-                        s = 0.90f * std::tanh(s / 0.90f);
-                    }
-                    dst[i] = std::clamp(s, -0.99f, 0.99f);
+                // Volume geral em rampa ao longo do quadro: arrastar o controle de saída estalava como o por pessoa
+                const float g0 = (applied_master_vol < 0.0f) ? master_vol : applied_master_vol;
+                const float g_step = (master_vol - g0) / static_cast<float>(kAudioFrameSamples);
+                float g = g0;
+                for (int i = 0; i < kAudioFrameSamples; ++i) {
+                    g += g_step;
+                    // Satura suave acima de 0,90 e encosta em 0,99 (sem o degrau que estalava nos picos)
+                    dst[i * 2] = SoftClipSample(mix_stereo[i * 2] * g, 0.90f, 0.99f);
+                    dst[i * 2 + 1] = SoftClipSample(mix_stereo[i * 2 + 1] * g, 0.90f, 0.99f);
                 }
+                applied_master_vol = master_vol;
                 render_client->ReleaseBuffer(kAudioFrameSamples, 0);
             } else {
+                applied_master_vol = master_vol; // em silêncio a mudança não se ouve: a próxima fala já sai no valor novo
                 // Dica de quadro silencioso com zero CPU para o Windows Audio Engine (pula o loop float de 1920 amostras!)
                 render_client->ReleaseBuffer(kAudioFrameSamples, AUDCLNT_BUFFERFLAGS_SILENT);
             }
         }
 
-        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+        realtime.reset();
         client->Stop();
         if (ren_event) CloseHandle(ren_event);
+        if (dev_failed && running_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(150));
 
         // Ao entrar em standby fora de call, libera os decoders Opus dos peers antigos, preservando as preferências de volume/mute do usuário
         if (!call_active_.load()) {
-            std::lock_guard<std::mutex> plk(playback_mtx_);
+            const RealtimeLock plk(playback_mtx_);
             const uint32_t now_ms = NowSteadyMs();
             for (auto it = peer_streams_.begin(); it != peer_streams_.end(); ) {
                 if (!it->second || (it->second->jitter_buf.empty() &&

@@ -74,6 +74,7 @@ private:
     IMFDXGIDeviceManager* dxgi_mgr_ = nullptr;
     UINT dxgi_reset_token_ = 0;
     IMFTransform* mft_ = nullptr;
+    IMFActivate* activate_ = nullptr; // ativação do MFT escolhido (ShutdownObject no Shutdown)
     IMFSample* sw_out_sample_ = nullptr; // amostra de saída reaproveitada no decodificador de CPU
     DWORD sw_out_bytes_ = 0;
     IMFSample* GetSoftwareOutputSample(DWORD need_bytes);

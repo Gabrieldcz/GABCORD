@@ -1,4 +1,5 @@
 #include "audio/soundboard.hpp"
+#include "audio/realtime_thread.hpp"
 #include "audio/audio_dsp.hpp"
 #include "common/app_paths.hpp"
 
@@ -480,16 +481,7 @@ bool DecodeAudioFileToMono48k(const std::string& utf8_path, uint32_t max_ms, std
         if (lead >= mono.size()) { err = "O arquivo está em silêncio."; break; }
         lead = (lead > static_cast<size_t>(rate) / 100u) ? lead - static_cast<size_t>(rate) / 100u : 0;
 
-        // Reamostra para 48 kHz (linear: suficiente para efeitos curtos)
-        const double step = static_cast<double>(rate) / 48000.0;
-        const size_t max_out = static_cast<size_t>(max_ms) * 48u;
-        out.reserve(max_out);
-        for (double pos = static_cast<double>(lead); out.size() < max_out; pos += step) {
-            const size_t i0 = static_cast<size_t>(pos);
-            if (i0 + 1 >= mono.size()) break;
-            const float fr = static_cast<float>(pos - static_cast<double>(i0));
-            out.push_back(std::clamp(mono[i0] + (mono[i0 + 1] - mono[i0]) * fr, -1.0f, 1.0f));
-        }
+        out = ResampleTo48k(mono.data() + lead, mono.size() - lead, rate, static_cast<size_t>(max_ms) * 48u);
         // Rampa de 20 ms no fim para o corte nos 5 s não estalar
         const size_t fade = std::min<size_t>(out.size(), 960);
         for (size_t i = 0; i < fade; ++i) out[out.size() - 1 - i] *= static_cast<float>(i) / static_cast<float>(fade);
@@ -508,26 +500,84 @@ bool DecodeAudioFileToMono48k(const std::string& utf8_path, uint32_t max_ms, std
 // ------------------------------------------------------------------------------------------------
 // Mixer e anti-spam
 // ------------------------------------------------------------------------------------------------
+namespace {
+constexpr size_t kVoiceStealFade = 480; // 10 ms
+}
+
+float PcmOneShotMixer::GainAt(const Voice& v, size_t p) {
+    if (p < v.fade_from) return v.gain;
+    return v.gain * static_cast<float>(v.end - p) / static_cast<float>(kVoiceStealFade);
+}
+
+std::vector<float> ResampleTo48k(const float* in, size_t n, uint32_t rate, size_t max_out) {
+    std::vector<float> out;
+    if (!in || n == 0 || rate == 0) return out;
+    if (rate == 48000) {
+        out.assign(in, in + std::min(n, max_out));
+        for (float& s : out) s = std::clamp(s, -1.0f, 1.0f);
+        return out;
+    }
+    const double step = static_cast<double>(rate) / 48000.0;
+    // Corte um pouco abaixo da metade da menor das duas taxas (1 = metade da taxa do arquivo)
+    const double cutoff = 0.95 * std::min(1.0, 1.0 / step);
+    const int half = static_cast<int>(std::ceil(16.0 / cutoff));
+    const size_t total = std::min(max_out, static_cast<size_t>(static_cast<double>(n) / step));
+    out.reserve(total);
+    const double pi = 3.14159265358979323846;
+    for (size_t k = 0; k < total; ++k) {
+        const double pos = static_cast<double>(k) * step;
+        const long long c = static_cast<long long>(pos);
+        double acc = 0.0, norm = 0.0;
+        for (long long i = c - half + 1; i <= c + half; ++i) {
+            const double d = static_cast<double>(i) - pos;
+            const double r = d / static_cast<double>(half);
+            if (r <= -1.0 || r >= 1.0) continue;
+            const double x = pi * d * cutoff;
+            const double sinc = (std::fabs(x) < 1e-9) ? 1.0 : std::sin(x) / x;
+            const double w = 0.42 + 0.5 * std::cos(pi * r) + 0.08 * std::cos(2.0 * pi * r); // Blackman
+            const double g = sinc * w;
+            norm += g;
+            if (i >= 0 && i < static_cast<long long>(n)) acc += g * static_cast<double>(in[i]);
+        }
+        out.push_back(std::clamp(static_cast<float>(norm > 1e-9 ? acc / norm : 0.0), -1.0f, 1.0f));
+    }
+    return out;
+}
+
 void PcmOneShotMixer::Play(SoundPcm pcm, float gain) {
     if (!pcm || pcm->empty()) return;
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (voices_.size() >= 4) voices_.erase(voices_.begin());
-    voices_.push_back(Voice{std::move(pcm), 0, std::clamp(gain, 0.0f, 2.0f)});
+    const RealtimeLock lk(mtx_);
+    // Limite de 4 sons ao mesmo tempo. O mais antigo era apagado no meio da onda (clique na call e no
+    // seu fone); agora ele sai numa rampa de 10 ms enquanto o novo já começa.
+    size_t playing = 0;
+    for (const auto& v : voices_) playing += (v.fade_from == static_cast<size_t>(-1)) ? 1u : 0u;
+    if (playing >= 4) {
+        for (auto& v : voices_) {
+            if (v.fade_from != static_cast<size_t>(-1)) continue;
+            v.end = std::min(v.end, v.pos + kVoiceStealFade);
+            v.fade_from = v.end - std::min(v.end, kVoiceStealFade);
+            break;
+        }
+    }
+    if (voices_.size() >= 8) voices_.erase(voices_.begin()); // trava de segurança (só com rajada absurda)
+    Voice nv{std::move(pcm), 0, std::clamp(gain, 0.0f, 2.0f)};
+    nv.end = nv.pcm->size();
+    voices_.push_back(std::move(nv));
     active_.store(true, std::memory_order_release);
 }
 
 bool PcmOneShotMixer::MixMono(float* out, size_t frames) {
     if (!HasActive()) return false;
-    std::lock_guard<std::mutex> lk(mtx_);
+    const RealtimeLock lk(mtx_);
     bool any = false;
     for (auto& v : voices_) {
-        const size_t n = std::min(frames, v.pcm->size() - v.pos);
+        const size_t n = std::min(frames, v.end - v.pos);
         const float* src = v.pcm->data() + v.pos;
-        for (size_t i = 0; i < n; ++i) out[i] += src[i] * v.gain;
+        for (size_t i = 0; i < n; ++i) out[i] += src[i] * GainAt(v, v.pos + i);
         v.pos += n;
         any = any || n > 0;
     }
-    voices_.erase(std::remove_if(voices_.begin(), voices_.end(), [](const Voice& v) { return v.pos >= v.pcm->size(); }),
+    voices_.erase(std::remove_if(voices_.begin(), voices_.end(), [](const Voice& v) { return v.pos >= v.end; }),
                   voices_.end());
     active_.store(!voices_.empty(), std::memory_order_release);
     return any;
@@ -535,27 +585,27 @@ bool PcmOneShotMixer::MixMono(float* out, size_t frames) {
 
 bool PcmOneShotMixer::MixStereo(float* out_lr, size_t frames) {
     if (!HasActive()) return false;
-    std::lock_guard<std::mutex> lk(mtx_);
+    const RealtimeLock lk(mtx_);
     bool any = false;
     for (auto& v : voices_) {
-        const size_t n = std::min(frames, v.pcm->size() - v.pos);
+        const size_t n = std::min(frames, v.end - v.pos);
         const float* src = v.pcm->data() + v.pos;
         for (size_t i = 0; i < n; ++i) {
-            const float s = src[i] * v.gain;
+            const float s = src[i] * GainAt(v, v.pos + i);
             out_lr[i * 2] += s;
             out_lr[i * 2 + 1] += s;
         }
         v.pos += n;
         any = any || n > 0;
     }
-    voices_.erase(std::remove_if(voices_.begin(), voices_.end(), [](const Voice& v) { return v.pos >= v.pcm->size(); }),
+    voices_.erase(std::remove_if(voices_.begin(), voices_.end(), [](const Voice& v) { return v.pos >= v.end; }),
                   voices_.end());
     active_.store(!voices_.empty(), std::memory_order_release);
     return any;
 }
 
 void PcmOneShotMixer::Clear() {
-    std::lock_guard<std::mutex> lk(mtx_);
+    const RealtimeLock lk(mtx_);
     voices_.clear();
     active_.store(false, std::memory_order_release);
 }
@@ -568,7 +618,8 @@ bool MixSoundboardIntoVoiceFrame(PcmOneShotMixer& mixer, float* mono_frame, size
     if (!mixer.HasActive()) return false;
     const bool mixed = mixer.MixMono(mono_frame, frames);
     if (mixed) {
-        for (size_t i = 0; i < frames; ++i) mono_frame[i] = std::clamp(mono_frame[i], -0.98f, 0.98f);
+        // Voz + efeito pode passar de 1: satura suave em vez de cortar reto (o corte reto chiava nos sons altos)
+        for (size_t i = 0; i < frames; ++i) mono_frame[i] = SoftClipSample(mono_frame[i], 0.80f, 0.98f);
     }
     return mixed;
 }

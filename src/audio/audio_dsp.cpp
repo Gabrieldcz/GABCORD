@@ -95,6 +95,7 @@ void VoiceDsp::Reset() {
     eq_presence_.Reset();
     eq_deess_.Reset();
     preroll_.fill(0.0f);
+    ns_stage_ = -1;
     gate_gain_ = 0.0f;
     hold_remaining_ms_ = 0.0f;
     gate_open_ = false;
@@ -102,6 +103,20 @@ void VoiceDsp::Reset() {
     noise_floor_db_ = -62.0f;
     effective_vad_db_ = -42.0f;
     agc_gain_ = 1.0f;
+    comp_env_ = 0.0f;
+    limiter_gain_ = 1.0f;
+}
+
+void VoiceDsp::ResumeAfterMute() {
+    // O estado dos filtros também é de antes do mudo: sem zerar, ele "toca" o rabo da fala antiga
+    hpf_.Reset();
+    eq_mud_.Reset();
+    eq_presence_.Reset();
+    eq_deess_.Reset();
+    preroll_.fill(0.0f);
+    gate_gain_ = 0.0f;
+    hold_remaining_ms_ = 0.0f;
+    gate_open_ = false;
     comp_env_ = 0.0f;
     limiter_gain_ = 1.0f;
 }
@@ -130,7 +145,24 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
                             ? 0
                             : std::clamp(cfg.noise_suppression_mode, 1, 2);
     float neural_vad = 1.0f;
-    if (ns_mode > 0 && rnnoise_ && (count % kRnnoiseFrameSize) == 0) {
+    // Ligar ou desligar a supressão trocava o som de uma amostra para a outra (a saída do RNNoise sai 10 ms
+    // atrasada): dava um estalo. Agora passa de um para o outro em rampa de um quadro. Ao ligar, o RNNoise antes
+    // ouve 2 quadros sem ninguém escutar, para esquecer o som de quando foi desligado.
+    const bool ns_want = ns_mode > 0 && rnnoise_ != nullptr && (count % kRnnoiseFrameSize) == 0;
+    enum class NsOut { Raw, Clean, FadeIn, FadeOut } ns_out = NsOut::Raw;
+    if (ns_want) {
+        if (ns_stage_ < 0 || ns_stage_ >= 3) {
+            ns_stage_ = 3;
+            ns_out = NsOut::Clean;
+        } else if (++ns_stage_ == 3) {
+            ns_out = NsOut::FadeIn;
+        }
+    } else {
+        if (ns_stage_ >= 3 && rnnoise_ != nullptr && (count % kRnnoiseFrameSize) == 0) ns_out = NsOut::FadeOut;
+        ns_stage_ = 0;
+    }
+    if (ns_out != NsOut::Clean && (ns_want || ns_out == NsOut::FadeOut)) work_buf_.assign(samples, samples + count);
+    if (ns_want || ns_out == NsOut::FadeOut) {
         neural_vad = 0.0f;
         std::array<float, kRnnoiseFrameSize> rnn_in{};
         std::array<float, kRnnoiseFrameSize> rnn_out{};
@@ -160,6 +192,14 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
                 if (!std::isfinite(clean)) clean = 0.0f;
                 samples[off + i] = wet * clean + dry_air * samples[off + i];
             }
+        }
+        if (ns_out != NsOut::Clean) {
+            for (size_t i = 0; i < count; ++i) {
+                const float t = static_cast<float>(i + 1) / static_cast<float>(count);
+                const float w = (ns_out == NsOut::FadeIn) ? t : (ns_out == NsOut::FadeOut ? 1.0f - t : 0.0f);
+                samples[i] = work_buf_[i] + (samples[i] - work_buf_[i]) * w;
+            }
+            if (!ns_want) neural_vad = 1.0f;
         }
     }
     last_neural_vad_ = neural_vad;
@@ -334,7 +374,8 @@ bool OpusCodec::InitEncoder(int channels, int bitrate_bps, bool music_mode) {
     opus_encoder_ctl(enc_, OPUS_SET_BITRATE(std::clamp(bitrate_bps, 24000, 256000)));
     opus_encoder_ctl(enc_, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_FULLBAND));
     // Complexidade 5 (voz) / 6 (música) reduz ~35-40% da CPU do encode Opus mantendo a fidelidade fullband nítida de 48kHz
-    opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(music_mode ? 6 : 5));
+    complexity_ = music_mode ? 6 : 5;
+    opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(complexity_));
     opus_encoder_ctl(enc_, OPUS_SET_INBAND_FEC(1));
     expected_loss_pct_ = music_mode ? 5 : 6;
     opus_encoder_ctl(enc_, OPUS_SET_PACKET_LOSS_PERC(expected_loss_pct_));
@@ -357,6 +398,14 @@ bool OpusCodec::InitDecoder(int channels) {
 void OpusCodec::SetBitrate(int bitrate_bps) {
     if (enc_) {
         opus_encoder_ctl(enc_, OPUS_SET_BITRATE(std::clamp(bitrate_bps, 24000, 256000)));
+    }
+}
+
+void OpusCodec::SetComplexity(int complexity) {
+    const int c = std::clamp(complexity, 0, 10);
+    if (enc_ && c != complexity_) {
+        complexity_ = c;
+        opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(c));
     }
 }
 

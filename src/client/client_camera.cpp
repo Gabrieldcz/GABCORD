@@ -2,7 +2,9 @@
 // Leveza: nenhum thread existe com a câmera desligada; o decodificador só liga com a tela da call à vista
 // e alguém do canal com a câmera ligada; o encoder só roda quando alguém está vendo.
 #include "client/client_core.hpp"
+#include "audio/realtime_thread.hpp"
 #include "common/app_paths.hpp"
+#include "video/video_load_guard.hpp"
 
 #include <windows.h>
 
@@ -218,8 +220,16 @@ void ClientCore::CameraCaptureLoop(int mode, CameraSettings settings) {
     uint32_t last_rate_change_ms = NowSteadyMs();
     uint32_t stat_frames = 0;
     uint32_t stat_t0_ms = NowSteadyMs();
+    // PC sem folga: menos quadros por segundo (a resolução vem do aparelho) e prioridade se o jogo segurar a CPU
+    VideoLoadGuard load_guard(false);
+    StarvationBoost cpu_boost;
+    CaptureLag cam_lag;
 
     while (opened && still_wanted()) {
+        if (load_guard.Evaluate(NowSteadyMs())) {
+            AppendAppLog("[Camera] Folga do PC mudou: " + std::to_string(load_guard.FpsCap(fps)) + " fps.");
+        }
+        cpu_boost.Update(load_guard.CpuStarved());
         if (mode == kCameraModeCall) {
             if (!net_running_.load()) break;
             std::lock_guard<std::mutex> lk(state_mtx_);
@@ -236,7 +246,9 @@ void ClientCore::CameraCaptureLoop(int mode, CameraSettings settings) {
 
         // Segura no fps escolhido (webcams de 60 fps não gastam o dobro de CPU)
         const uint64_t now_us = NowSteadyUs();
-        if (last_frame_us != 0 && (now_us - last_frame_us) < interval_us * 85 / 100) continue;
+        const uint64_t guard_interval_us = 1000000ULL / std::max(5u, load_guard.FpsCap(fps));
+        if (last_frame_us != 0 && (now_us - last_frame_us) < guard_interval_us * 85 / 100) continue;
+        const float late_ms = cam_lag.OnFrame(ts_100ns / 10, static_cast<int64_t>(now_us));
         last_frame_us = now_us;
         const uint32_t cw = cam.Width();
         const uint32_t ch = cam.Height();
@@ -265,6 +277,7 @@ void ClientCore::CameraCaptureLoop(int mode, CameraSettings settings) {
             if (enc_ready && (now_ms - no_viewers_since_ms) >= 5000u) {
                 enc.Shutdown();
                 enc_ready = false;
+                cpu_boost.Release();
             }
             continue;
         }
@@ -319,7 +332,10 @@ void ClientCore::CameraCaptureLoop(int mode, CameraSettings settings) {
         if (pts <= last_pts) pts = last_pts + 10000ULL;
         last_pts = pts;
         encoded.clear();
-        if (!enc.EncodeCpuNv12(nv12.data(), cw, pts, interval_us * 10ULL, force_kf, encoded)) {
+        const bool enc_ok = enc.EncodeCpuNv12(nv12.data(), cw, pts, interval_us * 10ULL, force_kf, encoded);
+        load_guard.OnFrame(static_cast<float>(NowSteadyUs() - now_us) / 1000.0f, late_ms, !enc_ok,
+                           static_cast<float>(guard_interval_us) / 1000.0f);
+        if (!enc_ok) {
             if (force_kf) camera_force_kf_.store(true);
             continue;
         }
@@ -410,11 +426,11 @@ void ClientCore::HandleCameraFragment(const UdpVideoFragmentHeader& hdr, const u
                 // Decodificação atrasou: joga fora e espera o próximo quadro-chave (sem imagem quebrada)
                 p.queue.clear();
                 p.wait_keyframe = true;
-                need_pli = true;
-            } else if (p.wait_keyframe && (now_ms - p.last_pli_ms) >= 700u) {
-                need_pli = true; // o pedido (ou o quadro-chave) se perdeu no caminho: pede de novo
+                p.kf_pacer.OnOverflow(NowSteadyMs());
             }
-            if (p.wait_keyframe && need_pli) p.last_pli_ms = now_ms;
+            // Repete enquanto espera: o pedido vai por UDP, e um só que se perdesse deixava a câmera congelada até o
+            // próximo quadro-chave espontâneo (que depende do encoder de quem manda)
+            if (p.wait_keyframe && p.kf_pacer.ShouldRequest(NowSteadyMs())) need_pli = true;
             if (!p.wait_keyframe) {
                 p.queue.push_back(std::move(frame));
                 queued = true;

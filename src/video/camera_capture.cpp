@@ -449,25 +449,55 @@ CameraCapture::ReadResult CameraCapture::ReadFrame(std::vector<uint8_t>& out_nv1
     if (!sample) return next_ok ? ReadResult::NoFrame : ReadResult::Error;
 
     ReadResult result = ReadResult::NoFrame;
+    // Copia o NV12 de um bloco com 'pitch' bytes por linha e 'len' bytes no total
+    auto copy_nv12 = [&](const uint8_t* p, size_t pitch, size_t len) -> bool {
+        // Linhas totais do buffer (a altura pode vir alinhada a 16): o plano UV começa depois de todas as linhas Y
+        const size_t rows_total = (pitch > 0) ? (len / pitch) : 0;
+        const size_t aligned_h = (rows_total * 2) / 3;
+        if (aligned_h < height_ || pitch < width_) return false;
+        const size_t w = width_;
+        const size_t h = height_;
+        out_nv12.resize(w * h * 3 / 2);
+        const uint8_t* y_src = p;
+        const uint8_t* uv_src = p + pitch * aligned_h;
+        for (size_t r = 0; r < h; ++r) std::memcpy(out_nv12.data() + r * w, y_src + r * pitch, w);
+        for (size_t r = 0; r < h / 2; ++r) std::memcpy(out_nv12.data() + w * h + r * w, uv_src + r * pitch, w);
+        out_ts_100ns = ts;
+        return true;
+    };
+
+    // Caminho direto: buffer 2D travado com o pitch de verdade. O Lock() comum num buffer 2D faz o Media
+    // Foundation copiar o quadro inteiro para um bloco contíguo antes (uma cópia a mais por quadro), e o
+    // MF_MT_DEFAULT_STRIDE do tipo nem sempre bate com o pitch real do driver (imagem torta ou quadro jogado fora).
+    DWORD buf_count = 0;
+    if (SUCCEEDED(sample->GetBufferCount(&buf_count)) && buf_count == 1) {
+        IMFMediaBuffer* mb = nullptr;
+        if (SUCCEEDED(sample->GetBufferByIndex(0, &mb)) && mb) {
+            IMF2DBuffer2* b2d = nullptr;
+            if (SUCCEEDED(mb->QueryInterface(__uuidof(IMF2DBuffer2), reinterpret_cast<void**>(&b2d))) && b2d) {
+                BYTE* scan0 = nullptr;
+                BYTE* start = nullptr;
+                LONG pitch = 0;
+                DWORD len = 0;
+                if (SUCCEEDED(b2d->Lock2DSize(MF2DBuffer_LockFlags_Read, &scan0, &pitch, &start, &len)) && scan0) {
+                    // Pitch negativo = imagem de baixo para cima (não acontece com NV12): deixa para o caminho comum
+                    if (pitch > 0 && scan0 == start && copy_nv12(scan0, static_cast<size_t>(pitch), len)) {
+                        result = ReadResult::Frame;
+                    }
+                    b2d->Unlock2D();
+                }
+                b2d->Release();
+            }
+            mb->Release();
+        }
+    }
+
     IMFMediaBuffer* buf = nullptr;
-    if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
+    if (result != ReadResult::Frame && SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
         BYTE* p = nullptr;
         DWORD cur_len = 0;
         if (SUCCEEDED(buf->Lock(&p, nullptr, &cur_len)) && p) {
-            // Linhas totais do buffer (a altura pode vir alinhada a 16): o plano UV começa depois de todas as linhas Y
-            const size_t rows_total = (stride_ > 0) ? (cur_len / stride_) : 0;
-            const size_t aligned_h = (rows_total * 2) / 3;
-            if (aligned_h >= height_ && stride_ >= width_) {
-                const size_t w = width_;
-                const size_t h = height_;
-                out_nv12.resize(w * h * 3 / 2);
-                const uint8_t* y_src = p;
-                const uint8_t* uv_src = p + static_cast<size_t>(stride_) * aligned_h;
-                for (size_t r = 0; r < h; ++r) std::memcpy(out_nv12.data() + r * w, y_src + r * stride_, w);
-                for (size_t r = 0; r < h / 2; ++r) std::memcpy(out_nv12.data() + w * h + r * w, uv_src + r * stride_, w);
-                out_ts_100ns = ts;
-                result = ReadResult::Frame;
-            }
+            if (copy_nv12(p, stride_, cur_len)) result = ReadResult::Frame;
             buf->Unlock();
         }
         buf->Release();

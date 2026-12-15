@@ -1,15 +1,18 @@
 #pragma once
 
 #include "audio/audio_dsp.hpp"
+#include "audio/dsp_guard.hpp"
 #include "audio/jitter_buffer.hpp"
+#include "audio/recent_voice_table.hpp"
+#include "audio/render_queue.hpp"
 #include "audio/sound_effects.hpp"
 #include "audio/soundboard.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -144,6 +147,24 @@ public:
     bool IsRenderDeviceMissing() const { return render_device_missing_.load(std::memory_order_relaxed); }
     bool IsPeerSpeaking(uint32_t peer_id) const;
 
+    // Saúde do caminho de voz (contadores desde o Start ou o último ResetHealth): mostra se o PC está dando conta
+    struct Health {
+        uint32_t render_frames = 0;     // quadros de 20 ms entregues à saída
+        uint32_t render_underruns = 0;  // vezes em que a fila da saída secou (buraco audível)
+        uint32_t render_queue_ms = 0;   // fila que a saída está mantendo agora (cresce quando o PC engasga)
+        uint32_t render_max_gap_ms = 0; // maior espera entre dois quadros entregues
+        uint32_t voice_ok = 0;          // quadros de voz tocados do pacote de verdade
+        uint32_t voice_concealed = 0;   // quadros inventados (PLC/FEC) por falta do pacote
+        uint32_t voice_missing = 0;     // quadros em que a pessoa falava e não saiu nada
+        uint32_t voice_backlog_max = 0; // maior fila de pacotes de uma pessoa (atraso = 20 ms cada)
+        uint32_t capture_frames = 0;    // quadros do microfone processados
+        uint32_t capture_cost_us = 0;   // tempo médio para tratar e codificar um quadro do microfone
+        uint32_t capture_guard = 0;     // 0 = qualidade total, 1 = Opus leve, 2 = sem supressão de ruído (PC afogado)
+        uint32_t capture_glitches = 0;  // trechos do microfone perdidos porque a captura não acordou a tempo
+    };
+    Health GetHealth() const;
+    void ResetHealth();
+
     // Hooks de callback de hot-plug chamados pelo IMMNotificationClient COM
     void NotifyDefaultDeviceChanged(bool is_capture, const std::string& new_default_id = std::string());
     void NotifyDeviceStateChanged(const std::string& device_id);
@@ -155,6 +176,8 @@ private:
         int channels = 1; // 2 = música estéreo do bot / áudio do stream
         JitterRing jitter_buf; // anel fixo: chegar e tocar pacotes não aloca nada
         JitterDrainPolicy drain;
+        JitterCushion cushion;
+        bool starved = false; // a saída pediu um quadro no meio da fala e a fila estava vazia
         uint32_t next_seq = 0;
         bool seq_init = false;
         bool prebuffering = true;
@@ -162,7 +185,9 @@ private:
         int consecutive_missing = 0;
         uint32_t last_rx_ms = 0;
         float volume = 1.0f;
+        float applied_volume = 0.0f; // volume usado no último quadro (a mudança vira rampa, sem estalo)
         bool local_mute = false;
+        bool last_concealed = false; // o último quadro saiu do PLC/FEC, não do pacote
     };
 
     void CaptureLoop();
@@ -206,6 +231,15 @@ private:
     std::atomic<bool> capture_device_missing_{false};
     std::atomic<bool> render_device_missing_{false};
 
+    struct HealthCounters {
+        std::atomic<uint32_t> render_frames{0}, render_underruns{0}, render_max_gap_ms{0}, voice_ok{0}, voice_concealed{0},
+            voice_missing{0}, voice_backlog_max{0}, capture_frames{0}, capture_glitches{0};
+    };
+    std::atomic<uint32_t> capture_cost_us_{0};
+    std::atomic<uint32_t> capture_guard_{0};
+    HealthCounters health_;
+    std::atomic<uint32_t> render_queue_ms_{RenderQueuePolicy::kBaseMs};
+
     std::thread capture_thread_;
     std::thread render_thread_;
 
@@ -234,8 +268,27 @@ private:
     // Estado da reprodução de voz e áudio de stream remotos
     mutable std::mutex playback_mtx_;
     std::unordered_map<uint32_t, std::unique_ptr<PeerPlaybackState>> peer_streams_;
+    RecentVoiceTable recent_voice_; // quem falou agora há pouco (leitura da interface sem trava)
     std::unique_ptr<PeerPlaybackState> remote_stream_audio_;
-    std::deque<std::vector<float>> mic_test_fifo_;
+    // Retorno do teste de microfone: anel fixo de 6 quadros (alocar e soltar memória a cada 20 ms nas duas
+    // threads de som disputava a trava do heap com o resto do app)
+    struct MicTestRing {
+        std::array<std::array<float, static_cast<size_t>(kAudioFrameSamples)>, 6> slots{};
+        size_t head = 0, count = 0;
+        bool empty() const { return count == 0; }
+        void clear() { count = 0; }
+        void Push(const float* frame) {
+            if (count >= slots.size()) return;
+            std::copy_n(frame, slots[0].size(), slots[(head + count) % slots.size()].begin());
+            ++count;
+        }
+        const float* Front() const { return slots[head].data(); }
+        void Pop() {
+            head = (head + 1) % slots.size();
+            --count;
+        }
+    };
+    MicTestRing mic_test_fifo_;
     SoundEffectsMixer sfx_;
 
     // Soundboard: efeito que vai junto da sua voz + cópia que você ouve; anti-spam
