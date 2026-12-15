@@ -378,6 +378,15 @@ Palette Pal() {
                    kColGreen, kColRed, kColAmber, kColGold,
                    kColTextPrimary, kColTextSecondary, kColTextMuted};
 }
+void SliderHeader(const char* title, const char* value, float width, ImFont* small_font) {
+    if (small_font) ImGui::PushFont(small_font);
+    const float x0 = ImGui::GetCursorPosX();
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "%s", title);
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(x0 + width - ImGui::CalcTextSize(value).x); // SameLine(x) somaria o recuo do cartão
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextPrimary), "%s", value);
+    if (small_font) ImGui::PopFont();
+}
 void PushPrimaryBtn() { PushPrimaryBtnStyle(); }
 void PopPrimaryBtn() { PopPrimaryBtnStyle(); }
 void PushDangerBtn() { PushDangerBtnStyle(); }
@@ -978,15 +987,14 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
 
                 // Volume de voz / mute local (o dono do app não pode ser mutado!)
                 if (peer.id != 0) {
-                    if (font_small_) ImGui::PushFont(font_small_);
-                    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "VOLUME DO USUÁRIO");
-                    if (font_small_) ImGui::PopFont();
-
                     float vol = core_->Audio().GetPeerVolume(peer.id) * 100.0f;
+                    char vol_txt[16];
+                    std::snprintf(vol_txt, sizeof(vol_txt), "%.0f%%", vol);
+                    ui::SliderHeader("VOLUME DO USUÁRIO", vol_txt, inner_w, font_small_);
                     ImGui::SetNextItemWidth(inner_w);
                     float min_vol = peer.is_app_owner ? 25.0f : 0.0f;
                     // Mesmo caminho do clique direito: guarda por conta, então vale depois de reconectar ou reabrir o app
-                    if (ImGui::SliderFloat("##pop_vol", &vol, min_vol, 200.0f, "%.0f%%")) {
+                    if (ImGui::SliderFloat("##pop_vol", &vol, min_vol, 200.0f, "")) {
                         core_->SetPeerVolumePersistent(peer.id, peer.account_id, vol / 100.0f);
                     }
 
@@ -3137,6 +3145,11 @@ uint32_t AppUI::MsUntilRedrawDue() const {
     return left > 0 ? static_cast<uint32_t>(left) : 0u;
 }
 
+bool AppUI::WantsFluidMotion() const {
+    // Botão apertado em cima de alguma coisa: slider, barra de rolagem, seleção de texto (que rola sozinha na borda)
+    return fluid_anim_ || text_sel_drag_ || (ImGui::GetIO().MouseDown[0] && ImGui::IsAnyItemActive());
+}
+
 bool AppUI::HasUndrawnChange() const {
     if (!core_) return false;
     const std::shared_ptr<const ClientSnapshot> snap = core_->GetSnapshotPtr();
@@ -3308,6 +3321,7 @@ void AppUI::Render() {
                          // as outras abas das configurações redesenhavam a janela inteira sem parar
                          (settings_was_open_ && (settings_section_ == 0 || settings_section_ == 4 || capturing_ptt_key_ ||
                                                  capturing_mute_key_ || capturing_deafen_key_ || capturing_leave_key_));
+    fluid_anim_ = any_rail_animating_ || (now_anim_ms < toast_until_ms_ && toast_until_ms_ - now_anim_ms <= kToastFadeMs);
     any_rail_animating_ = false;
     // Aviso na tela e "Copiado!" ficam parados até a hora de sumir: um quadro marcado em vez de redesenhar sem parar
     redraw_asked_ = false;
@@ -8126,15 +8140,19 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             if (!narrow_bar) {
                 ImGui::SameLine(0.0f, S(8.0f));
                 ImGui::SetCursorPosY(std::round((bar_h - ImGui::GetFrameHeight()) * 0.5f));
-                ImGui::SetNextItemWidth(S(126.0f));
                 float stream_pct = core_->Config().audio.stream_output_volume * 100.0f;
-                if (ImGui::SliderFloat("##svol", &stream_pct, 0.0f, 150.0f, "Som %.0f%%")) {
+                const float pct_w = ImGui::CalcTextSize("150%").x + S(8.0f); // o valor fica ao lado: dentro do trilho a bolinha cobre
+                ImGui::SetNextItemWidth(S(126.0f) - pct_w);
+                if (ImGui::SliderFloat("##svol", &stream_pct, 0.0f, 150.0f, "")) {
                     core_->Config().audio.stream_output_volume = stream_pct / 100.0f;
                     stream_audio_muted_ = (stream_pct <= 0.5f);
                     if (stream_pct > 1.0f) saved_stream_vol_ = stream_pct / 100.0f;
                     core_->ApplyAudioConfig();
                 }
                 if (ImGui::IsItemDeactivatedAfterEdit()) core_->SaveConfig(); // grava ao soltar, não a cada pixel arrastado
+                ImGui::SameLine(0.0f, S(8.0f));
+                ImGui::AlignTextToFramePadding();
+                ImGui::Text("%.0f%%", stream_pct);
             }
         }
 
@@ -8961,8 +8979,12 @@ void AppUI::RenderPeerContextMenu(const PeerInfo& peer, const GuildInfo* active_
         if (peer.id != 0) {
             ImGui::Separator();
             float vol = core_->Audio().GetPeerVolume(peer.id) * 100.0f;
-            ImGui::SetNextItemWidth(-1.0f);
-            if (ImGui::SliderFloat("##peer_vol", &vol, peer.is_app_owner ? 25.0f : 0.0f, 200.0f, "Volume %.0f%%")) {
+            char vol_txt[16];
+            std::snprintf(vol_txt, sizeof(vol_txt), "%.0f%%", vol);
+            const float vol_w = std::max(S(190.0f), ImGui::GetContentRegionAvail().x); // num menu a largura sai do conteúdo
+            ui::SliderHeader("VOLUME DO USUÁRIO", vol_txt, vol_w, font_small_);
+            ImGui::SetNextItemWidth(vol_w);
+            if (ImGui::SliderFloat("##peer_vol", &vol, peer.is_app_owner ? 25.0f : 0.0f, 200.0f, "")) {
                 core_->SetPeerVolumePersistent(peer.id, peer.account_id, vol / 100.0f);
             }
             if (!peer.is_app_owner) {

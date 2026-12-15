@@ -396,6 +396,7 @@ public:
     // Modo leve valendo agora: ligado nas configurações ou, se a pessoa deixou, com um jogo aberto
     // `janela_em_uso`: o ligado sozinho pelo jogo vale só enquanto a pessoa está em outra janela
     bool ModoLeveAtivo(bool janela_em_uso = false) const;
+    bool GameIsOpen() const { return !game_name_cache_empty_.load(std::memory_order_relaxed); }
     bool IsStreamerMode() const;
     // Jogo aberto agora ("" = nenhum) e o texto de atividade mandado para os outros
     std::string CurrentGameName() const;

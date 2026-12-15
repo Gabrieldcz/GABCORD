@@ -13,7 +13,9 @@ struct FramePace {
     bool hover = false;       // só o mouse andou, sem botão apertado
     bool video = false;       // assistindo transmissão: quadro de vídeo novo acorda a janela por conta própria
     bool animating = false;   // tem algo se mexendo na tela
+    bool fluid = false;       // movimento que o olho segue: arrastando, rolando, janela ou aviso abrindo e sumindo
     bool low_power = false;   // modo leve
+    bool game_open = false;   // tem um jogo rodando (mesmo com a nossa janela em foco)
     bool focused = true;      // a janela em primeiro plano é a nossa
     uint32_t due_in_ms = 0xFFFFFFFFu; // a tela tem hora marcada para mudar (aviso some, GIF troca de quadro)
     uint32_t since_input_ms = 0xFFFFFFFFu;
@@ -27,9 +29,15 @@ inline uint32_t UiTickMs(bool in_call, bool needs_polling) {
     return needs_polling ? 150u : 500u;
 }
 
+// Depois de um clique ou da roda, por quanto tempo a tela ainda se assenta (o escurecer atrás de uma janela que abre
+// leva uns 170 ms)
+inline constexpr uint32_t kFluidAfterActionMs = 250;
+
 // Intervalo entre quadros nesta situação (0 = no ritmo do monitor)
 inline uint32_t FrameIntervalMs(const FramePace& p) {
     if (p.input) return 0;
+    // Movimento de verdade segue a taxa do monitor (144, 240 Hz) enquanto durar; com jogo aberto a placa é dele
+    if (p.fluid && p.focused && !p.low_power && !p.game_open) return 0;
     // Aberta ao lado de um jogo ou em outro monitor: 15 quadros por segundo bastam para ver quem fala e ler o
     // chat. Passou o mouse ou clicou nela, volta ao ritmo normal na hora.
     const bool away = !p.focused && p.since_input_ms >= 450u;
