@@ -269,6 +269,25 @@ void TestRealtimeThreadScope() {
     MCHECK(voltou, "Prioridade de som: a thread volta ao normal quando o som para");
 }
 
+void TestRealtimeLock() {
+    // Quem divide trava com a thread de som não pode perder a CPU com ela na mão
+    std::mutex m;
+    int dentro = -99, depois = -99;
+    bool livre = false;
+    std::thread([&] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        {
+            const RealtimeLock lk(m);
+            dentro = GetThreadPriority(GetCurrentThread());
+        }
+        depois = GetThreadPriority(GetCurrentThread());
+        livre = m.try_lock();
+        if (livre) m.unlock();
+    }).join();
+    MCHECK(dentro == THREAD_PRIORITY_TIME_CRITICAL && depois == THREAD_PRIORITY_BELOW_NORMAL && livre,
+           "Trava dividida com o som: prioridade sobe só enquanto a trava está na mão");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -284,6 +303,7 @@ int RunMidiaTests() {
     TestGainRamp();
     TestSoundboardVoiceStealFades();
     TestRealtimeThreadScope();
+    TestRealtimeLock();
     return g_midia_failures;
 }
 

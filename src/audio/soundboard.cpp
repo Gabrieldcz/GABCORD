@@ -1,4 +1,5 @@
 #include "audio/soundboard.hpp"
+#include "audio/realtime_thread.hpp"
 #include "audio/audio_dsp.hpp"
 #include "common/app_paths.hpp"
 
@@ -519,7 +520,7 @@ float PcmOneShotMixer::GainAt(const Voice& v, size_t p) {
 
 void PcmOneShotMixer::Play(SoundPcm pcm, float gain) {
     if (!pcm || pcm->empty()) return;
-    std::lock_guard<std::mutex> lk(mtx_);
+    const RealtimeLock lk(mtx_);
     // Limite de 4 sons ao mesmo tempo. O mais antigo era apagado no meio da onda (clique na call e no
     // seu fone); agora ele sai numa rampa de 10 ms enquanto o novo já começa.
     size_t playing = 0;
@@ -541,7 +542,7 @@ void PcmOneShotMixer::Play(SoundPcm pcm, float gain) {
 
 bool PcmOneShotMixer::MixMono(float* out, size_t frames) {
     if (!HasActive()) return false;
-    std::lock_guard<std::mutex> lk(mtx_);
+    const RealtimeLock lk(mtx_);
     bool any = false;
     for (auto& v : voices_) {
         const size_t n = std::min(frames, v.end - v.pos);
@@ -558,7 +559,7 @@ bool PcmOneShotMixer::MixMono(float* out, size_t frames) {
 
 bool PcmOneShotMixer::MixStereo(float* out_lr, size_t frames) {
     if (!HasActive()) return false;
-    std::lock_guard<std::mutex> lk(mtx_);
+    const RealtimeLock lk(mtx_);
     bool any = false;
     for (auto& v : voices_) {
         const size_t n = std::min(frames, v.end - v.pos);
@@ -578,7 +579,7 @@ bool PcmOneShotMixer::MixStereo(float* out_lr, size_t frames) {
 }
 
 void PcmOneShotMixer::Clear() {
-    std::lock_guard<std::mutex> lk(mtx_);
+    const RealtimeLock lk(mtx_);
     voices_.clear();
     active_.store(false, std::memory_order_release);
 }

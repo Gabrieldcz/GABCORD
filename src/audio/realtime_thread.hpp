@@ -73,4 +73,31 @@ private:
     RealtimeLevel level_ = RealtimeLevel::None;
 };
 
+// Trava compartilhada com as threads de som. std::mutex no Windows não herda prioridade: se a interface perder a
+// CPU com a trava na mão, a thread de som (que tem prioridade) espera junto e a voz picota. Quem não é de som sobe
+// para TIME_CRITICAL só enquanto segura a trava (trechos de microssegundos) e volta ao normal ao soltar.
+class RealtimeLock {
+public:
+    explicit RealtimeLock(std::mutex& m) : m_(m) {
+        if (!ThisThreadIsRealtime()) {
+            prev_priority_ = GetThreadPriority(GetCurrentThread());
+            raised_ = prev_priority_ < THREAD_PRIORITY_TIME_CRITICAL &&
+                      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0;
+        }
+        m_.lock();
+    }
+    ~RealtimeLock() {
+        m_.unlock();
+        if (raised_) SetThreadPriority(GetCurrentThread(), prev_priority_);
+    }
+
+    RealtimeLock(const RealtimeLock&) = delete;
+    RealtimeLock& operator=(const RealtimeLock&) = delete;
+
+private:
+    std::mutex& m_;
+    int prev_priority_ = THREAD_PRIORITY_NORMAL;
+    bool raised_ = false;
+};
+
 } // namespace velox
