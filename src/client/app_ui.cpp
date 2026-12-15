@@ -3287,6 +3287,7 @@ void AppUI::Render() {
         RenderUpdateCard(snap, vp);
         RenderAuthConfigModal();
         icons::RenderPendingTooltip();
+        AskRedrawForPending();
         ImGui::End();
         return;
     }
@@ -3400,6 +3401,7 @@ void AppUI::Render() {
     // GIF na tela: próximo quadro na hora em que ele muda
     if (media_cache_.NextGifChangeMs() != 0xFFFFFFFFu) AskRedrawIn(media_cache_.NextGifChangeMs());
     if (media_cache_.Busy() || voice_notes_.Busy()) AskRedrawIn(33); // foto ou áudio abrindo em segundo plano: aparece assim que ficar pronto
+    AskRedrawForPending();
 
     ImGui::End();
 }
