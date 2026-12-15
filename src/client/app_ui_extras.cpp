@@ -37,7 +37,7 @@ void AppUI::RenderConfirmModal(int host) {
         confirm_open_req_ = false;
     }
     bool should_close = false;
-    if (!BeginCleanModal(popup_id.c_str(), ImVec2(440.0f, 0.0f), should_close, true, true, true)) {
+    if (!BeginCleanModal(popup_id.c_str(), ImVec2(440.0f, 0.0f), should_close, true, true)) {
         // Fechado por fora (outro popup tomou o lugar): esquece a ação pendente
         if (!ImGui::IsPopupOpen(popup_id.c_str())) confirm_action_ = nullptr;
         return;

@@ -386,7 +386,7 @@ float AppUI::S(float px) const {
 }
 
 bool AppUI::BeginCleanModal(const char* name, ImVec2 unscaled_size, bool& out_should_close,
-                            bool allow_esc, bool dynamic_height, bool no_scrollbar) {
+                            bool allow_esc, bool no_scrollbar) {
     out_should_close = false;
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     const float max_w = std::max(S(320.0f), vp->WorkSize.x - S(40.0f));
@@ -395,7 +395,8 @@ bool AppUI::BeginCleanModal(const char* name, ImVec2 unscaled_size, bool& out_sh
                       std::min(S(unscaled_size.y), max_h));
 
     ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(clamped_sz, dynamic_height ? ImGuiCond_Always : ImGuiCond_Appearing);
+    // Sempre: trocar o zoom dentro das Configurações ou diminuir a janela com o modal aberto deixava o tamanho antigo
+    ImGui::SetNextWindowSize(clamped_sz, ImGuiCond_Always);
 
     bool open = true;
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
@@ -1804,7 +1805,7 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
     }
 
     bool should_close = false;
-    if (BeginCleanModal("Cargos e moderação", ImVec2(760, 584), should_close, true, false, true)) {
+    if (BeginCleanModal("Cargos e moderação", ImVec2(760, 584), should_close, true, true)) {
         if (!active_guild) {
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "Nenhum servidor selecionado.");
             ImGui::EndPopup();
@@ -8597,7 +8598,7 @@ void AppUI::RenderInviteModal(const ClientSnapshot& snap, const GuildInfo* activ
     const float badge_extra = (is_dedicated_remote || show_cloud_p2p || show_cgnat || snap.nat_discovering) ? 58.0f : 0.0f;
 
     bool should_close = false;
-    if (BeginCleanModal("Convidar amigos", ImVec2(556.0f, base_h + badge_extra), should_close, true, true, true)) {
+    if (BeginCleanModal("Convidar amigos", ImVec2(556.0f, base_h + badge_extra), should_close, true, true)) {
         const float avail_w = ImGui::GetContentRegionAvail().x;
         ImDrawList* dl = ImGui::GetWindowDrawList();
         uint64_t gid = active_guild ? active_guild->id : (snap.guilds.empty() ? 0 : snap.guilds[0].id);
@@ -8750,7 +8751,7 @@ void AppUI::RenderCreateChannelModal(const GuildInfo* active_guild) {
     }
 
     bool should_close = false;
-    if (BeginCleanModal("Criar canal", ImVec2(488, 360), should_close, true, false, true)) {
+    if (BeginCleanModal("Criar canal", ImVec2(488, 360), should_close, true, true)) {
         if (active_guild) {
             const float avail_w = ImGui::GetContentRegionAvail().x;
             ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -8847,7 +8848,7 @@ void AppUI::RenderEditChannelModal(const GuildInfo* active_guild) {
     }
 
     bool should_close = false;
-    if (BeginCleanModal("Editar canal", ImVec2(488, 336), should_close, true, false, true)) {
+    if (BeginCleanModal("Editar canal", ImVec2(488, 336), should_close, true, true)) {
         if (active_guild && edit_channel_id_ != 0) {
             const float avail_w = ImGui::GetContentRegionAvail().x;
             ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -8911,7 +8912,7 @@ void AppUI::RenderScreenShareModal(const ClientSnapshot& snap) {
 
     bool should_close = false;
     const float modal_h = show_share_advanced_ ? 708.0f : 534.0f;
-    if (BeginCleanModal("Compartilhar tela", ImVec2(560.0f, modal_h), should_close, true, true, true)) {
+    if (BeginCleanModal("Compartilhar tela", ImVec2(560.0f, modal_h), should_close, true, true)) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         const float footer_h = S(62.0f);
         const float body_h = std::max(S(140.0f), ImGui::GetContentRegionAvail().y - footer_h);
@@ -9157,7 +9158,7 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
     bool capturing_any = capturing_ptt_key_ || capturing_mute_key_ || capturing_deafen_key_ || capturing_leave_key_;
     bool should_close = false;
     bool is_open = BeginCleanModal("Configurações", ImVec2(900, 696), should_close,
-                                   !capturing_any && !crop_modal_active_, false, true);
+                                   !capturing_any && !crop_modal_active_, true);
 
     if (!is_open) {
         if (settings_was_open_) {
@@ -10336,7 +10337,7 @@ void AppUI::RenderMediaCropModal(const ClientSnapshot& snap) {
 
     const ImVec2 modal_sz = crop_is_banner_ ? ImVec2(704.0f, 514.0f) : ImVec2(624.0f, 566.0f);
     bool should_close = false;
-    if (!BeginCleanModal(title.c_str(), modal_sz, should_close, true, true, true)) {
+    if (!BeginCleanModal(title.c_str(), modal_sz, should_close, true, true)) {
         if (crop_modal_active_) {
             ReleaseMediaCropResources();
         }

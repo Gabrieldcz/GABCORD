@@ -52,7 +52,7 @@ private:
     friend struct UiVitrine; // tests/ui_vitrine.cpp: abre cada tela para o PNG e a medida
     float S(float px) const;
     bool BeginCleanModal(const char* name, ImVec2 unscaled_size, bool& out_should_close,
-                         bool allow_esc = true, bool dynamic_height = false, bool no_scrollbar = false);
+                         bool allow_esc = true, bool no_scrollbar = false);
 
     bool CreateLogoTexture(ID3D11Device* device, int theme_id = 0);
     uint32_t ResolveServerColorRgb(uint32_t guild_accent_rgb) const;
