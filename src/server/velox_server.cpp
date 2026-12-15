@@ -3770,9 +3770,10 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             }
             // Sem resposta, o app fica mostrando "Enviando..." ou "Baixando..." para sempre
             if (type == "file_upload_init" || type == "file_download_init") {
+                const auto rid = msg.find("client_req_id"); // texto no PC, número no celular: volta como veio
                 SendToClient(session, nlohmann::json{
                     {"type", type == "file_upload_init" ? "file_upload_ready" : "file_download_ready"}, {"ok", false},
-                    {"client_req_id", msg.value("client_req_id", std::string{})},
+                    {"client_req_id", rid != msg.end() && rid->is_primitive() ? *rid : nlohmann::json("")},
                     {"error", "Muitos arquivos de uma vez. Espere um pouco e tente de novo."}});
             }
             return;

@@ -6940,6 +6940,13 @@ void TestServerLeveza() {
             }
             std::printf("    260 pedidos de arquivo: %d respostas, %d recusas\n", replies, refused);
             CHECK(replies == 260 && refused > 0, "Leve: pedido de arquivo acima do limite é recusado com resposta");
+            // O celular manda o número do pedido como número, não como texto
+            bool mobile = false;
+            for (int i = 0; i < 260; ++i) m.tcp.SendJsonFrame({{"type", "file_download_init"}, {"client_req_id", 900000 + i}, {"file_id", big_id}});
+            while (!mobile && m.WaitType("file_download_ready", 2000, &r)) {
+                mobile = !r.value("ok", true) && r["client_req_id"].is_number() && r["client_req_id"] >= 900000;
+            }
+            CHECK(mobile, "Leve: a recusa também chega ao celular, com o número do pedido");
         }
 
         // 10. Download não engole a rede enquanto há call; sem call, vai na velocidade toda
