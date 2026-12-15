@@ -753,6 +753,19 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         v.ui.show_chat_search_ = true;
         std::snprintf(v.ui.buf_chat_search_, sizeof(v.ui.buf_chat_search_), "patch");
     }});
+    const auto escreve = [](const char* texto) {
+        return [texto](UiVitrine& v, int q) {
+            if (q != 3) return;
+            v.ui.SetComposerText(texto);
+            v.ui.focus_chat_input_ = true;
+        };
+    };
+    cs.push_back({"chat-texto-comprido", logado, escreve(
+        "essa mensagem de uma linha só é bem mais comprida do que o campo, então o pedaço final dela precisa continuar "
+        "aparecendo enquanto se digita: FIM")});
+    cs.push_back({"chat-tres-linhas", logado, escreve("primeira linha\nsegunda linha\nterceira linha")});
+    cs.push_back({"chat-mencao", logado, escreve("fala aí @n")});
+    cs.push_back({"chat-comandos", logado, escreve("/p")});
     // No fim do canal: a foto da última mensagem chega depois e alguém começa a digitar. O fim tem de continuar à vista
     cs.push_back({"chat-fim-cresce", [](UiVitrine& v) {
         v.MontaLogado();
