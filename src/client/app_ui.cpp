@@ -3040,6 +3040,11 @@ uint32_t AppUI::MsUntilRedrawDue() const {
     return left > 0 ? static_cast<uint32_t>(left) : 0u;
 }
 
+bool AppUI::WantsFluidMotion() const {
+    // Botão apertado em cima de alguma coisa: slider, barra de rolagem, seleção de texto (que rola sozinha na borda)
+    return fluid_anim_ || text_sel_drag_ || (ImGui::GetIO().MouseDown[0] && ImGui::IsAnyItemActive());
+}
+
 bool AppUI::HasUndrawnChange() const {
     if (!core_) return false;
     const std::shared_ptr<const ClientSnapshot> snap = core_->GetSnapshotPtr();
@@ -3189,6 +3194,7 @@ void AppUI::Render() {
                          // as outras abas das configurações redesenhavam a janela inteira sem parar
                          (settings_was_open_ && (settings_section_ == 0 || settings_section_ == 4 || capturing_ptt_key_ ||
                                                  capturing_mute_key_ || capturing_deafen_key_ || capturing_leave_key_));
+    fluid_anim_ = any_rail_animating_ || (now_anim_ms < toast_until_ms_ && toast_until_ms_ - now_anim_ms <= kToastFadeMs);
     any_rail_animating_ = false;
     // Aviso na tela e "Copiado!" ficam parados até a hora de sumir: um quadro marcado em vez de redesenhar sem parar
     redraw_asked_ = false;

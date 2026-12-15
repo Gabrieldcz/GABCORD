@@ -49,6 +49,7 @@ public:
     void HandleDroppedFiles(const std::vector<std::string>& utf8_paths);
     bool WantsHighFps() const { return wants_high_fps_; }
     bool WantsActiveAnimation() const { return wants_active_anim_; }
+    bool WantsFluidMotion() const; // arrastando algo ou com uma animação curta no meio: segue a taxa do monitor
     // Mudou algo que a tela mostra desde o último Render (estado, alguém começou ou parou de falar)?
     bool HasUndrawnChange() const;
     // Quanto falta para a próxima mudança com hora marcada (0xFFFFFFFF = nenhuma)
@@ -273,6 +274,7 @@ private:
     std::string text_sel_;
     std::string ctx_menu_link_; // link clicado com o botão direito ("Copiar link")
     bool any_rail_animating_ = false;
+    bool fluid_anim_ = false;
     bool modo_leve_ui_ = false; // ClientCore::ModoLeveAtivo() lido uma vez por quadro
     uint32_t copied_code_until_ms_ = 0;
     bool chat_at_bottom_ = true;

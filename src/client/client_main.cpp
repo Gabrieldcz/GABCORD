@@ -71,6 +71,7 @@ HANDLE g_frame_ready = nullptr; // o monitor já pegou o quadro anterior: dá pa
 bool g_hotkey_pressed = false;  // atalho global esperando o TickUi
 bool g_state_changed = false;   // o ClientCore avisou de estado novo (WM_STATE_WAKE): o TickUi roda sem esperar a ronda
 bool g_in_sizemove = false;
+DWORD g_last_action_tick = 0;  // último clique ou giro da roda
 std::function<void()> g_modal_frame; // desenha enquanto o Windows segura o laço (arrastando a janela, menu da bandeja)
 bool g_mouse_moved = false;     // o mouse andou por cima sem botão apertado (pede quadro, mas sem pressa)
 bool g_redraw_requested = true; // clique, tecla, roda, mouse ou evento da janela ainda não desenhado
@@ -355,6 +356,7 @@ LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         (msg >= WM_KEYFIRST && msg <= WM_KEYLAST) ||
         msg == WM_SETFOCUS || msg == WM_ACTIVATE || msg == WM_SIZING || msg == WM_MOVING) {
         g_last_input_tick = GetTickCount();
+        if (msg > WM_MOUSEMOVE && msg <= WM_MOUSELAST) g_last_action_tick = g_last_input_tick;
     }
     if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return 1;
     if (g_wm_taskbar_created != 0 && msg == g_wm_taskbar_created) {
@@ -767,6 +769,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         pace.video = ui.WantsHighFps();
         pace.animating = ui.WantsActiveAnimation();
         pace.low_power = core.ModoLeveAtivo();
+        pace.fluid = ui.WantsFluidMotion() || now_tick - g_last_action_tick < velox::kFluidAfterActionMs;
+        pace.game_open = core.GameIsOpen();
         pace.due_in_ms = ui.MsUntilRedrawDue();
         pace.focused = GetForegroundWindow() == hwnd;
         pace.since_input_ms = now_tick - g_last_input_tick;
