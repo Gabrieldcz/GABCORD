@@ -333,6 +333,27 @@ void DrawPhoneGlyph(ImDrawList* dl, ImVec2 c, float h, ImU32 col, ImU32 bg) {
     dl->AddCircleFilled(ImVec2(c.x, b.y - bottom * 0.5f), std::max(0.8f, bottom * 0.24f), bg, 8);
 }
 
+// Tab no campo de mensagem: completa o @nome (1ª opção da lista aberta) ou o /comando. Só com o cursor no fim.
+int ComposerTabCompletion(ImGuiInputTextCallbackData* d) {
+    if (d->EventFlag != ImGuiInputTextFlags_CallbackCompletion || d->CursorPos != d->BufTextLen) return 0;
+    const std::string* mention_tok = static_cast<const std::string*>(d->UserData);
+    const std::string txt(d->Buf, static_cast<size_t>(d->BufTextLen));
+    size_t at = 0;
+    if (mention_tok && !mention_tok->empty() && FindTrailingMentionQuery(txt, at)) {
+        const std::string ins = "@" + *mention_tok + " ";
+        d->DeleteChars(static_cast<int>(at), d->BufTextLen - static_cast<int>(at));
+        d->InsertChars(static_cast<int>(at), ins.c_str());
+        return 0;
+    }
+    const auto cmds = FilterSlashCommands(txt);
+    if (!cmds.empty()) {
+        const std::string ins = std::string(cmds[0].name) + " ";
+        d->DeleteChars(0, d->BufTextLen);
+        d->InsertChars(0, ins.c_str());
+    }
+    return 0;
+}
+
 } // namespace
 
 namespace ui {
@@ -916,14 +937,15 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
                     float vol = core_->Audio().GetPeerVolume(peer.id) * 100.0f;
                     ImGui::SetNextItemWidth(inner_w);
                     float min_vol = peer.is_app_owner ? 25.0f : 0.0f;
+                    // Mesmo caminho do clique direito: guarda por conta, então vale depois de reconectar ou reabrir o app
                     if (ImGui::SliderFloat("##pop_vol", &vol, min_vol, 200.0f, "%.0f%%")) {
-                        core_->Audio().SetPeerVolume(peer.id, vol / 100.0f);
+                        core_->SetPeerVolumePersistent(peer.id, peer.account_id, vol / 100.0f);
                     }
 
                     if (!peer.is_app_owner) {
                         bool lmuted = core_->Audio().GetPeerLocalMute(peer.id);
                         if (ImGui::Checkbox("Silenciar para mim", &lmuted)) {
-                            core_->Audio().SetPeerLocalMute(peer.id, lmuted);
+                            core_->SetPeerMutePersistent(peer.id, peer.account_id, lmuted);
                         }
                     }
                 }
@@ -1580,8 +1602,17 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
         ImGui::SameLine(0, S(10.0f));
         PushPrimaryBtnStyle();
         if ((ImGui::Button("Enviar pedido", ImVec2(btn_w, in_h)) || enter_add) && buf_add_friend_[0] != '\0') {
-            core_->SendFriendRequest(buf_add_friend_);
-            ShowToast("Pedido de amizade enviado!", ToastKind::Success);
+            // Tira espaço das pontas (colar "@nome " dava "Usuário não encontrado")
+            std::string target = buf_add_friend_;
+            while (!target.empty() && std::isspace(static_cast<unsigned char>(target.back()))) target.pop_back();
+            size_t lead = 0;
+            while (lead < target.size() && std::isspace(static_cast<unsigned char>(target[lead]))) ++lead;
+            target.erase(0, lead);
+            if (!target.empty()) {
+                core_->SendFriendRequest(target);
+                // O resultado (enviado, não encontrado, já são amigos...) chega depois como aviso do servidor
+                ShowToast("Enviando pedido de amizade...", ToastKind::Info, 1600);
+            }
             buf_add_friend_[0] = '\0';
         }
         if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -1662,6 +1693,11 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
             if (friends_tab_ == 0 && !f.online) continue;
             list.push_back(&f);
         }
+        // Online primeiro e depois por nome (sem diferenciar maiúsculas): antes vinha na ordem do servidor
+        std::stable_sort(list.begin(), list.end(), [](const FriendEntry* a, const FriendEntry* b) {
+            if (a->online != b->online) return a->online;
+            return FoldSearchText(a->display_name) < FoldSearchText(b->display_name);
+        });
         if (list.empty()) {
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColCardBg));
             ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(kColBorderPane));
@@ -1724,14 +1760,19 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
                 dl->AddCircleFilled(ImVec2(av.x + S(13.0f), av.y + S(13.0f)), S(5.5f), rbg);
                 dl->AddCircleFilled(ImVec2(av.x + S(13.0f), av.y + S(13.0f)), S(3.8f), fr->online ? kColGreen : kColTextSubtle);
 
+                // Nome e status cortados antes do botão Remover (status longo passava por cima do botão)
+                const float fr_txt_max_w = std::max(S(60.0f), content_w - S(58.0f) - S(112.0f));
                 if (font_semibold_) ImGui::PushFont(font_semibold_);
+                const std::string fr_name = TruncateToWidth(fr->display_name, fr_txt_max_w);
                 dl->AddText(ImVec2(rp.x + S(58.0f), rp.y + S(9.0f)),
                             fr->is_app_owner ? kColGold : kColTextPrimary,
-                            fr->display_name.c_str());
+                            fr_name.c_str());
                 if (font_semibold_) ImGui::PopFont();
                 if (font_small_) ImGui::PushFont(font_small_);
                 std::string sub = "@" + fr->handle + "  •  " +
                                   (!fr->custom_status.empty() ? fr->custom_status : (fr->online ? "Online" : "Offline"));
+                for (char& c : sub) if (c == '\n' || c == '\r') c = ' ';
+                sub = TruncateToWidth(sub, fr_txt_max_w);
                 dl->AddText(ImVec2(rp.x + S(58.0f), rp.y + S(31.0f)), kColTextMuted, sub.c_str());
                 if (font_small_) ImGui::PopFont();
 
@@ -2088,7 +2129,10 @@ void AppUI::HandleDroppedFiles(const std::vector<std::string>& utf8_paths) {
         ShowToast("Faça login primeiro para enviar arquivos.", ToastKind::Error);
         return;
     }
-    if (snap.conn_state != ConnectionState::Connected || selected_guild_id_ == 0 || selected_text_channel_id_ == 0) {
+    // Na tela de Amigos o canal escolhido antes fica escondido: soltar um arquivo ali enviava para ele sem
+    // a pessoa ver para onde
+    if (snap.conn_state != ConnectionState::Connected || selected_guild_id_ == 0 || selected_text_channel_id_ == 0 ||
+        viewing_friends_) {
         ShowToast("Entre em um canal de texto para enviar arquivos.", ToastKind::Error);
         return;
     }
@@ -2293,17 +2337,22 @@ std::string AppUI::TruncateToWidth(const std::string& text, float max_px) {
     if (max_px <= 16.0f || text.empty()) return {};
     if (ImGui::CalcTextSize(text.c_str()).x <= max_px) return text;
     const float ell_w = ImGui::CalcTextSize("...").x;
-    std::string out = text;
-    while (!out.empty()) {
-        // Volta um codepoint UTF-8 inteiro para os acentos do português (multibyte) nunca serem partidos!
-        do {
-            out.pop_back();
-        } while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80);
-        if (ImGui::CalcTextSize(out.c_str()).x + ell_w <= max_px) {
-            return out + "...";
-        }
+    // Busca binária nas fronteiras de caractere UTF-8 (acento nunca é partido). Antes tirava um caractere por
+    // vez e medido de novo: uma mensagem de 2000 bytes custava milhares de medições por quadro.
+    std::vector<size_t> cuts; // posições em bytes onde dá para cortar
+    cuts.reserve(text.size());
+    for (size_t i = 1; i < text.size(); ++i) {
+        if ((static_cast<unsigned char>(text[i]) & 0xC0) != 0x80) cuts.push_back(i);
     }
-    return "...";
+    const char* base = text.c_str();
+    size_t lo = 0, hi = cuts.size(); // cuts[0..lo) cabem; procura o maior que ainda cabe
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (ImGui::CalcTextSize(base, base + cuts[mid]).x + ell_w <= max_px) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == 0) return "...";
+    return text.substr(0, cuts[lo - 1]) + "...";
 }
 
 ImU32 AppUI::RgbToImU32(uint32_t rgb, uint8_t alpha) {
@@ -2408,10 +2457,12 @@ void AppUI::RenderToast(const ImGuiViewport* vp) {
 
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     if (font_semibold_) ImGui::PushFont(font_semibold_);
-    ImVec2 ts = ImGui::CalcTextSize(toast_text_.c_str());
     float pad_l = S(18.0f);
     float pad_r = S(16.0f);
     float pad_y = S(10.0f);
+    // Avisos longos (erros do servidor, nomes de arquivo grandes) quebram em linhas em vez de vazar da janela
+    const float max_text_w = std::max(S(160.0f), std::min(S(560.0f), vp->WorkSize.x - S(40.0f)) - pad_l - pad_r);
+    ImVec2 ts = ImGui::CalcTextSize(toast_text_.c_str(), nullptr, false, max_text_w);
     float bw = ts.x + pad_l + pad_r;
     float bh = ts.y + pad_y * 2.0f;
     ImVec2 b0(std::round(vp->WorkPos.x + (vp->WorkSize.x - bw) * 0.5f),
@@ -2422,8 +2473,8 @@ void AppUI::RenderToast(const ImGuiViewport* vp) {
     dl->AddRectFilled(b0, b1, WithAlpha(kColCardBg, static_cast<uint8_t>(alpha * 250.0f)), S(10.0f));
     dl->AddRectFilled(ImVec2(b0.x + S(3.0f), b0.y + S(6.0f)), ImVec2(b0.x + S(7.0f), b1.y - S(6.0f)), stripe, S(2.0f));
     dl->AddRect(b0, b1, WithAlpha(kColBorderElev, a255), S(10.0f), 0, 1.0f);
-    dl->AddText(ImVec2(b0.x + pad_l, b0.y + pad_y),
-                WithAlpha(kColTextPrimary, a255), toast_text_.c_str());
+    dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(b0.x + pad_l, b0.y + pad_y),
+                WithAlpha(kColTextPrimary, a255), toast_text_.c_str(), nullptr, max_text_w);
     if (font_semibold_) ImGui::PopFont();
 }
 
@@ -2466,9 +2517,14 @@ void AppUI::RenderImageLightbox() {
         }
 
         ImGui::Dummy(ImVec2(0, S(8.0f)));
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextPrimary),
-                           "%s  (%s)", lightbox_att_.filename.c_str(),
-                           FormatHumanBytes(lightbox_att_.size_bytes).c_str());
+        // Nome comprido cortado: a janela tem largura máxima e os botões Baixar/Fechar ficavam fora dela
+        const std::string lb_label = TruncateToWidth(
+            lightbox_att_.filename + "  (" + FormatHumanBytes(lightbox_att_.size_bytes) + ")",
+            max_w - S(28.0f) - S(128.0f) - S(86.0f) - S(24.0f) - S(16.0f));
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextPrimary), "%s", lb_label.c_str());
+        if (ImGui::IsItemHovered() && lb_label.size() >= 3 && lb_label.compare(lb_label.size() - 3, 3, "...") == 0) {
+            ImGui::SetTooltip("%s", lightbox_att_.filename.c_str());
+        }
         ImGui::SameLine(0, S(16.0f));
         PushPrimaryBtnStyle();
         if (ImGui::Button("Baixar original", ImVec2(S(128.0f), S(30.0f)))) {
@@ -2511,11 +2567,16 @@ std::string AppUI::VirtualKeyName(int vk) {
     if (vk == VK_PRIOR) return "Page Up";
     if (vk == VK_NEXT) return "Page Down";
     if (vk == VK_CAPITAL) return "Caps Lock";
-    if (vk == VK_LCONTROL || vk == VK_CONTROL) return "Ctrl Esq";
+    // A captura de atalho pega primeiro o código genérico (VK_SHIFT etc.), que vale para os dois lados:
+    // chamar ele de "Esq" fazia quem escolheu o Shift direito achar que o atalho ficou errado
+    if (vk == VK_CONTROL) return "Ctrl";
+    if (vk == VK_SHIFT) return "Shift";
+    if (vk == VK_MENU) return "Alt";
+    if (vk == VK_LCONTROL) return "Ctrl Esq";
     if (vk == VK_RCONTROL) return "Ctrl Dir";
-    if (vk == VK_LSHIFT || vk == VK_SHIFT) return "Shift Esq";
+    if (vk == VK_LSHIFT) return "Shift Esq";
     if (vk == VK_RSHIFT) return "Shift Dir";
-    if (vk == VK_LMENU || vk == VK_MENU) return "Alt Esq";
+    if (vk == VK_LMENU) return "Alt Esq";
     if (vk == VK_RMENU) return "Alt Dir";
     if (vk == VK_PAUSE) return "Pause";
     if (vk == VK_SCROLL) return "Scroll Lock";
@@ -2538,6 +2599,48 @@ std::string AppUI::VirtualKeyName(int vk) {
     char hex[16];
     std::snprintf(hex, sizeof(hex), "0x%02X", vk);
     return hex;
+}
+
+bool AppUI::AssignHotkeyUnique(int& slot, int vk) {
+    auto& cfg = core_->Config();
+    int& ptt = cfg.audio.ptt_virtual_key;
+    // Com apertar para falar ligado, cada toque na tecla do rádio também alternaria o mudo/ensurdecer/sair da call
+    if (&slot != &ptt && cfg.audio.dsp.use_push_to_talk && vk == ptt) {
+        ShowToast(VirtualKeyName(vk) + " já é a tecla de apertar para falar. Escolha outra.", ToastKind::Error, 3200);
+        return false;
+    }
+    struct NamedSlot { int* vk; const char* name; };
+    NamedSlot others[3] = {
+        { &cfg.hotkey_mute_vk, "Silenciar microfone" },
+        { &cfg.hotkey_deafen_vk, "Ensurdecer áudio" },
+        { &cfg.hotkey_leave_call_vk, "Sair da call" },
+    };
+    std::string moved_from;
+    for (auto& o : others) {
+        if (o.vk != &slot && *o.vk == vk) {
+            *o.vk = 0;
+            moved_from = o.name;
+        }
+    }
+    // Som do soundboard na mesma tecla tocaria junto com o mudo/ensurdecer: o atalho do som sai
+    std::string sb_label;
+    for (const auto& h : core_->ExtrasSnapshot().sb_hotkeys) {
+        if (h.vk == vk) { sb_label = h.label; break; }
+    }
+    if (!sb_label.empty()) {
+        core_->UpdateExtras([vk](ExtrasConfig& e) {
+            e.sb_hotkeys.erase(std::remove_if(e.sb_hotkeys.begin(), e.sb_hotkeys.end(),
+                                              [vk](const SoundboardHotkey& h) { return h.vk == vk; }),
+                               e.sb_hotkeys.end());
+        });
+        moved_from = "som " + sb_label;
+    }
+    slot = vk;
+    if (!moved_from.empty()) {
+        ShowToast(VirtualKeyName(vk) + " saiu do atalho \"" + moved_from + "\": cada tecla faz uma coisa só.",
+                  ToastKind::Info, 3200);
+    }
+    return true;
 }
 
 std::string AppUI::FormatCallDuration(uint32_t elapsed_ms) {
@@ -2598,10 +2701,10 @@ void AppUI::RenderUpdateCard(const ClientSnapshot& snap, const ImGuiViewport* vp
                 ImGui::TextUnformatted(snap.update_error.empty() ? "Falha ao baixar a atualização." : snap.update_error.c_str());
                 ImGui::PopTextWrapPos();
                 ImGui::PopStyleColor();
-                ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(kColBlurple));
-                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IM_COL32(255, 255, 255, 255)));
+                // Estilo primário completo: só com a cor base, o botão ficava cinza ao passar o mouse
+                PushPrimaryBtnStyle();
                 if (ImGui::Button("Tentar de novo", ImVec2(S(150.0f), S(32.0f)))) core_->StartAppUpdate();
-                ImGui::PopStyleColor(2);
+                PopPrimaryBtnStyle();
                 ImGui::SameLine();
                 if (ImGui::Button("Baixar pelo site", ImVec2(S(140.0f), S(32.0f)))) {
                     OpenExternalUrl("https://github.com/Gabrieldcz/GABCORD/releases/latest");
@@ -2656,15 +2759,13 @@ void AppUI::RenderUpdateCard(const ClientSnapshot& snap, const ImGuiViewport* vp
             ImGui::ProgressBar(static_cast<float>(snap.update_progress) / 100.0f, ImVec2(-1.0f, S(22.0f)), lbl);
             ImGui::PopStyleColor();
         } else {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(kColBlurple));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::ColorConvertU32ToFloat4(WithAlpha(kColBlurple, 220)));
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IM_COL32(255, 255, 255, 255)));
+            PushPrimaryBtnStyle();
             ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, S(6.0f));
             if (ImGui::Button(snap.update_state == 3 ? "Tentar de novo" : "Atualizar agora", ImVec2(S(150.0f), S(32.0f)))) {
                 core_->StartAppUpdate();
             }
             ImGui::PopStyleVar();
-            ImGui::PopStyleColor(3);
+            PopPrimaryBtnStyle();
             ImGui::SameLine();
             if (snap.update_state == 3) {
                 if (ImGui::Button("Baixar pelo site", ImVec2(S(140.0f), S(32.0f)))) {
@@ -2888,6 +2989,15 @@ void AppUI::Render() {
     VideoTelemetry telem = core_->GetVideoTelemetry();
     EnsureValidSelections(snap);
     UpdateViewedChannel();
+
+    // A call acabou sem passar pelo botão de desligar (expulso, queda da conexão, entrou pelo celular):
+    // sai do palco vazio e da tela cheia em vez de deixar a barra de controles de uma call que não existe
+    if (last_active_voice_channel_id_ != 0 && snap.active_voice_channel_id == 0) {
+        viewing_voice_stage_ = false;
+        stream_theatre_mode_ = false;
+        camera_focus_active_ = false;
+    }
+    last_active_voice_channel_id_ = snap.active_voice_channel_id;
 
     // Atalhos de teclado globais práticos quando autenticado e sem nenhum campo de texto em foco
     if (snap.authenticated) {
@@ -3766,13 +3876,17 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
             if (unread) {
                 ldl->AddCircleFilled(ImVec2(rp.x - S(5.0f), rp.y + ch_h * 0.5f), S(3.6f), IM_COL32(255, 255, 255, 255));
             }
+            // Canal silenciado fica apagado na lista (como no Discord), para lembrar que ele não avisa
+            const bool muted_ch = !selected && core_->ChannelNotifyMode(ch.id) == kNotifyNone;
+            const ImU32 idle_name_col = muted_ch ? WithAlpha(kColTextMuted, 150) : kColTextSecondary;
             icons::DrawHash(ldl, ImVec2(rp.x + S(19.0f), rp.y + ch_h * 0.5f), S(16.5f),
-                            (selected || unread) ? kColBlurpleHov : (hov ? kColTextPrimary : kColTextMuted));
+                            (selected || unread) ? kColBlurpleHov
+                                                 : (hov ? kColTextPrimary : (muted_ch ? WithAlpha(kColTextMuted, 150) : kColTextMuted)));
             if (selected || unread) { if (font_semibold_) ImGui::PushFont(font_semibold_); }
             std::string cname = TruncateToWidth(ch.name, rsz.x - S(46.0f));
             float ty = std::round((ch_h - ImGui::GetTextLineHeight()) * 0.5f);
             ldl->AddText(ImVec2(rp.x + S(36.0f), rp.y + ty),
-                         (selected || unread || hov) ? kColTextPrimary : kColTextSecondary, cname.c_str());
+                         (selected || unread || hov) ? kColTextPrimary : idle_name_col, cname.c_str());
             if (selected || unread) { if (font_semibold_) ImGui::PopFont(); }
 
             if (BeginMenuPopup("##tch_ctx", 0)) {
@@ -4901,12 +5015,18 @@ void AppUI::RenderCenterArea(const ClientSnapshot& snap, const GuildInfo* active
                         if (font_semibold_) ImGui::PopFont();
                         ImGui::SameLine(0, S(8.0f));
                         if (font_small_) ImGui::PushFont(font_small_);
-                        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "%s",
-                                           FormatTimeHHMM(it->timestamp_ms).c_str());
+                        // Fixada costuma ser antiga: com o dia junto ("Ontem 14:32", "03/12/2026 14:32")
+                        const int64_t pin_now = NowEpochMs();
+                        const std::string pin_when =
+                            FormatDateDayLabel(it->timestamp_ms, LocalDayKey(pin_now), LocalDayKey(pin_now - 86400000LL)) +
+                            " " + FormatTimeHHMM(it->timestamp_ms);
+                        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "%s", pin_when.c_str());
                         if (font_small_) ImGui::PopFont();
                         if (!it->content.empty()) {
+                            // Sem abrir ||spoiler|| e com teto de tamanho (uma fixada de 2000 caracteres tomava o popover todo)
+                            const std::string pin_txt = EllipsizeUtf8(MaskSpoilers(it->content), 400);
                             ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x);
-                            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextPrimary), "%s", it->content.c_str());
+                            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextPrimary), "%s", pin_txt.c_str());
                             ImGui::PopTextWrapPos();
                         }
                         if (!it->attachments.empty()) {
@@ -5089,17 +5209,13 @@ void AppUI::RenderFormattedChatText(const std::string& content_in, const GuildIn
                     continue;
                 }
             }
-            if (line[i] == '@' && (i == 0 || std::isspace(static_cast<unsigned char>(line[i - 1])))) {
-                size_t end = i + 1;
-                while (end < line.size()) {
-                    unsigned char ch = static_cast<unsigned char>(line[end]);
-                    if (std::isalnum(ch) || ch == '_' || ch == '-' || ch == '.' || ch >= 0x80) ++end;
-                    else break;
-                }
-                if (end > i + 1) {
+            if (line[i] == '@') {
+                // Mesmas regras do aviso de menção: "@gab." destaca só "@gab" e "(@gab)" também vira pílula
+                const size_t mlen = MentionTokenLength(line, i);
+                if (mlen > 0) {
                     flush_plain();
-                    segs.push_back({SegKind::Mention, line.substr(i, end - i)});
-                    i = end;
+                    segs.push_back({SegKind::Mention, line.substr(i, mlen)});
+                    i += mlen;
                     continue;
                 }
             }
@@ -5117,6 +5233,25 @@ void AppUI::RenderFormattedChatText(const std::string& content_in, const GuildIn
                 const float px = S(5.5f);
                 const float py = S(1.0f);
                 ImVec2 tsz = f->CalcTextSizeA(sfs, FLT_MAX, 0.0f, seg.text.c_str());
+                if (seg.kind == SegKind::Code && tsz.x + px * 2.0f > line_avail_w) {
+                    // `código` maior que a linha: caixa da largura toda e alta o bastante para o texto quebrado
+                    // (antes a caixa tinha uma linha só e o resto do código escrevia por cima da linha de baixo)
+                    if (cur_x > line_start_x + 1.0f) {
+                        cur_x = line_start_x;
+                        cur_y += line_h;
+                    }
+                    const float inner_w = line_avail_w - px * 2.0f;
+                    const ImVec2 wsz = f->CalcTextSizeA(sfs, FLT_MAX, inner_w, seg.text.c_str());
+                    const ImVec2 c0(line_start_x, cur_y - py);
+                    const ImVec2 c1(line_start_x + line_avail_w, cur_y + wsz.y + py);
+                    dl->AddRectFilled(c0, c1, kColInputBg, S(5.0f));
+                    dl->AddRect(c0, c1, kColBorderElev, S(5.0f), 0, 1.0f);
+                    dl->AddText(f, sfs, ImVec2(line_start_x + px, cur_y), IM_COL32(198, 226, 255, 255),
+                                seg.text.c_str(), nullptr, inner_w);
+                    cur_y += std::max(0.0f, wsz.y + py * 2.0f + S(2.0f) - line_h);
+                    cur_x = right_lim; // o que vier depois começa na linha de baixo
+                    continue;
+                }
                 float pw = std::min(line_avail_w, tsz.x + px * 2.0f);
                 if (cur_x > line_start_x + 1.0f && cur_x + pw > right_lim) {
                     cur_x = line_start_x;
@@ -5208,6 +5343,15 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             show_chat_search_ = false;
             buf_chat_search_[0] = '\0';
         }
+        // Rascunho por canal: o texto meio digitado fica no canal onde foi escrito (antes ia junto para o
+        // próximo canal e podia ser enviado no lugar errado)
+        if (last_scrolled_channel_id_ != 0) {
+            if (buf_chat_input_[0] != '\0') chat_drafts_[last_scrolled_channel_id_] = buf_chat_input_;
+            else chat_drafts_.erase(last_scrolled_channel_id_);
+        }
+        auto dit = chat_drafts_.find(active_text_ch->id);
+        std::snprintf(buf_chat_input_, sizeof(buf_chat_input_), "%s", dit != chat_drafts_.end() ? dit->second.c_str() : "");
+        if (dit != chat_drafts_.end()) chat_drafts_.erase(dit);
     }
 
     auto msg_snap = core_->GetChannelMessagesPtr(active_text_ch->id);
@@ -5234,12 +5378,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     std::string typing_text;
     {
         auto tit = snap.typing_users.find(active_text_ch->id);
-        if (tit != snap.typing_users.end() && !tit->second.empty()) {
-            const auto& ulist = tit->second;
-            if (ulist.size() == 1) typing_text = ulist[0] + " está digitando";
-            else if (ulist.size() == 2) typing_text = ulist[0] + " e " + ulist[1] + " estão digitando";
-            else typing_text = "Várias pessoas estão digitando";
-        }
+        if (tit != snap.typing_users.end() && !tit->second.empty()) typing_text = FormatTypingText(tit->second);
     }
     const float typing_bar_h = typing_text.empty() ? 0.0f : S(26.0f);
     // Shift+Enter quebra linha: o campo cresce até 5 linhas a mais
@@ -5515,7 +5654,12 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     std::string self_u_low = core_->Config().username;
     for (char& c : self_u_low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
-    uint32_t prev_author = UINT32_MAX;
+    // Autor pela conta (o id de peer muda a cada conexão e pode ser reaproveitado por outra pessoa)
+    auto author_key_of = [](const ChatMessage& cm) -> uint64_t {
+        return cm.author_account_id != 0 ? cm.author_account_id
+                                         : (0x8000000000000000ull | static_cast<uint64_t>(cm.author_id));
+    };
+    uint64_t prev_author = UINT64_MAX;
     int64_t prev_ts = 0;
     int64_t prev_day = -1;
     const int64_t now_epoch_chat = NowEpochMs();
@@ -5551,6 +5695,12 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     if (!msgs.empty() && hwnd_ && GetForegroundWindow() == hwnd_) core_->SetLastReadId(active_text_ch->id, msgs.back().id);
     bool new_divider_drawn = false;
     float jump_target_y = -1.0f;
+    // Página antiga chegou em cima (rolou até o topo): guarda onde a antiga primeira mensagem foi parar
+    const bool same_channel_as_last = (active_text_ch->id == last_scrolled_channel_id_);
+    const bool head_grew = same_channel_as_last && !msgs.empty() && last_chat_head_id_ != 0 &&
+                           msgs.front().id != 0 && msgs.front().id < last_chat_head_id_;
+    float old_head_new_y = -1.0f;
+    float head_row_y = -1.0f;
 
     ImGui::PushID("##msg_rows");
     for (size_t mi = 0; mi < msgs.size(); ++mi) {
@@ -5572,7 +5722,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         int64_t cur_day = LocalDayKey(m.timestamp_ms);
         if (m.timestamp_ms > 0 && cur_day != prev_day) {
             prev_day = cur_day;
-            prev_author = UINT32_MAX; // Sempre mostra o cabeçalho completo depois do separador de data
+            prev_author = UINT64_MAX; // Sempre mostra o cabeçalho completo depois do separador de data
             ImGui::Dummy(ImVec2(0, S(8.0f)));
             ImVec2 dp = ImGui::GetCursorScreenPos();
             std::string dlabel = FormatDateDayLabel(m.timestamp_ms, today_day_key, yesterday_day_key);
@@ -5593,7 +5743,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
         if (!new_divider_drawn && new_msgs_after_id_ != 0 && m.id > new_msgs_after_id_ && search_filter_low.empty()) {
             new_divider_drawn = true;
-            prev_author = UINT32_MAX;
+            prev_author = UINT64_MAX;
             ImGui::Dummy(ImVec2(0, S(6.0f)));
             ImVec2 np = ImGui::GetCursorScreenPos();
             if (font_small_) ImGui::PushFont(font_small_);
@@ -5606,9 +5756,11 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             ImGui::Dummy(ImVec2(feed_avail_w, nsz.y + S(2.0f)));
         }
         if (jump_to_msg_id_ == m.id) jump_target_y = ImGui::GetCursorPosY();
+        if (mi == 0) head_row_y = ImGui::GetCursorPosY();
+        if (head_grew && m.id == last_chat_head_id_) old_head_new_y = ImGui::GetCursorPosY();
 
         // Nunca agrupa respostas, para o cabeçalho da resposta sempre aparecer claramente
-        bool grouped = (m.reply_to_id == 0 && m.author_id == prev_author && (m.timestamp_ms - prev_ts) < 180000);
+        bool grouped = (m.reply_to_id == 0 && author_key_of(m) == prev_author && (m.timestamp_ms - prev_ts) < 180000);
         if (!grouped) ImGui::Dummy(ImVec2(0, S(8.0f)));
 
         ImGui::PushID(static_cast<int>(m.id & 0x7FFFFFFFu));
@@ -5627,8 +5779,9 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             ImGui::SetCursorPosX(S(68.0f));
             ImVec2 rp = ImGui::GetCursorScreenPos();
             if (font_small_) ImGui::PushFont(font_small_);
+            // Uma linha só e sem abrir spoiler (a prévia vem crua do servidor; com \n a citação ocupava várias linhas)
             std::string rstr = "> " + (m.reply_author.empty() ? std::string("Mensagem") : m.reply_author) +
-                               ": " + m.reply_preview;
+                               ": " + ChatPreviewLine(m.reply_preview, 200);
             std::string rtrunc = TruncateToWidth(rstr, std::max(S(100.0f), feed_avail_w - S(96.0f)));
             // Cotovelo de ligação discreto entre a resposta e a coluna do avatar
             dl->AddLine(ImVec2(row_start.x + S(38.0f), rp.y + S(14.0f)),
@@ -5751,8 +5904,23 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 ImGui::SetKeyboardFocusHere();
                 focus_edit_input_ = false;
             }
-            bool save_edit = ImGui::InputText("##edit_msg_in", buf_edit_msg_, sizeof(buf_edit_msg_),
-                                              ImGuiInputTextFlags_EnterReturnsTrue);
+            // Multilinha como o campo de mensagem: Enter salva, Shift+Enter quebra a linha. Antes era uma linha
+            // só e uma mensagem com quebras aparecia cortada no campo (dava para editar só a primeira linha)
+            int edit_extra_lines = 0;
+            for (const char* ep = buf_edit_msg_; *ep && edit_extra_lines < 6; ++ep) if (*ep == '\n') ++edit_extra_lines;
+            const float edit_h = ImGui::GetFrameHeight() + static_cast<float>(edit_extra_lines) * ImGui::GetTextLineHeight();
+            ImGuiIO& eio = ImGui::GetIO();
+            const bool edit_saved_ctrl = eio.KeyCtrl;
+            if (eio.KeyShift && !eio.KeyCtrl &&
+                (ImGui::IsKeyDown(ImGuiKey_Enter) || ImGui::IsKeyDown(ImGuiKey_KeypadEnter))) {
+                eio.KeyCtrl = true;
+            }
+            bool save_edit = ImGui::InputTextMultiline("##edit_msg_in", buf_edit_msg_, sizeof(buf_edit_msg_),
+                                                       ImVec2(std::max(S(140.0f), feed_avail_w - S(94.0f)), edit_h),
+                                                       ImGuiInputTextFlags_EnterReturnsTrue |
+                                                           ImGuiInputTextFlags_CtrlEnterForNewLine |
+                                                           ImGuiInputTextFlags_NoHorizontalScroll);
+            eio.KeyCtrl = edit_saved_ctrl;
             DrawItemFocusBorder(S(7.0f));
             if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                 editing_msg_id_ = 0;
@@ -5761,11 +5929,23 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             if (font_small_) ImGui::PushFont(font_small_);
             PushPrimaryBtnStyle();
             if (ImGui::SmallButton("Salvar") || save_edit) {
-                if (buf_edit_msg_[0] != '\0') {
-                    core_->EditChatMessage(active_guild->id, active_text_ch->id, m.id, buf_edit_msg_);
-                    ShowToast("Mensagem editada!", ToastKind::Success, 1800);
+                // Sem mudança (ou só espaço no fim) não manda nada: senão a mensagem ganhava "(editada)" à toa
+                std::string new_txt = buf_edit_msg_;
+                while (!new_txt.empty() && (new_txt.back() == '\n' || new_txt.back() == '\r' || new_txt.back() == ' ')) {
+                    new_txt.pop_back();
                 }
-                editing_msg_id_ = 0;
+                if (new_txt.size() > kChatMessageMaxBytes) {
+                    ShowToast("Mensagem grande demais (" + std::to_string(new_txt.size()) + " de " +
+                                  std::to_string(kChatMessageMaxBytes) + "). Corte um pouco para salvar.",
+                              ToastKind::Error, 3600);
+                    focus_edit_input_ = true; // continua editando (antes a edição sumia sem aviso)
+                } else {
+                    if (!new_txt.empty() && new_txt != m.content) {
+                        core_->EditChatMessage(active_guild->id, active_text_ch->id, m.id, new_txt);
+                        ShowToast("Mensagem editada!", ToastKind::Success, 1800);
+                    }
+                    editing_msg_id_ = 0;
+                }
             }
             if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             PopPrimaryBtnStyle();
@@ -5809,41 +5989,34 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 if (font_small_) ImGui::PopFont();
             }
 
-            // Detecta links clicáveis https://, http:// ou gabcord:// dentro da mensagem
-            size_t url_pos = m.content.find("https://");
-            if (url_pos == std::string::npos) url_pos = m.content.find("http://");
-            if (url_pos == std::string::npos) url_pos = m.content.find("gabcord://");
-            if (url_pos != std::string::npos) {
-                size_t url_end = url_pos;
-                while (url_end < m.content.size() &&
-                       !std::isspace(static_cast<unsigned char>(m.content[url_end])) &&
-                       m.content[url_end] != '"' && m.content[url_end] != '<' && m.content[url_end] != '>') {
-                    ++url_end;
+            // Links clicáveis https://, http:// ou gabcord:// (até 3, na ordem); link dentro de spoiler fechado não aparece
+            const bool spoiler_closed = HasSpoiler(m.content) && revealed_spoilers_.count(m.id) == 0;
+            const std::vector<std::string> links =
+                (m.content.find("://") == std::string::npos)
+                    ? std::vector<std::string>{}
+                    : ExtractChatLinks(spoiler_closed ? MaskSpoilers(m.content) : m.content, 3);
+            for (size_t li = 0; li < links.size(); ++li) {
+                const std::string& found_url = links[li];
+                ImGui::PushID(static_cast<int>(li) + 5300);
+                ImGui::SetCursorPosX(S(68.0f));
+                if (font_small_) ImGui::PushFont(font_small_);
+                const bool is_gab = (found_url.rfind("gabcord://", 0) == 0);
+                std::string ulbl = (is_gab ? "Entrar no convite: " : "Abrir link: ") +
+                                   TruncateToWidth(found_url, std::max(S(100.0f), feed_avail_w - S(170.0f)));
+                ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(kColSidebarBg));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::ColorConvertU32ToFloat4(kColHoverRow));
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kColBlurpleHov));
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, S(6.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(S(8.0f), S(3.0f)));
+                if (ImGui::Button((ulbl + "##open_url").c_str())) {
+                    if (is_gab) HandleExternalInviteLink(found_url);
+                    else OpenExternalUrl(found_url);
                 }
-                std::string found_url = m.content.substr(url_pos, url_end - url_pos);
-                while (!found_url.empty() && (found_url.back() == '.' || found_url.back() == ',' || found_url.back() == ')')) {
-                    found_url.pop_back();
-                }
-                if (found_url.size() > 10) {
-                    ImGui::SetCursorPosX(S(68.0f));
-                    if (font_small_) ImGui::PushFont(font_small_);
-                    const bool is_gab = (found_url.rfind("gabcord://", 0) == 0);
-                    std::string ulbl = (is_gab ? "Entrar no convite: " : "Abrir link: ") +
-                                       TruncateToWidth(found_url, std::max(S(100.0f), feed_avail_w - S(170.0f)));
-                    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(kColSidebarBg));
-                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::ColorConvertU32ToFloat4(kColHoverRow));
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kColBlurpleHov));
-                    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, S(6.0f));
-                    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(S(8.0f), S(3.0f)));
-                    if (ImGui::Button((ulbl + "##open_url").c_str())) {
-                        if (is_gab) HandleExternalInviteLink(found_url);
-                        else OpenExternalUrl(found_url);
-                    }
-                    if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                    ImGui::PopStyleVar(2);
-                    ImGui::PopStyleColor(3);
-                    if (font_small_) ImGui::PopFont();
-                }
+                if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                ImGui::PopStyleVar(2);
+                ImGui::PopStyleColor(3);
+                if (font_small_) ImGui::PopFont();
+                ImGui::PopID();
             }
         }
 
@@ -6333,7 +6506,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
         ImGui::PopID();
 
-        prev_author = m.author_id;
+        prev_author = author_key_of(m);
         prev_ts = m.timestamp_ms;
     }
     ImGui::PopID(); // "##msg_rows"
@@ -6360,15 +6533,25 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         chat_at_bottom_ = true;
         chat_unread_below_ = 0;
         last_chat_msg_count_ = msgs.size();
-    } else if (msgs.size() != last_chat_msg_count_) {
-        if (chat_at_bottom_ || msgs.size() < last_chat_msg_count_) {
+    } else if (msgs.size() != last_chat_msg_count_ || (!msgs.empty() && msgs.back().id != last_chat_tail_id_)) {
+        // Conta só as que chegaram embaixo: a página antiga que entra em cima não é "nova mensagem"
+        int new_below = 0;
+        for (auto it = msgs.rbegin(); it != msgs.rend() && it->id > last_chat_tail_id_; ++it) ++new_below;
+        if (chat_at_bottom_) {
             if (search_filter_low.empty()) ImGui::SetScrollHereY(1.0f);
             chat_unread_below_ = 0;
         } else {
-            chat_unread_below_ += static_cast<int>(msgs.size() - last_chat_msg_count_);
+            chat_unread_below_ += new_below;
+            // Mantém na tela a mensagem que estava sendo lida (antes pulava para o topo da página nova)
+            if (head_grew && old_head_new_y >= 0.0f && last_chat_head_y_ >= 0.0f && search_filter_low.empty()) {
+                ImGui::SetScrollY(std::max(0.0f, ImGui::GetScrollY() + (old_head_new_y - last_chat_head_y_)));
+            }
         }
         last_chat_msg_count_ = msgs.size();
     }
+    last_chat_tail_id_ = msgs.empty() ? 0 : msgs.back().id;
+    last_chat_head_id_ = msgs.empty() ? 0 : msgs.front().id;
+    last_chat_head_y_ = search_filter_low.empty() ? head_row_y : -1.0f;
 
     // Pular até a mensagem (resposta, fixada): rola para ela e marca com uma faixa por um instante
     if (jump_to_msg_id_ != 0) {
@@ -6387,11 +6570,11 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     auto begin_reply_to = [&](const ChatMessage& tm) {
         replying_to_msg_id_ = tm.id;
         replying_to_author_ = tm.author_name;
-        replying_to_preview_ = tm.content;
+        // Uma linha só, sem revelar spoiler e sem partir acento ao cortar
+        replying_to_preview_ = ChatPreviewLine(tm.content, 80);
         if (replying_to_preview_.empty() && !tm.attachments.empty()) {
-            replying_to_preview_ = "[Anexo: " + tm.attachments[0].filename + "]";
+            replying_to_preview_ = ChatPreviewLine("[Anexo: " + tm.attachments[0].filename + "]", 80);
         }
-        if (replying_to_preview_.size() > 80) replying_to_preview_ = replying_to_preview_.substr(0, 77) + "...";
         focus_chat_input_ = true;
     };
 
@@ -6412,10 +6595,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             do_delete();
             return;
         }
-        std::string prev = dm.content;
-        if (prev.empty() && !dm.attachments.empty()) prev = "[Anexo: " + dm.attachments[0].filename + "]";
-        for (char& ch : prev) if (ch == '\n' || ch == '\r') ch = ' ';
-        if (prev.size() > 120) prev = prev.substr(0, 117) + "...";
+        std::string prev = ChatPreviewLine(dm.content, 120);
+        if (prev.empty() && !dm.attachments.empty()) prev = ChatPreviewLine("[Anexo: " + dm.attachments[0].filename + "]", 120);
         RequestConfirm("Apagar mensagem", "Apagar esta mensagem de " + dm.author_name + "?\n\n\"" + prev +
                        "\"\n\nDica: segure Shift ao clicar para apagar sem esta pergunta.",
                        "Apagar", std::move(do_delete));
@@ -6627,8 +6808,10 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         for (const auto& item : msgs) {
             if (item.id == reaction_picker_msg_id_) { rm = &item; break; }
         }
+        // A mensagem foi apagada (ou saiu da memória) com o seletor aberto: fecha em vez de reagir no vazio
+        if (!rm) ImGui::CloseCurrentPopup();
         static constexpr const char* kQuickReacts[6] = { "like", "fire", "heart", "star", "check", "gg" };
-        for (int ri = 0; ri < 6; ++ri) {
+        for (int ri = 0; rm && ri < 6; ++ri) {
             if (ri > 0) ImGui::SameLine(0, S(6.0f));
             bool already = false;
             if (rm) {
@@ -7044,15 +7227,20 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         (ImGui::IsKeyDown(ImGuiKey_Enter) || ImGui::IsKeyDown(ImGuiKey_KeypadEnter))) {
         cio.KeyCtrl = true;
     }
+    // Um id por canal: se o campo estava ativo na troca de canal, o ImGui não reescreve o rascunho do canal novo
+    // com o texto que ele guardava do canal anterior
+    ImGui::PushID(static_cast<int>(active_text_ch->id & 0x7FFFFFFFu));
     bool submitted = ImGui::InputTextMultiline("##msg_input", buf_chat_input_, sizeof(buf_chat_input_),
                                                ImVec2(std::max(S(100.0f), w - S(32.0f) - btn_sz * 4.0f - S(28.0f)), input_h),
                                                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CtrlEnterForNewLine |
-                                                   ImGuiInputTextFlags_NoHorizontalScroll);
+                                                   ImGuiInputTextFlags_NoHorizontalScroll | ImGuiInputTextFlags_CallbackCompletion,
+                                               ComposerTabCompletion, &mention_tab_tok_);
     cio.KeyCtrl = saved_ctrl;
     const bool input_edited = ImGui::IsItemEdited();
     const bool input_active = ImGui::IsItemActive();
     const ImVec2 input_min = ImGui::GetItemRectMin();
     const ImVec2 input_max = ImGui::GetItemRectMax();
+    ImGui::PopID();
     if (buf_chat_input_[0] == '\0') {
         ImGui::GetWindowDrawList()->AddText(ImVec2(input_min.x + S(14.0f), input_min.y + pad_v), kColTextMuted,
                                             TruncateToWidth(hint, input_max.x - input_min.x - S(28.0f)).c_str());
@@ -7080,10 +7268,11 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     const size_t char_len = std::strlen(buf_chat_input_);
     if (char_len >= 1200) {
         char ccnt[24];
-        std::snprintf(ccnt, sizeof(ccnt), "%zu / 2000", char_len);
+        std::snprintf(ccnt, sizeof(ccnt), "%zu / %zu", char_len, kChatMessageMaxBytes);
         if (font_small_) ImGui::PushFont(font_small_);
         ImVec2 csz = ImGui::CalcTextSize(ccnt);
-        ImU32 ccol = (char_len >= 1900) ? kColRed : ((char_len >= 1600) ? kColAmber : kColTextMuted);
+        ImU32 ccol = (char_len > kChatMessageMaxBytes || char_len >= 1900) ? kColRed
+                                                                           : ((char_len >= 1600) ? kColAmber : kColTextMuted);
         ImGui::GetWindowDrawList()->AddText(
             ImVec2(input_max.x - csz.x - S(10.0f), input_min.y - csz.y - S(1.0f)), ccol, ccnt);
         if (font_small_) ImGui::PopFont();
@@ -7095,11 +7284,11 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
     // Popover flutuante de autocompletar @menção acima do campo de mensagem
     {
+        mention_tab_tok_.clear();
         std::string cur_txt(buf_chat_input_);
-        size_t at_pos = cur_txt.rfind('@');
-        if (at_pos != std::string::npos &&
-            (at_pos == 0 || cur_txt[at_pos - 1] == ' ') &&
-            cur_txt.find(' ', at_pos) == std::string::npos) {
+        size_t at_pos = 0;
+        // Também depois de Shift+Enter (antes só abria com espaço antes do @)
+        if (FindTrailingMentionQuery(cur_txt, at_pos)) {
             std::string q = cur_txt.substr(at_pos + 1);
             std::string qlow = q;
             for (char& c : qlow) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -7136,6 +7325,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             }
             if (!opts.empty()) {
                 if (opts.size() > 6) opts.resize(6);
+                mention_tab_tok_ = opts[0].insert_tok; // Tab completa com a primeira da lista
                 const float pop_h = static_cast<float>(opts.size()) * S(28.0f) + S(12.0f);
                 const float pop_w = std::min(S(320.0f), std::max(S(210.0f), w - S(48.0f)));
                 ImGui::SetNextWindowPos(ImVec2(input_min.x, input_min.y - pop_h - S(6.0f)), ImGuiCond_Always);
@@ -7197,6 +7387,12 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         if (!out_txt.empty() && ParsePollCommand(out_txt, poll_spec, poll_err) && !poll_err.empty()) {
             ShowToast(poll_err, ToastKind::Error, 3600); // enquete mal escrita: não manda, deixa no campo para corrigir
             focus_chat_input_ = true;
+        } else if (out_txt.size() > kChatMessageMaxBytes) {
+            // O servidor jogava fora em silêncio e o texto sumia do campo: agora avisa e deixa para cortar
+            ShowToast("Mensagem grande demais (" + std::to_string(out_txt.size()) + " de " +
+                          std::to_string(kChatMessageMaxBytes) + "). Corte um pouco ou mande como arquivo.",
+                      ToastKind::Error, 3600);
+            focus_chat_input_ = true;
         } else if (!out_txt.empty()) {
             core_->SendChatMessage(active_guild->id, active_text_ch->id, out_txt, replying_to_msg_id_);
             buf_chat_input_[0] = '\0';
@@ -7253,9 +7449,13 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                 ImGui::EndPopup();
             }
         } else if (!telem.stream_error.empty()) {
-            ImVec2 ts = ImGui::CalcTextSize(telem.stream_error.c_str());
-            ImGui::SetCursorPos(ImVec2(std::max(S(16.0f), (avail.x - ts.x) * 0.5f), (avail.y - ts.y) * 0.5f));
+            // Erro comprido (ex.: falha do decodificador com detalhe) quebra linha dentro do quadro em vez de vazar
+            const float wrap_w = std::max(S(120.0f), avail.x - S(32.0f));
+            ImVec2 ts = ImGui::CalcTextSize(telem.stream_error.c_str(), nullptr, false, wrap_w);
+            ImGui::SetCursorPos(ImVec2(std::max(S(16.0f), (avail.x - ts.x) * 0.5f), std::max(0.0f, (avail.y - ts.y) * 0.5f)));
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap_w);
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColRed), "%s", telem.stream_error.c_str());
+            ImGui::PopTextWrapPos();
         } else {
             const char* wait_s = snap.local_preview ? "Iniciando captura de tela..." : "Carregando transmissão...";
             const char* sub_s = "Aguardando primeiro quadro de vídeo";
@@ -7341,12 +7541,9 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                                   smuted ? kColLiveRed : kColCardBg,
                                   smuted ? kColRed : kColHoverRow,
                                   [this, smuted](ImDrawList* d, ImVec2 c, bool) {
-                                      icons::DrawSpeaker(d, c, S(18.0f), IM_COL32(255, 255, 255, 255));
-                                      if (smuted) {
-                                          d->AddLine(ImVec2(c.x - S(8.0f), c.y - S(8.0f)),
-                                                     ImVec2(c.x + S(8.0f), c.y + S(8.0f)),
-                                                     IM_COL32(255, 255, 255, 255), 2.2f);
-                                      }
+                                      // Mesmo risco recortado do mic/fone mutado (o traço fixo de 2,2 px ficava fino com zoom alto
+                                      // e, branco sobre o fundo vermelho, mal aparecia)
+                                      icons::DrawSpeaker(d, c, S(18.0f), IM_COL32(255, 255, 255, 255), smuted);
                                   }, smuted ? "Ativar som da tela" : "Silenciar som da tela", S(9.0f), kColBorderElev)) {
                 if (smuted) {
                     stream_audio_muted_ = false;
@@ -7528,10 +7725,15 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
     int used_cols = std::min(cols, static_cast<int>(vpeers.size()));
     float row_w = used_cols > 0 ? (used_cols * card_w + (used_cols - 1) * gap) : 0.0f;
     float start_x = std::max(S(20.0f), std::round((avail_w - row_w) * 0.5f));
-    float start_y = showing_video ? S(10.0f) : std::max(S(28.0f), std::round((cards_h - card_h) * 0.42f));
+    // Centraliza o bloco inteiro de cards (todas as linhas), não só a primeira: com muita gente na call
+    // a segunda linha saía cortada embaixo da barra de controles
+    const int grid_rows = used_cols > 0 ? (static_cast<int>(vpeers.size()) + used_cols - 1) / used_cols : 0;
+    const float grid_h = grid_rows > 0 ? (grid_rows * card_h + (grid_rows - 1) * gap) : card_h;
+    float start_y = showing_video ? S(10.0f) : std::max(S(28.0f), std::round((cards_h - grid_h) * 0.42f));
 
     ImGui::SetCursorPos(ImVec2(start_x, start_y));
     int col = 0;
+    int grid_row = 0;
     const uint32_t now_ms_stage = NowSteadyMs();
 
     for (const PeerInfo* peer : vpeers) {
@@ -7697,7 +7899,17 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
         ImGui::PopStyleColor(2);
         ImGui::PopID();
 
-        if (++col >= cols) { col = 0; ImGui::SetCursorPosX(start_x); }
+        if (++col >= cols) {
+            // Linha nova com o mesmo respiro da distância entre colunas (antes colava com só 8 px)
+            col = 0;
+            ++grid_row;
+            // Última linha incompleta fica centralizada (5 pessoas em 3 colunas: os 2 de baixo no meio)
+            const int left = static_cast<int>(vpeers.size()) - grid_row * used_cols;
+            const int in_row = std::clamp(left, 1, used_cols);
+            const float this_row_w = in_row * card_w + (in_row - 1) * gap;
+            const float row_x = std::max(S(20.0f), std::round((avail_w - this_row_w) * 0.5f));
+            ImGui::SetCursorPos(ImVec2(row_x, start_y + grid_row * (card_h + gap)));
+        }
     }
 
     ImGui::EndChild();
@@ -8975,6 +9187,11 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             ImVec2 rp = ImGui::GetCursorScreenPos();
             ImVec2 rsz(nav_w - S(20.0f), S(40.0f));
             if (ImGui::InvisibleButton("##cfg_nav_row", rsz)) {
+                if (settings_section_ != i) {
+                    // Gravação de atalho só roda na própria aba: trocar de aba no meio deixava a gravação presa
+                    // (ESC não fechava mais as configurações e a primeira tecla na volta virava o atalho)
+                    capturing_ptt_key_ = capturing_mute_key_ = capturing_deafen_key_ = capturing_leave_key_ = false;
+                }
                 settings_section_ = i;
             }
             bool hov = ImGui::IsItemHovered();
@@ -9148,8 +9365,10 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             dl->AddRect(bp, ImVec2(bp.x + bw, bp.y + bh), kColInputBorder, S(8.0f), 0, 1.0f);
         }
         if (!acfg.dsp.use_push_to_talk) {
-            dl->AddLine(ImVec2(bp.x + bw * tnorm, bp.y - 2.0f), ImVec2(bp.x + bw * tnorm, bp.y + bh + 2.0f),
-                        IM_COL32(255, 255, 255, 240), 2.2f);
+            // Marca do limiar de voz: espessura e sobra acompanham a escala (em 150% sumia de tão fina)
+            const float over = S(2.0f);
+            dl->AddLine(ImVec2(bp.x + bw * tnorm, bp.y - over), ImVec2(bp.x + bw * tnorm, bp.y + bh + over),
+                        IM_COL32(255, 255, 255, 240), std::max(2.0f, S(2.2f)));
         }
         ImGui::Dummy(ImVec2(bw, bh + S(8.0f)));
 
@@ -9216,7 +9435,8 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
                     for (int vk = 0x04; vk <= 0xFE; ++vk) {
                         if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_ESCAPE) continue;
                         if (GetAsyncKeyState(vk) & 0x8000) {
-                            acfg.ptt_virtual_key = vk; capturing_ptt_key_ = false; changed = true; break;
+                            AssignHotkeyUnique(acfg.ptt_virtual_key, vk);
+                            capturing_ptt_key_ = false; changed = true; break;
                         }
                     }
                 }
@@ -9464,6 +9684,12 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         ImGui::Dummy(ImVec2(0, S(6.0f)));
         PushSuccessBtnStyle();
         if (ImGui::Button("Salvar alterações", ImVec2(-1, S(38.0f))) || enter_nick || enter_status) {
+            // Apelido só com espaços virava um nome invisível na lista e na call; espaços nas pontas também saem
+            std::string nick = buf_username_;
+            const size_t nb = nick.find_first_not_of(" \t");
+            nick = (nb == std::string::npos) ? std::string() : nick.substr(nb, nick.find_last_not_of(" \t") - nb + 1);
+            if (nick.empty()) nick = cfg.username;
+            std::snprintf(buf_username_, sizeof(buf_username_), "%s", nick.c_str());
             core_->UpdateProfile(buf_username_, cfg.accent_color, cfg.banner_color, buf_custom_status_, buf_bio_);
             ShowToast("Perfil salvo!", ToastKind::Success, 2400);
         }
@@ -9668,9 +9894,9 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
                 for (int vk = 0x04; vk <= 0xFE; ++vk) {
                     if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_ESCAPE) continue;
                     if (GetAsyncKeyState(vk) & 0x8000) {
-                        if (capturing_mute_key_) { core_->Config().hotkey_mute_vk = vk; capturing_mute_key_ = false; }
-                        if (capturing_deafen_key_) { core_->Config().hotkey_deafen_vk = vk; capturing_deafen_key_ = false; }
-                        if (capturing_leave_key_) { core_->Config().hotkey_leave_call_vk = vk; capturing_leave_key_ = false; }
+                        if (capturing_mute_key_) { AssignHotkeyUnique(core_->Config().hotkey_mute_vk, vk); capturing_mute_key_ = false; }
+                        if (capturing_deafen_key_) { AssignHotkeyUnique(core_->Config().hotkey_deafen_vk, vk); capturing_deafen_key_ = false; }
+                        if (capturing_leave_key_) { AssignHotkeyUnique(core_->Config().hotkey_leave_call_vk, vk); capturing_leave_key_ = false; }
                         core_->SaveConfig();
                         break;
                     }
@@ -9835,23 +10061,28 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             ImGui::PopStyleColor(2);
         }
 
-        // Seletor de zoom da escala da interface (90%, 100%, 110%, 120%)
+        // Seletor de zoom da escala da interface (90% a 150%, os mesmos passos do Ctrl+= / Ctrl+-)
         ImGui::Dummy(ImVec2(0, S(12.0f)));
         if (font_small_) ImGui::PushFont(font_small_);
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "ESCALA DA INTERFACE (TEXTOS E BOTÕES)");
         if (font_small_) ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, S(4.0f)));
         {
-            const float scales[4] = { 0.90f, 1.00f, 1.10f, 1.20f };
-            const char* slbls[4] = { "90%", "100%", "110%", "120%" };
-            const char* stips[4] = { "Compacto — mais conteúdo na tela", "Padrão equilibrado",
-                                     "Grande — leitura confortável", "Extra grande — máxima legibilidade" };
+            // O Ctrl+= vai até 150%: com só 4 botões (até 120%) nenhum ficava marcado e não dava para voltar
+            // a 130-150% pelas configurações
+            constexpr int kScaleCount = 7;
+            const float scales[kScaleCount] = { 0.90f, 1.00f, 1.10f, 1.20f, 1.30f, 1.40f, 1.50f };
+            const char* slbls[kScaleCount] = { "90%", "100%", "110%", "120%", "130%", "140%", "150%" };
+            const char* stips[kScaleCount] = { "Compacto — mais conteúdo na tela", "Padrão equilibrado",
+                                               "Grande — leitura confortável", "Extra grande — máxima legibilidade",
+                                               "Para telas 4K ou de longe", "Para telas 4K ou de longe",
+                                               "Máximo — telas 4K grandes" };
             const float aw = ImGui::GetContentRegionAvail().x;
-            const float gap = S(8.0f);
-            const float pw = std::floor((aw - gap * 3.0f) * 0.25f);
-            for (int si = 0; si < 4; ++si) {
+            const float gap = S(6.0f);
+            const float pw = std::floor((aw - gap * (kScaleCount - 1)) / kScaleCount);
+            for (int si = 0; si < kScaleCount; ++si) {
                 if (si > 0) ImGui::SameLine(0, gap);
-                const float item_w = (si == 3) ? (aw - (pw + gap) * 3.0f) : pw;
+                const float item_w = (si == kScaleCount - 1) ? (aw - (pw + gap) * (kScaleCount - 1)) : pw;
                 bool sel = (std::fabs(cfg.ui_scale - scales[si]) < 0.03f);
                 if (sel) PushPrimaryBtnStyle();
                 if (sel && font_semibold_) ImGui::PushFont(font_semibold_);
@@ -10707,10 +10938,14 @@ bool AppUI::RenderCameraFocus(const ClientSnapshot& snap) {
         return false;
     }
     const bool is_self = (camera_focus_key_ == ClientCore::kLocalCameraKey);
-    std::string name = "Você";
+    // Antes começava em "Você" para todo mundo: câmera de alguém sem nome (ou ainda fora da lista) aparecia como sua
+    std::string name = is_self ? "Você" : "Participante";
     if (!is_self) {
         for (const auto& p : snap.peers) {
-            if (p.id == camera_focus_key_) { name = p.username; break; }
+            if (p.id == camera_focus_key_) {
+                if (!p.username.empty()) name = p.username;
+                break;
+            }
         }
     }
 
@@ -10739,6 +10974,7 @@ bool AppUI::RenderCameraFocus(const ClientSnapshot& snap) {
     dl->AddRect(p0, p1, kColBorderElev, S(14.0f), 0, 1.0f);
 
     if (font_semibold_) ImGui::PushFont(font_semibold_);
+    name = TruncateToWidth(name, std::max(S(40.0f), dw - S(48.0f))); // nome comprido não passa da borda do vídeo
     const ImVec2 ns = ImGui::CalcTextSize(name.c_str());
     const ImVec2 n0(p0.x + S(14.0f), p1.y - ns.y - S(24.0f));
     const ImVec2 n1(n0.x + ns.x + S(20.0f), n0.y + ns.y + S(10.0f));

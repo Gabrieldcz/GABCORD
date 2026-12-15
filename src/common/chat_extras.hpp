@@ -11,6 +11,9 @@
 
 namespace velox {
 
+// Tamanho máximo de uma mensagem de chat em bytes (o servidor descarta em silêncio o que passar disso)
+constexpr size_t kChatMessageMaxBytes = 2000;
+
 // ---------------------------------------------------------------------------
 // Menções
 // ---------------------------------------------------------------------------
@@ -21,6 +24,12 @@ bool IsMentionNameByte(unsigned char c);
 bool ContainsMentionWord(const std::string& content, const std::string& name);
 // @everyone, @here, @handle ou @nome de exibição
 bool MessageMentionsSelf(const std::string& content, const std::string& handle, const std::string& username);
+// Tamanho do @menção que começa em text[at] (0 se não for menção), com as mesmas regras de ContainsMentionWord:
+// "@gab." -> 4 (o ponto é do fim da frase), "(@gab)" -> 4, "email@gab.com" -> 0
+size_t MentionTokenLength(const std::string& text, size_t at);
+// Autocompletar: o texto termina em "@algo" (com espaço ou quebra de linha antes do @ e nenhum depois)?
+// Devolve a posição do @ em out_at.
+bool FindTrailingMentionQuery(const std::string& text, size_t& out_at);
 
 // ---------------------------------------------------------------------------
 // Enquete: "/enquete Pergunta | opção 1 | opção 2 ..."
@@ -52,6 +61,21 @@ std::vector<SpoilerPart> SplitSpoilers(const std::string& line);
 bool HasSpoiler(const std::string& text);
 // Texto para balões/notificações: troca cada ||segredo|| por "[spoiler]"
 std::string MaskSpoilers(const std::string& text);
+
+// ---------------------------------------------------------------------------
+// Links clicáveis (https://, http:// e convites gabcord://)
+// ---------------------------------------------------------------------------
+// Links na ordem em que aparecem, sem repetir, sem a pontuação do fim da frase ("veja https://x.com.")
+// e sem o "||" de um spoiler colado. Para no máximo max_links.
+std::vector<std::string> ExtractChatLinks(const std::string& text, size_t max_links = 3);
+
+// ---------------------------------------------------------------------------
+// Prévias curtas (resposta, notificação, confirmação)
+// ---------------------------------------------------------------------------
+// Corta em até max_bytes sem partir um caractere UTF-8 no meio; se cortou, termina com "..."
+std::string EllipsizeUtf8(const std::string& s, size_t max_bytes);
+// Prévia de uma linha só: esconde ||spoiler||, troca quebras de linha por espaço e corta com EllipsizeUtf8
+std::string ChatPreviewLine(const std::string& text, size_t max_bytes);
 
 // ---------------------------------------------------------------------------
 // Emojis: tira seletor de variação, união de largura zero e tons de pele (a fonte não junta esses)
@@ -110,6 +134,13 @@ struct SlashCommandInfo {
 const std::vector<SlashCommandInfo>& SlashCommands();
 // Comandos que começam com o que foi digitado (o texto inteiro do campo, só enquanto não tem espaço)
 std::vector<SlashCommandInfo> FilterSlashCommands(const std::string& typed);
+
+// ---------------------------------------------------------------------------
+// "Fulano está digitando"
+// ---------------------------------------------------------------------------
+// "" (ninguém), "A está digitando", "A e B estão digitando", "A, B e C estão digitando" ou
+// "Várias pessoas estão digitando". Nomes repetidos (mesma conta no PC e no celular) contam uma vez.
+std::string FormatTypingText(const std::vector<std::string>& names);
 
 // ---------------------------------------------------------------------------
 // Som e balão de uma mensagem recebida

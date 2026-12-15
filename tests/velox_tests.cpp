@@ -6048,6 +6048,7 @@ void TestRecursosServidor() {
 
 int RunRecursosTests(); // tests/recursos_tests.cpp
 int RunMidiaTests();    // tests/midia_tests.cpp
+int RunNucleoTests();   // tests/nucleo_tests.cpp
 // Revisão do app (rev-app): jitter buffer, drenagem, FEC do Opus e o resto das correções do cliente
 void TestAppRevisionFixes() {
     std::printf("\n=== Revisão do app: áudio, vídeo, config, reconexão ===\n");
@@ -6469,6 +6470,13 @@ int main(int argc, char** argv) {
         return f == 0 ? 0 : 1;
     }
 
+    if (argc >= 2 && std::string(argv[1]) == "--nucleo-only") {
+        const int f = RunNucleoTests();
+        CoUninitialize();
+        std::printf("\n%s (%d falha(s))\n", f == 0 ? "NÚCLEO OK" : "NÚCLEO COM FALHAS", f);
+        return f == 0 ? 0 : 1;
+    }
+
     if (argc >= 2 && std::string(argv[1]) == "--relay-only") {
         TestLiveCloudRelayEndToEnd();
         CoUninitialize();
@@ -6578,6 +6586,7 @@ int main(int argc, char** argv) {
     TestMobileDualSession();
     TestScreenShareCursor();
     g_failures += RunRecursosTests();
+    g_failures += RunNucleoTests();
     TestRecursosServidor();
     TestAppRevisionFixes();
 

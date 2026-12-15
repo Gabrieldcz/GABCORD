@@ -47,6 +47,20 @@ void TestMentions() {
            "Menção: @everyone, @here, handle; sem arroba nunca");
 }
 
+void TestMentionToken() {
+    RCHECK(MentionTokenLength("chama o @gab.", 8) == 4, "Pílula de menção: ponto final fica fora (@gab.)");
+    RCHECK(MentionTokenLength("(@gab)", 1) == 4, "Pílula de menção: (@gab) vira menção");
+    RCHECK(MentionTokenLength("@gab.silva oi", 0) == 10, "Pílula de menção: @gab.silva é um nome só");
+    RCHECK(MentionTokenLength("email@gab.com", 5) == 0, "Pílula de menção: e-mail não vira menção");
+    RCHECK(MentionTokenLength("@ sozinho", 0) == 0, "Pílula de menção: @ sozinho não vira menção");
+    size_t at = 99;
+    RCHECK(FindTrailingMentionQuery("oi\n@ga", at) && at == 3, "Autocompletar @: abre depois de quebra de linha");
+    RCHECK(FindTrailingMentionQuery("@", at) && at == 0, "Autocompletar @: abre com @ no começo");
+    RCHECK(!FindTrailingMentionQuery("@gab oi", at) && !FindTrailingMentionQuery("a@b", at) &&
+               !FindTrailingMentionQuery("@gab\n", at),
+           "Autocompletar @: fecha depois do espaço e não abre em e-mail");
+}
+
 void TestPollParser() {
     PollSpec ps;
     std::string err;
@@ -71,6 +85,21 @@ void TestPollParser() {
            "Enquete: chave do voto ida e volta e chaves inválidas");
 }
 
+void TestPollQuickCheck() {
+    RCHECK(IsPollMessage("  /enquete Bora? | Sim | Não") && !IsPollMessage("bom dia /enquete a | b | c") &&
+               !IsPollMessage("") && !IsPollMessage("   "),
+           "Enquete: reconhece só mensagem que começa com /enquete (com espaço antes também)");
+}
+
+void TestTypingText() {
+    RCHECK(FormatTypingText({}).empty() && FormatTypingText({"Ana"}) == "Ana está digitando",
+           "Digitando: ninguém e uma pessoa");
+    RCHECK(FormatTypingText({"Ana", "Ana"}) == "Ana está digitando", "Digitando: mesma pessoa em dois aparelhos conta uma vez");
+    RCHECK(FormatTypingText({"Ana", "Bia", "Caio"}) == "Ana, Bia e Caio estão digitando",
+           "Digitando: três nomes aparecem");
+    RCHECK(FormatTypingText({"A", "B", "C", "D"}) == "Várias pessoas estão digitando", "Digitando: quatro ou mais");
+}
+
 void TestSpoilers() {
     auto parts = SplitSpoilers("o ||Bruno|| ganhou ||de novo||!");
     RCHECK(parts.size() == 5 && !parts[0].spoiler && parts[1].spoiler && parts[1].text == "Bruno" &&
@@ -82,6 +111,31 @@ void TestSpoilers() {
     RCHECK(p3.size() == 1 && !p3[0].spoiler, "Spoiler: |||| vazio não vira spoiler");
     RCHECK(HasSpoiler("x ||y||") && !HasSpoiler("a || b") && MaskSpoilers("o ||Bruno|| ganhou") == "o [spoiler] ganhou",
            "Spoiler: detecção e texto escondido para balões");
+}
+
+void TestEllipsize() {
+    RCHECK(EllipsizeUtf8("curto", 10) == "curto", "Prévia: texto curto não muda");
+    const std::string acento = "aaaaaaé"; // 'é' ocupa os bytes 7 e 8
+    const std::string cut = EllipsizeUtf8(acento + "zzzz", 10);
+    RCHECK(cut == "aaaaaa...", "Prévia: não parte o 'é' no meio ao cortar");
+    RCHECK(EllipsizeUtf8(std::string(300, 'x'), 140).size() <= 140, "Prévia: respeita o limite de bytes");
+    RCHECK(ChatPreviewLine("o ||Bruno|| ganhou\nde novo", 80) == "o [spoiler] ganhou de novo",
+           "Prévia de resposta: esconde spoiler e vira uma linha só");
+}
+
+void TestChatLinks() {
+    auto l = ExtractChatLinks("veja http://a.com/x e https://b.com/y.");
+    RCHECK(l.size() == 2 && l[0] == "http://a.com/x" && l[1] == "https://b.com/y",
+           "Links: na ordem em que aparecem e sem o ponto final");
+    l = ExtractChatLinks("(https://pt.wikipedia.org/wiki/Teste_(desambiguação)) ok");
+    RCHECK(l.size() == 1 && l[0] == "https://pt.wikipedia.org/wiki/Teste_(desambiguação)",
+           "Links: parêntese do próprio link fica, o de fora sai");
+    l = ExtractChatLinks("||https://segredo.com|| e https://a.com https://a.com");
+    RCHECK(l.size() == 2 && l[0] == "https://segredo.com" && l[1] == "https://a.com",
+           "Links: para no || do spoiler e não repete");
+    RCHECK(ExtractChatLinks("só https:// e nada").empty(), "Links: esquema sozinho não vira botão");
+    l = ExtractChatLinks("https://1.com https://2.com https://3.com https://4.com");
+    RCHECK(l.size() == 3, "Links: no máximo 3 botões");
 }
 
 void TestEmojiAndActivity() {
@@ -254,6 +308,11 @@ int RunRecursosTests() {
     TestMentions();
     TestPollParser();
     TestSpoilers();
+    TestEllipsize();
+    TestTypingText();
+    TestPollQuickCheck();
+    TestMentionToken();
+    TestChatLinks();
     TestEmojiAndActivity();
     TestGameDetection();
     TestCs2Gsi();

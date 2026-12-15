@@ -415,7 +415,9 @@ bool MediaBase64Decode(const std::string& b64, std::vector<uint8_t>& out) {
     out.clear();
     if (b64.empty()) return true;
 
-    int val = 0;
+    // Acumulador sem sinal mantendo só os bits pendentes: o int de antes crescia sem limite e estourava
+    // (comportamento indefinido) logo nos primeiros caracteres de toda foto recebida
+    uint32_t val = 0;
     int valb = -8;
     out.reserve((b64.size() * 3) / 4);
     for (unsigned char c : b64) {
@@ -429,7 +431,7 @@ bool MediaBase64Decode(const std::string& b64, std::vector<uint8_t>& out) {
         else if (c == '\r' || c == '\n' || c == ' ') continue;
         else return false;
 
-        val = (val << 6) | d;
+        val = ((val << 6) | static_cast<uint32_t>(d)) & 0xFFFFu;
         valb += 6;
         if (valb >= 0) {
             out.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));
@@ -938,7 +940,8 @@ bool PrepareProfileMediaForUploadCropped(const std::string& utf8_path, bool is_b
             ComPtr<IWICBitmapFrameDecode> frame;
             if (FAILED(decoder->GetFrame(i, frame.Put())) || !frame) break;
             UINT fw = 0, fh = 0;
-            if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0) continue;
+            // Quadro gigante (até 65535x65535 no GIF) faria o buffer passar de 16 GiB e derrubar o app
+            if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0 || fw > 4096 || fh > 4096) continue;
 
             uint32_t left = 0, top = 0, delay_cs = 10, disposal = 0;
             {
@@ -1102,7 +1105,9 @@ bool DecodeMediaBytes(const uint8_t* bytes, size_t len, bool is_banner, DecodedM
         ComPtr<IWICBitmapFrameDecode> frame;
         if (FAILED(decoder->GetFrame(0, frame.Put())) || !frame) return false;
         UINT sw = 0, sh = 0;
-        if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0 || sw > 16384 || sh > 16384) return false;
+        // Foto de perfil vinda da rede: quem envia já reduz para 256/560 px. Um PNG pequeno declarando
+        // 16384x16384 faria alocar 1 GiB aqui (bomba de descompressão), então o teto é 4096
+        if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0 || sw > 4096 || sh > 4096) return false;
 
         ComPtr<IWICFormatConverter> conv;
         if (FAILED(factory->CreateFormatConverter(conv.Put())) || !conv) return false;
@@ -1166,7 +1171,8 @@ bool DecodeMediaBytes(const uint8_t* bytes, size_t len, bool is_banner, DecodedM
         if (FAILED(decoder->GetFrame(i, frame.Put())) || !frame) break;
 
         UINT fw = 0, fh = 0;
-        if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0) continue;
+        // Quadro gigante (até 65535x65535 no GIF) faria o buffer passar de 16 GiB e derrubar o app
+        if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0 || fw > 4096 || fh > 4096) continue;
 
         uint32_t left = 0, top = 0, delay_cs = 10, disposal = 0;
         {
@@ -1344,7 +1350,8 @@ bool DecodeChatPreviewBytes(const uint8_t* bytes, size_t len, DecodedMedia& out)
         ComPtr<IWICBitmapFrameDecode> frame;
         if (FAILED(decoder->GetFrame(i, frame.Put())) || !frame) break;
         UINT fw = 0, fh = 0;
-        if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0) continue;
+        // Quadro gigante (até 65535x65535 no GIF) faria o buffer passar de 16 GiB e derrubar o app
+        if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0 || fw > 4096 || fh > 4096) continue;
 
         uint32_t left = 0, top = 0, delay_cs = 10, disposal = 0;
         {

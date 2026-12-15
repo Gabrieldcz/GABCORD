@@ -1,4 +1,5 @@
 #include "common/protocol.hpp"
+#include "common/app_paths.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -595,11 +596,11 @@ void from_json(const nlohmann::json& j, PeerInfo& p) {
         p.stream_info = j["stream_info"].get<StreamSettings>();
     }
     p.activity.clear();
-    if (j.contains("activity") && j["activity"].is_string()) p.activity = j["activity"].get<std::string>().substr(0, 96);
+    if (j.contains("activity") && j["activity"].is_string()) p.activity = TruncateUtf8(j["activity"].get<std::string>(), 96);
     p.ping_ms = static_cast<uint16_t>(std::clamp(j.contains("ping_ms") && j["ping_ms"].is_number() ? j["ping_ms"].get<int>() : 0, 0, 9999));
     p.platform.clear();
     if (j.contains("platform") && j["platform"].is_string()) {
-        p.platform = j["platform"].get<std::string>().substr(0, 16);
+        p.platform = TruncateUtf8(j["platform"].get<std::string>(), 16);
         if (p.platform == "windows") p.platform.clear();
     }
     p.np_active = false;
@@ -608,8 +609,9 @@ void from_json(const nlohmann::json& j, PeerInfo& p) {
     if (j.contains("np") && j["np"].is_object()) {
         const auto& n = j["np"];
         p.np_active = true;
-        p.np_title = n.value("title", std::string{}).substr(0, 200);
-        p.np_by = n.value("by", std::string{}).substr(0, 64);
+        // Corta sem partir acento/emoji no meio (o pedaço solto vira lixo na tela)
+        p.np_title = TruncateUtf8(n.value("title", std::string{}), 200);
+        p.np_by = TruncateUtf8(n.value("by", std::string{}), 64);
         p.np_paused = n.value("paused", false);
         p.np_volume = std::clamp(n.value("volume", 100), 0, 200);
         p.np_queue = std::clamp(n.value("queue", 0), 0, 999);

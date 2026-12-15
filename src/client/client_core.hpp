@@ -489,6 +489,8 @@ private:
     void BumpStateVersion();
     void InvalidateChannelMsgCacheLocked(uint64_t channel_id);
     void StopAllFileTransfers();
+    // Falha os envios/downloads que ainda esperam a resposta do servidor (nenhuma thread começou ainda)
+    void FailWaitingFileTransfers(const std::string& why);
     void StartUploadStreamWorker(const std::string& req_id, const std::string& token, const std::string& file_id);
     void StartDownloadStreamWorker(const std::string& req_id, const std::string& token,
                                    const std::string& file_id, uint64_t expected_size, const std::string& expected_sha);

@@ -10,3 +10,7 @@ dist/
 *.jks
 .vs/
 .vscode/
+
+# chave e certificado gerados pelos testes
+gabcord_tls_cert.pem
+gabcord_tls_key.pem

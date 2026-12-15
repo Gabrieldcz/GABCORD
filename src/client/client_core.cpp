@@ -411,7 +411,15 @@ void ClientCore::StartCloudFriendsLoop() {
             // Janela visível: amigos a cada 20 s. Escondida/na bandeja: a cada 40 s (o mesmo ritmo do
             // sinal de presença, que não pode atrasar senão o usuário aparece offline)
             const uint32_t poll_interval_ms = window_visible_.load(std::memory_order_relaxed) ? 20000u : 40000u;
-            if (poll_now || last_poll_ms == 0 || (now_ms - last_poll_ms) >= poll_interval_ms) {
+            bool can_poll = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                // Deslogou: a thread termina. Logado mas ainda sem token (a renovação silenciosa da abertura
+                // falhou por falta de rede): continua viva para o passo 0 tentar de novo na hora marcada
+                if (!authenticated_) break;
+                can_poll = !cloud_access_token_.empty() && !self_account_.cloud_uuid.empty();
+            }
+            if (can_poll && (poll_now || last_poll_ms == 0 || (now_ms - last_poll_ms) >= poll_interval_ms)) {
                 AuthServerConfig cfg_copy;
                 std::string tok, uuid;
                 std::vector<std::string> saved_codes;
@@ -477,7 +485,8 @@ void ClientCore::StartCloudFriendsLoop() {
                 const uint32_t now2 = NowSteadyMs();
                 const uint32_t iv = window_visible_.load(std::memory_order_relaxed) ? 20000u : 40000u;
                 const uint32_t since = now2 - last_poll_ms;
-                wait_ms = std::min(wait_ms, since >= iv ? 250u : (iv - since));
+                // Sem token ainda não há o que consultar: quem marca o próximo acordar é a renovação
+                if (can_poll) wait_ms = std::min(wait_ms, since >= iv ? 250u : (iv - since));
                 int64_t refresh_at = 0;
                 {
                     std::lock_guard<std::mutex> lk(state_mtx_);
@@ -642,7 +651,7 @@ void ClientCore::StartCloudHostRendezvousLoop() {
         uint32_t last_pub_ms = 0;
         uint32_t last_poll_ms = 0;
         uint32_t last_dirty_ms = 0;
-        uint32_t dirty_backoff_until_ms = 0;
+        uint32_t dirty_backoff_until_ms = NowSteadyMs();
         bool waited_initial_stun = false;
         std::unordered_set<int64_t> handled_signals;
         std::unordered_set<std::string> cloud_bootstrapped_codes;
@@ -765,7 +774,8 @@ void ClientCore::StartCloudHostRendezvousLoop() {
                         }
 
                         CloudGuildRecord remote_cg{};
-                        if (SupabaseFetchCloudGuild(cfg_copy, tok, code, remote_cg)) {
+                        bool remote_missing = false;
+                        if (SupabaseFetchCloudGuild(cfg_copy, tok, code, remote_cg, &remote_missing)) {
                             std::vector<CloudMessageRow> remote_rows;
                             if (SupabaseFetchCloudMessages(cfg_copy, tok, code, remote_rows)) {
                                 std::vector<std::pair<ChatMessage, bool>> pairs;
@@ -806,7 +816,10 @@ void ClientCore::StartCloudHostRendezvousLoop() {
                                     cloud_bootstrapped_codes.insert(code);
                                 }
                             }
-                        } else {
+                        } else if (remote_missing) {
+                            // Só semeia quando o Supabase confirmou que a guild não existe lá. Numa falha de rede
+                            // a semeadura gravava o estado local por cima do da nuvem (que pode ser mais novo,
+                            // vindo de um host de failover): agora espera a próxima volta e tenta buscar de novo
                             // Guild local nova ou anterior à v2.4 -> semeia agora cloud_guilds + todas as mensagens existentes!
                             std::string sj, sn; uint32_t ac = 0x5865F2; int64_t rv = 1;
                             std::vector<ChatMessage> all_msgs;
@@ -843,7 +856,10 @@ void ClientCore::StartCloudHostRendezvousLoop() {
             }
 
             // 1c. Flush incremental de durabilidade 24/7 na nuvem (~250ms de latência, sem nenhum impacto em áudio/vídeo/interface!)
-            if (now_ms >= dirty_backoff_until_ms && (now_ms - last_dirty_ms) >= 250u && local_server_.HasDirtyCloudWork()) {
+            // Diferença com sinal: o relógio de 32 bits volta a zero a cada ~49 dias de PC ligado e um
+            // "now >= prazo" ficaria travado até a próxima volta (a nuvem parava de receber o estado)
+            if (static_cast<int32_t>(now_ms - dirty_backoff_until_ms) >= 0 && (now_ms - last_dirty_ms) >= 250u &&
+                local_server_.HasDirtyCloudWork()) {
                 if (!FlushDirtyCloudWorkOnce(cfg_copy, tok, uuid)) {
                     dirty_backoff_until_ms = NowSteadyMs() + 2000u;
                 }
@@ -1205,10 +1221,17 @@ static void SavePeerMediaToDisk(const std::string& hash, const std::vector<uint8
     }
     if (files.size() <= 300 && total <= 64ull * 1024 * 1024) return;
     std::sort(files.begin(), files.end());
+    // Conta o que sobra: files.size() nunca diminui, e com ele no teste o laço apagava o cache inteiro
+    size_t remaining = files.size();
     for (const auto& [t, p] : files) {
-        if (files.size() <= 300 && total <= 64ull * 1024 * 1024) break;
+        if (remaining <= 300 && total <= 64ull * 1024 * 1024) break;
+        if (p == f) continue;
         uintmax_t sz = std::filesystem::file_size(p, ec);
-        if (p != f && std::filesystem::remove(p, ec)) total -= sz;
+        if (ec) sz = 0;
+        if (std::filesystem::remove(p, ec)) {
+            total -= std::min(total, sz);
+            --remaining;
+        }
     }
 }
 
@@ -1303,7 +1326,7 @@ void ClientCore::OnSystemResume() {
             cloud_token_refresh_at_ms_ = 1; // Força a verificação imediata da saúde do token
         }
         if (reconnect_waiting_) {
-            next_reconnect_ms_ = 0;
+            next_reconnect_ms_ = NowSteadyMs(); // "agora" (com a conta à prova da volta do relógio, 0 não serve)
         }
         BumpStateVersion();
     }
@@ -1618,7 +1641,7 @@ void ClientCore::RetryAutoReconnectNow() {
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         target = reconnect_target_link_;
-        next_reconnect_ms_ = 0;
+        next_reconnect_ms_ = NowSteadyMs();
     }
     if (!target.empty()) {
         JoinByInviteLink(target, true);
@@ -1795,7 +1818,8 @@ bool ClientCore::TryNatPunchConnect(uint64_t gen,
     uint16_t cli_stun_v6_port = 0;
     uint8_t rxbuf[512]{};
     const uint32_t stun_deadline = NowSteadyMs() + 550u;
-    while (NowSteadyMs() < stun_deadline && !cancelled()) {
+    // Prazos por diferença com sinal: aguentam o relógio de 32 bits voltando a zero no meio da espera
+    while (static_cast<int32_t>(NowSteadyMs() - stun_deadline) < 0 && !cancelled()) {
         Endpoint from;
         int n = u.RecvFrom(rxbuf, sizeof(rxbuf), from, 50);
         if (n > 0 && IsStunBindingResponse(rxbuf, static_cast<size_t>(n))) {
@@ -1878,7 +1902,7 @@ bool ClientCore::TryNatPunchConnect(uint64_t gen,
     bool bridge_ready = false;
     Endpoint winner_ep{};
 
-    while (NowSteadyMs() < punch_deadline && !cancelled()) {
+    while (static_cast<int32_t>(NowSteadyMs() - punch_deadline) < 0 && !cancelled()) {
         const uint32_t now_ms = NowSteadyMs();
 
         if (!host_acked && (last_sig_poll_ms == 0 || (now_ms - last_sig_poll_ms) >= 280u)) {
@@ -2007,7 +2031,7 @@ bool ClientCore::TryCloudRelayConnect(uint64_t gen,
 
     const uint32_t deadline = NowSteadyMs() + 5000u;
     bool host_ready = false;
-    while (NowSteadyMs() < deadline && !cancelled() && relay->IsConnected()) {
+    while (static_cast<int32_t>(NowSteadyMs() - deadline) < 0 && !cancelled() && relay->IsConnected()) {
         CloudNatSignalRecord updated{};
         if (SupabaseGetNatSignal(sb_cfg, sb_tok, sig_id, updated) &&
             updated.host_acked && updated.host_stun_ipv4 == "RELAY_READY") {
@@ -2238,7 +2262,8 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
             std::thread t_relay([&]() {
                 if (cached_transport != "relay") {
                     const uint32_t wait_until = NowSteadyMs() + 850u;
-                    while (NowSteadyMs() < wait_until && !race_won.load() && gen == connect_gen_.load()) {
+                    while (static_cast<int32_t>(NowSteadyMs() - wait_until) < 0 && !race_won.load() &&
+                           gen == connect_gen_.load()) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(40));
                     }
                 }
@@ -2414,6 +2439,21 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
         return;
     }
 
+    // Falha ao montar a ponte local depois de já ter achado o caminho: avisa a interface e, com link, deixa a
+    // reconexão automática tentar de novo (antes ficava "Desconectado" sem redesenhar e sem nova tentativa)
+    auto fail_bridge_locked = [&](const std::string& msg) {
+        conn_state_ = ConnectionState::Disconnected;
+        status_message_ = msg;
+        if (!raw_link.empty() && !auth_handshake_only) {
+            const std::string target_nm = display_name.empty() ? "servidor" : display_name;
+            reconnect_waiting_ = true;
+            reconnect_target_link_ = raw_link;
+            reconnect_target_name_ = target_nm;
+            next_reconnect_ms_ = NowSteadyMs() + NextReconnectDelayMsLocked();
+        }
+        BumpStateVersion();
+    };
+
     if (via_rudp) {
         // Instala o socket UDP com punch OU a sessão do Cloud Relay, inicia a ponte RUDP + UdpRecvLoop ANTES da conexão TCP local!
         if (via_relay) {
@@ -2452,8 +2492,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
                 udp_.Close();
             }
             std::lock_guard<std::mutex> lk(state_mtx_);
-            conn_state_ = ConnectionState::Disconnected;
-            status_message_ = via_relay ? "Falha ao iniciar túnel Relay local." : "Falha ao iniciar túnel P2P local.";
+            fail_bridge_locked(via_relay ? "Falha ao iniciar túnel Relay local." : "Falha ao iniciar túnel P2P local.");
             return;
         }
         {
@@ -2484,8 +2523,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
                 rudp_client_.reset();
             }
             std::lock_guard<std::mutex> lk(state_mtx_);
-            conn_state_ = ConnectionState::Disconnected;
-            status_message_ = via_relay ? "Falha ao conectar ao túnel Relay." : "Falha ao conectar ao túnel P2P.";
+            fail_bridge_locked(via_relay ? "Falha ao conectar ao túnel Relay." : "Falha ao conectar ao túnel P2P.");
             return;
         }
         winner_host = "127.0.0.1";
@@ -3426,6 +3464,17 @@ void ClientCore::StopAllFileTransfers() {
     }
 }
 
+void ClientCore::FailWaitingFileTransfers(const std::string& why) {
+    std::lock_guard<std::mutex> lk(transfer_mtx_);
+    for (auto& t : file_transfers_) {
+        if (t->done.load() || t->worker.joinable()) continue;
+        t->info.active = false;
+        t->info.failed = true;
+        t->info.error = why;
+        t->done.store(true);
+    }
+}
+
 std::string ClientCore::UploadChatFile(uint64_t guild_id, uint64_t channel_id,
                                        const std::string& local_path, const std::string& caption) {
     if (!net_running_.load() || guild_id == 0 || channel_id == 0 || local_path.empty()) return {};
@@ -3508,7 +3557,7 @@ std::string ClientCore::UploadChatFile(uint64_t guild_id, uint64_t channel_id,
         has_file_transfers_.store(true, std::memory_order_release);
     }
 
-    SendControl({
+    const bool sent = SendControl({
         {"type", "file_upload_init"},
         {"client_req_id", req_id},
         {"guild_id", guild_id},
@@ -3522,6 +3571,8 @@ std::string ClientCore::UploadChatFile(uint64_t guild_id, uint64_t channel_id,
         {"thumb_hash", thumb_hash},
         {"thumb_b64", thumb_b64}
     });
+    // A conexão caiu entre o clique e o envio: sem pedido no servidor, a resposta nunca viria
+    if (!sent) FailWaitingFileTransfers("Sem conexão com o servidor para enviar o arquivo.");
     return req_id;
 }
 
@@ -3572,11 +3623,13 @@ std::string ClientCore::DownloadChatFile(const ChatAttachment& att, const std::s
         has_file_transfers_.store(true, std::memory_order_release);
     }
 
-    SendControl({
-        {"type", "file_download_init"},
-        {"client_req_id", req_id},
-        {"file_id", att.file_id}
-    });
+    if (!SendControl({
+            {"type", "file_download_init"},
+            {"client_req_id", req_id},
+            {"file_id", att.file_id}
+        })) {
+        FailWaitingFileTransfers("Sem conexão com o servidor para baixar o arquivo.");
+    }
     return req_id;
 }
 
@@ -3586,6 +3639,12 @@ void ClientCore::CancelFileTransfer(const std::string& transfer_id) {
         if (t->info.transfer_id == transfer_id) {
             t->cancel.store(true);
             t->info.cancelled = true;
+            // Ainda esperando a resposta do servidor (sem thread): ninguém mais marcaria como terminada, e a
+            // transferência cancelada ficava na lista sem poder ser dispensada
+            if (!t->worker.joinable() && !t->done.load()) {
+                t->info.active = false;
+                t->done.store(true);
+            }
             break;
         }
     }
@@ -4290,6 +4349,9 @@ void ClientCore::TcpRecvLoop() {
     }
 
     if (net_running_.load()) {
+        // Pedidos de arquivo ainda sem resposta morrem com a conexão (o servidor novo não conhece o pedido):
+        // sem isso ficavam "enviando..." para sempre na lista
+        FailWaitingFileTransfers("A conexão caiu antes de o servidor responder. Tente de novo.");
         // Lembra o que estava ligado para religar quando a reconexão devolver o usuário à call
         const bool had_stream = streaming_active_.load();
         const bool had_camera = (camera_mode_.load() == kCameraModeCall);
@@ -5028,7 +5090,9 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         const std::string url = msg.value("url", std::string{});
         const std::string sha = msg.value("sha256", std::string{});
         // Só aceita versão mais nova, da release oficial no GitHub, com SHA-256 para conferir o arquivo
-        if (CompareVersions(kGabcordVersion, ver) >= 0 || url.rfind(kOfficialUpdateUrlPrefix, 0) != 0 || !IsSha256Hex(sha)) {
+        // A versão vira o nome do arquivo baixado: só dígitos e pontos, nada de ".." escapando da pasta
+        if (!IsPlainVersionString(ver) || CompareVersions(kGabcordVersion, ver) >= 0 ||
+            url.rfind(kOfficialUpdateUrlPrefix, 0) != 0 || !IsSha256Hex(sha)) {
             return;
         }
         {
@@ -5039,7 +5103,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
             update_version_ = ver;
             update_url_ = url;
             update_sha_ = sha;
-            update_notes_ = msg.value("notes", std::string{}).substr(0, 300);
+            update_notes_ = TruncateUtf8(msg.value("notes", std::string{}), 300);
             BumpStateVersion();
         }
         // Atualiza sozinho assim que o servidor avisa: baixa, confere e reabre na versão nova
@@ -6067,6 +6131,14 @@ void ClientCore::TickUi() {
 
     RestoreMediaAfterReconnect();
 
+    // Os avisos só saem da fila quando a janela desenha (um por quadro). Na bandeja ou minimizado nada
+    // desenha, e dias de quedas/reconexões enchiam a fila sem limite e despejavam centenas de avisos
+    // velhos ao abrir a janela: guarda só os mais recentes
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        while (pending_notifications_.size() > 16) pending_notifications_.pop_front();
+    }
+
     // Inicia sozinho o servidor local salvo e/ou reconecta ao último servidor de amigo logo depois da autenticação!
     RunAutoResumeIfNeeded();
 
@@ -6088,12 +6160,14 @@ void ClientCore::TickUi() {
     }
 
     // Reconexão leve em segundo plano enquanto espera o PC host de um amigo ficar online
+    // (prazo comparado pela diferença com sinal: com "now >= prazo", um prazo marcado logo antes do relógio
+    // de 32 bits voltar a zero deixava a reconexão parada por ~49 dias)
     {
         std::string retry_link;
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
             if (authenticated_ && reconnect_waiting_ && conn_state_ == ConnectionState::Disconnected &&
-                !reconnect_target_link_.empty() && now_ms >= next_reconnect_ms_) {
+                !reconnect_target_link_.empty() && static_cast<int32_t>(now_ms - next_reconnect_ms_) >= 0) {
                 retry_link = reconnect_target_link_;
                 next_reconnect_ms_ = now_ms + 15000; // trava de segurança; a falha remarca com a espera crescente
             }

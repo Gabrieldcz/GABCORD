@@ -1,6 +1,7 @@
 // Soundboard na interface: botão redondo na barra da call e painel com os sons padrão + os sons do grupo.
 
 #include "client/app_ui.hpp"
+#include "client/app_ui_shared.hpp"
 #include "client/ui_icons.hpp"
 
 #include <windows.h>
@@ -13,16 +14,16 @@ namespace velox {
 
 namespace {
 
-constexpr ImU32 kSbPanelBg   = IM_COL32(29, 33, 44, 252);
-constexpr ImU32 kSbBorder    = IM_COL32(60, 69, 94, 255);
-constexpr ImU32 kSbTile      = IM_COL32(43, 49, 67, 255);
-constexpr ImU32 kSbTileHov   = IM_COL32(88, 101, 242, 255);
-constexpr ImU32 kSbTileDis   = IM_COL32(35, 40, 54, 255);
-constexpr ImU32 kSbBtnIdle   = IM_COL32(49, 56, 77, 255);
-constexpr ImU32 kSbBtnHov    = IM_COL32(88, 101, 242, 255);
-constexpr ImU32 kSbText      = IM_COL32(244, 246, 250, 255);
-constexpr ImU32 kSbTextMuted = IM_COL32(145, 156, 176, 255);
-constexpr ImU32 kSbRed       = IM_COL32(239, 71, 76, 255);
+// Cores do painel tiradas do tema ativo (antes eram fixas no Obsidiana: no Carmesim e na Ardósia
+// o painel e o botão ficavam azul-roxo, destoando do resto do app)
+struct SbColors {
+    ImU32 panel_bg, border, tile, tile_hov, tile_dis, btn_idle, btn_hov, text, text_muted, red;
+};
+SbColors SbPalette() {
+    const ui::Palette p = ui::Pal();
+    return SbColors{ui::Alpha(p.main_bg, 252), p.border_elev, p.sec_btn, p.blurple, p.card_bg,
+                    p.active_row, p.blurple, p.text_primary, p.text_muted, p.red};
+}
 
 std::string WideToUtf8Sb(const wchar_t* ws) {
     if (!ws || !*ws) return {};
@@ -62,6 +63,14 @@ void DrawSpeakerIcon(ImDrawList* d, ImVec2 c, float sz, ImU32 col) {
     d->PathStroke(col, 0, th);
 }
 
+// Corta em no máximo max_bytes sem partir um caractere UTF-8 no meio (acentos ocupam 2 bytes)
+std::string Utf8PrefixBytes(const std::string& s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return s;
+    size_t n = max_bytes;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0u) == 0x80u) --n;
+    return s.substr(0, n);
+}
+
 struct SbTile {
     std::string key;
     std::string label;
@@ -78,6 +87,7 @@ void AppUI::PollSoundboardNotices() {
     bool is_err = false;
     while (core_->ConsumeSoundboardNotice(msg, is_err)) {
         ShowToast(msg, is_err ? ToastKind::Error : ToastKind::Success);
+        sb_add_sending_ = false;
         if (!is_err) {
             sb_add_mode_ = false;
             sb_add_file_.clear();
@@ -93,12 +103,21 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
     const uint64_t gid = snap.active_voice_guild_id;
     if (gid == 0) return;
 
+    const SbColors sbc = SbPalette();
+    const ImU32 kSbPanelBg = sbc.panel_bg, kSbBorder = sbc.border, kSbTile = sbc.tile, kSbTileHov = sbc.tile_hov,
+                kSbTileDis = sbc.tile_dis, kSbBtnIdle = sbc.btn_idle, kSbBtnHov = sbc.btn_hov, kSbText = sbc.text,
+                kSbTextMuted = sbc.text_muted, kSbRed = sbc.red;
     ImGui::SetCursorScreenPos(screen_pos);
     const bool open = sb_panel_open_;
     if (icons::IconButton("##vc_soundboard", ImVec2(size, size), open ? kSbBtnHov : kSbBtnIdle, kSbBtnHov,
-                          [this](ImDrawList* d, ImVec2 c, bool) { DrawSpeakerIcon(d, c, S(22.0f), kSbText); },
+                          [this, kSbText](ImDrawList* d, ImVec2 c, bool) { DrawSpeakerIcon(d, c, S(22.0f), kSbText); },
                           "Soundboard (efeitos sonoros)", size * 0.5f)) {
-        sb_panel_open_ = !sb_panel_open_;
+        // Com o painel aberto, apertar o botão é um clique fora do painel: o ImGui fecha o painel no aperto
+        // e o soltar do botão o abria de novo. Clique logo depois do fechamento conta como "fechar".
+        const uint32_t now_ms = static_cast<uint32_t>(ImGui::GetTime() * 1000.0);
+        const bool just_closed = !sb_panel_open_ && sb_panel_closed_ms_ != 0 && now_ms - sb_panel_closed_ms_ < 400u;
+        sb_panel_open_ = just_closed ? false : !sb_panel_open_;
+        sb_panel_closed_ms_ = 0;
         sb_add_mode_ = false;
         if (sb_panel_open_) {
             ImGui::OpenPopup("##soundboard_panel");
@@ -130,6 +149,8 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
     if (!visible) {
         sb_panel_open_ = false;
         sb_add_mode_ = false;
+        sb_panel_closed_ms_ = static_cast<uint32_t>(ImGui::GetTime() * 1000.0);
+        if (sb_panel_closed_ms_ == 0) sb_panel_closed_ms_ = 1;
         return;
     }
 
@@ -174,7 +195,8 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
                     std::string base = path.substr(path.find_last_of("\\/") + 1);
                     const size_t dot = base.find_last_of('.');
                     if (dot != std::string::npos) base.resize(dot);
-                    std::strncpy(sb_add_name_, base.substr(0, 24).c_str(), sizeof(sb_add_name_) - 1);
+                    // O campo aceita 24 bytes: cortar no byte 24 podia partir um "ç"/"ã" e gravar um nome inválido
+                    std::snprintf(sb_add_name_, sizeof(sb_add_name_), "%s", Utf8PrefixBytes(base, 24).c_str());
                 }
             }
         }
@@ -200,7 +222,9 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
             ImGui::PopStyleColor();
             ImGui::PopID();
         }
-        if (!sb_add_error_.empty()) {
+        if (sb_add_sending_) {
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbTextMuted), "Enviando...");
+        } else if (!sb_add_error_.empty()) {
             ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + panel_w - S(28.0f));
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbRed), "%s", sb_add_error_.c_str());
             ImGui::PopTextWrapPos();
@@ -209,17 +233,20 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
         const float bw = (panel_w - S(28.0f) - S(8.0f)) * 0.5f;
         if (ImGui::Button("Voltar", ImVec2(bw, 0))) {
             sb_add_mode_ = false;
+            sb_add_sending_ = false;
             sb_add_error_.clear();
         }
         ImGui::SameLine(0, S(8.0f));
-        ImGui::BeginDisabled(sb_add_file_.empty() || sb_add_name_[0] == '\0');
+        // Travado enquanto o envio anterior não volta: o clique duplo mandava o mesmo som duas vezes
+        ImGui::BeginDisabled(sb_add_file_.empty() || sb_add_name_[0] == '\0' || sb_add_sending_);
         ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(kSbTileHov));
         if (ImGui::Button("Enviar para o grupo", ImVec2(bw, 0))) {
             std::string err;
             if (core_->AddSoundboardSound(gid, sb_add_file_, sb_add_name_,
                                           kSoundboardEmojiPalette[std::clamp(sb_add_emoji_, 0, static_cast<int>(kSoundboardEmojiCount) - 1)],
                                           err)) {
-                sb_add_error_ = "Enviando...";
+                sb_add_error_.clear();
+                sb_add_sending_ = true;
             } else {
                 sb_add_error_ = err;
             }
@@ -262,6 +289,19 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
                         vk == VK_MENU || vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_LCONTROL || vk == VK_RCONTROL ||
                         vk == VK_LMENU || vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN) continue;
                     if (GetAsyncKeyState(vk) & 0x8000) {
+                        // Tecla que já é atalho de voz (mutar, ensurdecer, sair, apertar para falar) faria as duas coisas
+                        const auto& cfg = core_->Config();
+                        const char* taken_by = nullptr;
+                        if (vk == cfg.hotkey_mute_vk) taken_by = "Silenciar microfone";
+                        else if (vk == cfg.hotkey_deafen_vk) taken_by = "Ensurdecer áudio";
+                        else if (vk == cfg.hotkey_leave_call_vk) taken_by = "Sair da call";
+                        else if (cfg.audio.dsp.use_push_to_talk && vk == cfg.audio.ptt_virtual_key) taken_by = "Apertar para falar";
+                        if (taken_by) {
+                            ShowToast(VirtualKeyName(vk) + " já é o atalho de \"" + taken_by + "\". Escolha outra tecla.",
+                                      ToastKind::Error, 3200);
+                            sb_capture_ignore_until_ = now_ui + 400; // espera soltar antes de ler de novo
+                            break;
+                        }
                         SoundboardHotkey hk;
                         hk.vk = vk;
                         hk.guild_id = sb_capture_gid_;
