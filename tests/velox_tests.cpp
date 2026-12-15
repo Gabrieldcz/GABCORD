@@ -6606,6 +6606,42 @@ void TestServerLeveza() {
             CHECK(syncs == 1 && last_ok, "Leve: fila de cliente lento guarda só o state_sync mais novo");
         }
 
+        // 5. Aparelho que sumiu (nenhum pacote UDP há tempo demais) para de receber voz; volta no primeiro ping
+        {
+            Endpoint srv;
+            ResolveEndpoint("127.0.0.1", server.UdpPort(), srv, AF_UNSPEC);
+            a.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+            b.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            CHECK(UdpHelloBind(a, srv) && UdpHelloBind(b, srv), "Leve: UDP dos dois ligado");
+            uint32_t seq = 1;
+            auto voice_reaches_b = [&] {
+                b.DrainUdp(50);
+                const uint8_t body[40] = {1, 2, 3};
+                UdpAudioPacketHeader h{};
+                h.type = UdpPacketType::VoiceAudio;
+                h.flags = kAudioFlagSpeaking;
+                h.payload_len = sizeof(body);
+                h.sender_id = a.pid;
+                h.udp_token = a.tok;
+                h.seq = seq++;
+                uint8_t pkt[256];
+                const size_t pn = SerializeUdpAudioInto(h, body, sizeof(body), pkt, sizeof(pkt));
+                a.udp.SendTo(pkt, pn, srv);
+                uint8_t r[1600];
+                Endpoint from;
+                const int n = b.udp.RecvFrom(r, sizeof(r), from, 400);
+                return n > 0 && r[0] == static_cast<uint8_t>(UdpPacketType::VoiceAudio);
+            };
+            const bool before = voice_reaches_b();
+            server.SetUdpSilenceForTesting(600);
+            std::this_thread::sleep_for(std::chrono::milliseconds(800));
+            const bool silent = voice_reaches_b();
+            const bool back = UdpHelloBind(b, srv) && voice_reaches_b();
+            server.SetUdpSilenceForTesting(30000);
+            CHECK(before && !silent && back, "Leve: quem sumiu do UDP não recebe mídia e volta ao dar sinal");
+        }
+
         server.Stop();
     }
     cleanup();

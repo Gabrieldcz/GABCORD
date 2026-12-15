@@ -627,7 +627,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
                         std::lock_guard<std::mutex> slk(sfu_mtx_);
                         for (const auto& r : sfu_routes_) {
                             // Quem está ensurdecido não recebe nada (igual à voz das pessoas)
-                            if (!r.alive || !r.udp_ep.valid || r.deafened) continue;
+                            if (r.deafened || !CanReceiveMedia(r, hdr.timestamp_ms)) continue;
                             if (r.voice_channel_id == bot->voice_channel_id) targets.emplace_back(r.udp_ep, r.cipher);
                         }
                     }

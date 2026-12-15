@@ -87,6 +87,7 @@ public:
     std::string TlsPin() const { return tls_pin_; }
     // SÓ para os testes automatizados: permite sessões sem login (em produção fica sempre desligado)
     void SetAllowGuestsForTesting(bool allow) { allow_guests_for_testing_ = allow; }
+    void SetUdpSilenceForTesting(uint32_t ms) { udp_silence_ms_.store(ms); }
     ServerStats GetStats() const;
     size_t MediaBlobsBytes() const;
 
@@ -238,7 +239,13 @@ private:
         bool deafened = false;
         bool camera_on = false;
         bool camera_view = false;
+        uint32_t last_udp_ms = 0; // último pacote UDP recebido desta pessoa (os apps mandam um ping por segundo)
     };
+    // Dá para mandar mídia? Sem nenhum pacote há 30 s o aparelho sumiu (dormiu, perdeu a rede) e o TCP ainda não caiu
+    bool CanReceiveMedia(const SfuPeerRoute& r, uint32_t now_ms) const {
+        return r.alive && r.udp_ep.valid && now_ms - r.last_udp_ms < udp_silence_ms_.load(std::memory_order_relaxed);
+    }
+    std::atomic<uint32_t> udp_silence_ms_{30000};
 
     void AcceptLoop();
     void UdpLoop();

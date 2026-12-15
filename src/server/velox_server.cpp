@@ -1148,6 +1148,7 @@ void VeloxServer::SyncSfuRoutesLocked() {
         for (const auto& prev : sfu_routes_) {
             if (prev.peer_id == r.peer_id) {
                 r.udp_ep = prev.udp_ep;
+                r.last_udp_ms = prev.last_udp_ms;
                 break;
             }
         }
@@ -5208,6 +5209,7 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
             }
             if (!sender || sender->udp_token != ctrl.udp_token) return;
             sender->udp_ep = from;
+            sender->last_udp_ms = NowSteadyMs();
             reply_cipher = sender->cipher;
 
             if (ptype == UdpPacketType::Hello) {
@@ -5259,13 +5261,15 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
             }
             if (!sender || sender->udp_token != hdr.udp_token) return;
             sender->udp_ep = from;
+            const uint32_t now_ms = NowSteadyMs();
+            sender->last_udp_ms = now_ms;
 
             const uint64_t ch_id = sender->voice_channel_id;
             if (ch_id == 0) return;
             if (ptype == UdpPacketType::VoiceAudio && sender->server_muted) return;
 
             for (const auto& peer : sfu_routes_) {
-                if (peer.peer_id == hdr.sender_id || !peer.alive || !peer.udp_ep.valid || peer.deafened) continue;
+                if (peer.peer_id == hdr.sender_id || peer.deafened || !CanReceiveMedia(peer, now_ms)) continue;
                 bool match = (ptype == UdpPacketType::VoiceAudio)
                                  ? (peer.voice_channel_id == ch_id)
                                  : (peer.watching_streamer_id == hdr.sender_id);
@@ -5297,19 +5301,21 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
             }
             if (!sender || sender->udp_token != hdr.udp_token) return;
             sender->udp_ep = from;
+            const uint32_t now_ms = NowSteadyMs();
+            sender->last_udp_ms = now_ms;
 
             if (hdr.kind == kVideoKindCamera) {
                 // Câmera: vai para todos do mesmo canal de voz que estão com a tela da call aberta
                 const uint64_t ch_id = sender->voice_channel_id;
                 if (!sender->camera_on || ch_id == 0) return;
                 for (const auto& peer : sfu_routes_) {
-                    if (peer.peer_id == hdr.sender_id || !peer.alive || !peer.udp_ep.valid) continue;
+                    if (peer.peer_id == hdr.sender_id || !CanReceiveMedia(peer, now_ms)) continue;
                     if (peer.voice_channel_id == ch_id && peer.camera_view) targets.emplace_back(peer.udp_ep, peer.cipher);
                 }
             } else {
                 if (!sender->streaming) return;
                 for (const auto& peer : sfu_routes_) {
-                    if (peer.peer_id == hdr.sender_id || !peer.alive || !peer.udp_ep.valid) continue;
+                    if (peer.peer_id == hdr.sender_id || !CanReceiveMedia(peer, now_ms)) continue;
                     if (peer.watching_streamer_id == hdr.sender_id) targets.emplace_back(peer.udp_ep, peer.cipher);
                 }
             }
