@@ -2,6 +2,7 @@
 // Rodam junto com a suíte toda ou sozinhos com --nucleo-only. Nenhum deles fala com a internet.
 
 #include "client/client_config.hpp"
+#include "client/cloud_poll_policy.hpp"
 #include "client/media_cache.hpp"
 #include "common/app_version.hpp"
 #include "common/nat_traversal.hpp"
@@ -308,6 +309,12 @@ void TestCloudClockOffset() {
            "Nuvem: o sinal de presença é gravado com a hora do servidor");
 }
 
+void TestCloudPollPolicy() {
+    // Pior caso: o sinal sai no prazo, demora 12 s (tempo limite), falha, e o próximo ainda chega a tempo
+    NCHECK(PresenceHeartbeatDelayMs(true) + PresenceHeartbeatDelayMs(false) + 12000u < kFriendOnlineWindowMs,
+           "Nuvem: uma falha do sinal de presença não faz o usuário aparecer offline");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -326,5 +333,6 @@ int RunNucleoTests() {
     TestCloudFriendsColumns();
     TestCloudFriendsCache();
     TestCloudClockOffset();
+    TestCloudPollPolicy();
     return g_nuc_failures;
 }

@@ -1,4 +1,5 @@
 #include "client/client_core.hpp"
+#include "client/cloud_poll_policy.hpp"
 #include "client/media_cache.hpp"
 #include "common/app_paths.hpp"
 #include "common/global_keys.hpp"
@@ -356,7 +357,7 @@ void ClientCore::StartCloudFriendsLoop() {
     cloud_friends_thread_ = std::thread([this]() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         uint32_t last_poll_ms = 0;
-        uint32_t last_hb_ms = 0;
+        uint32_t next_hb_ms = NowSteadyMs();
         uint32_t last_srv_poll_ms = 0;
         SupabaseFriendsCache friends_cache;
         while (cloud_friends_running_.load()) {
@@ -409,34 +410,39 @@ void ClientCore::StartCloudFriendsLoop() {
             }
 
             bool poll_now = cloud_friends_poll_now_.exchange(false);
-            // Janela visível: amigos a cada 20 s. Escondida/na bandeja: a cada 40 s (o mesmo ritmo do
-            // sinal de presença, que não pode atrasar senão o usuário aparece offline)
+            // Janela visível: amigos a cada 20 s. Escondida/na bandeja: a cada 40 s
             const uint32_t poll_interval_ms = window_visible_.load(std::memory_order_relaxed) ? 20000u : 40000u;
-            bool can_poll = false;
+            AuthServerConfig cfg_copy;
+            std::string tok, uuid;
+            bool invisible = false;
             {
                 std::lock_guard<std::mutex> lk(state_mtx_);
                 // Deslogou: a thread termina. Logado mas ainda sem token (a renovação silenciosa da abertura
                 // falhou por falta de rede): continua viva para o passo 0 tentar de novo na hora marcada
                 if (!authenticated_) break;
-                can_poll = !cloud_access_token_.empty() && !self_account_.cloud_uuid.empty();
+                cfg_copy = auth_config_;
+                tok = cloud_access_token_;
+                uuid = self_account_.cloud_uuid;
+                std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+                invisible = (config_.presence_status == PresenceStatus::Invisible);
             }
+            const bool can_poll = !tok.empty() && !uuid.empty();
+
+            // 1. Sinal "estou online", no ritmo próprio dele (não depende da janela nem da lista de amigos)
+            if (invisible) {
+                next_hb_ms = now_ms; // sem sinal de vida; ao sair do invisível o primeiro vai na hora
+            } else if (can_poll && static_cast<int32_t>(now_ms - next_hb_ms) >= 0) {
+                const bool hb_ok = SupabaseSendPresenceHeartbeat(cfg_copy, tok, uuid);
+                next_hb_ms = NowSteadyMs() + PresenceHeartbeatDelayMs(hb_ok);
+            }
+
+            // 2. Amigos, pedidos e servidores salvos
             if (can_poll && (poll_now || last_poll_ms == 0 || (now_ms - last_poll_ms) >= poll_interval_ms)) {
-                AuthServerConfig cfg_copy;
-                std::string tok, uuid;
-                bool invisible = false;
                 std::vector<std::string> saved_codes;
-                {
-                    std::lock_guard<std::mutex> lk(state_mtx_);
-                    if (!authenticated_ || cloud_access_token_.empty() || self_account_.cloud_uuid.empty()) {
-                        break;
-                    }
-                    cfg_copy = auth_config_;
-                    tok = cloud_access_token_;
-                    uuid = self_account_.cloud_uuid;
-                    // No modo de servidor oficial único a barra não mostra servidores salvos: nem pergunta por eles
+                // No modo de servidor oficial único a barra não mostra servidores salvos: nem pergunta por eles
+                if (!kSingleOfficialServerMode) {
                     std::lock_guard<std::recursive_mutex> ck(config_mtx_);
-                    invisible = (config_.presence_status == PresenceStatus::Invisible);
-                    if (!kSingleOfficialServerMode) for (const auto& bm : config_.recent_servers) {
+                    for (const auto& bm : config_.recent_servers) {
                         InviteLinkData d{};
                         if (DecodeInviteLink(bm.link, d) && !d.invite_code.empty()) {
                             if (std::find(saved_codes.begin(), saved_codes.end(), d.invite_code) == saved_codes.end()) {
@@ -444,12 +450,6 @@ void ClientCore::StartCloudFriendsLoop() {
                             }
                         }
                     }
-                }
-                if (invisible) {
-                    last_hb_ms = 0; // sem sinal de vida; ao sair do invisível o primeiro vai na hora
-                } else if (last_hb_ms == 0 || (now_ms - last_hb_ms) >= 40000u) {
-                    SupabaseSendPresenceHeartbeat(cfg_copy, tok, uuid);
-                    last_hb_ms = now_ms;
                 }
                 SupabaseFriendsResult fr = SupabaseFetchFriends(cfg_copy, tok, uuid, &friends_cache);
                 if (fr.ok) {
@@ -489,6 +489,10 @@ void ClientCore::StartCloudFriendsLoop() {
                 const uint32_t since = now2 - last_poll_ms;
                 // Sem token ainda não há o que consultar: quem marca o próximo acordar é a renovação
                 if (can_poll) wait_ms = std::min(wait_ms, since >= iv ? 250u : (iv - since));
+                if (can_poll && !invisible) {
+                    const int32_t hb_in = static_cast<int32_t>(next_hb_ms - now2);
+                    wait_ms = std::min(wait_ms, hb_in <= 250 ? 250u : static_cast<uint32_t>(hb_in));
+                }
                 int64_t refresh_at = 0;
                 {
                     std::lock_guard<std::mutex> lk(state_mtx_);
