@@ -137,7 +137,9 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     float px = std::clamp(anchor.x - panel_w * 0.5f, vp->WorkPos.x + S(8.0f), vp->WorkPos.x + vp->WorkSize.x - panel_w - S(8.0f));
     ImGui::SetNextWindowPos(ImVec2(px, anchor.y), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(panel_w, 0), ImVec2(panel_w, S(460.0f)));
+    // Abre para cima do botão: numa janela baixa a lista encurta (e rola) em vez de o topo do painel sumir da tela
+    const float room_h = std::max(S(200.0f), anchor.y - vp->WorkPos.y - S(8.0f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(panel_w, 0), ImVec2(panel_w, std::min(S(460.0f), room_h)));
     ImGui::PushStyleColor(ImGuiCol_PopupBg, ImGui::ColorConvertU32ToFloat4(kSbPanelBg));
     ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(kSbBorder));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(14.0f), S(12.0f)));
@@ -399,7 +401,7 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
     ImGui::Dummy(ImVec2(0, S(2.0f)));
     // Sem fundo próprio: a lista herdava o fundo quase preto do palco e virava um retângulo escuro dentro do painel
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
-    ImGui::BeginChild("##sb_scroll", ImVec2(0, std::min(S(330.0f), tile_h * 7.0f + S(120.0f))), false);
+    ImGui::BeginChild("##sb_scroll", ImVec2(0, std::clamp(room_h - S(112.0f), S(90.0f), S(330.0f))), false);
     ImGui::PopStyleColor();
     if (font_small_) ImGui::PushFont(font_small_);
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbTextMuted), "PADRÃO");
