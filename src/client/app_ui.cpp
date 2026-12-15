@@ -8043,17 +8043,14 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
     ImGui::PopStyleColor();
 }
 
-void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active_guild) {
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImVec2 wp = ImGui::GetWindowPos();
-    const float mem_w = ImGui::GetWindowWidth();
-    const float hdr_h = S(kBaseHeaderH);
-    dl->AddLine(ImVec2(wp.x, wp.y + hdr_h - 1.0f), ImVec2(wp.x + mem_w, wp.y + hdr_h - 1.0f), kColBorderPane, 1.0f);
-
+void AppUI::BuildMemberList(const ClientSnapshot& snap, const GuildInfo* active_guild) {
     // Separa os peers online (tratando outros peers Invisíveis que não estão em voz como offline) da lista de offline
     std::vector<const PeerInfo*> visible_online;
     std::unordered_set<uint64_t> online_aids;
-    std::vector<PeerInfo> offline_peers;
+    member_list_ = {};
+    member_list_.snap = drawn_snap_; // segura o estado: as linhas apontam para dentro dele
+    member_list_.guild = active_guild;
+    std::vector<PeerInfo>& offline_peers = member_list_.offline;
 
     // PC + celular da mesma conta viram uma linha só (prefere quem está em voz, senão o PC)
     for (const PeerInfo* pp : MergeAccountPeers(snap.peers, snap.self_peer_id)) {
@@ -8100,59 +8097,11 @@ void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active
         });
     }
 
-    const size_t online_count = visible_online.size();
-    const size_t total_count = online_count + offline_peers.size();
-
-    // Cabeçalho fixo de 56px com pílula de online ao vivo e contagem total
-    {
-        if (font_semibold_) ImGui::PushFont(font_semibold_);
-        float ty = std::round((hdr_h - ImGui::GetTextLineHeight()) * 0.5f);
-        dl->AddText(ImVec2(wp.x + S(16.0f), wp.y + ty), kColTextPrimary, "Membros");
-        if (font_semibold_) ImGui::PopFont();
-
-        char pill_buf[48];
-        if (offline_peers.empty()) {
-            std::snprintf(pill_buf, sizeof(pill_buf), "%zu online", online_count);
-        } else {
-            std::snprintf(pill_buf, sizeof(pill_buf), "%zu / %zu", online_count, total_count);
-        }
-        if (font_small_) ImGui::PushFont(font_small_);
-        ImVec2 ps = ImGui::CalcTextSize(pill_buf);
-        float pw = ps.x + S(26.0f);
-        float ph = ps.y + S(8.0f);
-        ImVec2 p0(wp.x + mem_w - pw - S(12.0f), wp.y + std::round((hdr_h - ph) * 0.5f));
-        dl->AddRectFilled(p0, ImVec2(p0.x + pw, p0.y + ph), kColCardBg, ph * 0.5f);
-        dl->AddRect(p0, ImVec2(p0.x + pw, p0.y + ph), kColBorderPane, ph * 0.5f, 0, 1.0f);
-        dl->AddCircleFilled(ImVec2(p0.x + S(11.0f), p0.y + ph * 0.5f), S(3.8f), kColGreen, 14);
-        dl->AddText(ImVec2(p0.x + S(19.0f), p0.y + S(4.0f)), kColTextSecondary, pill_buf);
-        if (font_small_) ImGui::PopFont();
-
-        ImGui::SetCursorPos(ImVec2(0.0f, 0.0f));
-        ImGui::InvisibleButton("##mem_hdr_tip", ImVec2(mem_w, hdr_h));
-        if (ImGui::IsItemHovered()) {
-            char msub[96];
-            std::snprintf(msub, sizeof(msub), "%zu online · %zu offline · %zu no total",
-                          online_count, offline_peers.size(), total_count);
-            icons::ShowItemTooltip("Membros do servidor", msub, nullptr, kColGreen);
-        }
-    }
-
-    // Lista de membros rolável fixada certinho embaixo do cabeçalho de 48px
-    ImGui::SetCursorPos(ImVec2(0.0f, hdr_h));
-    ImGui::BeginChild("##MemberScroll", ImVec2(0.0f, 0.0f), false);
-    ImDrawList* mdl = ImGui::GetWindowDrawList();
-    const float avail_w = ImGui::GetContentRegionAvail().x;
-    ImGui::Dummy(ImVec2(0.0f, S(6.0f)));
+    member_list_.online_count = visible_online.size();
 
     // Agrupamento REAL por RoleInfo::hoist:
     // 1. DONO DO GABCORD -> 2. Cada cargo do servidor em destaque -> 3. EM CALL -> 4. ONLINE -> 5. OFFLINE
-    struct MemberSection {
-        std::string title;
-        ImU32 title_col = kColTextMuted;
-        bool is_offline = false;
-        std::vector<const PeerInfo*> peers;
-    };
-    std::vector<MemberSection> sections;
+    std::vector<MemberSection>& sections = member_list_.sections;
     std::vector<bool> placed(visible_online.size(), false);
 
     // 1. Seção do dono do app (online)
@@ -8216,11 +8165,66 @@ void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active
         for (const auto& op : offline_peers) off_sec.peers.push_back(&op);
         sections.push_back(std::move(off_sec));
     }
+}
+
+void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active_guild) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 wp = ImGui::GetWindowPos();
+    const float mem_w = ImGui::GetWindowWidth();
+    const float hdr_h = S(kBaseHeaderH);
+    dl->AddLine(ImVec2(wp.x, wp.y + hdr_h - 1.0f), ImVec2(wp.x + mem_w, wp.y + hdr_h - 1.0f), kColBorderPane, 1.0f);
+
+    // Só o estado novo (alguém entrou, mudou de cargo...) refaz a lista; nos outros quadros ela vem pronta
+    if (member_list_.snap != drawn_snap_ || member_list_.guild != active_guild) BuildMemberList(snap, active_guild);
+    const size_t online_count = member_list_.online_count;
+    const size_t offline_count = member_list_.offline.size();
+    const size_t total_count = online_count + offline_count;
+
+    // Cabeçalho fixo de 56px com pílula de online ao vivo e contagem total
+    {
+        if (font_semibold_) ImGui::PushFont(font_semibold_);
+        float ty = std::round((hdr_h - ImGui::GetTextLineHeight()) * 0.5f);
+        dl->AddText(ImVec2(wp.x + S(16.0f), wp.y + ty), kColTextPrimary, "Membros");
+        if (font_semibold_) ImGui::PopFont();
+
+        char pill_buf[48];
+        if (offline_count == 0) {
+            std::snprintf(pill_buf, sizeof(pill_buf), "%zu online", online_count);
+        } else {
+            std::snprintf(pill_buf, sizeof(pill_buf), "%zu / %zu", online_count, total_count);
+        }
+        if (font_small_) ImGui::PushFont(font_small_);
+        ImVec2 ps = ImGui::CalcTextSize(pill_buf);
+        float pw = ps.x + S(26.0f);
+        float ph = ps.y + S(8.0f);
+        ImVec2 p0(wp.x + mem_w - pw - S(12.0f), wp.y + std::round((hdr_h - ph) * 0.5f));
+        dl->AddRectFilled(p0, ImVec2(p0.x + pw, p0.y + ph), kColCardBg, ph * 0.5f);
+        dl->AddRect(p0, ImVec2(p0.x + pw, p0.y + ph), kColBorderPane, ph * 0.5f, 0, 1.0f);
+        dl->AddCircleFilled(ImVec2(p0.x + S(11.0f), p0.y + ph * 0.5f), S(3.8f), kColGreen, 14);
+        dl->AddText(ImVec2(p0.x + S(19.0f), p0.y + S(4.0f)), kColTextSecondary, pill_buf);
+        if (font_small_) ImGui::PopFont();
+
+        ImGui::SetCursorPos(ImVec2(0.0f, 0.0f));
+        ImGui::InvisibleButton("##mem_hdr_tip", ImVec2(mem_w, hdr_h));
+        if (ImGui::IsItemHovered()) {
+            char msub[96];
+            std::snprintf(msub, sizeof(msub), "%zu online · %zu offline · %zu no total",
+                          online_count, offline_count, total_count);
+            icons::ShowItemTooltip("Membros do servidor", msub, nullptr, kColGreen);
+        }
+    }
+
+    // Lista de membros rolável fixada certinho embaixo do cabeçalho de 48px
+    ImGui::SetCursorPos(ImVec2(0.0f, hdr_h));
+    ImGui::BeginChild("##MemberScroll", ImVec2(0.0f, 0.0f), false);
+    ImDrawList* mdl = ImGui::GetWindowDrawList();
+    const float avail_w = ImGui::GetContentRegionAvail().x;
+    ImGui::Dummy(ImVec2(0.0f, S(6.0f)));
 
     const float row_h = S(52.0f);
     const uint32_t now_ms_mem = NowSteadyMs();
     int offline_uid = 0;
-    for (const auto& sec : sections) {
+    for (const auto& sec : member_list_.sections) {
         ImGui::Dummy(ImVec2(0, S(8.0f)));
         ImGui::SetCursorPosX(S(14.0f));
         if (font_small_) ImGui::PushFont(font_small_);

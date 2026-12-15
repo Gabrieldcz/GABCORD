@@ -209,6 +209,21 @@ private:
     bool wants_active_anim_ = false;
     std::shared_ptr<const ClientSnapshot> drawn_snap_; // estado mostrado no último quadro
     bool drawn_speaking_ = false;
+    // Lista de membros já separada em seções (dono, cargos em destaque, em call, online, offline)
+    struct MemberSection {
+        std::string title;
+        ImU32 title_col = 0;
+        bool is_offline = false;
+        std::vector<const PeerInfo*> peers; // apontam para snap ou offline
+    };
+    struct MemberListCache {
+        std::shared_ptr<const ClientSnapshot> snap;
+        const GuildInfo* guild = nullptr;
+        size_t online_count = 0;
+        std::vector<PeerInfo> offline;
+        std::vector<MemberSection> sections;
+    } member_list_;
+    void BuildMemberList(const ClientSnapshot& snap, const GuildInfo* active_guild);
     bool AnyoneSpeaking(const ClientSnapshot& snap) const;
     void AskRedrawIn(uint32_t ms); // vale para o próximo quadro; o menor pedido ganha
     bool redraw_asked_ = false;
