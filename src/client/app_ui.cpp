@@ -2353,11 +2353,46 @@ bool AppUI::ConsumePendingFontRebuild() {
     return true;
 }
 
+static const wchar_t* const kWndPropScale = L"GabcordEscala"; // escala x1000 que a interface está usando
+
+SIZE MinWindowSize(HWND hwnd) {
+    int scale = static_cast<int>(reinterpret_cast<INT_PTR>(GetPropW(hwnd, kWndPropScale)));
+    if (scale <= 0) scale = MulDiv(static_cast<int>(GetDpiForWindow(hwnd)), 1000, 96);
+    if (scale < 1000) scale = 1000;
+    SIZE sz{MulDiv(840, scale, 1000), MulDiv(560, scale, 1000)};
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+        sz.cx = std::min<LONG>(sz.cx, mi.rcWork.right - mi.rcWork.left);
+        sz.cy = std::min<LONG>(sz.cy, mi.rcWork.bottom - mi.rcWork.top);
+    }
+    return sz;
+}
+
+// Zoom maior numa janela pequena: ela cresce até caber, sem sair do monitor
+static void GrowToMinWindow(HWND hwnd) {
+    if (!hwnd || IsZoomed(hwnd) || IsIconic(hwnd)) return;
+    RECT r{};
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetWindowRect(hwnd, &r) || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) return;
+    const SIZE m = MinWindowSize(hwnd);
+    const LONG w = std::max(r.right - r.left, m.cx), h = std::max(r.bottom - r.top, m.cy);
+    if (w == r.right - r.left && h == r.bottom - r.top) return;
+    const LONG x = std::max(mi.rcWork.left, std::min(r.left, mi.rcWork.right - w));
+    const LONG y = std::max(mi.rcWork.top, std::min(r.top, mi.rcWork.bottom - h));
+    SetWindowPos(hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 void AppUI::ApplyThemeAndFonts(float dpi_scale) {
     os_dpi_scale_ = std::clamp(dpi_scale, 1.0f, 2.25f);
     float user_scale = core_ ? std::clamp(core_->Config().ui_scale, 0.90f, 1.50f) : 1.0f;
     applied_ui_scale_ = user_scale;
     dpi_scale_ = std::clamp(os_dpi_scale_ * user_scale, 0.85f, 2.50f);
+    if (hwnd_) {
+        SetPropW(hwnd_, kWndPropScale, reinterpret_cast<HANDLE>(static_cast<INT_PTR>(dpi_scale_ * 1000.0f)));
+        GrowToMinWindow(hwnd_);
+    }
 
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;

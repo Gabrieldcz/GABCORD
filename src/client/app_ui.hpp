@@ -27,6 +27,9 @@ enum class ToastKind : uint8_t {
     Error   = 2
 };
 
+// Menor janela em que tudo cabe, em pixels da tela. Cresce com a escala do Windows e o zoom do app, sem passar do monitor
+SIZE MinWindowSize(HWND hwnd);
+
 class AppUI {
 public:
     AppUI() = default;

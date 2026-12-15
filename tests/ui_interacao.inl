@@ -617,6 +617,30 @@ int UiVitrine::TestaInteracao(Alvo& a) {
         UCHECK(!Sessao::PopupAberto() && s.Core().config_.username == nome + " JR", "Perfil: fechar de novo descarta");
     }
 
+    // Janela mínima: acompanha a escala e nunca passa do monitor
+    {
+        HWND w = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 50, 50, 840, 560, nullptr, nullptr, nullptr, nullptr);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi);
+        const LONG mw = mi.rcWork.right - mi.rcWork.left, mh = mi.rcWork.bottom - mi.rcWork.top;
+        Sessao s(a, Cena{"janela", logado, nullptr});
+        HWND antes = s.Ui().hwnd_;
+        s.Ui().hwnd_ = w;
+        s.Ui().ApplyThemeAndFonts(1.5f);
+        ImGui_ImplDX11_CreateDeviceObjects();
+        const SIZE m = MinWindowSize(w);
+        RECT r{};
+        GetWindowRect(w, &r);
+        UCHECK(m.cx == std::min<LONG>(1260, mw) && m.cy == std::min<LONG>(840, mh), "Janela mínima cresce com a escala do Windows e o zoom");
+        UCHECK(r.right - r.left >= m.cx && r.bottom - r.top >= m.cy && r.right <= mi.rcWork.right && r.bottom <= mi.rcWork.bottom,
+               "Zoom maior numa janela pequena: a janela cresce e continua no monitor");
+        s.Ui().hwnd_ = antes;
+        s.Ui().ApplyThemeAndFonts(1.0f);
+        ImGui_ImplDX11_CreateDeviceObjects();
+        DestroyWindow(w);
+    }
+
     // Busca na lista de amigos
     {
         const std::vector<Cena> cenas = Cenas();

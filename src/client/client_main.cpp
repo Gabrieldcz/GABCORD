@@ -428,8 +428,9 @@ LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-            mmi->ptMinTrackSize.x = 840;
-            mmi->ptMinTrackSize.y = 560;
+            const SIZE menor = velox::MinWindowSize(hwnd);
+            mmi->ptMinTrackSize.x = menor.cx;
+            mmi->ptMinTrackSize.y = menor.cy;
             return 0;
         }
         case WM_SIZE:
