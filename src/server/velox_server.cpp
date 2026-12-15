@@ -5186,6 +5186,8 @@ void VeloxServer::SendSfuSealed(const uint8_t* data, size_t len, const Endpoint&
 void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from, uint32_t envelope_peer_id) {
     if (!buf || n == 0) return;
     const auto ptype = static_cast<UdpPacketType>(buf[0]);
+    // Quem recebe o pacote atual. Reaproveitada: são milhares de pacotes por segundo com vídeo, e cada um alocava uma
+    static thread_local std::vector<std::pair<Endpoint, std::shared_ptr<UdpCipher>>> targets;
 
     // Controle do SFU em tempo real / Voice / StreamAudio / Video — trava SÓ sfu_mtx_ (NUNCA state_mtx_ nem I/O de disco!)
     if (ptype == UdpPacketType::Hello || ptype == UdpPacketType::Ping || ptype == UdpPacketType::VideoPli) {
@@ -5248,7 +5250,7 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
         if (!DeserializeUdpAudioHeader(buf, n, hdr)) return;
         if (hdr.sender_id != envelope_peer_id) return;
 
-        std::vector<std::pair<Endpoint, std::shared_ptr<UdpCipher>>> targets;
+        targets.clear();
         {
             std::lock_guard<std::mutex> slk(sfu_mtx_);
             SfuPeerRoute* sender = nullptr;
@@ -5262,7 +5264,6 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
             if (ch_id == 0) return;
             if (ptype == UdpPacketType::VoiceAudio && sender->server_muted) return;
 
-            targets.reserve(16);
             for (const auto& peer : sfu_routes_) {
                 if (peer.peer_id == hdr.sender_id || !peer.alive || !peer.udp_ep.valid || peer.deafened) continue;
                 bool match = (ptype == UdpPacketType::VoiceAudio)
@@ -5287,7 +5288,7 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
         if (!DeserializeUdpVideoFragmentHeader(buf, n, hdr)) return;
         if (hdr.sender_id != envelope_peer_id) return;
 
-        std::vector<std::pair<Endpoint, std::shared_ptr<UdpCipher>>> targets;
+        targets.clear();
         {
             std::lock_guard<std::mutex> slk(sfu_mtx_);
             SfuPeerRoute* sender = nullptr;
@@ -5297,7 +5298,6 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
             if (!sender || sender->udp_token != hdr.udp_token) return;
             sender->udp_ep = from;
 
-            targets.reserve(16);
             if (hdr.kind == kVideoKindCamera) {
                 // Câmera: vai para todos do mesmo canal de voz que estão com a tela da call aberta
                 const uint64_t ch_id = sender->voice_channel_id;
