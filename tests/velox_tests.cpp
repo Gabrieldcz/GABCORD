@@ -2290,6 +2290,9 @@ void TestV2OptimizationsRosterAndChatFeatures() {
             ID3D11ShaderResourceView* s_f1 = cache.GetSrv("h1", false, 100);
             CHECK(s_f0 != nullptr && s_f1 != nullptr && s_f0 != s_f1 && cache.HasActiveAnimatedEntries(),
                   "Animated GIF advances frames when unfrozen");
+            cache.BeginFrame();
+            CHECK(cache.NextGifChangeMs() == 0xFFFFFFFFu && cache.GetSrv("h1", false, 30) && cache.NextGifChangeMs() == 50u,
+                  "GIF na tela diz quanto falta para o próximo quadro; fora da tela não pede nada");
             cache.SetFreezeAnimations(true);
             ID3D11ShaderResourceView* s_frz = cache.GetSrv("h1", false, 100);
             CHECK(s_frz == s_f0 && !cache.HasActiveAnimatedEntries(),

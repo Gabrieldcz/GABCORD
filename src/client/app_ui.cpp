@@ -2992,6 +2992,7 @@ void AppUI::Render() {
 
     // Sincroniza o congelamento de GIF em modo econômico e atualiza sozinho as listas de dispositivos de áudio no hot-plug USB/Bluetooth
     media_cache_.SetFreezeAnimations(core_->Config().low_power_mode);
+    media_cache_.BeginFrame();
     if (core_->Config().ui_theme != applied_theme_) {
         ApplyThemeColors(core_->Config().ui_theme);
     }
@@ -3099,8 +3100,7 @@ void AppUI::Render() {
                          (snap.conn_state == ConnectionState::Connecting) ||
                          // Configurações: só o medidor do microfone e a gravação de atalho precisam de quadro direto
                          (settings_was_open_ && (settings_section_ == 0 || capturing_mute_key_ || capturing_deafen_key_ ||
-                                                 capturing_leave_key_)) ||
-                         media_cache_.HasActiveAnimatedEntries();
+                                                 capturing_leave_key_));
     any_rail_animating_ = false;
     // Aviso na tela e "Copiado!" ficam parados até a hora de sumir: um quadro marcado em vez de redesenhar sem parar
     redraw_asked_ = false;
@@ -3246,6 +3246,8 @@ void AppUI::Render() {
     RenderConfirmModal(kConfirmRoot);
     RenderCallInviteBanner(*core_->GetSnapshotPtr());
     icons::RenderPendingTooltip();
+    // GIF na tela: próximo quadro na hora em que ele muda
+    if (media_cache_.NextGifChangeMs() != 0xFFFFFFFFu) AskRedrawIn(media_cache_.NextGifChangeMs());
 
     ImGui::End();
 }
