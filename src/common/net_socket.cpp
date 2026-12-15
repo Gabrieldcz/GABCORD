@@ -453,7 +453,7 @@ TcpSocket::~TcpSocket() {
 }
 
 TcpSocket::TcpSocket(TcpSocket&& o) noexcept
-    : sock_(o.sock_), dual_stack_(o.dual_stack_), tls_(std::move(o.tls_)), rbuf_(std::move(o.rbuf_)) {
+    : sock_(o.sock_), dual_stack_(o.dual_stack_), aborted_(o.aborted_.load()), tls_(std::move(o.tls_)), rbuf_(std::move(o.rbuf_)) {
     o.sock_ = INVALID_SOCKET;
     o.dual_stack_ = false;
     o.rbuf_.clear();
@@ -464,6 +464,7 @@ TcpSocket& TcpSocket::operator=(TcpSocket&& o) noexcept {
         Close();
         sock_ = o.sock_;
         dual_stack_ = o.dual_stack_;
+        aborted_ = o.aborted_.load();
         tls_ = std::move(o.tls_);
         rbuf_ = std::move(o.rbuf_);
         o.sock_ = INVALID_SOCKET;
@@ -900,13 +901,17 @@ bool TcpSocket::SendJsonFrame(const nlohmann::json& j) {
     // Cabeçalho + JSON num único envio (um único registro TLS por quadro)
     std::string wire(reinterpret_cast<const char*>(hdr), sizeof(hdr));
     wire += payload;
-    return SendAll(wire.data(), wire.size());
+    if (SendAll(wire.data(), wire.size())) return true;
+    // O quadro pode ter saído pela metade: o próximo seria lido do meio dele. Encerra já, e quem lê reconecta,
+    // em vez de seguir numa conexão estragada até o prazo de silêncio
+    Shutdown();
+    return false;
 }
 
 int TcpSocket::RecvJsonFrame(nlohmann::json& out, int timeout_ms) {
     if (sock_ == INVALID_SOCKET) return -1;
     if (timeout_ms > 0 && !WaitReadable(timeout_ms)) {
-        return 0;
+        return aborted_.load() ? -1 : 0;
     }
 
     uint32_t hdr[2]{};
@@ -926,6 +931,7 @@ int TcpSocket::RecvJsonFrame(nlohmann::json& out, int timeout_ms) {
 
 void TcpSocket::Shutdown() {
     const auto s = sock_;
+    aborted_ = true;
     if (s != INVALID_SOCKET) shutdown(s, kShutdownBoth);
 }
 
@@ -939,6 +945,7 @@ void TcpSocket::Close() {
         CloseSock(sock_);
         sock_ = INVALID_SOCKET;
     }
+    aborted_ = false;
     dual_stack_ = false;
 }
 

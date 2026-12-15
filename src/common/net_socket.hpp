@@ -1,6 +1,7 @@
 #pragma once
 
 #ifdef _WIN32
+#include <atomic>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
@@ -120,6 +121,7 @@ private:
     int ReadSome(void* data, size_t max_len, int timeout_ms);
     SOCKET sock_ = INVALID_SOCKET;
     bool dual_stack_ = false;
+    std::atomic<bool> aborted_{false}; // Shutdown() chamado: no Windows isso não acorda quem espera por dados
     std::unique_ptr<TlsSession> tls_;
     std::string rbuf_; // texto puro já decifrado e ainda não consumido (PeekMagic sobre TLS)
 };

@@ -389,6 +389,21 @@ void TestLinkWatchdog() {
            "Conexão: depois da trava o servidor tem 10 s para responder; se respondeu, segue viva");
 }
 
+void TestHalfSentFrameClosesLink() {
+    WinsockGuard wsa;
+    TcpSocket lis, cli, srv;
+    if (!lis.Listen(0, "127.0.0.1") || !cli.Connect("127.0.0.1", lis.BoundPort(), 1000) || !lis.Accept(srv, nullptr, 1000)) {
+        NCHECK(false, "Quadro pela metade: conexão local de teste");
+        return;
+    }
+    // Ninguém lê do outro lado: os buffers enchem e o envio estoura o prazo com o quadro no meio
+    const nlohmann::json big{{"type", "x"}, {"d", std::string(900 * 1024, 'a')}};
+    bool sent = true;
+    for (int i = 0; i < 40 && sent; ++i) sent = cli.SendJsonFrame(big);
+    nlohmann::json j;
+    NCHECK(!sent && cli.RecvJsonFrame(j, 500) < 0, "Quadro pela metade: a conexão é encerrada em vez de seguir estragada");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -412,5 +427,6 @@ int RunNucleoTests() {
     TestCloudRefreshWithoutProfile();
     TestNewIncomingRequest();
     TestLinkWatchdog();
+    TestHalfSentFrameClosesLink();
     return g_nuc_failures;
 }

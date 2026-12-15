@@ -550,14 +550,16 @@ bool TlsSession::Write(const void* data, size_t len) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (off < len) {
         if (impl_->sock == INVALID_SOCKET) return false;
-        if (std::chrono::steady_clock::now() >= deadline) return false;
         int r = mbedtls_ssl_write(&impl_->ssl, p + off, len - off);
         if (r > 0) {
             off += static_cast<size_t>(r);
             stalls = 0;
+            // Só depois de tentar: se foi este PC que ficou parado, o socket está livre e o envio passa
+            if (off < len && std::chrono::steady_clock::now() >= deadline) return false;
             continue;
         }
-        if ((r == MBEDTLS_ERR_SSL_WANT_WRITE || r == MBEDTLS_ERR_SSL_WANT_READ) && ++stalls < 3000) {
+        if ((r == MBEDTLS_ERR_SSL_WANT_WRITE || r == MBEDTLS_ERR_SSL_WANT_READ) && ++stalls < 3000 &&
+            std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
