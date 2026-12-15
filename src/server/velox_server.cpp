@@ -2772,7 +2772,9 @@ void VeloxServer::ClientLoop(std::shared_ptr<ClientSession> session) {
     session->rate_last_ms = NowSteadyMs();
     while (running_.load() && session->alive.load()) {
         nlohmann::json msg;
-        int r = session->tcp.RecvJsonFrame(msg, 150);
+        // Mensagem, queda e desligamento acordam na hora; o tempo só serve para o prazo de login. Com 150 ms, cada
+        // pessoa parada acordava a CPU da VM ~7 vezes por segundo
+        int r = session->tcp.RecvJsonFrame(msg, session->greeted ? 2000 : 250);
         if (r == 0) {
             // Conectou e não mandou hello/login em 20 s: cai (não segura vaga de conexão)
             if (!session->greeted && static_cast<int32_t>(NowSteadyMs() - login_deadline_ms) >= 0) break;
