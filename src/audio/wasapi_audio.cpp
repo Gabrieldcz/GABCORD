@@ -815,10 +815,13 @@ void AudioEngine::PlaySoundCue(SoundCue cue, float gain) {
 
 bool AudioEngine::StartVoiceNoteRecording() {
     if (!running_.load()) return false;
+    // Espaço para a gravação mais longa, reservado aqui e não na thread do microfone: passando de 10 s o vetor
+    // crescia lá, copiando megabytes no meio da captura. O Windows só gasta RAM do que for gravado de fato.
+    std::vector<float> pcm;
+    pcm.reserve(static_cast<size_t>(kAudioSampleRate) * (kVoiceNoteMaxDurationMs / 1000u) + static_cast<size_t>(kAudioFrameSamples));
     {
         const RealtimeLock lk(voice_rec_mtx_);
-        voice_rec_pcm_.clear();
-        voice_rec_pcm_.reserve(static_cast<size_t>(kAudioSampleRate) * 10u);
+        voice_rec_pcm_.swap(pcm);
         voice_rec_bars_.fill(0.08f);
         voice_rec_bar_cursor_ = 0;
     }
@@ -832,10 +835,10 @@ bool AudioEngine::StartVoiceNoteRecording() {
 
 void AudioEngine::CancelVoiceNoteRecording() {
     voice_note_recording_.store(false, std::memory_order_release);
+    std::vector<float> velho; // solta os megabytes fora da trava
     {
         const RealtimeLock lk(voice_rec_mtx_);
-        voice_rec_pcm_.clear();
-        voice_rec_pcm_.shrink_to_fit();
+        voice_rec_pcm_.swap(velho);
         voice_rec_bars_.fill(0.08f);
         voice_rec_bar_cursor_ = 0;
     }
@@ -888,7 +891,7 @@ bool AudioEngine::PlayVoiceNote(const std::string& id, std::vector<float> pcm_48
     {
         const RealtimeLock lk(voice_play_mtx_);
         voice_play_id_ = id;
-        voice_play_pcm_ = std::move(pcm_48k_mono);
+        voice_play_pcm_.swap(pcm_48k_mono); // o áudio anterior é solto no fim da função, fora da trava
         voice_play_duration_ms_ = std::max<uint32_t>(
             100u, duration_ms ? duration_ms
                               : static_cast<uint32_t>((static_cast<uint64_t>(voice_play_pcm_.size()) * 1000ULL) / kAudioSampleRate));
@@ -934,10 +937,10 @@ void AudioEngine::SeekVoiceNote(float progress_01) {
 
 void AudioEngine::StopVoiceNote() {
     voice_note_playing_.store(false, std::memory_order_release);
+    std::vector<float> velho; // soltar 2 min de áudio com a trava na mão fazia a saída de som esperar
     const RealtimeLock lk(voice_play_mtx_);
     voice_play_id_.clear();
-    voice_play_pcm_.clear();
-    voice_play_pcm_.shrink_to_fit();
+    voice_play_pcm_.swap(velho);
     voice_play_pos_ = 0;
     voice_play_duration_ms_ = 0;
 }
