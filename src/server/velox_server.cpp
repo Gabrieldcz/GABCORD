@@ -872,7 +872,7 @@ size_t VeloxServer::CleanupOrphanUploads(const std::string& dir_utf8, const std:
         if (!part && known_ids->count(id) > 0) continue;
         const auto written = it->last_write_time(fec);
         if (fec || now - written < (part ? std::chrono::hours(1) : std::chrono::hours(24 * 7))) continue;
-        if (!part && written > newest_known) continue;
+        if (!part && written > newest_known + std::chrono::minutes(1)) continue;
         if (std::filesystem::remove(it->path(), fec)) ++removed;
     }
     return removed;
