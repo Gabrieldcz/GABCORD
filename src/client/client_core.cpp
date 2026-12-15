@@ -360,6 +360,7 @@ void ClientCore::StartCloudFriendsLoop() {
         uint32_t next_hb_ms = NowSteadyMs();
         uint32_t hb_errors = 0, poll_errors = 0;
         int poll_jitter = 0;
+        uint32_t refresh_refusals = 0;
         bool forced_refresh = false;
         uint32_t forced_refresh_ms = 0;
         std::mt19937 rng{std::random_device{}()};
@@ -401,9 +402,10 @@ void ClientCore::StartCloudFriendsLoop() {
                             const int delay_sec = std::clamp((rr.expires_in * 3) / 4, 240, 2700);
                             cloud_token_refresh_at_ms_ = NowEpochMs() + static_cast<int64_t>(delay_sec) * 1000LL;
                             refreshed_ok = true;
+                            refresh_refusals = 0;
                         } else if (rr.http_status == 400 || rr.http_status == 401 || rr.http_status == 403) {
-                            // Recusado pelo servidor — espera 5 minutos sem derrubar nenhuma call ativa
-                            cloud_token_refresh_at_ms_ = NowEpochMs() + 300000LL;
+                            // Recusado pelo servidor — espera sem derrubar nenhuma call ativa, cada vez mais
+                            cloud_token_refresh_at_ms_ = NowEpochMs() + RefusedRefreshDelayMs(++refresh_refusals);
                         } else {
                             // Queda de rede passageira — tenta de novo sozinho em 60 segundos
                             cloud_token_refresh_at_ms_ = NowEpochMs() + 60000LL;

@@ -30,4 +30,10 @@ inline uint32_t CloudBackoffMs(uint32_t interval_ms, uint32_t errors, int jitter
     return static_cast<uint32_t>(capped * static_cast<uint64_t>(100 + std::clamp(jitter_pct, -20, 20)) / 100u);
 }
 
+// Renovação do login recusada pela nuvem: quase sempre é definitiva, então tenta em 5, 10, 20, 40 e 60 min
+inline uint32_t RefusedRefreshDelayMs(uint32_t refusals) {
+    const uint32_t step = std::min<uint32_t>(refusals > 0 ? refusals - 1 : 0, 4u);
+    return std::min<uint32_t>(300000u << step, 3600000u);
+}
+
 } // namespace velox

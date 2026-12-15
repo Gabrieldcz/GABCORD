@@ -319,6 +319,9 @@ void TestCloudPollPolicy() {
     NCHECK(CloudBackoffMs(20000u, 0, 20) == 20000u && CloudBackoffMs(20000u, 1, 0) == 40000u &&
                CloudBackoffMs(20000u, 2, -20) == 64000u && CloudBackoffMs(180000u, 500, 20) == 720000u,
            "Nuvem: erros seguidos espaçam as consultas até 10 min, com variação");
+    NCHECK(RefusedRefreshDelayMs(1) == 300000u && RefusedRefreshDelayMs(3) == 1200000u &&
+               RefusedRefreshDelayMs(5) == 3600000u && RefusedRefreshDelayMs(90) == 3600000u,
+           "Nuvem: renovação recusada é tentada em 5, 10, 20, 40 e no máximo 60 min");
 }
 
 void TestCloudFriendsExpiredToken() {
