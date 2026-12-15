@@ -110,7 +110,7 @@ void TestDspResumeAfterMute() {
     MCHECK(was_open && peak < 1e-4f && !active, "VoiceDsp: ao sair do mudo não vaza o pre-roll de antes do mudo");
 }
 
-void TestEncoderReopenCycles() {
+void TestEncoderReopenCycles(int ciclos) {
     // Abrir e fechar o encoder várias vezes (cada transmissão/câmera abre um) não pode esgotar as sessões
     // de hardware da GPU: o NVENC dos drivers comuns aceita poucas sessões ao mesmo tempo
     if (!MfVideoEncoder::IsHardwareEncoderAvailable(VideoCodec::H264)) {
@@ -121,18 +121,21 @@ void TestEncoderReopenCycles() {
     std::vector<uint8_t> nv12(static_cast<size_t>(w) * h * 3 / 2, 128);
     bool all_hw = true;
     bool all_ok = true;
-    for (int i = 0; i < 14; ++i) {
+    for (int i = 0; i < ciclos; ++i) {
         MfVideoEncoder enc;
         if (!enc.Init(VideoCodec::H264, w, h, 30, 800, nullptr)) {
             all_ok = false;
             break;
         }
         if (!enc.IsHardware()) all_hw = false;
+        // Fecha com 0 a 4 quadros entregues: o encerramento tem que aguentar quadro ainda na GPU
         std::vector<EncodedVideoFrame> out;
-        enc.EncodeCpuNv12(nv12.data(), w, 0, 333333, true, out);
+        for (int f = 0; f < i % 5; ++f) {
+            enc.EncodeCpuNv12(nv12.data(), w, static_cast<uint64_t>(f) * 333333ULL, 333333, f == 0, out);
+        }
         enc.Shutdown();
     }
-    MCHECK(all_ok && all_hw, "Encoder: 14 aberturas seguidas continuam no hardware (sessões da GPU são devolvidas)");
+    MCHECK(all_ok && all_hw, "Encoder: aberturas seguidas continuam no hardware (sessões da GPU são devolvidas)");
 }
 
 void TestSoftwareEncoderKeyframes() {
@@ -253,10 +256,17 @@ int RunMidiaTests() {
     TestVoiceNoteLoudPeaks();
     TestSoundboardMixSaturation();
     TestDspResumeAfterMute();
-    TestEncoderReopenCycles();
+    TestEncoderReopenCycles(14);
     TestSoftwareEncoderKeyframes();
     TestSoundCueBurstDoesNotStack();
     TestGainRamp();
     TestSoundboardVoiceStealFades();
+    return g_midia_failures;
+}
+
+// --encoder-only <ciclos>: abre e fecha o encoder de hardware sem parar (a queda do NVENC ao fechar era intermitente)
+int RunEncoderReopenStress(int ciclos) {
+    g_midia_failures = 0;
+    TestEncoderReopenCycles(ciclos);
     return g_midia_failures;
 }

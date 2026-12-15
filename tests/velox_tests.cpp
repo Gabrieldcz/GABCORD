@@ -6048,6 +6048,8 @@ void TestRecursosServidor() {
 
 int RunRecursosTests(); // tests/recursos_tests.cpp
 int RunMidiaTests();    // tests/midia_tests.cpp
+int RunEncoderReopenStress(int ciclos);
+void InstalaFiltroDeQueda(); // tests/queda.cpp
 int RunNucleoTests();   // tests/nucleo_tests.cpp
 // Revisão do app (rev-app): jitter buffer, drenagem, FEC do Opus e o resto das correções do cliente
 void TestAppRevisionFixes() {
@@ -6459,6 +6461,7 @@ static void RemoveLeftoverTestBackups() {
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    InstalaFiltroDeQueda();
     RemoveLeftoverTestBackups();
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
@@ -6540,6 +6543,11 @@ int main(int argc, char** argv) {
         CoUninitialize();
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "REVISÃO DO APP OK" : "REVISÃO DO APP COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--encoder-only") {
+        const int f = RunEncoderReopenStress(argc >= 3 ? std::stoi(argv[2]) : 200);
+        CoUninitialize();
+        return f == 0 ? 0 : 1;
     }
     if (argc >= 2 && std::string(argv[1]) == "--audio-only") {
         TestAudioDspAndOpus();
