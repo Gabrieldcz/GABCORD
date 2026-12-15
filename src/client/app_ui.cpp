@@ -5534,7 +5534,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             ImVec2 hws = ImGui::GetWindowSize();
             const uint32_t hero_rgb = ResolveServerColorRgb(active_guild->accent_color);
             hdl->AddRectFilled(ImVec2(hwp.x + 1.0f, hwp.y + 1.0f),
-                               ImVec2(hwp.x + hws.x - 1.0f, hwp.y + std::min(hws.y - 1.0f, S(78.0f))),
+                               ImVec2(hwp.x + hws.x - 1.0f, hwp.y + std::min(hws.y - 1.0f, S(94.0f))),
                                RgbToImU32(hero_rgb, 32), S(12.0f), ImDrawFlags_RoundCornersTop);
 
             const float hr = S(30.0f);
@@ -5601,6 +5601,21 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         ImGui::PopStyleVar(3);
         ImGui::PopStyleColor(2);
         ImGui::Dummy(ImVec2(0, S(14.0f)));
+    } else if (search_filter_low.empty()) {
+        // Topo da conversa: diz se ainda vem mais mensagem antiga ou se acabou
+        ImGui::Dummy(ImVec2(0, S(10.0f)));
+        const float ty = ImGui::GetCursorPosY();
+        if (ImGui::GetScrollY() < ty + S(30.0f)) {
+            const std::string top = msg_snap->has_more_older ? std::string("Carregando mensagens antigas...")
+                : msgs.size() >= kMaxChannelMessagesInRam ? std::string("As mensagens mais antigas continuam guardadas no servidor")
+                : "Este é o começo de #" + active_text_ch->name;
+            if (font_small_) ImGui::PushFont(font_small_);
+            const std::string cut = TruncateToWidth(top, feed_avail_w - S(40.0f));
+            const ImVec2 tp = ImGui::GetCursorScreenPos();
+            dl->AddText(ImVec2(std::round(tp.x + (feed_avail_w - ImGui::CalcTextSize(cut.c_str()).x) * 0.5f), tp.y), kColTextMuted, cut.c_str());
+            if (font_small_) ImGui::PopFont();
+        }
+        ImGui::Dummy(ImVec2(0, S(20.0f)));
     } else {
         ImGui::Dummy(ImVec2(0, S(10.0f)));
     }
