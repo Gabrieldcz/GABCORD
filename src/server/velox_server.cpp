@@ -593,14 +593,7 @@ void VeloxServer::KickOtherVoiceSessionsLocked(const std::shared_ptr<ClientSessi
         // O mute/ensurdecer do servidor acompanha a pessoa de um aparelho para o outro
         session->info.server_muted = session->info.server_muted || other->info.server_muted;
         session->info.server_deafened = session->info.server_deafened || other->info.server_deafened;
-        const uint32_t prev_watching = other->watching_streamer_id;
-        other->info.voice_guild_id = 0;
-        other->info.voice_channel_id = 0;
-        other->info.speaking = false;
-        other->info.streaming = false;
-        other->watching_streamer_id = 0;
-        SyncSfuRoutesLocked();
-        if (prev_watching != 0) NotifyStreamerViewerCountLocked(prev_watching);
+        LeaveVoiceLocked(*other);
         SendToClient(other, {{"type", "force_voice_disconnect"},
                              {"message", "Você entrou na call por outro aparelho."}});
         BroadcastPeerUpdateLocked(other->info);
@@ -3496,10 +3489,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         session->account_id = 0;
         session->info.account_id = 0;
         session->info.is_app_owner = false;
-        session->info.voice_guild_id = 0;
-        session->info.voice_channel_id = 0;
-        session->info.streaming = false;
-        SyncSfuRoutesLocked();
+        LeaveVoiceLocked(*session);
         BroadcastStateSyncLocked();
         return;
     }
@@ -3817,11 +3807,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             DeleteStoredFilesForGuildLocked(gid);
             DeleteSoundboardForGuildLocked(gid);
             for (auto& [id, s] : sessions_) {
-                if (s->info.voice_guild_id == gid) {
-                    s->info.voice_guild_id = 0;
-                    s->info.voice_channel_id = 0;
-                    s->info.streaming = false;
-                }
+                if (s->info.voice_guild_id == gid) LeaveVoiceLocked(*s);
                 s->member_guilds.erase(gid);
             }
             SyncSfuRoutesLocked();
@@ -3902,11 +3888,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             channel_messages_.erase(cid);
             DeleteStoredFilesForChannelLocked(cid);
             for (auto& [id, s] : sessions_) {
-                if (s->info.voice_channel_id == cid) {
-                    s->info.voice_guild_id = 0;
-                    s->info.voice_channel_id = 0;
-                    s->info.streaming = false;
-                }
+                if (s->info.voice_channel_id == cid) LeaveVoiceLocked(*s);
             }
             SyncSfuRoutesLocked();
             MarkGuildCloudDirtyLocked(gid);
@@ -4202,12 +4184,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             if (targets.empty()) return;
             for (const auto& t : targets) {
                 if (t->info.voice_channel_id == 0 && t != target_sess) continue;
-                t->info.voice_guild_id = 0;
-                t->info.voice_channel_id = 0;
-                t->info.speaking = false;
-                t->info.streaming = false;
-                t->watching_streamer_id = 0;
-                SyncSfuRoutesLocked();
+                LeaveVoiceLocked(*t);
                 SendToClient(t, {{"type", "force_voice_disconnect"},
                     {"message", "Você foi desconectado da call por um moderador."}});
                 BroadcastPeerUpdateLocked(t->info);
@@ -4250,12 +4227,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                 git->second.allowed_usernames.erase(t->info.username);
                 t->member_guilds.erase(gid);
                 if (t->info.voice_guild_id == gid) {
-                    t->info.voice_guild_id = 0;
-                    t->info.voice_channel_id = 0;
-                    t->info.speaking = false;
-                    t->info.streaming = false;
-                    t->watching_streamer_id = 0;
-                    SyncSfuRoutesLocked();
+                    LeaveVoiceLocked(*t);
                     SendToClient(t, {{"type", "force_voice_disconnect"},
                         {"message", action == "ban_guild" ? "Você foi banido do servidor." : "Você foi expulso do servidor."}});
                 } else {
@@ -4778,16 +4750,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     }
 
     if (type == "leave_voice") {
-        uint32_t prev_watching = session->watching_streamer_id;
-        session->info.voice_guild_id = 0;
-        session->info.voice_channel_id = 0;
-        session->info.speaking = false;
-        session->info.streaming = false;
-        session->watching_streamer_id = 0;
-        SyncSfuRoutesLocked();
-        if (prev_watching != 0) {
-            NotifyStreamerViewerCountLocked(prev_watching);
-        }
+        LeaveVoiceLocked(*session);
         BroadcastPeerUpdateLocked(session->info);
         return;
     }
@@ -4927,6 +4890,25 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         }
         return;
     }
+}
+
+void VeloxServer::LeaveVoiceLocked(ClientSession& s) {
+    const uint32_t prev_watching = s.watching_streamer_id;
+    const bool was_streaming = s.info.streaming;
+    s.info.voice_guild_id = 0;
+    s.info.voice_channel_id = 0;
+    s.info.speaking = false;
+    s.info.streaming = false;
+    s.watching_streamer_id = 0;
+    // Quem assistia a transmissão dela deixa de assistir (igual ao stop_stream)
+    if (was_streaming) {
+        for (auto& [id, o] : sessions_) {
+            if (o && o->watching_streamer_id == s.peer_id) o->watching_streamer_id = 0;
+        }
+    }
+    SyncSfuRoutesLocked();
+    // O streamer que ela assistia recebe o número novo de espectadores (antes ficava contando quem já tinha saído)
+    if (prev_watching != 0) NotifyStreamerViewerCountLocked(prev_watching);
 }
 
 void VeloxServer::NotifyStreamerViewerCountLocked(uint32_t streamer_id) {

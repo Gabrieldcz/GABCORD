@@ -6235,6 +6235,18 @@ void TestServerRev2() {
             own.tcp.SendJsonFrame({{"type", "request_keyframe"}, {"streamer_id", b.pid}});
             const bool on_request = b.WaitType("keyframe_requested", 2000);
             CHECK(!leaked && on_watch && on_request, "Rev2: só quem assiste pede quadro-chave ou troca de codec ao streamer");
+            // 8. Quem assistia e foi tirado da call por um moderador sai da contagem de espectadores do streamer
+            c.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+            c.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", b.pid}});
+            const bool two = b.WaitFor([](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "stream_viewers" && m.value("count", 0u) == 2;
+            }, 3000);
+            own.tcp.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", gid}, {"target_peer_id", c.pid},
+                                   {"target_account_id", c_aid}, {"action", "kick_voice"}});
+            const bool one = b.WaitFor([](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "stream_viewers" && m.value("count", 99u) == 1;
+            }, 3000);
+            CHECK(two && one, "Rev2: espectador tirado da call pelo moderador sai da contagem do streamer");
             own.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", 0}});
             b.tcp.SendJsonFrame({{"type", "stop_stream"}});
             b.tcp.SendJsonFrame({{"type", "leave_voice"}});

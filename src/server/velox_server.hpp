@@ -275,6 +275,8 @@ private:
     static void StopSessionWriter(ClientSession& s);
     static constexpr size_t kMaxSessionOutBytes = 32u * 1024u * 1024u; // acima disso o cliente está travado: desconecta
     void NotifyStreamerViewerCountLocked(uint32_t streamer_id);
+    // Tira a sessão da call (moderação, saída, outro aparelho, canal apagado): transmissão, quem assiste e contagem
+    void LeaveVoiceLocked(ClientSession& s);
     void BroadcastStateSyncLocked();
     void BroadcastPeerUpdateLocked(const PeerInfo& peer);
     void BroadcastToGuildMembersLocked(uint64_t guild_id, const nlohmann::json& j, uint32_t exclude_peer_id = 0);
