@@ -36,7 +36,8 @@ std::string FormatHumanBytes(uint64_t bytes);
 
 // Helper de gravação atômica de arquivo UTF-8 (MoveFileExW MOVEFILE_REPLACE_EXISTING, não deixa nenhum arquivo .tmp)
 bool WriteFileAtomicUtf8(const std::string& utf8_path, const std::string& data);
-bool WriteFileAtomicUtf8(const std::string& utf8_path, const void* data, size_t len);
+// durable = no Windows, espera o disco confirmar antes de trocar o arquivo (lento: use fora da thread da interface)
+bool WriteFileAtomicUtf8(const std::string& utf8_path, const void* data, size_t len, bool durable = false);
 bool DeleteFileUtf8(const std::string& utf8_path);
 
 } // namespace velox

@@ -57,7 +57,7 @@ private:
             auto it = written_.find(node.key());
             if (it != written_.end() && it->second == node.mapped()) continue;
             lk.unlock();
-            const bool ok = WriteFileAtomicUtf8(node.key(), node.mapped());
+            const bool ok = WriteFileAtomicUtf8(node.key(), node.mapped().data(), node.mapped().size(), true);
             lk.lock();
             if (ok) {
                 ++writes_;
