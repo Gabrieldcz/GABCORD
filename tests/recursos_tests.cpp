@@ -750,6 +750,12 @@ void TestAttachments() {
             srv.Stop();
             until([&] { return cli.GetSnapshotPtr()->conn_state != ConnectionState::Connected; }, 5000);
             RCHECK(cli.GetFileTransfers().size() >= 4, "Anexos: com a conexão caída a fila continua lá");
+            notice();
+            for (int i = 0; i < 3; ++i) cli.ToggleMessageReaction(gid, cid, 1, "ok");
+            std::string aviso, outro;
+            RCHECK(!cli.DeleteChatMessage(gid, cid, 1) && !cli.EditChatMessage(gid, cid, 1, "novo") && cli.PopNotification(aviso) &&
+                       aviso.rfind("Sem conexão", 0) == 0 && !cli.PopNotification(outro),
+                   "Sem conexão: apagar, editar e reagir avisam uma vez, em vez de não fazer nada");
             srv.Start(port, st, "Anexos", 0x5865F2, true);
             cli.JoinByInviteLink(EncodeInviteLink(inv), true); // o que a interface faz sozinha com a conta conectada
             RCHECK(until([&] { return msgs().size() >= 26; }, 25000), "Anexos: a fila continua depois de reconectar");

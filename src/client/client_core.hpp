@@ -263,7 +263,7 @@ public:
     void AssignRole(uint64_t guild_id, uint64_t target_account_id, uint64_t role_id, bool assign);
     void ModerateMember(uint64_t guild_id, uint32_t target_peer_id, uint64_t target_account_id,
                         const std::string& action, const std::string& reason = "");
-    void DeleteChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id);
+    bool DeleteChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id);
 
     // Ações de guild / canal / chat
     void CreateGuild(const std::string& name, uint32_t accent_color, bool open_to_all);
@@ -273,8 +273,8 @@ public:
     void UpdateChannel(uint64_t guild_id, uint64_t channel_id, const std::string& name, const std::string& topic);
     void DeleteChannel(uint64_t guild_id, uint64_t channel_id);
     void SendChatMessage(uint64_t guild_id, uint64_t channel_id, const std::string& content, uint64_t reply_to_id = 0);
-    void EditChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& new_content);
-    void PinChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id);
+    bool EditChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& new_content);
+    bool PinChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id);
     void ToggleMessageReaction(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& emoji);
     void SendTypingIndicator(uint64_t guild_id, uint64_t channel_id);
     // tail_only: na reconexão pede só as últimas mensagens e mescla com o que já está na tela
@@ -547,6 +547,8 @@ private:
     bool PushCloudProfile(CloudProfileSent& last);
 
     bool SendControl(const nlohmann::json& j);
+    // Ação de um clique (apagar, reagir, fixar, votar...): sem conexão avisa, em vez de não acontecer nada
+    bool SendAction(const nlohmann::json& j);
     void HandleSoundboardMessage(const std::string& type, const nlohmann::json& msg);
     void TcpRecvLoop();
     void UdpRecvLoop();

@@ -5172,8 +5172,8 @@ void AppUI::RenderCenterArea(const ClientSnapshot& snap, const GuildInfo* active
                         }
                         if (can_unpin) {
                             if (ImGui::Button("Desafixar", ImVec2(S(92.0f), S(26.0f)))) {
-                                core_->PinChatMessage(active_guild->id, active_text_ch->id, it->id);
-                                ShowToast("Mensagem desafixada!", ToastKind::Info, 1800);
+                                if (core_->PinChatMessage(active_guild->id, active_text_ch->id, it->id))
+                                    ShowToast("Mensagem desafixada!", ToastKind::Info, 1800);
                             }
                             if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                         }
@@ -6186,12 +6186,21 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                                   std::to_string(kChatMessageMaxBytes) + "). Corte um pouco para salvar.",
                               ToastKind::Error, 3600);
                     focus_edit_input_ = true; // continua editando (antes a edição sumia sem aviso)
-                } else {
-                    if (!new_txt.empty() && new_txt != m.content) {
-                        core_->EditChatMessage(active_guild->id, active_text_ch->id, m.id, new_txt);
-                        ShowToast("Mensagem editada!", ToastKind::Success, 1800);
-                    }
+                } else if (new_txt.empty() && m.attachments.empty()) {
+                    // Apagou o texto todo: a edição fechava e a mensagem continuava lá, sem explicação
+                    const uint64_t gid = active_guild->id, cid = active_text_ch->id, mid = m.id;
+                    RequestConfirm("Apagar mensagem", "Você tirou todo o texto. Quer apagar a mensagem?", "Apagar",
+                                   [this, gid, cid, mid]() { core_->DeleteChatMessage(gid, cid, mid); });
                     editing_msg_id_ = 0;
+                } else {
+                    new_txt = ReplaceEmojiNames(new_txt); // :fogo: vira o emoji, como ao enviar
+                    const bool changed = !new_txt.empty() && new_txt != m.content;
+                    if (changed && !core_->EditChatMessage(active_guild->id, active_text_ch->id, m.id, new_txt)) {
+                        focus_edit_input_ = true; // sem conexão: o texto continua no campo
+                    } else {
+                        if (changed) ShowToast("Mensagem editada!", ToastKind::Success, 1800);
+                        editing_msg_id_ = 0;
+                    }
                 }
             }
             if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -6915,7 +6924,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         const uint64_t cid = active_text_ch->id;
         const uint64_t mid = dm.id;
         auto do_delete = [this, gid, cid, mid]() {
-            core_->DeleteChatMessage(gid, cid, mid);
+            if (!core_->DeleteChatMessage(gid, cid, mid)) return;
             if (editing_msg_id_ == mid) editing_msg_id_ = 0;
             if (replying_to_msg_id_ == mid) replying_to_msg_id_ = 0;
             if (hovered_msg_id_ == mid) hovered_msg_id_ = 0;
@@ -7022,8 +7031,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                                   [this, pinned = hm.pinned](ImDrawList* d, ImVec2 c, bool h) {
                                       icons::DrawPin(d, c, S(16.5f), pinned ? kColAmber : (h ? kColTextPrimary : kColTextSecondary));
                                   }, hm.pinned ? "Desafixar mensagem" : "Fixar mensagem", S(6.0f))) {
-                core_->PinChatMessage(active_guild->id, active_text_ch->id, hm.id);
-                ShowToast(hm.pinned ? "Mensagem desafixada!" : "Mensagem fixada!", ToastKind::Success, 1800);
+                if (core_->PinChatMessage(active_guild->id, active_text_ch->id, hm.id))
+                    ShowToast(hm.pinned ? "Mensagem desafixada!" : "Mensagem fixada!", ToastKind::Success, 1800);
             }
             bx += ib_sz + ib_gap;
         }
@@ -7100,8 +7109,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 BeginEditMessage(*cm);
             }
             if (can_pin && ImGui::MenuItem(cm->pinned ? "Desafixar mensagem" : "Fixar mensagem")) {
-                core_->PinChatMessage(active_guild->id, active_text_ch->id, cm->id);
-                ShowToast(cm->pinned ? "Mensagem desafixada!" : "Mensagem fixada!", ToastKind::Success, 1800);
+                if (core_->PinChatMessage(active_guild->id, active_text_ch->id, cm->id))
+                    ShowToast(cm->pinned ? "Mensagem desafixada!" : "Mensagem fixada!", ToastKind::Success, 1800);
             }
             if (!ctx_menu_link_.empty() && ImGui::MenuItem("Copiar link")) {
                 ImGui::SetClipboardText(ctx_menu_link_.c_str());

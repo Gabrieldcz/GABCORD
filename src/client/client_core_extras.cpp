@@ -293,7 +293,7 @@ void ClientCore::DismissCallInvite() {
 
 void ClientCore::VotePoll(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, int option) {
     if (message_id == 0 || option < 0) return;
-    SendControl({{"type", "poll_vote"}, {"guild_id", guild_id}, {"channel_id", channel_id},
+    SendAction({{"type", "poll_vote"}, {"guild_id", guild_id}, {"channel_id", channel_id},
                  {"message_id", message_id}, {"option", option}});
 }
 

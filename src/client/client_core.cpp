@@ -2988,6 +2988,14 @@ bool ClientCore::SendControl(const nlohmann::json& j) {
     return control_out_.Push(j);
 }
 
+bool ClientCore::SendAction(const nlohmann::json& j) {
+    if (SendControl(j)) return true;
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    const std::string msg = "Sem conexão com o servidor. Tente de novo quando ela voltar.";
+    if (pending_notifications_.empty() || pending_notifications_.back() != msg) pending_notifications_.push_back(msg); // clicou 10 vezes: um aviso
+    return false;
+}
+
 void ClientCore::EnsureAuthBackendConnected() {
     if (net_running_.load()) return;
 
@@ -3352,7 +3360,7 @@ void ClientCore::SendFriendRequest(const std::string& handle_or_email) {
         });
         return;
     }
-    SendControl({{"type", "friend_request"}, {"target", handle_or_email}});
+    SendAction({{"type", "friend_request"}, {"target", handle_or_email}});
 }
 
 void ClientCore::RespondFriendRequest(uint64_t account_id, bool accept) {
@@ -3378,7 +3386,7 @@ void ClientCore::RespondFriendRequest(uint64_t account_id, bool accept) {
         });
         return;
     }
-    SendControl({{"type", "friend_respond"}, {"account_id", account_id}, {"accept", accept}});
+    SendAction({{"type", "friend_respond"}, {"account_id", account_id}, {"accept", accept}});
 }
 
 void ClientCore::RemoveFriend(uint64_t account_id) {
@@ -3404,7 +3412,7 @@ void ClientCore::RemoveFriend(uint64_t account_id) {
         });
         return;
     }
-    SendControl({{"type", "friend_remove"}, {"account_id", account_id}});
+    SendAction({{"type", "friend_remove"}, {"account_id", account_id}});
 }
 
 void ClientCore::CreateRole(uint64_t guild_id, const std::string& name, uint32_t color, uint32_t permissions, bool hoist) {
@@ -3465,8 +3473,8 @@ void ClientCore::ModerateMember(uint64_t guild_id, uint32_t target_peer_id, uint
     });
 }
 
-void ClientCore::DeleteChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id) {
-    SendControl({
+bool ClientCore::DeleteChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id) {
+    return SendAction({
         {"type", "delete_message"},
         {"guild_id", guild_id},
         {"channel_id", channel_id},
@@ -3538,9 +3546,9 @@ void ClientCore::SendChatMessage(uint64_t guild_id, uint64_t channel_id, const s
     last_typing_channel_ = 0; // a mensagem apaga o "digitando" nos outros; a próxima tecla avisa de novo
 }
 
-void ClientCore::EditChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& new_content) {
-    if (new_content.empty() || message_id == 0) return;
-    SendControl({
+bool ClientCore::EditChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& new_content) {
+    if (new_content.empty() || message_id == 0) return false;
+    return SendAction({
         {"type", "edit_message"},
         {"guild_id", guild_id},
         {"channel_id", channel_id},
@@ -3549,9 +3557,9 @@ void ClientCore::EditChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_
     });
 }
 
-void ClientCore::PinChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id) {
-    if (message_id == 0) return;
-    SendControl({
+bool ClientCore::PinChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id) {
+    if (message_id == 0) return false;
+    return SendAction({
         {"type", "pin_message"},
         {"guild_id", guild_id},
         {"channel_id", channel_id},
@@ -3561,7 +3569,7 @@ void ClientCore::PinChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t
 
 void ClientCore::ToggleMessageReaction(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& emoji) {
     if (message_id == 0 || emoji.empty()) return;
-    SendControl({
+    SendAction({
         {"type", "toggle_reaction"},
         {"guild_id", guild_id},
         {"channel_id", channel_id},
