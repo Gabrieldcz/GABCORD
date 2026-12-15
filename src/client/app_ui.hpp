@@ -2,6 +2,8 @@
 
 #include "audio/voice_note.hpp"
 #include "client/chat_rows.hpp"
+#include "client/friend_list.hpp"
+#include "client/voice_note_cache.hpp"
 #include "client/client_core.hpp"
 #include "client/media_cache.hpp"
 #include "client/wrapped_input.hpp"
@@ -37,6 +39,7 @@ public:
     void OnDeviceLost();
     bool OnDeviceRestored(ID3D11Device* device, ID3D11DeviceContext* ctx);
     void OnEnterBackground();
+    void OnLongBackground() { media_cache_.ReleaseAll(); } // um minuto escondida: fotos de perfil e banners saem da placa
 
     void ApplyThemeAndFonts(float dpi_scale = 1.0f);
     void ApplyThemeColors(int theme_id);
@@ -64,7 +67,7 @@ private:
     uint32_t ResolveServerColorRgb(uint32_t guild_accent_rgb) const;
     ID3D11ShaderResourceView* ResolveMediaSrv(const std::string& hash, bool is_banner, uint32_t now_ms);
     ID3D11ShaderResourceView* ResolveChatPreviewSrv(const std::string& hash, uint32_t now_ms,
-                                                    uint32_t* out_w = nullptr, uint32_t* out_h = nullptr);
+                                                    uint32_t* out_w = nullptr, uint32_t* out_h = nullptr, bool large = false);
     void DrawUserAvatar(ImDrawList* dl, ImVec2 center, float radius, uint32_t accent_rgb,
                         const std::string& username, const std::string& avatar_hash,
                         ImFont* initials_font, uint32_t now_ms);
@@ -331,15 +334,8 @@ private:
     float crop_pan_y_ = 0.0f;
     bool crop_dragging_ = false;
 
-    // Cache de mensagens de voz do chat e autoplay pendente (PCM mono 48 kHz decodificado + 32 barras de forma de onda por file_id)
-    struct CachedVoiceNote {
-        bool ready = false;
-        bool failed = false;
-        std::string local_path;
-        DecodedVoiceNote decoded;
-    };
-    std::unordered_map<std::string, CachedVoiceNote> voice_note_cache_;
-    std::string pending_autoplay_voice_file_id_;
+    VoiceNoteCache voice_notes_;
+    std::string pending_autoplay_voice_file_id_; // toca assim que terminar de baixar
     uint64_t voice_rec_guild_id_ = 0;
     uint64_t voice_rec_channel_id_ = 0;
 
@@ -360,6 +356,8 @@ private:
 
     // Buffers do editor de amigos e cargos
     char buf_add_friend_[128]{};
+    char buf_friend_search_[64]{};
+    FriendList friend_list_;
     int roles_modal_tab_ = 0; // 0 = Cargos, 1 = Banidos
     uint64_t selected_role_id_ = 0;
     RoleInfo draft_role_{};
@@ -413,12 +411,30 @@ private:
     WrappedInputState composer_;    // campo de mensagem
     WrappedInputState edit_input_;  // campo de editar mensagem
     bool composer_popup_inserted_ = false; // entrou emoji pelo popover: ao fechar, o foco volta para o campo
+    // Ctrl+V neste quadro com um texto que não cabe? Chamar antes de desenhar o campo
+    static bool PasteTooBig(const WrappedInputState& field, const char* buf, size_t buf_size);
+    void AttachTextAsFile(const std::string& text); // texto colado que não cabe na mensagem vira um .txt pendente
+    void OpenChatFile(const ChatAttachment& att); // baixado: abre no Windows (programa: pergunta antes). Sumiu: baixa de novo
+    // Prévia do anexo de texto, uma aberta por vez
+    void ToggleTextPreview(const ChatAttachment& att);
+    void RenderTextPreview(const ChatAttachment& att, const std::string& local_path, float w);
+    std::string text_preview_id_;   // file_id do que está aberto; vazio = nenhum
+    std::string text_preview_path_; // de onde text_preview_ foi lido; vazio = ainda baixando
+    std::string text_preview_;
+    bool text_preview_cut_ = false;
+    void FinishVoiceNote(); // encerra a gravação e manda para o canal onde ela começou
     void InsertIntoComposer(const std::string& piece, bool pad_space);
     void FormatComposer(const char* open, const char* close); // seleção do campo entre os marcadores
     void SetComposerText(const std::string& text);      // troca o texto todo e deixa o cursor no fim
     void BeginEditMessage(const ChatMessage& m);        // abre a edição com o cursor no fim do texto
     ChatRows chat_rows_; // o que já foi calculado de cada mensagem do canal aberto
     std::shared_ptr<const ChannelMessageSnapshot> chat_rows_snap_; // segura a lista para o endereço não ser reaproveitado
+    // Arquivos escolhidos, colados ou soltos que ainda não foram: vão junto com a mensagem, ao apertar Enter
+    struct PendingFile { uint64_t channel_id = 0; std::string path, name; uint64_t size = 0; bool is_image = false; };
+    std::vector<PendingFile> pending_files_;
+    size_t PendingFileCount(uint64_t channel_id) const;
+    void RenderPendingFiles(uint64_t channel_id, float height);
+    bool SendPendingFiles(uint64_t guild_id, uint64_t channel_id, const std::string& caption); // falso: nenhum foi
     std::unordered_map<uint64_t, std::string> chat_drafts_; // texto meio digitado de cada canal
     std::string drafts_owner_; // conta (profile_uuid) dona dos rascunhos
     bool focus_chat_input_ = false;
@@ -446,6 +462,7 @@ private:
     std::string toast_text_;
     ToastKind toast_kind_ = ToastKind::Info;
     uint32_t toast_until_ms_ = 0;
+    uint32_t toast_hold_until_ms_ = 0; // até aqui um aviso que veio do servidor espera a vez
 
     // ---- Recursos extras (app_ui_extras.cpp) ----
     // Confirmação "Tem certeza?" antes de ações sem volta. host diz onde o modal é desenhado:

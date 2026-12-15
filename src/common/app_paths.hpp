@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <string>
 
@@ -25,6 +26,11 @@ std::string GetBannerCachePath();    // %LOCALAPPDATA%\GABCORD\media\banner.dat
 std::string GetAccountMediaDirUtf8(); // %LOCALAPPDATA%\GABCORD\media\contas (fotos das contas fora de uso)
 std::string GetServerFilesDirUtf8(); // %LOCALAPPDATA%\GABCORD\server_files
 std::string GetDownloadsDirUtf8();   // %LOCALAPPDATA%\GABCORD\downloads
+// %LOCALAPPDATA%\GABCORD\colados: prints, textos e áudios gravados aqui só para serem enviados. O que tem mais de 7 dias
+// é apagado na primeira vez que a pasta é usada (antes cada print colado ficava para sempre em downloads)
+std::string GetPastedDirUtf8();
+// Apaga os arquivos (não as subpastas) que não mudam há mais de max_age. Devolve quantos saíram
+size_t RemoveOldFiles(const std::string& utf8_dir, std::chrono::hours max_age);
 std::string GetAppLogPath();         // %LOCALAPPDATA%\GABCORD\gabcord.log
 
 // Logger de diagnóstico rotativo e thread-safe em %LOCALAPPDATA%\GABCORD\gabcord.log (máx. ~256 KiB)
@@ -32,6 +38,11 @@ void AppendAppLog(const std::string& line);
 
 // Sanitizador seguro de nome de arquivo de anexo (remove travessia de diretório, separadores de caminho e caracteres de controle)
 std::string SanitizeAttachmentFilename(const std::string& raw);
+// Arquivo que executa alguma coisa ao ser aberto (.exe, .bat, .lnk, .js...): o app pergunta antes de abrir
+bool IsProgramFilename(const std::string& filename);
+// Marca o arquivo como vindo da internet, como os navegadores fazem: o Windows (SmartScreen, Word) avisa antes de
+// abrir o que for perigoso. Em pendrive FAT não dá para marcar, e tudo bem
+void MarkFileFromInternet(const std::string& utf8_path);
 // Corta o texto em no máximo max_bytes sem partir um caractere UTF-8 no meio
 // (o que sobrar de um caractere incompleto no fim também sai)
 std::string TruncateUtf8(const std::string& s, size_t max_bytes);

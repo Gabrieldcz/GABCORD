@@ -519,6 +519,17 @@ inline void DrawFile(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
     dl->AddLine(ImVec2(c.x - r * 0.36f, c.y + r * 0.38f), ImVec2(c.x + r * 0.20f, c.y + r * 0.38f), col, t * 0.85f);
 }
 
+// Seta em círculo: tentar de novo
+inline void DrawRetry(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
+    const float r = s * 0.42f;
+    const float t = std::max(1.5f, s * 0.12f);
+    dl->PathArcTo(c, r, -0.35f, 4.4f, 16);
+    dl->PathStroke(col, 0, t);
+    const ImVec2 tip(c.x + r * std::cos(-0.35f), c.y + r * std::sin(-0.35f));
+    dl->AddTriangleFilled(ImVec2(tip.x - s * 0.30f, tip.y + s * 0.04f), ImVec2(tip.x + s * 0.20f, tip.y + s * 0.10f),
+                          ImVec2(tip.x + s * 0.02f, tip.y - s * 0.30f), col);
+}
+
 inline void DrawDownload(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
     float r = s * 0.45f;
     float t = std::max(1.7f, s * 0.12f);

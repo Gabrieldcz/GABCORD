@@ -17,6 +17,9 @@ public:
         data_ = (prev && *prev->data_ == cur) ? prev->data_ : std::make_shared<const std::vector<T>>(cur);
     }
 
+    // Aponta para a mesma lista (nada mudou)? Não compara o conteúdo
+    bool Same(const SharedPart& o) const { return data_ == o.data_; }
+
     operator const std::vector<T>&() const { return *data_; }
     const_iterator begin() const { return data_->begin(); }
     const_iterator end() const { return data_->end(); }

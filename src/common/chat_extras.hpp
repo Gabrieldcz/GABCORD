@@ -87,10 +87,23 @@ bool FindChatLink(const std::string& text, size_t pos, size_t& out_begin, size_t
 // ---------------------------------------------------------------------------
 // Corta em até max_bytes sem partir um caractere UTF-8 no meio; se cortou, termina com "..."
 std::string EllipsizeUtf8(const std::string& s, size_t max_bytes);
+// Anexo de texto que dá para ler no próprio chat (.txt, .log, .cfg...)
+bool IsTextFilename(const std::string& filename);
+inline constexpr size_t kTextPreviewMaxFile = 256 * 1024;
+// Começo de um arquivo de texto para mostrar no chat, sempre em UTF-8 válido. Entende UTF-8, UTF-16 do Bloco de Notas e
+// o ANSI antigo. cut = o arquivo tem mais. Devolve vazio se não é texto
+std::string TextFilePreview(const std::string& bytes, size_t max_lines, size_t max_bytes, bool& cut);
 // Prévia de uma linha só: esconde ||spoiler||, troca quebras de linha por espaço e corta com EllipsizeUtf8
 std::string ChatPreviewLine(const std::string& text, size_t max_bytes);
 // Texto para buscar e ordenar: minúsculas e sem acento ("Ação" -> "acao")
 std::string FoldSearchText(const std::string& utf8);
+// Maiúsculas com acento ("Moderação" -> "MODERAÇÃO"); o toupper do C só conhece letra sem acento
+std::string UpperUtf8(const std::string& utf8);
+// O texto colado cabe num campo de buf_size bytes que já tem used bytes? Os \r não contam: o campo joga fora.
+// Quando não cabe o ImGui ignora a colagem inteira, sem avisar
+bool PasteFits(const std::string& pasted, size_t used, size_t buf_size);
+// Até duas iniciais para o círculo de quem não tem foto ("Érica Souza" -> "ÉS"); "G" se o nome não tem letra nenhuma
+std::string NameInitials(const std::string& name);
 
 // "quinta-feira, 10 de dezembro de 2026 às 14:32", no horário deste PC
 std::string FormatFullDate(int64_t epoch_ms);

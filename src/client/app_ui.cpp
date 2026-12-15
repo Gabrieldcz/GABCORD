@@ -499,6 +499,12 @@ bool AppUI::Init(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* ctx, Clie
     if (!nv12_renderer_.Init(device, ctx)) return false;
     CreateLogoTexture(device, core_ ? core_->Config().ui_theme : 0);
     media_cache_.Init(device);
+    media_cache_.SetLoader([core](const std::string& hash, std::vector<uint8_t>& out) { // roda na thread que abre as imagens
+        if (hash.rfind("file:", 0) == 0) return ReadFileBytes(hash.substr(5), 64u * 1024u * 1024u, out); // anexo ainda não enviado
+        if (!core->TryGetMediaBytes(hash, out)) return false;
+        core->ReleaseMediaBytes(hash);
+        return true;
+    });
 
     const auto& cfg = core_->Config();
     std::snprintf(buf_username_, sizeof(buf_username_), "%s", cfg.username.c_str());
@@ -558,27 +564,24 @@ void AppUI::OnEnterBackground() {
 
 ID3D11ShaderResourceView* AppUI::ResolveMediaSrv(const std::string& hash, bool is_banner, uint32_t now_ms) {
     if (!core_ || hash.empty()) return nullptr;
-    if (!media_cache_.HasEntry(hash, is_banner)) {
-        std::vector<uint8_t> raw;
-        if (core_->TryGetMediaBytes(hash, raw) && media_cache_.UploadFromBytes(hash, is_banner, raw)) {
-            core_->ReleaseMediaBytes(hash);
-        }
+    if (!media_cache_.HasEntry(hash, is_banner) && core_->CanLoadMedia(hash)) {
+        media_cache_.Request(is_banner ? MediaKind::Banner : MediaKind::Avatar, hash);
     }
     return media_cache_.GetSrv(hash, is_banner, now_ms);
 }
 
 ID3D11ShaderResourceView* AppUI::ResolveChatPreviewSrv(const std::string& hash, uint32_t now_ms,
-                                                       uint32_t* out_w, uint32_t* out_h) {
+                                                       uint32_t* out_w, uint32_t* out_h, bool large) {
     if (out_w) *out_w = 0;
     if (out_h) *out_h = 0;
     if (!core_ || hash.empty()) return nullptr;
-    if (!media_cache_.HasChatPreview(hash)) {
-        std::vector<uint8_t> raw;
-        if (core_->TryGetMediaBytes(hash, raw) && media_cache_.UploadChatPreview(hash, raw)) {
-            core_->ReleaseMediaBytes(hash);
-        }
+    // Na conversa a foto ocupa no máximo 360x260; a versão grande só é aberta para a tela inteira
+    if (ID3D11ShaderResourceView* srv = media_cache_.GetChatPreviewSrv(hash, now_ms, out_w, out_h, large)) return srv;
+    if (core_->CanLoadMedia(hash)) {
+        if (large) media_cache_.Request(MediaKind::PreviewLarge, hash);
+        else media_cache_.Request(MediaKind::Preview, hash, static_cast<uint32_t>(S(360.0f)), static_cast<uint32_t>(S(260.0f)));
     }
-    return media_cache_.GetChatPreviewSrv(hash, now_ms, out_w, out_h);
+    return large ? media_cache_.GetChatPreviewSrv(hash, now_ms, out_w, out_h) : nullptr; // a pequena enquanto a grande abre
 }
 
 void AppUI::DrawUserAvatar(ImDrawList* dl, ImVec2 center, float radius, uint32_t accent_rgb,
@@ -934,23 +937,35 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
                 // Botão de adicionar amigo / status da amizade
                 if (peer.account_id != 0 && snap.authenticated) {
                     bool is_friend = false;
-                    bool is_pending = false;
+                    const FriendRequestEntry* pending = nullptr;
                     for (const auto& f : snap.friends) if (f.account_id == peer.account_id) { is_friend = true; break; }
-                    for (const auto& r : snap.friend_requests) if (r.account_id == peer.account_id) { is_pending = true; break; }
+                    for (const auto& r : snap.friend_requests) if (r.account_id == peer.account_id) { pending = &r; break; }
 
-                    if (!is_friend && !is_pending && !peer.handle.empty()) {
+                    if (!is_friend && !pending && !peer.handle.empty()) {
                         PushSuccessBtnStyle();
                         if (ImGui::Button("Adicionar amigo", ImVec2(inner_w, S(32.0f)))) {
                             core_->SendFriendRequest(peer.handle);
-                            ShowToast("Pedido de amizade enviado para @" + peer.handle, ToastKind::Success, 2600);
+                            ShowToast("Enviando pedido de amizade...", ToastKind::Info, 1600); // o resultado chega depois
                         }
                         if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                         PopSuccessBtnStyle();
                         ImGui::Dummy(ImVec2(0, S(4.0f)));
-                    } else if (is_pending) {
-                        ImGui::BeginDisabled();
-                        ImGui::Button("Pedido de amizade pendente", ImVec2(inner_w, S(30.0f)));
-                        ImGui::EndDisabled();
+                    } else if (!is_friend && pending && pending->incoming) {
+                        if (font_small_) ImGui::PushFont(font_small_);
+                        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "QUER SER SEU AMIGO");
+                        if (font_small_) ImGui::PopFont();
+                        const float half = (inner_w - S(6.0f)) * 0.5f;
+                        PushSuccessBtnStyle();
+                        if (ImGui::Button("Aceitar", ImVec2(half, S(32.0f)))) core_->RespondFriendRequest(peer.account_id, true);
+                        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                        PopSuccessBtnStyle();
+                        ImGui::SameLine(0, S(6.0f));
+                        if (ImGui::Button("Recusar", ImVec2(half, S(32.0f)))) core_->RespondFriendRequest(peer.account_id, false);
+                        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                        ImGui::Dummy(ImVec2(0, S(4.0f)));
+                    } else if (!is_friend && pending) {
+                        if (ImGui::Button("Cancelar pedido de amizade", ImVec2(inner_w, S(32.0f)))) core_->RespondFriendRequest(peer.account_id, false);
+                        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                         ImGui::Dummy(ImVec2(0, S(4.0f)));
                     }
                 }
@@ -1115,12 +1130,21 @@ void AppUI::RenderUserProfilePopout(const ClientSnapshot& snap, const GuildInfo*
         bool is_self = profile_popout_is_self_;
         if (is_self) {
             live_peer = BuildSelfPeerInfo(snap);
-        } else if (profile_popout_peer_id_ != 0) {
-            for (const auto& p : snap.peers) {
-                if (p.id == profile_popout_peer_id_) {
-                    live_peer = p;
-                    break;
-                }
+        } else {
+            const PeerInfo* now = nullptr;
+            for (const auto& p : snap.peers) if (profile_popout_peer_id_ != 0 && p.id == profile_popout_peer_id_) now = &p;
+            // Trocou de sessão (reconectou, saiu do PC para o celular) ou entrou com o cartão aberto
+            if (!now) now = FindLivePeer(snap.peers, live_peer.account_id);
+            if (now) {
+                live_peer = *now;
+                profile_popout_fallback_ = *now;
+                profile_popout_peer_id_ = now->id;
+            } else if (profile_popout_peer_id_ != 0) {
+                // Saiu: o cartão continuava dizendo "Em canal de voz" e mexendo no volume de ninguém
+                live_peer.online = live_peer.streaming = live_peer.camera_on = false;
+                live_peer.id = 0;
+                live_peer.voice_channel_id = 0;
+                live_peer.activity.clear();
             }
         }
 
@@ -1694,7 +1718,12 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
             ImGui::Dummy(ImVec2(0, S(6.0f)));
 
             const float row_h = S(58.0f);
-            for (const auto& req : snap.friend_requests) {
+            // Recebidos primeiro: são os que esperam uma resposta sua
+            std::vector<const FriendRequestEntry*> reqs;
+            for (const auto& r : snap.friend_requests) if (r.incoming) reqs.push_back(&r);
+            for (const auto& r : snap.friend_requests) if (!r.incoming) reqs.push_back(&r);
+            for (const FriendRequestEntry* rq : reqs) {
+                const FriendRequestEntry& req = *rq;
                 PushId64(req.account_id);
                 ImGui::SetCursorPosX(S(24.0f));
                 ImVec2 rp = ImGui::GetCursorScreenPos();
@@ -1741,17 +1770,24 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
             }
         }
     } else {
-        std::vector<const FriendEntry*> list;
-        for (const auto& f : snap.friends) {
-            if (friends_tab_ == 0 && !f.online) continue;
-            list.push_back(&f);
+        friend_list_.Sync(snap.friends);
+        // Com poucos amigos a busca só ocuparia espaço
+        const bool can_search = snap.friends.size() > 6;
+        if (!can_search) buf_friend_search_[0] = '\0';
+        if (can_search) {
+            ImGui::SetNextItemWidth(content_w);
+            ImGui::InputTextWithHint("##fr_search", "Procurar amigo pelo nome ou @usuário", buf_friend_search_, sizeof(buf_friend_search_));
+            DrawItemFocusBorder(S(8.0f));
+            ImGui::Dummy(ImVec2(0, S(6.0f)));
+            ImGui::SetCursorPosX(S(24.0f));
         }
-        // Online primeiro e depois por nome (sem diferenciar maiúsculas): antes vinha na ordem do servidor
-        std::stable_sort(list.begin(), list.end(), [](const FriendEntry* a, const FriendEntry* b) {
-            if (a->online != b->online) return a->online;
-            return FoldSearchText(a->display_name) < FoldSearchText(b->display_name);
-        });
-        if (list.empty()) {
+        std::string filter = FoldSearchText(buf_friend_search_);
+        while (!filter.empty() && filter.back() == ' ') filter.pop_back();
+        filter.erase(0, filter.find_first_not_of(" @") == std::string::npos ? filter.size() : filter.find_first_not_of(" @"));
+        const std::vector<FriendRow> list = friend_list_.Rows(snap.peers, friends_tab_ == 0, filter);
+        if (list.empty() && !filter.empty()) {
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextSecondary), friends_tab_ == 0 ? "Nenhum amigo online com esse nome." : "Nenhum amigo com esse nome.");
+        } else if (list.empty()) {
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColCardBg));
             ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(kColBorderPane));
             ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, S(10.0f));
@@ -1780,28 +1816,21 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
             ImGui::Dummy(ImVec2(0, S(6.0f)));
 
             const float row_h = S(60.0f);
-            for (const FriendEntry* fr : list) {
+            for (const FriendRow& row : list) {
+                const FriendEntry* fr = row.entry;
                 PushId64(fr->account_id);
                 ImGui::SetCursorPosX(S(24.0f));
                 ImVec2 rp = ImGui::GetCursorScreenPos();
                 const float card_h = row_h - S(4.0f);
                 const float click_w = content_w - S(106.0f);
                 if (ImGui::InvisibleButton("##fr_row", ImVec2(click_w, card_h))) {
-                    PeerInfo fp{};
-                    fp.account_id = fr->account_id;
-                    fp.handle = fr->handle;
-                    fp.username = fr->display_name;
-                    fp.accent_color = fr->accent_color;
-                    fp.banner_color = fr->banner_color;
-                    fp.custom_status = fr->custom_status;
-                    fp.bio = fr->bio;
-                    fp.avatar_hash = fr->avatar_hash;
-                    fp.banner_hash = fr->banner_hash;
-                    fp.online = fr->online;
-                    fp.is_app_owner = fr->is_app_owner;
-                    OpenProfilePopout(fp, false, ImVec2(rp.x + S(260.0f), rp.y), false);
+                    OpenProfilePopout(FriendAsPeer(row), false, ImVec2(rp.x + S(260.0f), rp.y), false);
                 }
                 bool hov = ImGui::IsItemHovered();
+                if (BeginMenuPopup("##fr_ctx", 0)) {
+                    RenderPeerContextMenu(FriendAsPeer(row), nullptr, snap, false);
+                    ImGui::EndPopup();
+                }
                 if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                 ImU32 rbg = hov ? kColHoverRow : kColCardBg;
                 dl->AddRectFilled(rp, ImVec2(rp.x + content_w, rp.y + card_h), rbg, S(10.0f));
@@ -1811,7 +1840,15 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
                 ImVec2 av(rp.x + S(28.0f), rp.y + card_h * 0.5f);
                 DrawUserAvatar(dl, av, S(18.0f), fr->accent_color, fr->display_name, fr->avatar_hash, font_semibold_, now_ms);
                 dl->AddCircleFilled(ImVec2(av.x + S(13.0f), av.y + S(13.0f)), S(5.5f), rbg);
-                dl->AddCircleFilled(ImVec2(av.x + S(13.0f), av.y + S(13.0f)), S(3.8f), fr->online ? kColGreen : kColTextSubtle);
+                ImU32 pcol = row.online ? kColGreen : kColTextSubtle;
+                if (row.online && row.live) {
+                    if (row.live->streaming) pcol = kColLiveRed;
+                    else if (row.live->presence == PresenceStatus::Idle) pcol = kColAmber;
+                    else if (row.live->presence == PresenceStatus::Dnd) pcol = kColRed;
+                }
+                const ImVec2 dot(av.x + S(13.0f), av.y + S(13.0f));
+                if (row.online && row.live && PeerOnMobile(*row.live)) DrawPhoneGlyph(dl, dot, S(10.0f), pcol, rbg);
+                else dl->AddCircleFilled(dot, S(3.8f), pcol);
 
                 // Nome e status cortados antes do botão Remover (status longo passava por cima do botão)
                 const float fr_txt_max_w = std::max(S(60.0f), content_w - S(58.0f) - S(112.0f));
@@ -1822,8 +1859,7 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
                             fr_name.c_str());
                 if (font_semibold_) ImGui::PopFont();
                 if (font_small_) ImGui::PushFont(font_small_);
-                std::string sub = "@" + fr->handle + "  •  " +
-                                  (!fr->custom_status.empty() ? fr->custom_status : (fr->online ? "Online" : "Offline"));
+                std::string sub = "@" + fr->handle + "  •  " + FriendStatusText(row);
                 for (char& c : sub) if (c == '\n' || c == '\r') c = ' ';
                 sub = TruncateToWidth(sub, fr_txt_max_w);
                 dl->AddText(ImVec2(rp.x + S(58.0f), rp.y + S(31.0f)), kColTextMuted, sub.c_str());
@@ -2208,22 +2244,36 @@ void AppUI::HandleDroppedFiles(const std::vector<std::string>& utf8_paths) {
         ShowToast("Entre em um canal de texto para enviar arquivos.", ToastKind::Error);
         return;
     }
-    int started = 0;
+    std::string problem;
     for (const auto& p : utf8_paths) {
-        if (!core_->UploadChatFile(selected_guild_id_, selected_text_channel_id_, p).empty()) {
-            ++started;
+        const auto same = [&](const PendingFile& f) { return f.channel_id == selected_text_channel_id_ && f.path == p; };
+        if (std::any_of(pending_files_.begin(), pending_files_.end(), same)) continue;
+        if (PendingFileCount(selected_text_channel_id_) >= 20) {
+            problem = "Dá para anexar até 20 arquivos por mensagem.";
+            break;
         }
+        PendingFile f;
+        f.channel_id = selected_text_channel_id_;
+        f.path = p;
+        std::string err;
+        if (!ClientCore::CheckUploadFile(p, f.size, err)) {
+            problem = err;
+            continue;
+        }
+        f.name = SanitizeAttachmentFilename(p);
+        f.is_image = IsImageFilename(f.name);
+        pending_files_.push_back(std::move(f));
     }
-    if (started > 0) {
-        ShowToast(started == 1 ? "Enviando arquivo..." : ("Enviando " + std::to_string(started) + " arquivos..."),
-                  ToastKind::Info);
-    }
+    if (!problem.empty()) ShowToast(problem, ToastKind::Error, 3600);
+    focus_chat_input_ = true;
 }
 
 void AppUI::ShowToast(const std::string& msg, ToastKind kind, uint32_t duration_ms) {
     toast_text_ = msg;
     toast_kind_ = kind;
-    toast_until_ms_ = NowSteadyMs() + duration_ms;
+    const uint32_t now = NowSteadyMs();
+    toast_until_ms_ = now + duration_ms;
+    toast_hold_until_ms_ = now + 500; // resposta a um clique: a próxima novidade pode entrar logo
 }
 
 void AppUI::ShowToast(const std::string& msg, uint32_t duration_ms) {
@@ -2308,6 +2358,7 @@ bool AppUI::ConsumePendingFontRebuild() {
 }
 
 void AppUI::ApplyThemeAndFonts(float dpi_scale) {
+    media_cache_.TrimChatPreviews(); // as fotos são abertas do tamanho em que aparecem, e ele muda com o zoom
     os_dpi_scale_ = std::clamp(dpi_scale, 1.0f, 2.25f);
     float user_scale = core_ ? std::clamp(core_->Config().ui_scale, 0.90f, 1.50f) : 1.0f;
     applied_ui_scale_ = user_scale;
@@ -2465,20 +2516,7 @@ ImVec4 AppUI::RgbToImVec4(uint32_t rgb, float alpha) {
                   static_cast<float>(rgb & 0xFF) / 255.0f, alpha);
 }
 
-std::string AppUI::InitialsOf(const std::string& name) {
-    std::string out;
-    bool take = true;
-    for (unsigned char c : name) {
-        if (c == ' ' || c == '-' || c == '_') {
-            take = true;
-        } else if (take && c < 0x80) {
-            out.push_back(static_cast<char>(std::toupper(c)));
-            take = false;
-            if (out.size() >= 2) break;
-        }
-    }
-    return out.empty() ? "G" : out;
-}
+std::string AppUI::InitialsOf(const std::string& name) { return NameInitials(name); }
 
 std::string AppUI::FormatTimeHHMM(int64_t epoch_ms) {
     std::time_t tt = static_cast<std::time_t>(epoch_ms / 1000);
@@ -2564,7 +2602,7 @@ void AppUI::RenderImageLightbox() {
         DrawSoftShadow(ImGui::GetBackgroundDrawList(), wp, ImVec2(wp.x + ws.x, wp.y + ws.y), S(12.0f), dpi_scale_);
 
         uint32_t iw = 0, ih = 0;
-        ID3D11ShaderResourceView* srv = ResolveChatPreviewSrv(lightbox_att_.thumb_hash, NowSteadyMs(), &iw, &ih);
+        ID3D11ShaderResourceView* srv = ResolveChatPreviewSrv(lightbox_att_.thumb_hash, NowSteadyMs(), &iw, &ih, true);
         if (srv && iw > 0 && ih > 0) {
             float avail_w = max_w - S(32.0f);
             float avail_h = max_h - S(84.0f);
@@ -3063,6 +3101,7 @@ void AppUI::Render() {
     }
     if (hwnd_ && GetForegroundWindow() != hwnd_) media_cache_.SetFreezeAnimations(true); // GIF para com a pessoa em outra janela
     media_cache_.DropIdleChatPreviews(20000);
+    media_cache_.Pump();
     icons::BeginFrameTooltips(dpi_scale_, WithAlpha(kColRailBg, 248), kColBorderElev, kColCardBg, kColSidebarBg);
     const uint32_t topo_ver = core_->Audio().DeviceTopologyVersion();
     if (topo_ver != last_audio_topo_ver_) {
@@ -3073,13 +3112,27 @@ void AppUI::Render() {
         }
     }
 
-    std::string note;
-    if (core_->PopNotification(note)) {
+    if (VoiceNoteCache::Playable vn; voice_notes_.TakePlayable(vn)) {
+        if (!vn.ok || !core_->Audio().PlayVoiceNote(vn.id, std::move(vn.audio.pcm_48k_mono), vn.audio.duration_ms, vn.start)) {
+            ShowToast("Não consegui tocar este áudio.", ToastKind::Error, 2600);
+        }
+    }
+
+    // Um de cada vez, com tempo de ler: dois avisos juntos (vários arquivos que falharam) e só o último aparecia.
+    // Enquanto houver aviso na tela o app desenha sem parar, então a fila anda sozinha
+    const uint32_t now_note = NowSteadyMs();
+    if (std::string note; now_note >= toast_hold_until_ms_ && core_->PopNotification(note)) {
         ShowToast(note, 3200);
+        toast_hold_until_ms_ = now_note + 1500;
     }
 
     std::shared_ptr<const ClientSnapshot> snap_ptr = core_->GetSnapshotPtr();
     const ClientSnapshot& snap = *snap_ptr;
+    if (core_->Audio().IsVoiceNoteRecording()) {
+        if (!snap.authenticated) core_->Audio().CancelVoiceNoteRecording(); // saiu da conta: o microfone continuava aberto
+        else if (core_->Audio().GetVoiceNoteRecordingMs() >= kVoiceNoteMaxDurationMs - 250u) FinishVoiceNote(); // em qualquer tela
+    }
+
     VideoTelemetry telem = core_->GetVideoTelemetry();
     EnsureValidSelections(snap);
     UpdateViewedChannel();
@@ -3198,6 +3251,7 @@ void AppUI::Render() {
     }
     if (now_anim_ms < copied_btn_until_ms_) AskRedrawIn(copied_btn_until_ms_ - now_anim_ms);
     if (now_anim_ms < copied_code_until_ms_) AskRedrawIn(copied_code_until_ms_ - now_anim_ms);
+    if (now_anim_ms < toast_hold_until_ms_) AskRedrawIn(toast_hold_until_ms_ - now_anim_ms); // pode haver outro aviso na fila
 
     const GuildInfo* active_guild = nullptr;
     if (snap.conn_state == ConnectionState::Connected) {
@@ -3340,6 +3394,7 @@ void AppUI::Render() {
     icons::RenderPendingTooltip();
     // GIF na tela: próximo quadro na hora em que ele muda
     if (media_cache_.NextGifChangeMs() != 0xFFFFFFFFu) AskRedrawIn(media_cache_.NextGifChangeMs());
+    if (media_cache_.Busy() || voice_notes_.Busy()) AskRedrawIn(33); // foto ou áudio abrindo em segundo plano: aparece assim que ficar pronto
 
     ImGui::End();
 }
@@ -4812,7 +4867,7 @@ void AppUI::RenderCenterArea(const ClientSnapshot& snap, const GuildInfo* active
                         ImVec2(topic_x - S(10.0f), hp.y + hdr_h - S(16.0f)), kColBorderPane, 1.0f);
             std::string sub = !active_text_ch->topic.empty()
                                   ? active_text_ch->topic
-                                  : ("Arquivos sem limite · Chat em tempo real");
+                                  : ("Arquivos de até 100 MB · Chat em tempo real");
             if (font_small_) ImGui::PushFont(font_small_);
             sub = TruncateToWidth(sub, topic_max_w);
             dl->AddText(ImVec2(topic_x, std::round(hp.y + (hdr_h - ImGui::GetTextLineHeight()) * 0.5f)),
@@ -5038,12 +5093,8 @@ void AppUI::RenderCenterArea(const ClientSnapshot& snap, const GuildInfo* active
                             }
                             if (!local_dl.empty()) {
                                 if (ImGui::Button("Abrir", ImVec2(S(74.0f), S(26.0f)))) {
-                                    std::string verified = core_->GetDownloadedFilePath(att.file_id, true);
-                                    if (!verified.empty()) OpenFileWithShell(verified, false);
-                                    else {
-                                        core_->DownloadChatFile(att);
-                                        ShowToast("Arquivo movido — baixando novamente...", ToastKind::Info);
-                                    }
+                                    OpenChatFile(att);
+                                    if (confirm_open_req_) ImGui::CloseCurrentPopup(); // a pergunta abre no lugar da lista
                                 }
                                 if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                                 ImGui::SameLine(0, S(6.0f));
@@ -5192,8 +5243,8 @@ void AppUI::RenderCenterArea(const ClientSnapshot& snap, const GuildInfo* active
                         }
                         if (can_unpin) {
                             if (ImGui::Button("Desafixar", ImVec2(S(92.0f), S(26.0f)))) {
-                                core_->PinChatMessage(active_guild->id, active_text_ch->id, it->id);
-                                ShowToast("Mensagem desafixada!", ToastKind::Info, 1800);
+                                if (core_->PinChatMessage(active_guild->id, active_text_ch->id, it->id))
+                                    ShowToast("Mensagem desafixada!", ToastKind::Info, 1800);
                             }
                             if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                         }
@@ -5301,6 +5352,126 @@ void AppUI::BeginEditMessage(const ChatMessage& m) {
 }
 
 // Emoji e formatação entram onde o cursor estava (antes iam sempre para o fim do texto)
+bool AppUI::PasteTooBig(const WrappedInputState& field, const char* buf, size_t buf_size) {
+    if (!field.active || !ImGui::GetIO().KeyCtrl || !ImGui::IsKeyPressed(ImGuiKey_V, false)) return false;
+    const char* clip = ImGui::GetClipboardText();
+    const size_t sel = static_cast<size_t>(std::abs(field.sel_end - field.sel_start)), used = std::strlen(buf);
+    return clip && !PasteFits(clip, used - std::min(used, sel), buf_size);
+}
+
+void AppUI::OpenChatFile(const ChatAttachment& att) {
+    const std::string path = core_->GetDownloadedFilePath(att.file_id, true);
+    if (path.empty()) {
+        core_->DownloadChatFile(att);
+        ShowToast("Arquivo movido — baixando novamente...", ToastKind::Info);
+        return;
+    }
+    if (!IsProgramFilename(path)) {
+        OpenFileWithShell(path, false);
+        return;
+    }
+    RequestConfirm("Abrir este programa?", "\"" + att.filename + "\" pode mexer no seu computador.\n\nSó abra se você conhece quem mandou e estava esperando o arquivo.",
+                   "Abrir", [path]() { OpenFileWithShell(path, false); });
+}
+
+void AppUI::ToggleTextPreview(const ChatAttachment& att) {
+    const bool close = text_preview_id_ == att.file_id;
+    text_preview_id_ = close ? std::string() : att.file_id;
+    text_preview_path_.clear();
+    text_preview_.clear();
+    if (!close && core_->GetDownloadedFilePath(att.file_id, true).empty()) core_->DownloadChatFile(att);
+}
+
+void AppUI::RenderTextPreview(const ChatAttachment& att, const std::string& local_path, float w) {
+    if (!local_path.empty() && text_preview_path_ != local_path) {
+        text_preview_path_ = local_path;
+        std::ifstream f(PathFromUtf8(local_path), std::ios::binary);
+        std::string bytes(kTextPreviewMaxFile, '\0');
+        f.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        bytes.resize(static_cast<size_t>(std::max<std::streamsize>(0, f.gcount())));
+        text_preview_ = TextFilePreview(bytes, 20, 4000, text_preview_cut_);
+    }
+    std::string text = text_preview_path_.empty() ? "Baixando..." : text_preview_.empty() ? "Arquivo vazio ou que não é de texto." : text_preview_;
+    if (!text_preview_path_.empty() && text_preview_cut_) text += "\n[...] Abra o arquivo para ver o resto.";
+    const bool mono = font_mono_ && !text_preview_.empty();
+    const float pad = S(12.0f), wrap = w - pad * 2.0f;
+    if (mono) ImGui::PushFont(font_mono_);
+    const ImVec2 sz = ImGui::CalcTextSize(text.data(), text.data() + text.size(), false, wrap);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const ImVec2 q(p.x + w, p.y + sz.y + pad * 2.0f);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p, q, kColInputBg, S(8.0f));
+    dl->AddRect(p, q, kColBorderElev, S(8.0f), 0, 1.0f);
+    dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(p.x + pad, p.y + pad), kColTextPrimary, text.data(), text.data() + text.size(), wrap);
+    if (mono) ImGui::PopFont();
+    ImGui::PushID(att.file_id.c_str());
+    if (!text_preview_.empty()) {
+        ImGui::SetCursorScreenPos(ImVec2(q.x - S(34.0f), p.y + S(6.0f)));
+        if (icons::IconButton("##txt_copy", ImVec2(S(28.0f), S(28.0f)), kColActiveRow, kColBlurple,
+                              [this](ImDrawList* d, ImVec2 c, bool) { icons::DrawCopy(d, c, S(13.0f), kColTextPrimary); },
+                              text_preview_cut_ ? "Copiar o que aparece aqui" : "Copiar o texto", S(6.0f))) {
+            ImGui::SetClipboardText(text_preview_.c_str());
+            ShowToast("Texto copiado!", ToastKind::Success, 1600);
+        }
+    }
+    ImGui::PopID();
+    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + S(4.0f)));
+    ImGui::Dummy(ImVec2(0, 0));
+}
+
+void AppUI::AttachTextAsFile(const std::string& text) {
+    std::time_t now_t = std::time(nullptr);
+    std::tm tm_loc{};
+    localtime_s(&tm_loc, &now_t);
+    char fname[64];
+    std::snprintf(fname, sizeof(fname), "\\texto_%04d%02d%02d_%02d%02d%02d.txt", tm_loc.tm_year + 1900, tm_loc.tm_mon + 1, tm_loc.tm_mday,
+                  tm_loc.tm_hour, tm_loc.tm_min, tm_loc.tm_sec);
+    const std::string path = GetPastedDirUtf8() + fname;
+    if (!WriteFileAtomicUtf8(path, text)) {
+        ShowToast("O texto não cabe numa mensagem e não consegui criar o arquivo com ele.", ToastKind::Error, 3600);
+        return;
+    }
+    const size_t before = pending_files_.size();
+    HandleDroppedFiles({path});
+    if (pending_files_.size() > before) ShowToast("O texto não cabe numa mensagem: anexei como arquivo.", ToastKind::Info, 3200);
+}
+
+void AppUI::FinishVoiceNote() {
+    std::vector<float> pcm_48k;
+    uint32_t dur_ms = 0;
+    if (!core_->Audio().StopVoiceNoteRecording(pcm_48k, dur_ms)) {
+        ShowToast("Áudio muito curto para enviar.", ToastKind::Info, 2200);
+        return;
+    }
+    std::vector<uint8_t> wav_bytes;
+    if (!EncodeVoiceNoteWav24k(pcm_48k.data(), pcm_48k.size(), wav_bytes) || wav_bytes.empty()) {
+        ShowToast("Falha ao codificar áudio.", ToastKind::Error, 2600);
+        return;
+    }
+    std::time_t now_t = std::time(nullptr);
+    std::tm tm_loc{};
+    localtime_s(&tm_loc, &now_t);
+    char fname[64];
+    std::snprintf(fname, sizeof(fname), "audio_%04d%02d%02d_%02d%02d%02d.wav",
+                  tm_loc.tm_year + 1900, tm_loc.tm_mon + 1, tm_loc.tm_mday,
+                  tm_loc.tm_hour, tm_loc.tm_min, tm_loc.tm_sec);
+    std::string out_path = GetPastedDirUtf8() + "\\" + fname;
+    if (!WriteFileAtomicUtf8(out_path, wav_bytes.data(), wav_bytes.size())) {
+        ShowToast("Não foi possível salvar arquivo de áudio.", ToastKind::Error, 2800);
+        return;
+    }
+    const uint64_t target_gid = voice_rec_guild_id_;
+    const uint64_t target_cid = voice_rec_channel_id_;
+    std::string tid = core_->UploadChatFile(target_gid, target_cid, out_path, "");
+    if (!tid.empty()) {
+        ShowToast("Enviando mensagem de áudio...", ToastKind::Success, 2000);
+    } else {
+        // Sem conexão: a gravação não se perde, espera na bandeja do canal em que foi feita
+        pending_files_.push_back({target_cid, out_path, fname, wav_bytes.size(), false});
+        ShowToast("Sem conexão agora. O áudio ficou guardado no canal para você mandar depois.", ToastKind::Error, 4000);
+    }
+}
+
 void AppUI::InsertIntoComposer(const std::string& piece, bool pad_space) {
     std::string txt = buf_chat_input_;
     const size_t at = InsertTextAtCursor(txt, static_cast<size_t>(std::max(0, composer_.cursor)), piece,
@@ -5537,7 +5708,10 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     const float transfer_row_h = S(48.0f);
     const float transfer_strip_h = strip_transfers.empty()
                                        ? 0.0f
-                                       : (std::min<size_t>(strip_transfers.size(), 3u) * transfer_row_h + S(8.0f));
+                                       : (std::min<size_t>(strip_transfers.size(), 3u) * transfer_row_h + S(8.0f)) +
+                                             (strip_transfers.size() > 3 ? S(26.0f) : 0.0f);
+    const size_t pending_n = PendingFileCount(active_text_ch->id);
+    const float pending_h = pending_n == 0 ? 0.0f : S(72.0f);
     const float search_bar_h = show_chat_search_ ? S(50.0f) : 0.0f;
     const float reply_bar_h = (replying_to_msg_id_ != 0) ? S(38.0f) : 0.0f;
 
@@ -5556,7 +5730,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     const float composer_h = S(76.0f) + static_cast<float>(composer_extra_lines) * ImGui::GetTextLineHeight();
     float cur_pane_y = ImGui::GetCursorPosY();
     const float feed_h = std::max(S(80.0f), ImGui::GetContentRegionAvail().y - mini_call_h - search_bar_h - composer_h -
-                                                transfer_strip_h - reply_bar_h - typing_bar_h);
+                                                transfer_strip_h - pending_h - reply_bar_h - typing_bar_h);
 
     // Minibanner interativo da call ativa ao navegar pelos textos estando em call de voz (v2.2)
     if (show_mini_call_bar) {
@@ -5767,7 +5941,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                                "Bem-vindo a #%s", active_text_ch->name.c_str());
             if (font_title_) ImGui::PopFont();
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextSecondary),
-                               "Este é o início do canal #%s em %s. Converse, mencione com @ ou arraste arquivos sem limite de tamanho.",
+                               "Este é o início do canal #%s em %s. Converse, mencione com @ ou arraste arquivos de até 100 MB.",
                                active_text_ch->name.c_str(), active_guild->name.c_str());
             ImGui::PopTextWrapPos();
             ImGui::EndGroup();
@@ -6118,6 +6292,9 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             }
             // Multilinha como o campo de mensagem: Enter salva, Shift+Enter quebra a linha, e o texto comprido
             // quebra sozinho na borda em vez de sumir para a direita
+            if (PasteTooBig(edit_input_, buf_edit_msg_, sizeof(buf_edit_msg_))) {
+                ShowToast("O texto colado não cabe na mensagem.", ToastKind::Error, 2600);
+            }
             const bool save_edit = InputTextWrapped("##edit_msg_in", buf_edit_msg_, sizeof(buf_edit_msg_),
                                                     std::max(S(140.0f), feed_avail_w - S(94.0f)), 10,
                                                     ImGui::GetStyle().FramePadding, edit_input_);
@@ -6142,12 +6319,21 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                                   std::to_string(kChatMessageMaxBytes) + "). Corte um pouco para salvar.",
                               ToastKind::Error, 3600);
                     focus_edit_input_ = true; // continua editando (antes a edição sumia sem aviso)
-                } else {
-                    if (!new_txt.empty() && new_txt != m.content) {
-                        core_->EditChatMessage(active_guild->id, active_text_ch->id, m.id, new_txt);
-                        ShowToast("Mensagem editada!", ToastKind::Success, 1800);
-                    }
+                } else if (new_txt.empty() && m.attachments.empty()) {
+                    // Apagou o texto todo: a edição fechava e a mensagem continuava lá, sem explicação
+                    const uint64_t gid = active_guild->id, cid = active_text_ch->id, mid = m.id;
+                    RequestConfirm("Apagar mensagem", "Você tirou todo o texto. Quer apagar a mensagem?", "Apagar",
+                                   [this, gid, cid, mid]() { core_->DeleteChatMessage(gid, cid, mid); });
                     editing_msg_id_ = 0;
+                } else {
+                    new_txt = ReplaceEmojiNames(new_txt); // :fogo: vira o emoji, como ao enviar
+                    const bool changed = !new_txt.empty() && new_txt != m.content;
+                    if (changed && !core_->EditChatMessage(active_guild->id, active_text_ch->id, m.id, new_txt)) {
+                        focus_edit_input_ = true; // sem conexão: o texto continua no campo
+                    } else {
+                        if (changed) ShowToast("Mensagem editada!", ToastKind::Success, 1800);
+                        editing_msg_id_ = 0;
+                    }
                 }
             }
             if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -6258,11 +6444,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 }
                 if (!local_dl.empty()) {
                     ImGui::Separator();
-                    if (ImGui::MenuItem("Abrir arquivo")) {
-                        std::string ver = core_->GetDownloadedFilePath(att.file_id, true);
-                        if (!ver.empty()) OpenFileWithShell(ver, false);
-                        else { core_->DownloadChatFile(att); ShowToast("Arquivo movido — baixando novamente...", ToastKind::Info); }
-                    }
+                    if (ImGui::MenuItem("Abrir arquivo")) OpenChatFile(att);
                     if (ImGui::MenuItem("Mostrar na pasta")) {
                         std::string ver = core_->GetDownloadedFilePath(att.file_id, true);
                         if (!ver.empty()) OpenFileWithShell(ver, true);
@@ -6275,7 +6457,12 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             if (att.is_image && !att.thumb_hash.empty()) {
                 uint32_t iw = 0, ih = 0;
                 ID3D11ShaderResourceView* psrv = ResolveChatPreviewSrv(att.thumb_hash, now_ms_chat, &iw, &ih);
-                if (psrv || media_cache_.ChatPreviewSize(att.thumb_hash, iw, ih)) {
+                bool known = psrv || media_cache_.ChatPreviewSize(att.thumb_hash, iw, ih);
+                if (!known && media_cache_.IsLoading(MediaKind::Preview, att.thumb_hash)) {
+                    iw = 640; ih = 360; // abrindo pela primeira vez: guarda o lugar de um print de tela (16:9)
+                    known = true;
+                }
+                if (known) {
                     const float sc = std::min({std::min(S(360.0f), max_card_w) / static_cast<float>(iw), S(260.0f) / static_cast<float>(ih), 1.0f});
                     const float dw = std::max(S(64.0f), std::round(static_cast<float>(iw) * sc));
                     const float dh = std::max(S(48.0f), std::round(static_cast<float>(ih) * sc));
@@ -6342,7 +6529,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 }
             }
 
-            if (IsVoiceAudioFilename(att.filename)) {
+            const bool is_music = IsChatMusicFilename(att.filename) && att.size_bytes <= kChatMusicMaxBytes;
+            if (IsVoiceAudioFilename(att.filename) || is_music) {
                 // Card caprichado de mensagem de voz inline estilo Discord/WhatsApp (download automático em 1 clique + forma de onda interativa de 32 barras!)
                 auto format_mmss = [](uint32_t ms) -> std::string {
                     uint32_t sec = (ms + 499u) / 1000u;
@@ -6351,27 +6539,24 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                     return b;
                 };
 
-                // Decodifica sob demanda a mensagem de voz .wav local para o cache em memória (limitado a 12 clipes decodificados)
-                CachedVoiceNote* vcache = nullptr;
-                if (!local_dl.empty()) {
-                    auto vit = voice_note_cache_.find(att.file_id);
-                    if (vit == voice_note_cache_.end() || vit->second.local_path != local_dl) {
-                        if (voice_note_cache_.size() >= 12u) {
-                            voice_note_cache_.clear();
-                        }
-                        CachedVoiceNote entry;
-                        entry.local_path = local_dl;
-                        entry.ready = LoadVoiceNoteWavFile(local_dl, entry.decoded);
-                        entry.failed = !entry.ready;
-                        vcache = &(voice_note_cache_[att.file_id] = std::move(entry));
-                    } else {
-                        vcache = &vit->second;
+                VoiceNoteCache::Info vinfo;
+                if (!local_dl.empty()) vinfo = voice_notes_.Get(att.file_id, local_dl);
+                const bool vready = !local_dl.empty() && vinfo.state == VoiceNoteCache::State::Ready;
+                const bool vfailed = !local_dl.empty() && vinfo.state == VoiceNoteCache::State::Failed;
+                // Ouvir a partir de frac: baixa antes se precisar. WAV que o app não sabe abrir vai para o tocador do Windows
+                const auto listen = [&](float frac) {
+                    if (local_dl.empty()) {
+                        pending_autoplay_voice_file_id_ = att.file_id;
+                        core_->DownloadChatFile(att);
+                    } else if (vfailed) {
+                        OpenFileWithShell(local_dl, false);
+                    } else if (!voice_notes_.WaitingPlay(att.file_id)) {
+                        voice_notes_.RequestPlay(att.file_id, local_dl, frac);
                     }
-                    if (pending_autoplay_voice_file_id_ == att.file_id && vcache && vcache->ready) {
-                        core_->Audio().PlayVoiceNote(att.file_id, vcache->decoded.pcm_48k_mono,
-                                                     vcache->decoded.duration_ms, 0.0f);
-                        pending_autoplay_voice_file_id_.clear();
-                    }
+                };
+                if (pending_autoplay_voice_file_id_ == att.file_id && !local_dl.empty()) {
+                    pending_autoplay_voice_file_id_.clear();
+                    if (!vfailed) listen(0.0f);
                 }
 
                 const auto vp_state = core_->Audio().GetVoiceNotePlaybackState();
@@ -6409,12 +6594,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                         if (pending_autoplay_voice_file_id_ == att.file_id) pending_autoplay_voice_file_id_.clear();
                     } else if (is_this_active) {
                         core_->Audio().TogglePauseVoiceNote();
-                    } else if (vcache && vcache->ready) {
-                        core_->Audio().PlayVoiceNote(att.file_id, vcache->decoded.pcm_48k_mono,
-                                                     vcache->decoded.duration_ms, 0.0f);
                     } else {
-                        pending_autoplay_voice_file_id_ = att.file_id;
-                        core_->DownloadChatFile(att);
+                        listen(0.0f);
                     }
                 }
 
@@ -6433,12 +6614,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                     float frac = std::clamp((ImGui::GetIO().MousePos.x - wave_x0) / std::max(1.0f, wave_w), 0.0f, 0.995f);
                     if (is_this_active) {
                         core_->Audio().SeekVoiceNote(frac);
-                    } else if (vcache && vcache->ready) {
-                        core_->Audio().PlayVoiceNote(att.file_id, vcache->decoded.pcm_48k_mono,
-                                                     vcache->decoded.duration_ms, frac);
-                    } else if (!active_dl) {
-                        pending_autoplay_voice_file_id_ = att.file_id;
-                        core_->DownloadChatFile(att);
+                    } else if (!active_dl && (!vfailed || ImGui::IsItemClicked())) {
+                        listen(frac);
                     }
                 }
                 if (BeginMenuPopup("##vn_ctx", 0)) {
@@ -6468,7 +6645,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 const float bar_w = std::max(S(2.4f), bar_slot * 0.58f);
                 const float bar_cy = wave_y0 + wave_h * 0.5f;
                 for (int bi = 0; bi < 32; ++bi) {
-                    const float amp = (vcache && vcache->ready) ? vcache->decoded.waveform_bars[static_cast<size_t>(bi)] : kDefaultWave[bi];
+                    const float amp = vready ? vinfo.bars[static_cast<size_t>(bi)] : kDefaultWave[bi];
                     const float bh = std::max(S(4.0f), amp * wave_h);
                     const float bx0 = wave_x0 + static_cast<float>(bi) * bar_slot + (bar_slot - bar_w) * 0.5f;
                     const float bfrac = (static_cast<float>(bi) + 0.5f) / 32.0f;
@@ -6488,18 +6665,24 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 // Linha de metadados embaixo (duração / tempo de reprodução ao vivo)
                 if (font_small_) ImGui::PushFont(font_small_);
                 std::string vmeta;
+                // Áudio gravado no app não precisa do nome do arquivo; música e o resto, sim
+                std::string vtitle = "Mensagem de áudio";
+                const uint32_t guess_ms = VoiceNoteDurationFromSize(att.filename, att.size_bytes);
+                if (is_music || att.filename.rfind("audio_", 0) != 0) vtitle = TruncateToWidth(att.filename, wave_w - S(150.0f));
                 if (active_dl) {
                     char pb[48];
                     std::snprintf(pb, sizeof(pb), "Carregando áudio... %.0f%%", dl_prog * 100.0f);
                     vmeta = pb;
-                } else if (vcache && vcache->ready) {
+                } else if (vready) {
                     if (is_this_active) {
-                        vmeta = format_mmss(vp_state.position_ms) + " / " + format_mmss(vcache->decoded.duration_ms);
+                        vmeta = format_mmss(vp_state.position_ms) + " / " + format_mmss(vinfo.duration_ms);
                     } else {
-                        vmeta = "Mensagem de áudio  •  " + format_mmss(vcache->decoded.duration_ms);
+                        vmeta = vtitle + "  •  " + format_mmss(vinfo.duration_ms);
                     }
+                } else if (vfailed) {
+                    vmeta = (is_music ? vtitle : std::string("Áudio em outro formato")) + "  •  Clique para abrir no Windows";
                 } else {
-                    vmeta = "Mensagem de áudio  •  " + FormatHumanBytes(att.size_bytes) + "  •  Clique para ouvir";
+                    vmeta = vtitle + "  •  " + (local_dl.empty() ? (guess_ms ? format_mmss(guess_ms) : FormatHumanBytes(att.size_bytes)) + "  •  Clique para ouvir" : std::string("Abrindo..."));
                 }
                 std::string vm_trunc = TruncateToWidth(vmeta, wave_w);
                 dl->AddText(ImVec2(wave_x0, vp0.y + S(42.0f)), is_this_playing ? kColTextPrimary : kColTextMuted, vm_trunc.c_str());
@@ -6552,13 +6735,17 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             if (font_small_) ImGui::PushFont(font_small_);
             std::string meta = FileExtensionUpper(att.filename) + "  •  " + FormatHumanBytes(att.size_bytes);
             if (!local_dl.empty()) meta += "  •  Baixado";
+            const bool readable = IsTextFilename(att.filename) && att.size_bytes <= kTextPreviewMaxFile;
+            const bool reading = readable && text_preview_id_ == att.file_id;
+            if (readable) meta += reading ? "  •  Clique para fechar" : "  •  Clique para ler";
             dl->AddText(ImVec2(text_x, fp.y + S(31.0f)), !local_dl.empty() ? kColGreen : kColTextMuted, meta.c_str());
             if (font_small_) ImGui::PopFont();
 
             // Retângulo invisível de hover sobre o nome do arquivo, para o tooltip com o nome completo + menu de contexto Salvar como
             ImGui::SetCursorScreenPos(ImVec2(text_x, fp.y + S(8.0f)));
             ImGui::SetNextItemAllowOverlap();
-            ImGui::InvisibleButton("##att_info", ImVec2(max_fn_w, S(40.0f)));
+            if (ImGui::InvisibleButton("##att_info", ImVec2(max_fn_w, S(40.0f))) && readable) ToggleTextPreview(att);
+            if (readable && ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             if (ImGui::IsItemHovered() && fn_trunc != att.filename) {
                 std::string sz_sub = FormatHumanBytes(att.size_bytes) + " · clique direito para mais opções";
                 icons::ShowItemTooltip(att.filename.c_str(), sz_sub.c_str());
@@ -6587,9 +6774,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                                       [this](ImDrawList* d, ImVec2 c, bool) {
                                           icons::DrawFullscreen(d, c, S(13.0f), kColTextPrimary);
                                       }, "Abrir arquivo", S(6.0f))) {
-                    std::string ver = core_->GetDownloadedFilePath(att.file_id, true);
-                    if (!ver.empty()) OpenFileWithShell(ver, false);
-                    else { core_->DownloadChatFile(att); ShowToast("Arquivo movido — baixando novamente...", ToastKind::Info); }
+                    OpenChatFile(att);
                 }
                 ImGui::SetCursorScreenPos(ImVec2(fp.x + max_card_w - S(38.0f), fp.y + S(14.0f)));
                 if (icons::IconButton("##att_dir", ImVec2(S(28.0f), S(28.0f)), kColActiveRow, kColHoverRow,
@@ -6612,6 +6797,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             }
 
             ImGui::SetCursorScreenPos(ImVec2(fp.x, fp.y + fch + S(4.0f)));
+            if (reading) RenderTextPreview(att, local_dl, max_card_w);
             ImGui::PopID();
         }
 
@@ -6875,7 +7061,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         const uint64_t cid = active_text_ch->id;
         const uint64_t mid = dm.id;
         auto do_delete = [this, gid, cid, mid]() {
-            core_->DeleteChatMessage(gid, cid, mid);
+            if (!core_->DeleteChatMessage(gid, cid, mid)) return;
             if (editing_msg_id_ == mid) editing_msg_id_ = 0;
             if (replying_to_msg_id_ == mid) replying_to_msg_id_ = 0;
             if (hovered_msg_id_ == mid) hovered_msg_id_ = 0;
@@ -6982,8 +7168,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                                   [this, pinned = hm.pinned](ImDrawList* d, ImVec2 c, bool h) {
                                       icons::DrawPin(d, c, S(16.5f), pinned ? kColAmber : (h ? kColTextPrimary : kColTextSecondary));
                                   }, hm.pinned ? "Desafixar mensagem" : "Fixar mensagem", S(6.0f))) {
-                core_->PinChatMessage(active_guild->id, active_text_ch->id, hm.id);
-                ShowToast(hm.pinned ? "Mensagem desafixada!" : "Mensagem fixada!", ToastKind::Success, 1800);
+                if (core_->PinChatMessage(active_guild->id, active_text_ch->id, hm.id))
+                    ShowToast(hm.pinned ? "Mensagem desafixada!" : "Mensagem fixada!", ToastKind::Success, 1800);
             }
             bx += ib_sz + ib_gap;
         }
@@ -7060,8 +7246,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 BeginEditMessage(*cm);
             }
             if (can_pin && ImGui::MenuItem(cm->pinned ? "Desafixar mensagem" : "Fixar mensagem")) {
-                core_->PinChatMessage(active_guild->id, active_text_ch->id, cm->id);
-                ShowToast(cm->pinned ? "Mensagem desafixada!" : "Mensagem fixada!", ToastKind::Success, 1800);
+                if (core_->PinChatMessage(active_guild->id, active_text_ch->id, cm->id))
+                    ShowToast(cm->pinned ? "Mensagem desafixada!" : "Mensagem fixada!", ToastKind::Success, 1800);
             }
             if (!ctx_menu_link_.empty() && ImGui::MenuItem("Copiar link")) {
                 ImGui::SetClipboardText(ctx_menu_link_.c_str());
@@ -7270,8 +7456,14 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                             : 0.0f;
             char stxt[192];
             if (tr.failed) {
-                std::snprintf(stxt, sizeof(stxt), "%s — %s", tr.filename.c_str(),
-                              tr.error.empty() ? "Falha na transferência" : tr.error.c_str());
+                // O motivo quase sempre já começa com o nome do arquivo
+                if (tr.error.rfind(tr.filename, 0) == 0) std::snprintf(stxt, sizeof(stxt), "%s", tr.error.c_str());
+                else std::snprintf(stxt, sizeof(stxt), "%s — %s", tr.filename.c_str(),
+                                   tr.error.empty() ? "Falha na transferência" : tr.error.c_str());
+            } else if (tr.queued) {
+                std::snprintf(stxt, sizeof(stxt), "%s %s  •  %s",
+                              snap.conn_state == ConnectionState::Connected ? "Na fila:" : "Esperando a conexão:", tr.filename.c_str(),
+                              FormatHumanBytes(tr.total_bytes).c_str());
             } else {
                 std::snprintf(stxt, sizeof(stxt), "%s %s  •  %s / %s  •  %.1f MB/s (%.0f%%)",
                               tr.is_upload ? "Enviando:" : "Baixando:",
@@ -7281,16 +7473,25 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                               tr.speed_mbps, pct * 100.0f);
             }
             if (font_small_) ImGui::PushFont(font_small_);
-            std::string strunc = TruncateToWidth(stxt, cw - S(46.0f));
+            std::string strunc = TruncateToWidth(stxt, cw - S(tr.failed ? 76.0f : 46.0f));
             tdl->AddText(ImVec2(tp.x + S(12.0f), tp.y + S(6.0f)), tr.failed ? kColRed : kColTextPrimary, strunc.c_str());
             if (font_small_) ImGui::PopFont();
 
             ImVec2 pb0(tp.x + S(12.0f), tp.y + ch - S(9.0f));
             ImVec2 pb1(tp.x + cw - S(40.0f), tp.y + ch - S(4.0f));
             tdl->AddRectFilled(pb0, pb1, kColInputBg, S(2.5f));
-            tdl->AddRectFilled(pb0, ImVec2(pb0.x + (pb1.x - pb0.x) * pct, pb1.y),
+            if (pct > 0.0f) tdl->AddRectFilled(pb0, ImVec2(pb0.x + (pb1.x - pb0.x) * pct, pb1.y),
                                tr.failed ? kColRed : (tr.is_upload ? kColBlurple : kColGreen), S(2.5f));
 
+            if (tr.failed) {
+                ImGui::SetCursorScreenPos(ImVec2(tp.x + cw - S(62.0f), tp.y + (ch - S(24.0f)) * 0.5f));
+                if (icons::IconButton("##tr_retry", ImVec2(S(24.0f), S(24.0f)), 0, kColHoverRow,
+                                      [this](ImDrawList* d, ImVec2 c, bool h) {
+                                          icons::DrawRetry(d, c, S(13.0f), h ? kColTextPrimary : kColTextSecondary);
+                                      }, "Tentar de novo", S(5.0f))) {
+                    core_->RetryFileTransfer(tr.transfer_id);
+                }
+            }
             ImGui::SetCursorScreenPos(ImVec2(tp.x + cw - S(32.0f), tp.y + (ch - S(24.0f)) * 0.5f));
             if (icons::IconButton("##tr_x", ImVec2(S(24.0f), S(24.0f)), 0, kColHoverRow,
                                   [this](ImDrawList* d, ImVec2 c, bool h) {
@@ -7301,8 +7502,28 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             }
             ImGui::PopID();
         }
+        if (strip_transfers.size() > show_n) {
+            const size_t more = strip_transfers.size() - show_n;
+            if (font_small_) ImGui::PushFont(font_small_);
+            ImGui::SetCursorPos(ImVec2(S(28.0f), S(5.0f) + static_cast<float>(show_n) * transfer_row_h));
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), more == 1 ? "e mais 1 arquivo" : "e mais %zu arquivos", more);
+            ImGui::SameLine(0.0f, S(10.0f));
+            if (ImGui::Button("Cancelar todos", ImVec2(0.0f, S(22.0f)))) {
+                for (const auto& tr : strip_transfers) {
+                    if (tr.active) core_->CancelFileTransfer(tr.transfer_id);
+                    else core_->DismissFileTransfer(tr.transfer_id);
+                }
+            }
+            if (font_small_) ImGui::PopFont();
+        }
         ImGui::EndChild();
         cur_pane_y += transfer_strip_h;
+    }
+    if (pending_n != 0) {
+        ImGui::SetCursorPosY(cur_pane_y);
+        RenderPendingFiles(active_text_ch->id, pending_h);
+        cur_pane_y += pending_h;
     }
 
     // Campo de mensagem flutuante arredondado com botões de 44px de anexar, formatar, digitar, gravar mensagem de voz e enviar!
@@ -7314,118 +7535,92 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
     const bool is_recording_voice = core_->Audio().IsVoiceNoteRecording();
     if (is_recording_voice) {
-        auto finish_and_send_voice = [&]() {
-            std::vector<float> pcm_48k;
-            uint32_t dur_ms = 0;
-            if (!core_->Audio().StopVoiceNoteRecording(pcm_48k, dur_ms)) {
-                ShowToast("Áudio muito curto para enviar.", ToastKind::Info, 2200);
-                return;
-            }
-            std::vector<uint8_t> wav_bytes;
-            if (!EncodeVoiceNoteWav24k(pcm_48k.data(), pcm_48k.size(), wav_bytes) || wav_bytes.empty()) {
-                ShowToast("Falha ao codificar áudio.", ToastKind::Error, 2600);
-                return;
-            }
-            std::time_t now_t = std::time(nullptr);
-            std::tm tm_loc{};
-            localtime_s(&tm_loc, &now_t);
-            char fname[64];
-            std::snprintf(fname, sizeof(fname), "audio_%04d%02d%02d_%02d%02d%02d.wav",
-                          tm_loc.tm_year + 1900, tm_loc.tm_mon + 1, tm_loc.tm_mday,
-                          tm_loc.tm_hour, tm_loc.tm_min, tm_loc.tm_sec);
-            std::string out_path = GetDownloadsDirUtf8() + "\\" + fname;
-            if (!WriteFileAtomicUtf8(out_path, wav_bytes.data(), wav_bytes.size())) {
-                ShowToast("Não foi possível salvar arquivo de áudio.", ToastKind::Error, 2800);
-                return;
-            }
-            const uint64_t target_gid = voice_rec_guild_id_ ? voice_rec_guild_id_ : active_guild->id;
-            const uint64_t target_cid = voice_rec_channel_id_ ? voice_rec_channel_id_ : active_text_ch->id;
-            std::string tid = core_->UploadChatFile(target_gid, target_cid, out_path, "");
-            if (!tid.empty()) {
-                ShowToast("Enviando mensagem de áudio...", ToastKind::Success, 2000);
-            } else {
-                ShowToast("Falha ao enviar mensagem de áudio.", ToastKind::Error, 2800);
-            }
-        };
 
         const uint32_t rec_ms = core_->Audio().GetVoiceNoteRecordingMs();
-        if (rec_ms >= kVoiceNoteMaxDurationMs - 250u) {
-            finish_and_send_voice();
-        } else {
-            // Esquerda: botão de cancelar gravação
-            ImGui::SetCursorPos(ImVec2(S(16.0f), cy));
-            if (icons::IconButton("##rec_cancel", ImVec2(btn_sz, btn_sz),
-                                  IM_COL32(218, 55, 60, 46), kColLiveRed,
-                                  [this](ImDrawList* d, ImVec2 c, bool h) {
-                                      icons::DrawTrash(d, c, S(19.0f), h ? IM_COL32(255, 255, 255, 255) : kColRed);
-                                  }, "Cancelar gravação (ESC)", S(11.0f), IM_COL32(239, 71, 76, 130)) ||
-                ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-                core_->Audio().CancelVoiceNoteRecording();
-                ShowToast("Gravação cancelada.", ToastKind::Info, 1600);
-            }
-
-            // Centro: pílula com forma de onda animada ao vivo e cronômetro
-            const float send_btn_w = S(128.0f);
-            const float pill_w = std::max(S(140.0f), w - S(32.0f) - btn_sz - send_btn_w - S(18.0f));
-            ImGui::SameLine(0.0f, S(9.0f));
-            ImGui::SetCursorPosY(cy);
-            ImVec2 rp0 = ImGui::GetCursorScreenPos();
-            ImVec2 rp1(rp0.x + pill_w, rp0.y + btn_sz);
-            ImDrawList* rdl = ImGui::GetWindowDrawList();
-            const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(NowSteadyMs() % 100000u) * 0.008f);
-            rdl->AddRectFilled(rp0, rp1, kColCardBg, S(11.0f));
-            rdl->AddRect(rp0, rp1, IM_COL32(239, 71, 76, static_cast<int>(125 + pulse * 105)), S(11.0f), 0, 1.4f);
-
-            // Bolinha vermelha pulsante de REC
-            const float rcy = rp0.y + btn_sz * 0.5f;
-            rdl->AddCircleFilled(ImVec2(rp0.x + S(18.0f), rcy), S(5.5f),
-                                 IM_COL32(239, 71, 76, static_cast<int>(140 + pulse * 115)), 16);
-
-            // Cronômetro ao vivo MM:SS
-            uint32_t rec_sec = rec_ms / 1000u;
-            char tbuf[32];
-            std::snprintf(tbuf, sizeof(tbuf), "%u:%02u", rec_sec / 60u, rec_sec % 60u);
-            if (font_semibold_) ImGui::PushFont(font_semibold_);
-            ImVec2 tsz = ImGui::CalcTextSize(tbuf);
-            rdl->AddText(ImVec2(rp0.x + S(32.0f), std::round(rcy - tsz.y * 0.5f)), kColTextPrimary, tbuf);
-            if (font_semibold_) ImGui::PopFont();
-
-            // 24 barras de nível de áudio ao vivo em tempo real
-            const auto bars = core_->Audio().GetVoiceNoteLiveBars();
-            const float bx_start = rp0.x + S(82.0f);
-            const float right_label_reserve = (pill_w >= S(360.0f)) ? S(116.0f) : S(14.0f);
-            const float bars_w = std::max(S(64.0f), pill_w - S(82.0f) - right_label_reserve);
-            const float slot_w = bars_w / static_cast<float>(bars.size());
-            const float bw = std::max(S(2.4f), slot_w * 0.56f);
-            const float max_bh = btn_sz - S(16.0f);
-            for (size_t bi = 0; bi < bars.size(); ++bi) {
-                const float bh = std::max(S(4.0f), bars[bi] * max_bh);
-                const float bx = bx_start + static_cast<float>(bi) * slot_w + (slot_w - bw) * 0.5f;
-                rdl->AddRectFilled(ImVec2(bx, rcy - bh * 0.5f), ImVec2(bx + bw, rcy + bh * 0.5f),
-                                   kColBlurpleHov, bw * 0.5f);
-            }
-            if (pill_w >= S(360.0f)) {
-                if (font_small_) ImGui::PushFont(font_small_);
-                const char* hint_rec = "Gravando...";
-                ImVec2 hsz = ImGui::CalcTextSize(hint_rec);
-                rdl->AddText(ImVec2(rp1.x - hsz.x - S(14.0f), std::round(rcy - hsz.y * 0.5f)), kColTextMuted, hint_rec);
-                if (font_small_) ImGui::PopFont();
-            }
-            ImGui::Dummy(ImVec2(pill_w, btn_sz));
-
-            // Direita: botão de enviar mensagem de voz
-            ImGui::SameLine(0.0f, S(9.0f));
-            ImGui::SetCursorPosY(cy);
-            PushSuccessBtnStyle();
-            if (font_semibold_) ImGui::PushFont(font_semibold_);
-            if (ImGui::Button("Enviar áudio##rec_send", ImVec2(send_btn_w, btn_sz)) ||
-                ImGui::IsKeyPressed(ImGuiKey_Enter, false)) {
-                finish_and_send_voice();
-            }
-            if (font_semibold_) ImGui::PopFont();
-            if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            PopSuccessBtnStyle();
+        // Com janela ou menu aberto, Enter e Esc são dele: Esc fechava a busca rápida e jogava fora a gravação
+        const bool keys_free = !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+        // Esquerda: botão de cancelar gravação
+        ImGui::SetCursorPos(ImVec2(S(16.0f), cy));
+        if (icons::IconButton("##rec_cancel", ImVec2(btn_sz, btn_sz),
+                              IM_COL32(218, 55, 60, 46), kColLiveRed,
+                              [this](ImDrawList* d, ImVec2 c, bool h) {
+                                  icons::DrawTrash(d, c, S(19.0f), h ? IM_COL32(255, 255, 255, 255) : kColRed);
+                              }, "Cancelar gravação (ESC)", S(11.0f), IM_COL32(239, 71, 76, 130)) ||
+            (keys_free && ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
+            core_->Audio().CancelVoiceNoteRecording();
+            ShowToast("Gravação cancelada.", ToastKind::Info, 1600);
         }
+
+        // Centro: pílula com forma de onda animada ao vivo e cronômetro
+        const float send_btn_w = S(128.0f);
+        const float pill_w = std::max(S(140.0f), w - S(32.0f) - btn_sz - send_btn_w - S(18.0f));
+        ImGui::SameLine(0.0f, S(9.0f));
+        ImGui::SetCursorPosY(cy);
+        ImVec2 rp0 = ImGui::GetCursorScreenPos();
+        ImVec2 rp1(rp0.x + pill_w, rp0.y + btn_sz);
+        ImDrawList* rdl = ImGui::GetWindowDrawList();
+        const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(NowSteadyMs() % 100000u) * 0.008f);
+        rdl->AddRectFilled(rp0, rp1, kColCardBg, S(11.0f));
+        rdl->AddRect(rp0, rp1, IM_COL32(239, 71, 76, static_cast<int>(125 + pulse * 105)), S(11.0f), 0, 1.4f);
+
+        // Bolinha vermelha pulsante de REC
+        const float rcy = rp0.y + btn_sz * 0.5f;
+        rdl->AddCircleFilled(ImVec2(rp0.x + S(18.0f), rcy), S(5.5f),
+                             IM_COL32(239, 71, 76, static_cast<int>(140 + pulse * 115)), 16);
+
+        // Cronômetro ao vivo MM:SS
+        uint32_t rec_sec = rec_ms / 1000u;
+        char tbuf[32];
+        std::snprintf(tbuf, sizeof(tbuf), "%u:%02u", rec_sec / 60u, rec_sec % 60u);
+        if (font_semibold_) ImGui::PushFont(font_semibold_);
+        ImVec2 tsz = ImGui::CalcTextSize(tbuf);
+        rdl->AddText(ImVec2(rp0.x + S(32.0f), std::round(rcy - tsz.y * 0.5f)), kColTextPrimary, tbuf);
+        if (font_semibold_) ImGui::PopFont();
+
+        // 24 barras de nível de áudio ao vivo em tempo real
+        const auto bars = core_->Audio().GetVoiceNoteLiveBars();
+        const float bx_start = rp0.x + S(82.0f);
+        const float right_label_reserve = (pill_w >= S(360.0f)) ? S(116.0f) : S(14.0f);
+        const float bars_w = std::max(S(64.0f), pill_w - S(82.0f) - right_label_reserve);
+        const float slot_w = bars_w / static_cast<float>(bars.size());
+        const float bw = std::max(S(2.4f), slot_w * 0.56f);
+        const float max_bh = btn_sz - S(16.0f);
+        for (size_t bi = 0; bi < bars.size(); ++bi) {
+            const float bh = std::max(S(4.0f), bars[bi] * max_bh);
+            const float bx = bx_start + static_cast<float>(bi) * slot_w + (slot_w - bw) * 0.5f;
+            rdl->AddRectFilled(ImVec2(bx, rcy - bh * 0.5f), ImVec2(bx + bw, rcy + bh * 0.5f),
+                               kColBlurpleHov, bw * 0.5f);
+        }
+        if (pill_w >= S(360.0f)) {
+            if (font_small_) ImGui::PushFont(font_small_);
+            // Trocou de canal gravando: o áudio vai para onde começou, e isso precisa estar escrito
+            std::string hint_rec = "Gravando...";
+            if (voice_rec_channel_id_ != active_text_ch->id) {
+                hint_rec = "Para outro canal";
+                for (const auto& g : snap.guilds) {
+                    if (g.id != voice_rec_guild_id_) continue;
+                    for (const auto& ch : g.channels) if (ch.id == voice_rec_channel_id_) hint_rec = "Para #" + ch.name;
+                }
+                hint_rec = TruncateToWidth(hint_rec, right_label_reserve - S(16.0f));
+            }
+            ImVec2 hsz = ImGui::CalcTextSize(hint_rec.c_str());
+            rdl->AddText(ImVec2(rp1.x - hsz.x - S(14.0f), std::round(rcy - hsz.y * 0.5f)), kColTextMuted, hint_rec.c_str());
+            if (font_small_) ImGui::PopFont();
+        }
+        ImGui::Dummy(ImVec2(pill_w, btn_sz));
+
+        // Direita: botão de enviar mensagem de voz
+        ImGui::SameLine(0.0f, S(9.0f));
+        ImGui::SetCursorPosY(cy);
+        PushSuccessBtnStyle();
+        if (font_semibold_) ImGui::PushFont(font_semibold_);
+        if (ImGui::Button("Enviar áudio##rec_send", ImVec2(send_btn_w, btn_sz)) ||
+            (keys_free && ImGui::IsKeyPressed(ImGuiKey_Enter, false))) {
+            FinishVoiceNote();
+        }
+        if (font_semibold_) ImGui::PopFont();
+        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        PopSuccessBtnStyle();
         ImGui::EndChild();
         return;
     }
@@ -7433,11 +7628,13 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     // Trata o Ctrl+V colando prints (CF_DIB) ou arquivos (CF_HDROP) no chat
     if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_V, false) &&
         !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
-        if (IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(CF_HDROP)) {
+        if (ClipboardHasAttachment()) {
             std::vector<std::string> clip_paths;
             if (ExtractClipboardAttachments(hwnd_, clip_paths) && !clip_paths.empty()) {
                 HandleDroppedFiles(clip_paths);
             }
+        } else if (PasteTooBig(composer_, buf_chat_input_, sizeof(buf_chat_input_))) {
+            AttachTextAsFile(ImGui::GetClipboardText());
         }
     }
 
@@ -7445,7 +7642,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     if (icons::IconButton("##attach_file", ImVec2(btn_sz, btn_sz), kColCardBg, kColHoverRow,
                           [this](ImDrawList* d, ImVec2 c, bool h) {
                               icons::DrawPaperclip(d, c, S(20.0f), h ? kColTextPrimary : kColTextSecondary);
-                          }, "Enviar arquivo sem limite", S(11.0f), kColInputBorder, kColActiveRow)) {
+                          }, "Enviar arquivo (até 100 MB)", S(11.0f), kColInputBorder, kColActiveRow)) {
         std::vector<std::string> picked;
         bool ok = OpenAnyFilesDialog(hwnd_, picked);
         modal_ignore_outside_until_ms_ = NowSteadyMs() + 300;
@@ -7533,6 +7730,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     std::string hint = (w >= S(500.0f))
                            ? ("Conversar em #" + active_text_ch->name + " · Ctrl+V cola imagem ou arquivo")
                            : ("Conversar em #" + active_text_ch->name);
+    if (pending_n != 0) hint = pending_n == 1 ? "Escreva uma legenda, se quiser, e aperte Enter para enviar" : "Escreva algo, se quiser, e aperte Enter para enviar os arquivos";
     // Enter envia; Shift+Enter quebra a linha. Texto comprido quebra sozinho na borda e o campo cresce
     composer_.format_keys = edit_input_.format_keys = true;
     if (!composer_.on_tab) {
@@ -7622,7 +7820,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         }
     }
 
-    const bool has_text = (buf_chat_input_[0] != '\0');
+    const bool has_text = (buf_chat_input_[0] != '\0') || pending_n != 0;
     ImGui::SameLine(0, S(6.0f));
     ImGui::SetCursorPosY(cy);
     if (icons::IconButton("##send_msg", ImVec2(btn_sz, btn_sz),
@@ -7645,9 +7843,12 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                           std::to_string(kChatMessageMaxBytes) + "). Corte um pouco ou mande como arquivo.",
                       ToastKind::Error, 3600);
             focus_chat_input_ = true;
-        } else if (!out_txt.empty()) {
-            core_->SendChatMessage(active_guild->id, active_text_ch->id, out_txt, replying_to_msg_id_);
-            buf_chat_input_[0] = '\0';
+        } else if (!out_txt.empty() || pending_n != 0) {
+            // Legenda vai no primeiro arquivo. Resposta e enquete são mensagens próprias: vão antes, separadas
+            const bool as_caption = pending_n != 0 && replying_to_msg_id_ == 0 && !ParsePollCommand(out_txt, poll_spec, poll_err);
+            if (!out_txt.empty() && !as_caption) core_->SendChatMessage(active_guild->id, active_text_ch->id, out_txt, replying_to_msg_id_);
+            const bool files_gone = pending_n != 0 && SendPendingFiles(active_guild->id, active_text_ch->id, as_caption ? out_txt : "");
+            if (!as_caption || files_gone) buf_chat_input_[0] = '\0'; // nenhum arquivo foi: a legenda fica para tentar de novo
             composer_.cursor = composer_.sel_start = composer_.sel_end = 0;
             replying_to_msg_id_ = 0;
             focus_chat_input_ = true;
@@ -8374,10 +8575,8 @@ void AppUI::BuildMemberList(const ClientSnapshot& snap, const GuildInfo* active_
         });
 
         for (const RoleInfo* hr : hoisted_roles) {
-            std::string upper = hr->name;
-            for (char& ch : upper) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
             ImU32 hcol = (hr->color != 0 && hr->color != 0x99AAB5u) ? RgbToImU32(hr->color) : kColTextMuted;
-            MemberSection sec{ upper, hcol, false, {} };
+            MemberSection sec{ UpperUtf8(hr->name), hcol, false, {} };
             for (size_t i = 0; i < visible_online.size(); ++i) {
                 if (placed[i]) continue;
                 auto proles = GetMemberRolesSorted(*active_guild, visible_online[i]->account_id);
@@ -8634,6 +8833,34 @@ void AppUI::RenderPeerContextMenu(const PeerInfo& peer, const GuildInfo* active_
     ImGui::Separator();
     if (ImGui::MenuItem("Ver perfil")) {
         OpenProfilePopout(peer, is_self, ImGui::GetIO().MousePos, false);
+    }
+    if (!peer.handle.empty()) {
+        if (!is_self && active_guild && !viewing_friends_ && !viewing_voice_stage_ && selected_text_channel_id_ != 0 &&
+            editing_msg_id_ == 0 && ImGui::MenuItem("Mencionar no chat")) {
+            InsertIntoComposer("@" + peer.handle + " ", true);
+            focus_chat_input_ = true;
+        }
+        if (ImGui::MenuItem("Copiar @usuário")) {
+            ImGui::SetClipboardText(("@" + peer.handle).c_str());
+            ShowToast("@" + peer.handle + " copiado", ToastKind::Success, 1600);
+        }
+    }
+    if (!is_self && peer.account_id != 0 && snap.authenticated) {
+        const auto same = [&](const auto& e) { return e.account_id == peer.account_id; };
+        const auto req = std::find_if(snap.friend_requests.begin(), snap.friend_requests.end(), same);
+        if (std::any_of(snap.friends.begin(), snap.friends.end(), same)) {
+            if (ImGui::MenuItem("Remover amigo")) {
+                const uint64_t fid = peer.account_id;
+                RequestConfirm("Remover amigo", "Remover " + peer.username + " da sua lista de amigos?", "Remover",
+                               [this, fid]() { core_->RemoveFriend(fid); });
+            }
+        } else if (req != snap.friend_requests.end()) {
+            if (req->incoming && ImGui::MenuItem("Aceitar pedido de amizade")) core_->RespondFriendRequest(peer.account_id, true);
+            if (ImGui::MenuItem(req->incoming ? "Recusar pedido de amizade" : "Cancelar pedido de amizade")) core_->RespondFriendRequest(peer.account_id, false);
+        } else if (!peer.handle.empty() && ImGui::MenuItem("Adicionar amigo")) {
+            core_->SendFriendRequest(peer.handle);
+            ShowToast("Enviando pedido de amizade...", ToastKind::Info, 1600);
+        }
     }
     if (!is_self) {
         if (peer.id != 0) {
@@ -10514,7 +10741,8 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             std::snprintf(cpu_buf, sizeof(cpu_buf), "%.1f%%", cpu_pct);
             std::snprintf(net_buf, sizeof(net_buf), "%u ms · variação %u ms · perda %u%%",
                           net_now.rtt_ms, net_now.jitter_ms, static_cast<unsigned>(net_now.loss_pct));
-            std::snprintf(gpu_buf, sizeof(gpu_buf), "%zu de %zu imagens", media_cache_.EntryCount(), media_cache_.MaxEntries());
+            std::snprintf(gpu_buf, sizeof(gpu_buf), "%zu imagens (%.1f MB)", media_cache_.EntryCount(),
+                          static_cast<double>(media_cache_.GpuBytes()) / (1024.0 * 1024.0));
 
             struct TelemRow { const char* label; std::string value; ImU32 color; };
             const TelemRow rows[6] = {

@@ -47,12 +47,27 @@ std::wstring Utf8ToWideLocal(const std::string& s) {
 
 } // namespace
 
-bool IsVoiceAudioFilename(const std::string& filename) {
-    auto dot = filename.rfind('.');
-    if (dot == std::string::npos || dot + 1 >= filename.size()) return false;
-    std::string ext = filename.substr(dot + 1);
+namespace {
+std::string LowerExtension(const std::string& filename) {
+    const auto dot = filename.rfind('.');
+    std::string ext = dot == std::string::npos ? std::string() : filename.substr(dot + 1);
     for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return ext == "wav";
+    return ext;
+}
+} // namespace
+
+bool IsVoiceAudioFilename(const std::string& filename) { return LowerExtension(filename) == "wav"; }
+
+uint32_t VoiceNoteDurationFromSize(const std::string& filename, uint64_t bytes) {
+    if (filename.rfind("audio_", 0) != 0 || !IsVoiceAudioFilename(filename) || bytes <= 44) return 0;
+    const uint64_t ms = (bytes - 44) / 48; // 24 mil amostras de 2 bytes por segundo
+    return ms <= kVoiceNoteMaxDurationMs + 1000u ? static_cast<uint32_t>(ms) : 0u; // passou de 2 minutos: não é gravação do app
+}
+
+bool IsChatMusicFilename(const std::string& filename) {
+    const std::string ext = LowerExtension(filename);
+    for (const char* e : {"mp3", "m4a", "aac", "ogg", "opus", "flac", "wma"}) if (ext == e) return true;
+    return false;
 }
 
 bool EncodeVoiceNoteWav24k(const float* pcm_48k_mono, size_t sample_count, std::vector<uint8_t>& out_wav) {
@@ -199,6 +214,11 @@ bool DecodeVoiceNoteWav(const uint8_t* wav_bytes, size_t len, DecodedVoiceNote& 
 
     out.source_sample_rate = sample_rate;
     out.source_channels = channels;
+    MeasureVoiceNote(out);
+    return true;
+}
+
+void MeasureVoiceNote(DecodedVoiceNote& out) {
     out.duration_ms = std::max<uint32_t>(
         100u, static_cast<uint32_t>((static_cast<uint64_t>(out.pcm_48k_mono.size()) * 1000ULL) / kAudioSampleRate));
 
@@ -224,7 +244,6 @@ bool DecodeVoiceNoteWav(const uint8_t* wav_bytes, size_t len, DecodedVoiceNote& 
         const float norm = std::clamp(raw_bars[b] / max_rms, 0.0f, 1.0f);
         out.waveform_bars[b] = std::clamp(0.12f + 0.88f * std::sqrt(norm), 0.12f, 1.0f);
     }
-    return true;
 }
 
 bool LoadVoiceNoteWavFile(const std::string& utf8_path, DecodedVoiceNote& out) {

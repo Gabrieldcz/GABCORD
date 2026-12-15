@@ -31,6 +31,7 @@ private:
     size_t next_link_ = 0;
     std::vector<ChatSeg> out_;
     bool line_start_ = true;
+    size_t italic_dead_ = 0;
 
     void Emit(ChatSegType type, uint16_t style, size_t b, size_t e, int link = -1) {
         if (type == ChatSegType::Text && b >= e) return;
@@ -46,16 +47,20 @@ private:
         return nl < c ? std::string::npos : c;
     }
     // *itálico*: só encostado na palavra por dentro e solto por fora, para "2*3*4" e "a * b" ficarem como estão
-    size_t CloseItalic(size_t i, size_t e) const {
+    size_t CloseItalic(size_t i, size_t e) {
+        if (i < italic_dead_) return std::string::npos;
         if (i + 2 >= e || IsSpaceByte(t_[i + 1]) || t_[i + 1] == '*') return std::string::npos;
         if (i > 0 && IsMentionNameByte(static_cast<unsigned char>(t_[i - 1]))) return std::string::npos;
-        for (size_t c = i + 2; c < e && t_[c] != '\n'; ++c) {
+        size_t c = i + 2;
+        bool pairs = false;
+        for (; c < e && t_[c] != '\n'; ++c) {
             if (t_[c] != '*') continue;
-            if (c + 1 < e && t_[c + 1] == '*') { ++c; continue; } // ** de dentro
+            if (c + 1 < e && t_[c + 1] == '*') { ++c; pairs = true; continue; } // ** de dentro
             if (IsSpaceByte(t_[c - 1]) || t_[c - 1] == '*') continue;
             if (c + 1 < t_.size() && IsMentionNameByte(static_cast<unsigned char>(t_[c + 1]))) continue;
             return c;
         }
+        if (!pairs) italic_dead_ = c; // nada fecha até aqui: 600 asteriscos soltos não procuram o resto da linha 600 vezes
         return std::string::npos;
     }
 
