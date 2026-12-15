@@ -5964,8 +5964,6 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             const auto& att = m.attachments[ai];
             ImGui::PushID(static_cast<int>(ai) + 600);
             ImGui::SetCursorPosX(S(68.0f));
-            ImGui::Dummy(ImVec2(0, S(3.0f)));
-            ImGui::SetCursorPosX(S(68.0f));
 
             const float max_card_w = std::min(S(390.0f), std::max(S(210.0f), feed_w - S(96.0f)));
             std::string local_dl = core_->GetDownloadedFilePath(att.file_id);
@@ -6350,8 +6348,11 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             ImGui::PopID();
         }
 
-        // Pílulas interativas de reação nas mensagens (v2.2)
-        if (!m.reactions.empty()) {
+        // Pílulas de reação (voto de enquete não conta: aparece no cartão dela, e deixava um vão embaixo)
+        const bool has_pills = std::any_of(m.reactions.begin(), m.reactions.end(), [](const MessageReaction& r) {
+            return !r.actor_ids.empty() && PollOptionFromKey(r.emoji) < 0;
+        });
+        if (has_pills) {
             const uint64_t my_react_id = (snap.self_account.account_id != 0)
                 ? snap.self_account.account_id
                 : (0x8000000000000000ull | static_cast<uint64_t>(snap.self_peer_id));
@@ -6367,7 +6368,6 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 return "Membro";
             };
 
-            ImGui::Dummy(ImVec2(0, S(3.0f)));
             ImGui::SetCursorPosX(S(68.0f));
             float rx_off = 0.0f;
             const float max_rx_w = std::max(S(140.0f), feed_avail_w - S(92.0f));
