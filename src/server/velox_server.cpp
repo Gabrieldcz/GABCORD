@@ -2627,7 +2627,8 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
             return;
         }
 #else
-        int fd = ::open(part_p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        // O_CLOEXEC: sem ele o yt-dlp do bot herdava o arquivo aberto e o disco não era liberado ao apagar
+        int fd = ::open(part_p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd < 0) {
             uint8_t fail = 0;
             sock.SendAll(&fail, 1);
@@ -2885,7 +2886,7 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
         }
         uint64_t total_sz = static_cast<uint64_t>(li.QuadPart);
 #else
-        int fd = ::open(PathFromUtf8(disk_path).c_str(), O_RDONLY);
+        int fd = ::open(PathFromUtf8(disk_path).c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
             uint8_t fail = 0;
             sock.SendAll(&fail, 1);
