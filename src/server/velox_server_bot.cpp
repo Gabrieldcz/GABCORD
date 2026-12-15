@@ -609,7 +609,18 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
             }
             fifo.erase(fifo.begin(), fifo.begin() + static_cast<std::ptrdiff_t>(kFrame) * 2);
 
-            const int enc_len = opus_encode_float(enc, pcm.data(), kFrame, opus_out, static_cast<opus_int32>(sizeof(opus_out)));
+            // Quem vai ouvir (ensurdecido não recebe nada, igual à voz das pessoas). Ninguém ouvindo agora: nem codifica
+            targets.clear();
+            {
+                const uint32_t now_ms = NowSteadyMs();
+                std::lock_guard<std::mutex> slk(sfu_mtx_);
+                for (const auto& r : sfu_routes_) {
+                    if (r.voice_channel_id != bot->voice_channel_id || r.deafened || !CanReceiveMedia(r, now_ms)) continue;
+                    targets.emplace_back(r.udp_ep, r.cipher);
+                }
+            }
+            const int enc_len = targets.empty() ? 0
+                : opus_encode_float(enc, pcm.data(), kFrame, opus_out, static_cast<opus_int32>(sizeof(opus_out)));
             if (enc_len > 0) {
                 UdpAudioPacketHeader hdr{};
                 hdr.type = UdpPacketType::VoiceAudio;
@@ -621,15 +632,6 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
                 hdr.timestamp_ms = NowSteadyMs();
                 const size_t pn = SerializeUdpAudioInto(hdr, opus_out, static_cast<size_t>(enc_len), pkt, sizeof(pkt));
                 if (pn > 0) {
-                    targets.clear();
-                    {
-                        std::lock_guard<std::mutex> slk(sfu_mtx_);
-                        for (const auto& r : sfu_routes_) {
-                            // Quem está ensurdecido não recebe nada (igual à voz das pessoas)
-                            if (r.deafened || !CanReceiveMedia(r, hdr.timestamp_ms)) continue;
-                            if (r.voice_channel_id == bot->voice_channel_id) targets.emplace_back(r.udp_ep, r.cipher);
-                        }
-                    }
                     for (const auto& [ep, c] : targets) SendSfuSealed(pkt, pn, ep, c);
                     stat_voice_pkts_.fetch_add(targets.size(), std::memory_order_relaxed);
                     stat_udp_bytes_.fetch_add(targets.size() * static_cast<uint64_t>(pn), std::memory_order_relaxed);
