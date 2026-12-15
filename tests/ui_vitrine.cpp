@@ -794,6 +794,10 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         Mouse(442.0f, 742.0f);
         if (q == 4 || q == 5) ImGui::GetIO().AddMouseButtonEvent(0, q == 4);
     }});
+    cs.push_back({"chat-foto-mouse", logado, [](UiVitrine& v, int q) {
+        if (q == 3) v.ui.jump_to_msg_id_ = v.core.messages_[kCanalGeral].back().id - 5; // a da foto
+        Mouse(600.0f, 420.0f);
+    }});
     // Seta para baixo duas vezes e Enter: o nome escolhido entra no texto e nada é enviado
     cs.push_back({"chat-mencao-teclado", logado, [](UiVitrine& v, int q) {
         if (q == 3) {
