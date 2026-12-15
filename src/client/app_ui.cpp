@@ -209,11 +209,30 @@ void DrawSoftShadow(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding, float 
     if (!dl || g_sem_sombras) return;
     const float offsets[3] = { 3.0f * scale, 7.0f * scale, 13.0f * scale };
     const int alphas[3]    = { 58, 34, 16 };
-    for (int i = 2; i >= 0; --i) {
-        float pad = offsets[i];
-        dl->AddRectFilled(ImVec2(p0.x - pad, p0.y - pad * 0.6f),
-                          ImVec2(p1.x + pad, p1.y + pad * 1.15f),
-                          IM_COL32(0, 0, 0, alphas[i]), rounding + pad * 0.45f);
+    const auto paint = [&] {
+        for (int i = 2; i >= 0; --i) {
+            float pad = offsets[i];
+            dl->AddRectFilled(ImVec2(p0.x - pad, p0.y - pad * 0.6f),
+                              ImVec2(p1.x + pad, p1.y + pad * 1.15f),
+                              IM_COL32(0, 0, 0, alphas[i]), rounding + pad * 0.45f);
+        }
+    };
+    const ImVec2 in0(p0.x + rounding, p0.y + rounding), in1(p1.x - rounding, p1.y - rounding);
+    if (in1.x - in0.x < 200.0f || in1.y - in0.y < 200.0f) {
+        paint();
+        return;
+    }
+    // Janela grande: o miolo fica todo debaixo dela. Pinta só a moldura em volta, em quatro faixas; antes as três
+    // camadas cobriam a janela inteira e custavam à placa mais do que a própria janela.
+    const float far_px = 100000.0f;
+    const ImVec2 bands[4][2] = {{ImVec2(-far_px, -far_px), ImVec2(far_px, in0.y)},
+                                {ImVec2(-far_px, in1.y), ImVec2(far_px, far_px)},
+                                {ImVec2(-far_px, in0.y), ImVec2(in0.x, in1.y)},
+                                {ImVec2(in1.x, in0.y), ImVec2(far_px, in1.y)}};
+    for (const auto& b : bands) {
+        dl->PushClipRect(b[0], b[1], true);
+        paint();
+        dl->PopClipRect();
     }
 }
 
