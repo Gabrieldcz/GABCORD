@@ -56,7 +56,7 @@ private:
     friend struct UiVitrine; // tests/ui_vitrine.cpp: abre cada tela para o PNG e a medida
     float S(float px) const;
     bool BeginCleanModal(const char* name, ImVec2 unscaled_size, bool& out_should_close,
-                         bool allow_esc = true, bool dynamic_height = false, bool no_scrollbar = false);
+                         bool allow_esc = true, bool no_scrollbar = false);
 
     bool CreateLogoTexture(ID3D11Device* device, int theme_id = 0);
     uint32_t ResolveServerColorRgb(uint32_t guild_accent_rgb) const;
@@ -133,6 +133,7 @@ private:
     void RenderCameraSettings(const ClientSnapshot& snap);
 
     void RefreshDevicesAndMonitors();
+    void OpenShareModal();
     void EnsureValidSelections(const ClientSnapshot& snap);
     void ShowToast(const std::string& msg, ToastKind kind = ToastKind::Info, uint32_t duration_ms = 2600);
     void ShowToast(const std::string& msg, uint32_t duration_ms);
@@ -262,6 +263,7 @@ private:
     ImVec2 hovered_msg_bar_max_{0.0f, 0.0f};
     uint64_t ctx_menu_msg_id_ = 0;
     bool any_rail_animating_ = false;
+    bool modo_leve_ui_ = false; // ClientCore::ModoLeveAtivo() lido uma vez por quadro
     uint32_t copied_code_until_ms_ = 0;
     bool chat_at_bottom_ = true;
     int chat_unread_below_ = 0;
@@ -274,6 +276,10 @@ private:
     bool open_quick_switcher_ = false;
     bool focus_quick_switcher_ = false;
     char buf_quick_switch_[128]{};
+    int auth_focus_view_ = -1; // tela de login que já recebeu o foco: 0 entrar, 1 criar conta, 2 código
+    bool cfg_nav_scrolls_ = false; // as abas das configurações não couberam na altura no quadro anterior
+    int modal_child_popup_frame_ = 0; // último quadro em que havia uma lista/confirmação aberta sobre um modal
+    float auth_card_h_ = 0.0f; // altura real do cartão de login no quadro anterior
     bool stream_audio_muted_ = false;
     float saved_stream_vol_ = 0.85f;
 
@@ -348,6 +354,9 @@ private:
     uint64_t selected_role_id_ = 0;
     RoleInfo draft_role_{};
     bool draft_role_loaded_ = false;
+    std::vector<uint64_t> role_ids_before_create_; // para reconhecer o cargo novo quando o servidor responder
+    bool awaiting_new_role_ = false;
+    bool focus_role_name_ = false;
     RoleInfo draft_role_sent_{};          // último estado enviado ao servidor (salvamento automático)
     uint32_t draft_role_sent_ms_ = 0;
     uint32_t role_saved_flash_ms_ = 0;
@@ -413,6 +422,7 @@ private:
     void UpdateViewedChannel();
     // Card "Tocando agora" do GABBOT embaixo dele na lista da call
     void RenderBotNowPlayingCard(const PeerInfo& bot, const ClientSnapshot& snap, uint64_t guild_id, float avail_w);
+    uint32_t bot_vol_hold_ms_ = 0; // quando o volume do card foi solto
     int bot_vol_drag_ = -1; // volume sendo arrastado no card (-1 = segue o do servidor)
     // "Chamar a galera pra call" embaixo de quem está na sua call
     void RenderCallPingButton();

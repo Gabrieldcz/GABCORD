@@ -1,4 +1,5 @@
 #include "common/supabase_client.hpp"
+#include "common/protocol.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -13,7 +14,10 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <map>
+#include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace velox {
 
@@ -72,8 +76,18 @@ std::string UrlDec(const std::string& s) {
     return out;
 }
 
-std::string NowIso8601Utc() {
-    std::time_t now = std::time(nullptr);
+// Diferença entre o relógio da nuvem e o deste PC, aprendida no cabeçalho Date de cada resposta
+std::atomic<int64_t> g_cloud_clock_offset_s{0};
+
+std::time_t CloudNow() {
+    return std::time(nullptr) + static_cast<std::time_t>(g_cloud_clock_offset_s.load(std::memory_order_relaxed));
+}
+
+void LearnCloudClock(std::time_t server_utc) {
+    if (server_utc > 0) g_cloud_clock_offset_s.store(static_cast<int64_t>(server_utc) - static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
+}
+
+std::string Iso8601Utc(std::time_t now) {
     std::tm gmt{};
     gmtime_s(&gmt, &now);
     char buf[32];
@@ -82,6 +96,13 @@ std::string NowIso8601Utc() {
                   gmt.tm_hour, gmt.tm_min, gmt.tm_sec);
     return buf;
 }
+
+std::string NowIso8601Utc() {
+    return Iso8601Utc(CloudNow());
+}
+
+// Amigo sem sinal de vida há mais que isto aparece offline
+constexpr int kFriendOnlineSeconds = 100;
 
 bool IsIsoTimestampRecent(const std::string& iso, int max_age_seconds, std::time_t reference_utc = 0) {
     if (iso.size() < 19) return false;
@@ -98,7 +119,7 @@ bool IsIsoTimestampRecent(const std::string& iso, int max_age_seconds, std::time
     tm_utc.tm_sec = sc;
     std::time_t ts = _mkgmtime(&tm_utc);
     if (ts <= 0) return false;
-    std::time_t now = (reference_utc > 0) ? reference_utc : std::time(nullptr);
+    std::time_t now = (reference_utc > 0) ? reference_utc : CloudNow();
     double diff = std::difftime(now, ts);
     return diff >= -120.0 && diff <= static_cast<double>(max_age_seconds);
 }
@@ -111,6 +132,30 @@ struct SbHttpResp {
     std::string error;
 };
 
+SupabaseMockFn g_http_mock; // só os testes preenchem
+
+// Uma sessão e uma conexão só por endereço, abertas uma vez e usadas por todas as threads (o WinHTTP permite).
+// Assim ele guarda a conexão TLS aberta e os pedidos seguintes não repetem o aperto de mão (~4 KB e ~3 idas e voltas).
+HINTERNET SharedSupabaseConnection(const std::wstring& host, uint16_t port, std::string& out_error) {
+    static std::mutex mtx;
+    static HINTERNET sess = nullptr;
+    static auto& conns = *new std::map<std::pair<std::wstring, uint16_t>, HINTERNET>; // vive até o fim do processo
+    std::lock_guard<std::mutex> lk(mtx);
+    if (!sess) {
+        sess = WinHttpOpen(L"GABCORD/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                           WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!sess) {
+            out_error = "WinHttpOpen falhou.";
+            return nullptr;
+        }
+        WinHttpSetTimeouts(sess, 8000, 8000, 12000, 12000);
+    }
+    HINTERNET& conn = conns[{host, port}];
+    if (!conn) conn = WinHttpConnect(sess, host.c_str(), port, 0);
+    if (!conn) out_error = "Não foi possível conectar ao Supabase.";
+    return conn;
+}
+
 SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
                         const std::string& method,
                         const std::string& path_and_query,
@@ -118,6 +163,15 @@ SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
                         const std::string& bearer_token = "",
                         const std::string& extra_hdr = "") {
     SbHttpResp res{};
+    if (g_http_mock) {
+        SupabaseMockReply r = g_http_mock(method, path_and_query, body);
+        res.ok = r.status != 0;
+        res.status = r.status;
+        res.body = std::move(r.body);
+        res.server_utc = r.server_utc;
+        LearnCloudClock(res.server_utc);
+        return res;
+    }
     std::string base_url = cfg.EffectiveSupabaseUrl();
     std::string anon_key = cfg.EffectiveSupabaseAnonKey();
     if (base_url.empty() || anon_key.empty()) {
@@ -151,30 +205,19 @@ SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
     }
     std::wstring whdrs = ToWide(hdrs);
 
-    HINTERNET hSess = WinHttpOpen(L"GABCORD/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSess) {
-        res.error = "WinHttpOpen falhou.";
-        return res;
-    }
-    WinHttpSetTimeouts(hSess, 8000, 8000, 12000, 12000);
-
-    HINTERNET hConn = WinHttpConnect(hSess, whost.c_str(), port, 0);
-    if (!hConn) {
-        WinHttpCloseHandle(hSess);
-        res.error = "Não foi possível conectar ao Supabase.";
-        return res;
-    }
+    HINTERNET hConn = SharedSupabaseConnection(whost, port, res.error);
+    if (!hConn) return res;
 
     HINTERNET hReq = WinHttpOpenRequest(hConn, wmethod.c_str(), wpath.c_str(), nullptr,
                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                         WINHTTP_FLAG_SECURE);
     if (!hReq) {
-        WinHttpCloseHandle(hConn);
-        WinHttpCloseHandle(hSess);
         res.error = "WinHttpOpenRequest falhou.";
         return res;
     }
+    // Pede a resposta compactada e deixa o WinHTTP abrir: lista de amigos e mensagens encolhem bastante
+    DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
+    WinHttpSetOption(hReq, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
 
     BOOL sent = WinHttpSendRequest(hReq, whdrs.c_str(), static_cast<DWORD>(whdrs.size()),
                                    body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data()),
@@ -182,8 +225,6 @@ SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
     if (!sent || !WinHttpReceiveResponse(hReq, nullptr)) {
         DWORD err = GetLastError();
         WinHttpCloseHandle(hReq);
-        WinHttpCloseHandle(hConn);
-        WinHttpCloseHandle(hSess);
         res.error = "Falha de conexão com a nuvem (HTTP/WinHTTP " + std::to_string(err) + ").";
         return res;
     }
@@ -205,23 +246,25 @@ SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
         tm_srv.tm_min = srv_st.wMinute;
         tm_srv.tm_sec = srv_st.wSecond;
         res.server_utc = _mkgmtime(&tm_srv);
+        LearnCloudClock(res.server_utc);
     }
 
+    bool complete = true;
     for (;;) {
         DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(hReq, &avail) || avail == 0) break;
-        if (res.body.size() + avail > 2u * 1024u * 1024u) break;
+        if (!WinHttpQueryDataAvailable(hReq, &avail)) { complete = false; break; }
+        if (avail == 0) break;
+        if (res.body.size() + avail > 2u * 1024u * 1024u) { complete = false; break; }
         size_t old_sz = res.body.size();
         res.body.resize(old_sz + avail);
         DWORD got = 0;
-        if (!WinHttpReadData(hReq, res.body.data() + old_sz, avail, &got)) break;
+        if (!WinHttpReadData(hReq, res.body.data() + old_sz, avail, &got)) { complete = false; break; }
         res.body.resize(old_sz + got);
     }
 
     WinHttpCloseHandle(hReq);
-    WinHttpCloseHandle(hConn);
-    WinHttpCloseHandle(hSess);
-    res.ok = true;
+    // Resposta cortada no meio (a rede caiu) é falha: lida como boa, virava "lista de amigos vazia"
+    res.ok = complete;
     return res;
 }
 
@@ -297,6 +340,10 @@ void ParseQueryString(const std::string& qs, std::unordered_map<std::string, std
 
 } // namespace
 
+void SetSupabaseMockForTests(SupabaseMockFn fn) {
+    g_http_mock = std::move(fn);
+}
+
 uint64_t UuidToAccountId(const std::string& uuid) {
     if (uuid.empty()) return 0;
     uint64_t h = 14695981039346656037ULL;
@@ -347,7 +394,8 @@ bool SupabaseFetchOwnProfile(const AuthServerConfig& cfg,
                              SupabaseAuthResult& inout_auth) {
     if (access_token.empty() || inout_auth.user_uuid.empty()) return false;
     SbHttpResp hr = SupabaseHttp(cfg, "GET",
-                                 "/rest/v1/profiles?id=eq." + UrlEnc(inout_auth.user_uuid) + "&select=*",
+                                 "/rest/v1/profiles?id=eq." + UrlEnc(inout_auth.user_uuid) +
+                                     "&select=handle,display_name,accent_color,banner_color,custom_status,bio,is_app_owner",
                                  "", access_token);
     if (!hr.ok || hr.status != 200) return false;
     try {
@@ -541,7 +589,8 @@ SupabaseAuthResult SupabaseSignInPassword(const AuthServerConfig& cfg,
     }
 }
 
-SupabaseAuthResult SupabaseRefreshSession(const AuthServerConfig& cfg, const std::string& refresh_token) {
+SupabaseAuthResult SupabaseRefreshSession(const AuthServerConfig& cfg, const std::string& refresh_token,
+                                          bool fetch_profile) {
     SupabaseAuthResult out{};
     if (refresh_token.empty()) { out.error = "Sessão vazia."; return out; }
 
@@ -561,7 +610,7 @@ SupabaseAuthResult SupabaseRefreshSession(const AuthServerConfig& cfg, const std
         if (j.contains("user") && j["user"].is_object()) {
             ParseSupabaseUserObject(cfg, j["user"], out);
         }
-        SupabaseFetchOwnProfile(cfg, out.access_token, out);
+        if (fetch_profile) SupabaseFetchOwnProfile(cfg, out.access_token, out);
         out.ok = !out.access_token.empty();
         return out;
     } catch (...) {
@@ -959,16 +1008,17 @@ bool SupabaseUpdateCloudProfile(const AuthServerConfig& cfg,
                                 uint32_t accent_color,
                                 uint32_t banner_color,
                                 const std::string& custom_status,
-                                const std::string& bio) {
+                                const std::string& bio,
+                                bool mark_seen) {
     if (access_token.empty() || user_uuid.empty()) return false;
     nlohmann::json body{
         {"display_name", display_name},
         {"accent_color", static_cast<int>(accent_color & 0xFFFFFFu)},
         {"banner_color", static_cast<int>(banner_color & 0xFFFFFFu)},
         {"custom_status", custom_status},
-        {"bio", bio},
-        {"last_seen_at", NowIso8601Utc()}
+        {"bio", bio}
     };
+    if (mark_seen) body["last_seen_at"] = NowIso8601Utc();
     SbHttpResp hr = SupabaseHttp(cfg, "PATCH",
                                  "/rest/v1/profiles?id=eq." + UrlEnc(user_uuid),
                                  body.dump(), access_token, "Prefer: return=minimal\r\n");
@@ -988,13 +1038,15 @@ bool SupabaseSendPresenceHeartbeat(const AuthServerConfig& cfg,
 
 SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
                                            const std::string& access_token,
-                                           const std::string& self_uuid) {
+                                           const std::string& self_uuid,
+                                           SupabaseFriendsCache* cache) {
     SupabaseFriendsResult res{};
     if (access_token.empty() || self_uuid.empty()) return res;
 
     std::string q = "/rest/v1/friendships?or=(requester_id.eq." + UrlEnc(self_uuid) +
-                    ",addressee_id.eq." + UrlEnc(self_uuid) + ")&select=*";
+                    ",addressee_id.eq." + UrlEnc(self_uuid) + ")&select=requester_id,addressee_id,status";
     SbHttpResp hr = SupabaseHttp(cfg, "GET", q, "", access_token);
+    res.http_status = hr.ok ? static_cast<int>(hr.status) : 0;
     if (!hr.ok || hr.status != 200) {
         res.error = hr.ok ? ExtractSupabaseError(hr.body, hr.status) : hr.error;
         return res;
@@ -1006,16 +1058,22 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
 
         struct Edge { std::string other_uuid; std::string status; bool incoming; };
         std::vector<Edge> edges;
-        std::string in_list;
+        std::vector<std::string> ids;
+        std::string all_list, friends_list;
         for (const auto& r : rows) {
             std::string req_id = r.value("requester_id", std::string{});
             std::string add_id = r.value("addressee_id", std::string{});
             std::string st = r.value("status", std::string{});
             std::string other = (req_id == self_uuid) ? add_id : req_id;
             if (other.empty()) continue;
+            if (!all_list.empty()) all_list += ",";
+            all_list += other;
+            if (st == "accepted") {
+                if (!friends_list.empty()) friends_list += ",";
+                friends_list += other;
+            }
+            ids.push_back(other);
             edges.push_back(Edge{other, st, add_id == self_uuid});
-            if (!in_list.empty()) in_list += ",";
-            in_list += other;
         }
 
         if (edges.empty()) {
@@ -1023,33 +1081,43 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
             return res;
         }
 
-        SbHttpResp phr = SupabaseHttp(cfg, "GET",
-                                      "/rest/v1/profiles?id=in.(" + UrlEnc(in_list) + ")&select=*",
-                                      "", access_token);
-        if (!phr.ok || phr.status != 200) {
-            res.error = phr.ok ? ExtractSupabaseError(phr.body, phr.status) : phr.error;
-            return res;
-        }
-
-        std::unordered_map<std::string, nlohmann::json> prof_map;
-        auto parr = nlohmann::json::parse(phr.body);
-        if (parr.is_array()) {
-            for (const auto& p : parr) {
-                std::string pid = p.value("id", std::string{});
-                if (!pid.empty()) prof_map[pid] = p;
+        SupabaseFriendsCache local;
+        SupabaseFriendsCache& store = cache ? *cache : local;
+        std::sort(ids.begin(), ids.end());
+        std::unordered_set<std::string> online;
+        const bool fresh = store.valid && store.self_uuid == self_uuid && store.ids == ids &&
+                           (NowSteadyMs() - store.fetched_ms) < SupabaseFriendsCache::kProfilesMaxAgeMs;
+        if (fresh) {
+            // Só quem deu sinal nos últimos 100 s volta na resposta; amigo offline não custa nada
+            if (!friends_list.empty()) {
+                SbHttpResp ohr = SupabaseHttp(cfg, "GET",
+                                              "/rest/v1/profiles?id=in.(" + UrlEnc(friends_list) +
+                                                  ")&last_seen_at=gte." + UrlEnc(Iso8601Utc(CloudNow() - kFriendOnlineSeconds)) +
+                                                  "&select=id",
+                                              "", access_token);
+                if (!ohr.ok || ohr.status != 200) {
+                    res.error = ohr.ok ? ExtractSupabaseError(ohr.body, ohr.status) : ohr.error;
+                    return res;
+                }
+                for (const auto& p : nlohmann::json::parse(ohr.body)) online.insert(p.value("id", std::string{}));
             }
-        }
-
-        for (const auto& e : edges) {
-            auto it = prof_map.find(e.other_uuid);
-            if (it == prof_map.end()) continue;
-            const auto& p = it->second;
-            uint64_t aid = UuidToAccountId(e.other_uuid);
-
-            if (e.status == "accepted") {
+        } else {
+            SbHttpResp phr = SupabaseHttp(cfg, "GET",
+                                          "/rest/v1/profiles?id=in.(" + UrlEnc(all_list) +
+                                              ")&select=id,handle,display_name,accent_color,banner_color,custom_status,"
+                                              "bio,avatar_hash,banner_hash,is_app_owner,last_seen_at",
+                                          "", access_token);
+            if (!phr.ok || phr.status != 200) {
+                res.error = phr.ok ? ExtractSupabaseError(phr.body, phr.status) : phr.error;
+                return res;
+            }
+            store = SupabaseFriendsCache{};
+            for (const auto& p : nlohmann::json::parse(phr.body)) {
+                const std::string pid = p.value("id", std::string{});
+                if (pid.empty()) continue;
                 FriendEntry fe{};
-                fe.account_id = aid;
-                fe.cloud_uuid = e.other_uuid;
+                fe.account_id = UuidToAccountId(pid);
+                fe.cloud_uuid = pid;
                 fe.handle = p.value("handle", std::string{});
                 fe.display_name = p.value("display_name", fe.handle);
                 fe.accent_color = static_cast<uint32_t>(p.value("accent_color", 0x5865F2)) & 0xFFFFFFu;
@@ -1058,17 +1126,32 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
                 fe.bio = p.value("bio", std::string{});
                 fe.avatar_hash = p.value("avatar_hash", std::string{});
                 fe.banner_hash = p.value("banner_hash", std::string{});
-                fe.online = IsIsoTimestampRecent(p.value("last_seen_at", std::string{}), 100);
                 fe.is_app_owner = p.value("is_app_owner", false);
+                if (IsIsoTimestampRecent(p.value("last_seen_at", std::string{}), kFriendOnlineSeconds)) online.insert(pid);
+                store.profiles.emplace(pid, std::move(fe));
+            }
+            store.self_uuid = self_uuid;
+            store.ids = std::move(ids);
+            store.fetched_ms = NowSteadyMs();
+            store.valid = true;
+        }
+
+        for (const auto& e : edges) {
+            auto it = store.profiles.find(e.other_uuid);
+            if (it == store.profiles.end()) continue;
+            const FriendEntry& p = it->second;
+            if (e.status == "accepted") {
+                FriendEntry fe = p;
+                fe.online = online.count(e.other_uuid) > 0;
                 res.friends.push_back(std::move(fe));
             } else if (e.status == "pending") {
                 FriendRequestEntry rq{};
-                rq.account_id = aid;
-                rq.cloud_uuid = e.other_uuid;
-                rq.handle = p.value("handle", std::string{});
-                rq.display_name = p.value("display_name", rq.handle);
-                rq.accent_color = static_cast<uint32_t>(p.value("accent_color", 0x5865F2)) & 0xFFFFFFu;
-                rq.avatar_hash = p.value("avatar_hash", std::string{});
+                rq.account_id = p.account_id;
+                rq.cloud_uuid = p.cloud_uuid;
+                rq.handle = p.handle;
+                rq.display_name = p.display_name;
+                rq.accent_color = p.accent_color;
+                rq.avatar_hash = p.avatar_hash;
                 rq.incoming = e.incoming;
                 res.requests.push_back(std::move(rq));
             }
@@ -1313,7 +1396,8 @@ bool SupabaseCheckServersOnline(const AuthServerConfig& cfg,
             std::string code = r.value("invite_code", std::string{});
             const std::string upd = (r.contains("host_updated_at") && r["host_updated_at"].is_string())
                                         ? r["host_updated_at"].get<std::string>() : std::string{};
-            if (!code.empty() && !upd.empty() && IsIsoTimestampRecent(upd, 40, hr.server_utc)) {
+            const bool host_on = !upd.empty() && IsIsoTimestampRecent(upd, 40, hr.server_utc);
+            if (!code.empty() && (host_on || r.value("in_cloud", false))) {
                 out_online_codes.insert(std::move(code));
             }
         }
@@ -1592,37 +1676,6 @@ bool SupabaseFetchCloudGuild(const AuthServerConfig& cfg,
         // Linha sem estado utilizável conta como ausente: quem chama pode semear de novo e consertar
         if (out_guild.state_json.empty() && out_not_found) *out_not_found = true;
         return !out_guild.invite_code.empty() && !out_guild.state_json.empty();
-    } catch (...) {
-        return false;
-    }
-}
-
-bool SupabaseCheckCloudGuildsExist(const AuthServerConfig& cfg,
-                                   const std::string& access_token,
-                                   const std::vector<std::string>& invite_codes,
-                                   std::unordered_set<std::string>& out_cloud_codes) {
-    out_cloud_codes.clear();
-    if (!cfg.HasSupabaseConfigured() || access_token.empty() || invite_codes.empty()) return false;
-    std::string in_list;
-    for (const auto& c : invite_codes) {
-        if (c.empty()) continue;
-        if (!in_list.empty()) in_list += ",";
-        in_list += UrlEnc(c);
-    }
-    if (in_list.empty()) return false;
-    nlohmann::json codes = nlohmann::json::array();
-    for (const auto& c : invite_codes) if (!c.empty()) codes.push_back(c);
-    SbHttpResp hr = SupabaseHttp(cfg, "POST", "/rest/v1/rpc/guild_presence",
-                                 nlohmann::json{{"p_codes", codes}}.dump(), access_token);
-    if (!hr.ok || hr.status != 200) return false;
-    try {
-        auto arr = nlohmann::json::parse(hr.body);
-        if (!arr.is_array()) return true;
-        for (const auto& r : arr) {
-            std::string code = r.value("invite_code", std::string{});
-            if (!code.empty() && r.value("in_cloud", false)) out_cloud_codes.insert(std::move(code));
-        }
-        return true;
     } catch (...) {
         return false;
     }

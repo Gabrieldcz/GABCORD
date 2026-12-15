@@ -7,6 +7,8 @@
 #include "common/app_paths.hpp"
 #include "common/chat_extras.hpp"
 
+#include <chrono>
+#include <future>
 #include <windows.h>
 #include <tlhelp32.h>
 
@@ -21,6 +23,7 @@ void ClientCore::InitExtras() {
 }
 
 void ClientCore::ShutdownExtras() {
+    file_writer_.Stop(); // o que já estava na fila sai antes: o Save daqui é o mais novo
     std::lock_guard<std::mutex> lk(extras_mtx_);
     if (extras_dirty_) {
         extras_.Save();
@@ -39,7 +42,7 @@ void ClientCore::UpdateExtras(const std::function<void(ExtrasConfig&)>& fn, bool
     fn(extras_);
     audio_.SetPttExtras(extras_.ptt_release_ms, extras_.ptt_beep);
     if (save_now) {
-        extras_.Save();
+        file_writer_.Post(ExtrasConfig::DefaultPath(), extras_.ToText());
         extras_dirty_ = false;
     } else {
         extras_dirty_ = true;
@@ -49,7 +52,7 @@ void ClientCore::UpdateExtras(const std::function<void(ExtrasConfig&)>& fn, bool
 void ClientCore::FlushExtrasIfDirty() {
     std::lock_guard<std::mutex> lk(extras_mtx_);
     if (!extras_dirty_) return;
-    extras_.Save();
+    file_writer_.Post(ExtrasConfig::DefaultPath(), extras_.ToText());
     extras_dirty_ = false;
 }
 
@@ -74,6 +77,11 @@ bool ClientCore::IsMatchModeActive() const {
     if (game_name_cache_empty_.load(std::memory_order_relaxed)) return false;
     std::lock_guard<std::mutex> lk(extras_mtx_);
     return extras_.match_mode;
+}
+
+bool ClientCore::ModoLeveAtivo() const {
+    return config_.modo_leve ||
+           (config_.modo_leve_com_jogo && !game_name_cache_empty_.load(std::memory_order_relaxed));
 }
 
 bool ClientCore::IsStreamerMode() const {
@@ -115,7 +123,7 @@ std::string ClientCore::NotificationBodyFor(const ChatMessage& cm) const {
 
 namespace {
 
-// Nomes dos processos abertos (minúsculas, só ASCII): ~1-2 ms, chamado a cada 15 s
+// Nomes dos processos abertos (minúsculas, só ASCII): ~1-2 ms com o PC livre, chamado a cada 15 s
 std::vector<std::string> ListProcessNamesLower() {
     std::vector<std::string> out;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -159,11 +167,30 @@ void ClientCore::TickExtras(uint32_t now_ms) {
         away_min = extras_.auto_away_minutes;
     }
 
-    // 1) Jogo aberto: a cada 15 s olha a lista de processos (só se a detecção ou o modo partida estiverem ligados)
+    // Resposta da procura por jogo que rodou em segundo plano
+    bool game_scanned = false;
+    std::string game;
+    if (extras_game_scan_.valid() && extras_game_scan_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        game = extras_game_scan_.get();
+        game_scanned = true;
+    }
+    // 1) Jogo aberto: a cada 15 s olha a lista de processos (só se a detecção, o modo partida ou o modo leve
+    //    automático estiverem ligados)
     if (static_cast<int32_t>(now_ms - extras_next_game_check_ms_) >= 0) {
         extras_next_game_check_ms_ = now_ms + 15000;
-        std::string game;
-        if (game_detect || match_mode) game = DetectGameFromProcesses(ListProcessNamesLower(), DefaultGameList());
+        // Com o PC no limite a lista de processos demora dezenas de ms: fora da thread da interface
+        if (game_detect || match_mode || config_.modo_leve_com_jogo) {
+            if (!extras_game_scan_.valid()) {
+                extras_game_scan_ = std::async(std::launch::async, [] {
+                    return DetectGameFromProcesses(ListProcessNamesLower(), DefaultGameList());
+                });
+            }
+        } else {
+            game.clear();
+            game_scanned = true;
+        }
+    }
+    if (game_scanned) {
         std::string activity = (game_detect && !game.empty()) ? ("Jogando " + game) : std::string{};
         bool changed = false;
         {

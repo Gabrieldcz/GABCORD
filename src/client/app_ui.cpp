@@ -202,8 +202,11 @@ const uint32_t kAccentSwatches[8] = {
     0x5865F2, 0x23A55A, 0x0EA5E9, 0x9333EA, 0xE11D48, 0xEA580C, 0xCA8A04, 0x0D9488
 };
 
+// Modo leve: sem as sombras (três retângulos grandes com transparência por janela, cartão e barra)
+bool g_sem_sombras = false;
+
 void DrawSoftShadow(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding, float scale = 1.0f) {
-    if (!dl) return;
+    if (!dl || g_sem_sombras) return;
     const float offsets[3] = { 3.0f * scale, 7.0f * scale, 13.0f * scale };
     const int alphas[3]    = { 58, 34, 16 };
     for (int i = 2; i >= 0; --i) {
@@ -384,7 +387,7 @@ float AppUI::S(float px) const {
 }
 
 bool AppUI::BeginCleanModal(const char* name, ImVec2 unscaled_size, bool& out_should_close,
-                            bool allow_esc, bool dynamic_height, bool no_scrollbar) {
+                            bool allow_esc, bool no_scrollbar) {
     out_should_close = false;
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     const float max_w = std::max(S(320.0f), vp->WorkSize.x - S(40.0f));
@@ -393,7 +396,8 @@ bool AppUI::BeginCleanModal(const char* name, ImVec2 unscaled_size, bool& out_sh
                       std::min(S(unscaled_size.y), max_h));
 
     ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(clamped_sz, dynamic_height ? ImGuiCond_Always : ImGuiCond_Appearing);
+    // Sempre: trocar o zoom dentro das Configurações ou diminuir a janela com o modal aberto deixava o tamanho antigo
+    ImGui::SetNextWindowSize(clamped_sz, ImGuiCond_Always);
 
     bool open = true;
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
@@ -430,7 +434,12 @@ bool AppUI::BeginCleanModal(const char* name, ImVec2 unscaled_size, bool& out_sh
         }
     }
 
-    if (!open || clicked_outside || (allow_esc && ImGui::IsKeyPressed(ImGuiKey_Escape))) {
+    // Com uma lista, menu ou confirmação aberta por cima, Esc e clique fora fecham só o que está por cima. O quadro
+    // anterior também conta: o ImGui já fechou a lista quando chegamos aqui.
+    const int frame = ImGui::GetFrameCount();
+    if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) modal_child_popup_frame_ = frame;
+    const bool child_on_top = modal_child_popup_frame_ > 0 && frame - modal_child_popup_frame_ <= 1;
+    if (!open || (!child_on_top && (clicked_outside || (allow_esc && ImGui::IsKeyPressed(ImGuiKey_Escape, false))))) {
         out_should_close = true;
         ImGui::CloseCurrentPopup();
     }
@@ -528,6 +537,15 @@ void AppUI::Shutdown() {
 }
 
 void AppUI::OnEnterBackground() {
+    // Escondida com as configurações abertas, a janela para de desenhar mas o teste de microfone seguia tocando a
+    // própria voz e o teste de câmera seguia com a câmera ligada
+    if (core_) {
+        core_->Audio().SetMicTestEnabled(false);
+        if (camera_test_open_) {
+            core_->StopCameraTest();
+            camera_test_open_ = false;
+        }
+    }
     nv12_renderer_.Clear();
     last_rendered_stream_key_ = 0;
     ReleaseCameraTextures();
@@ -1130,10 +1148,14 @@ void AppUI::RenderAuthScreen(const ClientSnapshot& snap) {
                                   WithAlpha(kColBlurple, 32), WithAlpha(kColBlurpleHov, 18),
                                   WithAlpha(kColRailBg, 0), WithAlpha(kColRailBg, 0));
 
-    const float est_h = snap.auth_needs_verification ? S(430.0f) : (auth_mode_ == 1 ? S(590.0f) : S(495.0f));
+    // Altura medida no quadro anterior (a estimativa fixa errava com mensagem de erro, aviso de senha ou espera do Google:
+    // o cartão saía do centro e a sombra sobrava ou faltava). Passando da janela, o cartão rola.
+    const float est_h = auth_card_h_ > 0.0f ? auth_card_h_
+                      : snap.auth_needs_verification ? S(430.0f) : (auth_mode_ == 1 ? S(590.0f) : S(495.0f));
+    const float max_card_h = std::max(S(200.0f), vp->WorkSize.y - S(36.0f));
     ImVec2 card_pos(std::round(vp0.x + (vp->WorkSize.x - card_w) * 0.5f),
                     std::round(std::max(vp0.y + S(18.0f), vp0.y + (vp->WorkSize.y - est_h) * 0.5f)));
-    DrawSoftShadow(bgdl, card_pos, ImVec2(card_pos.x + card_w, card_pos.y + std::min(est_h, vp->WorkSize.y - S(36.0f))),
+    DrawSoftShadow(bgdl, card_pos, ImVec2(card_pos.x + card_w, card_pos.y + std::min(est_h, max_card_h)),
                    S(14.0f), dpi_scale_);
 
     ImGui::SetCursorScreenPos(card_pos);
@@ -1142,9 +1164,8 @@ void AppUI::RenderAuthScreen(const ClientSnapshot& snap) {
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, S(14.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(28.0f), S(24.0f)));
-    ImGui::BeginChild("##AuthCard", ImVec2(card_w, 0.0f),
-                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
-                      ImGuiWindowFlags_NoScrollbar);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(card_w, 0.0f), ImVec2(card_w, max_card_h));
+    ImGui::BeginChild("##AuthCard", ImVec2(card_w, 0.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
 
     const float logo_sz = S(48.0f);
     const float inner_w = ImGui::GetContentRegionAvail().x;
@@ -1215,7 +1236,7 @@ void AppUI::RenderAuthScreen(const ClientSnapshot& snap) {
         cdl->ChannelsSplit(2);
         cdl->ChannelsSetCurrent(1);
         ImGui::SetCursorScreenPos(ImVec2(fb_p.x + S(10.0f), fb_p.y + S(8.0f)));
-        ImGui::PushTextWrapPos(fb_p.x + inner_w - S(10.0f));
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner_w - S(20.0f)); // posição dentro do cartão, não na tela
         ImGui::TextColored(tc, "%s", snap.auth_feedback_msg.c_str());
         ImGui::PopTextWrapPos();
         float fb_end_y = ImGui::GetItemRectMax().y + S(8.0f);
@@ -1269,15 +1290,24 @@ void AppUI::RenderAuthScreen(const ClientSnapshot& snap) {
         if (font_small_) ImGui::PopFont();
         if (font_title_) ImGui::PushFont(font_title_);
         ImGui::SetNextItemWidth(-1);
-        bool enter_code = ImGui::InputTextWithHint("##vcode", "000000", buf_auth_code_, sizeof(buf_auth_code_),
-                                                   ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_EnterReturnsTrue);
+        const size_t code_len_before = std::strlen(buf_auth_code_);
+        if (auth_focus_view_ != 2) {
+            ImGui::SetKeyboardFocusHere();
+            auth_focus_view_ = 2;
+        }
+        bool enter_code = ImGui::InputTextWithHint("##vcode", "000000", buf_auth_code_, 7,
+                                                   ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_CharsNoBlank |
+                                                   ImGuiInputTextFlags_EnterReturnsTrue);
+        // Sexto dígito (digitado ou colado): verifica sozinho
+        if (code_len_before < 6 && std::strlen(buf_auth_code_) == 6) enter_code = true;
         DrawItemFocusBorder(S(8.0f));
         if (font_title_) ImGui::PopFont();
 
         ImGui::Dummy(ImVec2(0, S(10.0f)));
         ImGui::BeginDisabled(snap.auth_busy);
         PushPrimaryBtnStyle();
-        if (ImGui::Button(snap.auth_busy ? "Verificando..." : "Verificar código", ImVec2(-1, S(40.0f))) || enter_code) {
+        if (ImGui::Button(snap.auth_busy ? "Verificando..." : "Verificar código", ImVec2(-1, S(40.0f))) ||
+            (enter_code && !snap.auth_busy)) {
             core_->AuthVerifyCode(snap.auth_pending_email, buf_auth_code_);
         }
         if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -1314,20 +1344,28 @@ void AppUI::RenderAuthScreen(const ClientSnapshot& snap) {
                            snap.has_supabase ? "E-MAIL" : "E-MAIL OU @USUÁRIO");
         if (font_small_) ImGui::PopFont();
         ImGui::SetNextItemWidth(-1);
-        ImGui::InputTextWithHint("##login_email", "seu@email.com", buf_auth_email_, sizeof(buf_auth_email_));
+        if (auth_focus_view_ != 0) {
+            ImGui::SetKeyboardFocusHere();
+            auth_focus_view_ = 0;
+        }
+        // Enter no e-mail passa para a senha (antes não fazia nada)
+        const bool enter_email = ImGui::InputTextWithHint("##login_email", "seu@email.com", buf_auth_email_, sizeof(buf_auth_email_),
+                                                          ImGuiInputTextFlags_EnterReturnsTrue);
         DrawItemFocusBorder(S(8.0f));
 
         ImGui::Dummy(ImVec2(0, S(4.0f)));
         if (font_small_) ImGui::PushFont(font_small_);
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "SENHA");
         if (font_small_) ImGui::PopFont();
+        if (enter_email) ImGui::SetKeyboardFocusHere();
         bool enter_pw = draw_password_field("##login_pw", "Digite sua senha", buf_auth_password_,
                                             sizeof(buf_auth_password_), auth_show_pw_, true);
 
         ImGui::Dummy(ImVec2(0, S(10.0f)));
         ImGui::BeginDisabled(snap.auth_busy);
         PushPrimaryBtnStyle();
-        if (ImGui::Button(snap.auth_busy ? "Entrando..." : "Entrar", ImVec2(-1, S(40.0f))) || enter_pw) {
+        // Enter de novo com um pedido no ar congelava a janela até a resposta: o pedido novo espera o anterior terminar
+        if (ImGui::Button(snap.auth_busy ? "Entrando..." : "Entrar", ImVec2(-1, S(40.0f))) || (enter_pw && !snap.auth_busy)) {
             core_->AuthLogin(buf_auth_email_, buf_auth_password_);
         }
         if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -1382,6 +1420,10 @@ void AppUI::RenderAuthScreen(const ClientSnapshot& snap) {
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "NOME DA CONTA");
         if (font_small_) ImGui::PopFont();
         ImGui::SetNextItemWidth(-1);
+        if (auth_focus_view_ != 1) {
+            ImGui::SetKeyboardFocusHere();
+            auth_focus_view_ = 1;
+        }
         ImGui::InputTextWithHint("##reg_name", "Como seus amigos te veem", buf_auth_name_, sizeof(buf_auth_name_));
         DrawItemFocusBorder(S(8.0f));
 
@@ -1425,7 +1467,8 @@ void AppUI::RenderAuthScreen(const ClientSnapshot& snap) {
         ImGui::Dummy(ImVec2(0, S(8.0f)));
         ImGui::BeginDisabled(snap.auth_busy || pw_mismatch);
         PushPrimaryBtnStyle();
-        if (ImGui::Button(snap.auth_busy ? "Enviando código..." : "Criar conta e enviar código", ImVec2(-1, S(40.0f))) || (enter_reg && !pw_mismatch)) {
+        if (ImGui::Button(snap.auth_busy ? "Enviando código..." : "Criar conta e enviar código", ImVec2(-1, S(40.0f))) ||
+            (enter_reg && !pw_mismatch && !snap.auth_busy)) {
             if (std::strcmp(buf_auth_password_, buf_auth_password2_) != 0) {
                 ShowToast("As senhas não coincidem.", ToastKind::Error);
             } else {
@@ -1453,6 +1496,7 @@ void AppUI::RenderAuthScreen(const ClientSnapshot& snap) {
         if (font_small_) ImGui::PopFont();
     }
 
+    auth_card_h_ = ImGui::GetWindowHeight();
     ImGui::EndChild();
     ImGui::PopStyleVar(3);
     ImGui::PopStyleColor(2);
@@ -1800,13 +1844,14 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
     if (open_roles_modal_) {
         draft_role_loaded_ = false;
         selected_role_id_ = 0;
+        awaiting_new_role_ = focus_role_name_ = false;
         roles_modal_tab_ = 0;
         ImGui::OpenPopup("Cargos e moderação");
         open_roles_modal_ = false;
     }
 
     bool should_close = false;
-    if (BeginCleanModal("Cargos e moderação", ImVec2(760, 584), should_close, true, false, true)) {
+    if (BeginCleanModal("Cargos e moderação", ImVec2(760, 584), should_close, true, true)) {
         if (!active_guild) {
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "Nenhum servidor selecionado.");
             ImGui::EndPopup();
@@ -1835,7 +1880,7 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
         ImGui::Separator();
         ImGui::Dummy(ImVec2(0, S(4.0f)));
 
-        const float footer_h = S(58.0f);
+        const float footer_h = S(72.0f);
         const float body_h = std::max(S(140.0f), ImGui::GetContentRegionAvail().y - footer_h);
 
         if (roles_modal_tab_ == 0) {
@@ -1851,6 +1896,9 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
                 ImGui::SetCursorPosX(S(8.0f));
                 PushPrimaryBtnStyle();
                 if (ImGui::Button("+ Criar cargo", ImVec2(list_w - S(16.0f), S(32.0f)))) {
+                    role_ids_before_create_.clear();
+                    for (const auto& r : active_guild->roles) role_ids_before_create_.push_back(r.id);
+                    awaiting_new_role_ = true;
                     core_->CreateRole(active_guild->id, "Novo Cargo", 0x0EA5E9, kDefaultEveryonePerms, false);
                 }
                 if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -1858,6 +1906,17 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
                 ImGui::Dummy(ImVec2(0, S(6.0f)));
             }
 
+            // O cargo recém-criado já abre para editar, com o nome em foco
+            if (awaiting_new_role_) {
+                for (const auto& r : active_guild->roles) {
+                    if (std::find(role_ids_before_create_.begin(), role_ids_before_create_.end(), r.id) != role_ids_before_create_.end()) continue;
+                    selected_role_id_ = r.id;
+                    draft_role_loaded_ = false;
+                    focus_role_name_ = true;
+                    awaiting_new_role_ = false;
+                    break;
+                }
+            }
             if (selected_role_id_ == 0 && !active_guild->roles.empty()) {
                 selected_role_id_ = active_guild->roles[0].id;
             }
@@ -1983,7 +2042,11 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
                     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "NOME DO CARGO");
                     if (font_small_) ImGui::PopFont();
                     ImGui::SetNextItemWidth(-S(8.0f));
-                    ImGui::InputText("##rname", buf_role_name_, sizeof(buf_role_name_));
+                    if (focus_role_name_) {
+                        ImGui::SetKeyboardFocusHere();
+                        focus_role_name_ = false;
+                    }
+                    ImGui::InputText("##rname", buf_role_name_, sizeof(buf_role_name_), ImGuiInputTextFlags_AutoSelectAll);
                     if (ImGui::IsItemDeactivatedAfterEdit() && buf_role_name_[0]) draft_role_.name = buf_role_name_;
                     DrawItemFocusBorder(S(8.0f));
 
@@ -2197,8 +2260,9 @@ void AppUI::ApplyThemeColors(int theme_id) {
     c[ImGuiCol_ScrollbarGrabHovered] = ImGui::ColorConvertU32ToFloat4(WithAlpha(kColPressedRow, 240));
     c[ImGuiCol_ScrollbarGrabActive]  = ImGui::ColorConvertU32ToFloat4(kColBlurple);
     c[ImGuiCol_CheckMark]            = ImGui::ColorConvertU32ToFloat4(kColBlurple);
-    c[ImGuiCol_SliderGrab]           = ImVec4(0.95f, 0.96f, 0.99f, 1.00f);
-    c[ImGuiCol_SliderGrabActive]     = ImVec4(1.00f, 1.00f, 1.00f, 1.00f);
+    // Na cor de destaque: branco, o botão do slider escondia o valor escrito em cima dele ("Som 7|%")
+    c[ImGuiCol_SliderGrab]           = ImGui::ColorConvertU32ToFloat4(kColBlurple);
+    c[ImGuiCol_SliderGrabActive]     = ImGui::ColorConvertU32ToFloat4(kColBlurpleHov);
     c[ImGuiCol_Button]               = ImGui::ColorConvertU32ToFloat4(kColSecBtn);
     c[ImGuiCol_ButtonHovered]        = ImGui::ColorConvertU32ToFloat4(kColSecBtnHov);
     c[ImGuiCol_ButtonActive]         = ImGui::ColorConvertU32ToFloat4(kColSecBtnAct);
@@ -2315,6 +2379,7 @@ void AppUI::ApplyThemeAndFonts(float dpi_scale) {
     st.WindowPadding = ImVec2(16.0f, 14.0f);
     st.FramePadding = ImVec2(11.0f, 7.0f);
     st.ItemSpacing = ImVec2(10.0f, 8.0f);
+    st.ItemInnerSpacing = ImVec2(8.0f, 6.0f); // respiro entre a caixinha de marcar e o texto
     st.ScrollbarSize = 9.0f;
     st.WindowRounding = 12.0f;
     st.ChildRounding = 0.0f;
@@ -2336,6 +2401,15 @@ void AppUI::RefreshDevicesAndMonitors() {
     cap_devices_ = AudioEngine::EnumerateDevices(true);
     ren_devices_ = AudioEngine::EnumerateDevices(false);
     monitors_ = ScreenCapture::EnumerateMonitors();
+}
+
+void AppUI::OpenShareModal() {
+    // Só os monitores: listar os dispositivos de áudio (duas vezes, como era) travava a janela por um instante à toa
+    monitors_ = ScreenCapture::EnumerateMonitors();
+    draft_stream_ = core_->Config().stream;
+    show_share_advanced_ = false;
+    modal_ignore_outside_until_ms_ = NowSteadyMs() + 200;
+    open_share_modal_ = true;
 }
 
 std::string AppUI::TruncateToWidth(const std::string& text, float max_px) {
@@ -2730,7 +2804,8 @@ void AppUI::RenderUpdateCard(const ClientSnapshot& snap, const ImGuiViewport* vp
     }
 
     const float w = S(340.0f);
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - w - S(18.0f), vp->WorkPos.y + vp->WorkSize.y - S(18.0f)),
+    // Acima da barra de escrever: no canto de baixo o aviso tapava os botões de áudio e de enviar até ser fechado
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - w - S(18.0f), vp->WorkPos.y + vp->WorkSize.y - S(88.0f)),
                             ImGuiCond_Always, ImVec2(0.0f, 1.0f));
     ImGui::SetNextWindowSize(ImVec2(w, 0.0f));
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::ColorConvertU32ToFloat4(kColCardBg));
@@ -2995,7 +3070,9 @@ void AppUI::Render() {
     core_->TickUi();
 
     // Sincroniza o congelamento de GIF em modo econômico e atualiza sozinho as listas de dispositivos de áudio no hot-plug USB/Bluetooth
-    media_cache_.SetFreezeAnimations(core_->Config().low_power_mode);
+    modo_leve_ui_ = core_->ModoLeveAtivo();
+    media_cache_.SetFreezeAnimations(modo_leve_ui_);
+    g_sem_sombras = modo_leve_ui_;
     media_cache_.BeginFrame();
     if (core_->Config().ui_theme != applied_theme_) {
         ApplyThemeColors(core_->Config().ui_theme);
@@ -3049,6 +3126,14 @@ void AppUI::Render() {
             ImGui::IsKeyPressed(ImGuiKey_F, false) &&
             viewing_voice_stage_ && (snap.watching_streamer_id != 0 || snap.local_preview)) {
             stream_theatre_mode_ = !stream_theatre_mode_;
+        } else if (stream_theatre_mode_ && !io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape, false) &&
+                   !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+            stream_theatre_mode_ = false; // Esc sai da tela cheia, como em todo player de vídeo
+        }
+        // Na call: os atalhos que a mão já conhece do Discord, sem precisar configurar nada
+        if (snap.active_voice_channel_id != 0 && io.KeyCtrl && io.KeyShift && !io.KeyAlt) {
+            if (ImGui::IsKeyPressed(ImGuiKey_M, false)) core_->SetMuted(!core_->IsMuted());
+            if (ImGui::IsKeyPressed(ImGuiKey_D, false)) core_->SetDeafened(!core_->IsDeafened());
         }
         HandleExtraShortcuts(snap); // app_ui_extras.cpp
     }
@@ -3064,16 +3149,21 @@ void AppUI::Render() {
         last_rendered_stream_key_ = cur_stream_key;
     }
 
+    // A transmissão só aparece no palco da call (ou na tela cheia). Lendo o chat ou em Amigos ninguém vê o vídeo
+    const bool stream_on_screen = cur_stream_key != 0 &&
+                                  (stream_theatre_mode_ || (viewing_voice_stage_ && !viewing_friends_));
+    core_->SetStreamVideoVisible(stream_on_screen);
     static DecodedNv12Frame new_frame; // fica entre quadros: os buffers vão e voltam do decodificador por troca
-    if (core_->ConsumeLatestVideoFrame(new_frame) && cur_stream_key != 0) {
+    if (core_->ConsumeLatestVideoFrame(new_frame) && stream_on_screen) {
         nv12_renderer_.UploadAndConvert(new_frame.y_plane.data(), new_frame.y_stride,
                                         new_frame.uv_plane.data(), new_frame.uv_stride,
                                         new_frame.width, new_frame.height);
     }
 
-    wants_high_fps_ = (cur_stream_key != 0 || telem.active);
+    wants_high_fps_ = stream_on_screen;
 
     // Câmeras da call: a grade fica no palco da call (fora da tela cheia do stream). Fora dele nada é recebido nem decodificado.
+    core_->SetFriendsViewOpen(viewing_friends_);
     const bool cam_grid_visible = viewing_voice_stage_ && !viewing_friends_ && snap.active_voice_channel_id != 0 &&
                                   !(stream_theatre_mode_ && (snap.watching_streamer_id != 0 || snap.local_preview));
     core_->SetCameraGridVisible(cam_grid_visible);
@@ -3094,7 +3184,7 @@ void AppUI::Render() {
         auto tit = snap.typing_users.find(selected_text_channel_id_);
         if (tit != snap.typing_users.end() && !tit->second.empty()) any_typing = true;
     }
-    wants_active_anim_ = any_speaking ||
+    wants_active_anim_ = (any_speaking && !modo_leve_ui_) || // no modo leve o anel de quem fala fica parado
                          any_camera_on_screen ||
                          any_typing ||
                          any_rail_animating_ ||
@@ -3102,9 +3192,10 @@ void AppUI::Render() {
                          core_->Audio().GetVoiceNotePlaybackState().playing ||
                          (now_anim_ms < toast_until_ms_ && toast_until_ms_ - now_anim_ms <= kToastFadeMs) ||
                          (snap.conn_state == ConnectionState::Connecting) ||
-                         // Configurações: só o medidor do microfone e a gravação de atalho precisam de quadro direto
-                         (settings_was_open_ && (settings_section_ == 0 || capturing_mute_key_ || capturing_deafen_key_ ||
-                                                 capturing_leave_key_));
+                         // Só o medidor do microfone e a captura de atalho mudam sozinhos (a câmera já entrou acima);
+                         // as outras abas das configurações redesenhavam a janela inteira sem parar
+                         (settings_was_open_ && (settings_section_ == 0 || settings_section_ == 4 || capturing_ptt_key_ ||
+                                                 capturing_mute_key_ || capturing_deafen_key_ || capturing_leave_key_));
     any_rail_animating_ = false;
     // Aviso na tela e "Copiado!" ficam parados até a hora de sumir: um quadro marcado em vez de redesenhar sem parar
     redraw_asked_ = false;
@@ -3867,9 +3958,13 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
         ldl->AddText(ImVec2(thp.x + S(22.0f), thp.y + std::round((S(28.0f) - ImGui::GetTextLineHeight()) * 0.5f)),
                      tcat_col, "CANAIS DE TEXTO");
         if (font_small_) ImGui::PopFont();
+        // Só para quem pode criar: os outros preenchiam tudo para o servidor recusar no fim
+        const bool can_add_channel = GuildMemberHasPermission(*active_guild, snap.self_account.account_id,
+                                                              snap.self_account.is_app_owner, Perm_ManageChannels);
         ImGui::SameLine(list_avail_w - S(36.0f));
         ImGui::SetCursorPosY(cat_y);
-        if (icons::IconButton("##add_tch", ImVec2(S(28.0f), S(28.0f)), 0, kColHoverRow,
+        if (!can_add_channel) ImGui::Dummy(ImVec2(S(28.0f), S(28.0f)));
+        else if (icons::IconButton("##add_tch", ImVec2(S(28.0f), S(28.0f)), 0, kColHoverRow,
                               [this](ImDrawList* d, ImVec2 c, bool h) {
                                   icons::DrawPlus(d, c, S(15.0f), h ? kColTextPrimary : kColTextMuted);
                               }, "Criar canal de texto", S(6.0f))) {
@@ -3919,8 +4014,17 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                             (selected || unread) ? kColBlurpleHov
                                                  : (hov ? kColTextPrimary : (muted_ch ? WithAlpha(kColTextMuted, 150) : kColTextMuted)));
             if (selected || unread) { if (font_semibold_) ImGui::PushFont(font_semibold_); }
-            std::string cname = TruncateToWidth(ch.name, rsz.x - S(46.0f));
+            const uint32_t mentions = unread ? core_->MentionCount(ch.id) : 0u;
+            std::string cname = TruncateToWidth(ch.name, rsz.x - S(mentions > 0 ? 72.0f : 46.0f));
             float ty = std::round((ch_h - ImGui::GetTextLineHeight()) * 0.5f);
+            if (mentions > 0) {
+                const std::string mt = mentions > 9 ? std::string("9+") : std::to_string(mentions);
+                const ImVec2 mc(rp.x + rsz.x - S(16.0f), rp.y + ch_h * 0.5f);
+                const ImVec2 ms = ImGui::CalcTextSize(mt.c_str());
+                ldl->AddCircleFilled(mc, S(9.5f), kColLiveRed, 20);
+                ldl->AddText(ImVec2(std::round(mc.x - ms.x * 0.5f), std::round(mc.y - ms.y * 0.5f)),
+                             IM_COL32(255, 255, 255, 255), mt.c_str());
+            }
             ldl->AddText(ImVec2(rp.x + S(36.0f), rp.y + ty),
                          (selected || unread || hov) ? kColTextPrimary : idle_name_col, cname.c_str());
             if (selected || unread) { if (font_semibold_) ImGui::PopFont(); }
@@ -3972,7 +4076,8 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
         if (font_small_) ImGui::PopFont();
         ImGui::SameLine(list_avail_w - S(36.0f));
         ImGui::SetCursorPosY(vy);
-        if (icons::IconButton("##add_vch", ImVec2(S(28.0f), S(28.0f)), 0, kColHoverRow,
+        if (!can_add_channel) ImGui::Dummy(ImVec2(S(28.0f), S(28.0f)));
+        else if (icons::IconButton("##add_vch", ImVec2(S(28.0f), S(28.0f)), 0, kColHoverRow,
                               [this](ImDrawList* d, ImVec2 c, bool h) {
                                   icons::DrawPlus(d, c, S(15.0f), h ? kColTextPrimary : kColTextMuted);
                               }, "Criar canal de voz", S(6.0f))) {
@@ -4112,7 +4217,8 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
 
                 ImVec2 av_c(pp.x + S(16.0f), pp.y + peer_h * 0.5f);
                 if (speaking) {
-                    float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(now_ms_vc % 100000u) * 0.0085f + static_cast<float>(peer.id));
+                    const float pulse = modo_leve_ui_ ? 0.4f
+                        : 0.5f + 0.5f * std::sin(static_cast<float>(now_ms_vc % 100000u) * 0.0085f + static_cast<float>(peer.id));
                     ldl->AddCircle(av_c, S(14.5f) + pulse * S(2.6f),
                                    IM_COL32(35, 165, 90, static_cast<int>(125 - pulse * 75.0f)), 28, 1.5f);
                     ldl->AddCircleFilled(av_c, S(13.8f), kColGreen, 28);
@@ -4131,15 +4237,15 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                     if (font_small_) ImGui::PopFont();
                 }
                 if (is_self ? snap.local_camera_on : peer.camera_on) {
-                    rx -= S(16.0f);
+                    rx -= S(8.0f);
                     icons::DrawCamera(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(15.0f), kColTextMuted);
-                    rx -= S(6.0f);
+                    rx -= S(8.0f) + S(6.0f);
                 }
                 if (peer.deafened || peer.server_deafened) {
-                    rx -= S(16.0f);
+                    rx -= S(8.0f);
                     icons::DrawHeadphones(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(15.0f),
                                           peer.server_deafened ? kColRed : kColTextMuted, true);
-                    rx -= S(6.0f);
+                    rx -= S(8.0f) + S(4.0f);
                 }
                 // Mic mutado ou equalizador de voz: espaço fixo (o ping não pula quando a pessoa fala) e
                 // folga de 10 px até o ping, que também é feito de barrinhas verdes e parecia "sobrescrito"
@@ -4151,12 +4257,12 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                 } else if (!IsBotPeerId(peer.id)) {
                     rx -= S(8.0f);
                     if (speaking) {
-                        icons::DrawVoiceWave(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(14.0f), kColGreen, now_ms_vc, peer.id);
+                        icons::DrawVoiceWave(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(14.0f), kColGreen, modo_leve_ui_ ? 0u : now_ms_vc, peer.id);
                     }
                     rx -= S(8.0f) + S(10.0f);
                 } else if (speaking) {
                     rx -= S(8.0f);
-                    icons::DrawVoiceWave(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(14.0f), kColGreen, now_ms_vc, peer.id);
+                    icons::DrawVoiceWave(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(14.0f), kColGreen, modo_leve_ui_ ? 0u : now_ms_vc, peer.id);
                     rx -= S(8.0f) + S(6.0f);
                 }
 
@@ -4329,21 +4435,20 @@ void AppUI::RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h) 
         }
         ImGui::SetCursorPos(ImVec2(inner_w - S(84.0f), vby));
         bool live = snap.local_streaming;
+        char live_tip[64];
+        const uint32_t live_viewers = core_->RemoteStreamViewers();
+        if (live_viewers == 0) std::snprintf(live_tip, sizeof(live_tip), "Parar transmissão · ninguém assistindo");
+        else std::snprintf(live_tip, sizeof(live_tip), "Parar transmissão · %u assistindo", live_viewers);
         if (icons::IconButton("##dock_share", ImVec2(vbsz, vbsz),
                               live ? IM_COL32(218, 55, 60, 56) : kColActiveRow, kColHoverRow,
                               [this, live](ImDrawList* d, ImVec2 c, bool h) {
                                   icons::DrawScreenShare(d, c, S(20.0f), live ? kColRed : (h ? kColTextPrimary : kColTextSecondary));
-                              }, live ? "Parar transmissão" : "Compartilhar tela", S(8.0f),
+                              }, live ? live_tip : "Compartilhar tela", S(8.0f),
                               live ? IM_COL32(239, 71, 76, 150) : kColBorderPane)) {
             if (live) {
                 core_->StopScreenShare();
             } else {
-                RefreshDevicesAndMonitors();
-                draft_stream_ = core_->Config().stream;
-                draft_stream_.local_preview = true;
-                show_share_advanced_ = false;
-                modal_ignore_outside_until_ms_ = NowSteadyMs() + 200;
-                open_share_modal_ = true;
+                OpenShareModal();
             }
         }
 
@@ -7450,7 +7555,10 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
 
     if (showing_video) {
         const float bar_h = S(66.0f);
-        const float grid_h = stream_theatre_mode_ ? 0.0f : S(128.0f);
+        // Conta o respiro entre vídeo, barra e cartões: sem ele os cartões de baixo (e a barra, em tela cheia)
+        // passavam da janela e saíam cortados
+        const float row_gap = ImGui::GetStyle().ItemSpacing.y;
+        const float grid_h = stream_theatre_mode_ ? row_gap : S(132.0f) + row_gap * 2.0f;
         const float video_h = std::max(S(180.0f), ImGui::GetContentRegionAvail().y - bar_h - grid_h);
 
         std::string streamer_label = snap.local_preview ? "Sua tela" : "Transmissão";
@@ -7521,15 +7629,24 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             } else {
                 std::snprintf(badge, sizeof(badge), "AO VIVO  •  %s", streamer_label.c_str());
             }
+            if (snap.local_streaming && snap.local_preview) {
+                // Quem transmite vê quanta gente está assistindo (o servidor já avisava, só não aparecia em lugar nenhum)
+                const uint32_t vw = core_->RemoteStreamViewers();
+                const size_t bl = std::strlen(badge);
+                if (vw == 0) std::snprintf(badge + bl, sizeof(badge) - bl, "  •  ninguém assistindo");
+                else std::snprintf(badge + bl, sizeof(badge) - bl, "  •  %u assistindo", vw);
+            }
             if (font_small_) ImGui::PushFont(font_small_);
-            ImVec2 hs = ImGui::CalcTextSize(badge);
             const float dot_w = S(14.0f);
+            // Nome comprido ou janela estreita: corta com reticências em vez de passar da borda do vídeo
+            const std::string badge_txt = TruncateToWidth(badge, std::max(S(60.0f), ImGui::GetWindowWidth() - S(24.0f) - dot_w - S(18.0f)));
+            ImVec2 hs = ImGui::CalcTextSize(badge_txt.c_str());
             ImVec2 r0(wp.x + S(12.0f), wp.y + S(12.0f));
             ImVec2 r1(r0.x + dot_w + hs.x + S(18.0f), r0.y + hs.y + S(12.0f));
             dl->AddRectFilled(r0, r1, WithAlpha(kColRailBg, 222), S(8.0f));
             dl->AddRect(r0, r1, kColBorderElev, S(8.0f), 0, 1.0f);
             dl->AddCircleFilled(ImVec2(r0.x + S(11.0f), (r0.y + r1.y) * 0.5f), S(4.0f), kColLiveRed, 16);
-            dl->AddText(ImVec2(r0.x + S(20.0f), r0.y + S(6.0f)), kColTextPrimary, badge);
+            dl->AddText(ImVec2(r0.x + S(20.0f), r0.y + S(6.0f)), kColTextPrimary, badge_txt.c_str());
             if (font_small_) ImGui::PopFont();
         }
         ImGui::EndChild();
@@ -7546,6 +7663,13 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
 
         const float bsz = S(40.0f);
         const float by = std::round((bar_h - bsz) * 0.5f);
+
+        // Controles do centro: 5 da call + soundboard. Sem largura para tudo, saem o slider de volume (o mudo fica)
+        // e o texto comprido do botão vermelho, em vez de sumirem mudo, câmera e desligar
+        const float csz = S(42.0f);
+        const float cgap = S(10.0f);
+        const float center_w = csz * 6.0f + cgap * 5.0f;
+        const bool narrow_bar = cw < (snap.local_preview ? S(132.0f) : S(314.0f)) + center_w + S(162.0f) + S(44.0f);
 
         // Esquerda: tela cheia + pílula de estatísticas + mute e volume opcionais do stream remoto
         ImGui::SetCursorPos(ImVec2(S(14.0f), by));
@@ -7590,25 +7714,26 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                     core_->Config().audio.stream_output_volume = 0.0f;
                 }
                 core_->ApplyAudioConfig();
+                core_->SaveConfig();
             }
-            ImGui::SameLine(0.0f, S(8.0f));
-            ImGui::SetCursorPosY(std::round((bar_h - ImGui::GetFrameHeight()) * 0.5f));
-            ImGui::SetNextItemWidth(S(126.0f));
-            float stream_pct = core_->Config().audio.stream_output_volume * 100.0f;
-            if (ImGui::SliderFloat("##svol", &stream_pct, 0.0f, 150.0f, "Som %.0f%%")) {
-                core_->Config().audio.stream_output_volume = stream_pct / 100.0f;
-                stream_audio_muted_ = (stream_pct <= 0.5f);
-                if (stream_pct > 1.0f) saved_stream_vol_ = stream_pct / 100.0f;
-                core_->ApplyAudioConfig();
+            if (!narrow_bar) {
+                ImGui::SameLine(0.0f, S(8.0f));
+                ImGui::SetCursorPosY(std::round((bar_h - ImGui::GetFrameHeight()) * 0.5f));
+                ImGui::SetNextItemWidth(S(126.0f));
+                float stream_pct = core_->Config().audio.stream_output_volume * 100.0f;
+                if (ImGui::SliderFloat("##svol", &stream_pct, 0.0f, 150.0f, "Som %.0f%%")) {
+                    core_->Config().audio.stream_output_volume = stream_pct / 100.0f;
+                    stream_audio_muted_ = (stream_pct <= 0.5f);
+                    if (stream_pct > 1.0f) saved_stream_vol_ = stream_pct / 100.0f;
+                    core_->ApplyAudioConfig();
+                }
+                if (ImGui::IsItemDeactivatedAfterEdit()) core_->SaveConfig(); // grava ao soltar, não a cada pixel arrastado
             }
         }
 
         // Centro: controles circulares de call estilo Discord (quando a largura permite sem sobreposição)
-        const float stop_w = S(162.0f);
-        const float left_reserve = snap.local_preview ? S(132.0f) : S(314.0f);
-        const float csz = S(42.0f);
-        const float cgap = S(10.0f);
-        const float center_w = csz * 5.0f + cgap * 4.0f;
+        const float stop_w = narrow_bar ? S(92.0f) : S(162.0f);
+        const float left_reserve = snap.local_preview ? S(132.0f) : (narrow_bar ? S(180.0f) : S(314.0f));
         if (cw >= left_reserve + center_w + stop_w + S(44.0f)) {
             const float cx0 = std::max(left_reserve + S(12.0f), std::round((cw - center_w) * 0.5f));
             const float cy = std::round((bar_h - csz) * 0.5f);
@@ -7656,12 +7781,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                 if (live) {
                     core_->StopScreenShare();
                 } else {
-                    RefreshDevicesAndMonitors();
-                    draft_stream_ = core_->Config().stream;
-                    draft_stream_.local_preview = true;
-                    show_share_advanced_ = false;
-                    modal_ignore_outside_until_ms_ = NowSteadyMs() + 200;
-                    open_share_modal_ = true;
+                    OpenShareModal();
                 }
             }
             ImGui::SetCursorPos(ImVec2(cx0 + (csz + cgap) * 4.0f, cy));
@@ -7673,13 +7793,16 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                 viewing_voice_stage_ = false;
                 stream_theatre_mode_ = false;
             }
+            RenderSoundboardButton(ImVec2(cwp.x + cx0 + (csz + cgap) * 5.0f, cwp.y + cy), csz, snap);
         }
 
         // Direita: botão claro de parar / sair do stream
         ImGui::SetCursorPos(ImVec2(cw - stop_w - S(14.0f), by));
         PushDangerBtnStyle();
         if (font_semibold_) ImGui::PushFont(font_semibold_);
-        if (ImGui::Button(snap.local_preview ? "Encerrar live" : "Parar de assistir", ImVec2(stop_w, bsz))) {
+        const char* stop_lbl = snap.local_preview ? (narrow_bar ? "Encerrar" : "Encerrar live")
+                                                  : (narrow_bar ? "Sair" : "Parar de assistir");
+        if (ImGui::Button(stop_lbl, ImVec2(stop_w, bsz))) {
             if (snap.local_preview) core_->StopScreenShare();
             else core_->WatchStream(0);
             stream_theatre_mode_ = false;
@@ -7743,8 +7866,6 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             WithAlpha(kColStageBg, 0), WithAlpha(kColStageBg, 0));
     }
 
-    const float card_w = showing_video ? S(210.0f) : S(276.0f);
-    const float card_h = showing_video ? S(112.0f) : S(196.0f);
     const float gap = S(18.0f);
     const float avail_w = ImGui::GetContentRegionAvail().x;
 
@@ -7757,7 +7878,24 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
     // Câmera ampliada: ocupa o lugar da grade até clicar de novo
     if (camera_focus_active_ && RenderCameraFocus(snap)) vpeers.clear();
 
-    int cols = std::max(1, static_cast<int>((avail_w - S(36.0f)) / (card_w + gap)));
+    // Os cartões encolhem para a call cheia caber sem rolar (com 7 pessoas a última linha ficava escondida atrás dos
+    // controles) e crescem quando alguém está de câmera e sobra espaço
+    float tile_k = 1.0f;
+    if (!showing_video && !vpeers.empty()) {
+        const int n = static_cast<int>(vpeers.size());
+        bool any_cam = snap.local_camera_on;
+        for (const PeerInfo* p : vpeers) any_cam = any_cam || p->camera_on;
+        for (tile_k = any_cam ? 2.0f : 1.0f; tile_k > 0.6f; tile_k -= 0.05f) {
+            const float cw = S(276.0f) * tile_k, ch = S(196.0f) * tile_k;
+            const int c = std::clamp(static_cast<int>((avail_w - S(36.0f) + gap) / (cw + gap)), 1, n);
+            const int rows = (n + c - 1) / c;
+            if (cw <= avail_w - S(36.0f) && rows * ch + (rows - 1) * gap + S(32.0f) <= cards_h) break;
+        }
+    }
+    const float card_w = showing_video ? S(210.0f) : std::round(S(276.0f) * tile_k);
+    const float card_h = showing_video ? S(112.0f) : std::round(S(196.0f) * tile_k);
+
+    int cols = std::max(1, static_cast<int>((avail_w - S(36.0f) + gap) / (card_w + gap)));
     int used_cols = std::min(cols, static_cast<int>(vpeers.size()));
     float row_w = used_cols > 0 ? (used_cols * card_w + (used_cols - 1) * gap) : 0.0f;
     float start_x = std::max(S(20.0f), std::round((avail_w - row_w) * 0.5f));
@@ -7765,7 +7903,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
     // a segunda linha saía cortada embaixo da barra de controles
     const int grid_rows = used_cols > 0 ? (static_cast<int>(vpeers.size()) + used_cols - 1) / used_cols : 0;
     const float grid_h = grid_rows > 0 ? (grid_rows * card_h + (grid_rows - 1) * gap) : card_h;
-    float start_y = showing_video ? S(10.0f) : std::max(S(28.0f), std::round((cards_h - grid_h) * 0.42f));
+    float start_y = showing_video ? S(10.0f) : std::max(S(16.0f), std::round((cards_h - grid_h) * 0.42f));
 
     ImGui::SetCursorPos(ImVec2(start_x, start_y));
     int col = 0;
@@ -7784,16 +7922,16 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
         if (speaking) {
             // Halo verde luminoso externo de quem está falando, na draw list do pai
             ImGui::GetWindowDrawList()->AddRect(
-                ImVec2(tile_scr.x - 2.5f, tile_scr.y - 2.5f),
-                ImVec2(tile_scr.x + card_w + 2.5f, tile_scr.y + card_h + 2.5f),
-                IM_COL32(35, 165, 90, 115), S(15.0f), 0, 4.0f);
+                ImVec2(tile_scr.x - S(2.5f), tile_scr.y - S(2.5f)),
+                ImVec2(tile_scr.x + card_w + S(2.5f), tile_scr.y + card_h + S(2.5f)),
+                IM_COL32(35, 165, 90, 115), S(15.0f), 0, S(4.0f));
         }
 
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColCardBg));
         ImGui::PushStyleColor(ImGuiCol_Border,
                               speaking ? ImGui::ColorConvertU32ToFloat4(kColGreen)
                                        : ImGui::ColorConvertU32ToFloat4(kColBorderElev));
-        ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, speaking ? 2.5f : 1.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, speaking ? S(2.5f) : 1.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, S(14.0f));
         ImGui::BeginChild("##VTile", ImVec2(card_w, card_h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
 
@@ -7864,12 +8002,13 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             if (cam_srv) icons::ShowItemTooltip("Ampliar câmera", "Clique de novo na câmera ampliada para voltar à grade");
         }
 
-        float r = showing_video ? S(24.0f) : S(42.0f);
-        ImVec2 center(std::round(wp.x + card_w * 0.5f), std::round(wp.y + (showing_video ? S(39.0f) : S(78.0f))));
-        if (speaking) {
-            float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(now_ms_stage % 100000u) * 0.0085f + static_cast<float>(peer->id));
+        float r = showing_video ? S(24.0f) : S(42.0f) * tile_k;
+        ImVec2 center(std::round(wp.x + card_w * 0.5f), std::round(wp.y + (showing_video ? S(39.0f) : S(78.0f) * tile_k)));
+        if (speaking && !cam_srv) { // com a câmera ligada o disco tapava o rosto: a borda verde do card já mostra quem fala
+            const float pulse = modo_leve_ui_ ? 0.4f
+                : 0.5f + 0.5f * std::sin(static_cast<float>(now_ms_stage % 100000u) * 0.0085f + static_cast<float>(peer->id));
             dl->AddCircle(center, r + S(7.0f) + pulse * S(6.5f),
-                          IM_COL32(35, 165, 90, static_cast<int>(135 - pulse * 95.0f)), 44, 2.0f);
+                          IM_COL32(35, 165, 90, static_cast<int>(135 - pulse * 95.0f)), 44, S(2.0f));
             dl->AddCircleFilled(center, r + S(7.0f) + pulse * S(2.0f), IM_COL32(35, 165, 90, 56), 40);
             dl->AddCircleFilled(center, r + S(3.8f), kColGreen, 40);
         }
@@ -7880,7 +8019,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
         }
 
         const float wave_w = speaking ? S(22.0f) : 0.0f;
-        std::string tname = TruncateToWidth(peer->username, card_w - S(72.0f) - wave_w);
+        std::string tname = TruncateToWidth(peer->username, card_w - S(80.0f) - wave_w); // o nome não encosta no ícone de mudo
         if (font_semibold_) ImGui::PushFont(font_semibold_);
         ImVec2 ns = ImGui::CalcTextSize(tname.c_str());
         float pill_h = ns.y + S(10.0f);
@@ -7894,7 +8033,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                     speaking ? IM_COL32(35, 165, 90, 140) : kColBorderPane, S(8.0f), 0, 1.0f);
         if (speaking) {
             icons::DrawVoiceWave(dl, ImVec2(pill_x0 + S(15.0f), pill_y0 + pill_h * 0.5f),
-                                 S(13.0f), kColGreen, now_ms_stage, peer->id);
+                                 S(13.0f), kColGreen, modo_leve_ui_ ? 0u : now_ms_stage, peer->id);
         }
         dl->AddText(ImVec2(pill_x0 + S(9.0f) + wave_w, pill_y0 + S(5.0f)),
                     peer->is_app_owner ? kColGold : kColTextPrimary, tname.c_str());
@@ -8015,12 +8154,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             if (live) {
                 core_->StopScreenShare();
             } else {
-                RefreshDevicesAndMonitors();
-                draft_stream_ = core_->Config().stream;
-                draft_stream_.local_preview = true;
-                show_share_advanced_ = false;
-                modal_ignore_outside_until_ms_ = NowSteadyMs() + 200;
-                open_share_modal_ = true;
+                OpenShareModal();
             }
         }
 
@@ -8635,7 +8769,7 @@ void AppUI::RenderInviteModal(const ClientSnapshot& snap, const GuildInfo* activ
     const float badge_extra = (is_dedicated_remote || show_cloud_p2p || show_cgnat || snap.nat_discovering) ? 58.0f : 0.0f;
 
     bool should_close = false;
-    if (BeginCleanModal("Convidar amigos", ImVec2(556.0f, base_h + badge_extra), should_close, true, true, true)) {
+    if (BeginCleanModal("Convidar amigos", ImVec2(556.0f, base_h + badge_extra), should_close, true, true)) {
         const float avail_w = ImGui::GetContentRegionAvail().x;
         ImDrawList* dl = ImGui::GetWindowDrawList();
         uint64_t gid = active_guild ? active_guild->id : (snap.guilds.empty() ? 0 : snap.guilds[0].id);
@@ -8788,7 +8922,7 @@ void AppUI::RenderCreateChannelModal(const GuildInfo* active_guild) {
     }
 
     bool should_close = false;
-    if (BeginCleanModal("Criar canal", ImVec2(488, 360), should_close, true, false, true)) {
+    if (BeginCleanModal("Criar canal", ImVec2(488, 360), should_close, true, true)) {
         if (active_guild) {
             const float avail_w = ImGui::GetContentRegionAvail().x;
             ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -8848,6 +8982,7 @@ void AppUI::RenderCreateChannelModal(const GuildInfo* active_guild) {
             if (font_small_) ImGui::PopFont();
 
             ImGui::SetNextItemWidth(-1);
+            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
             bool enter = ImGui::InputTextWithHint("##ch_name", new_channel_type_ == 1 ? "Ex: Call Geral" : "Ex: geral-clips",
                                                   buf_channel_name_, sizeof(buf_channel_name_),
                                                   ImGuiInputTextFlags_EnterReturnsTrue);
@@ -8861,10 +8996,14 @@ void AppUI::RenderCreateChannelModal(const GuildInfo* active_guild) {
             }
             ImGui::Dummy(ImVec2(0, S(8.0f)));
             const float bw = (avail_w - S(10.0f)) * 0.5f;
+            // Sem nome (ou só com espaços) não cria: antes nascia um canal "chat" ou "Call" sem querer
+            const bool has_name = std::strspn(buf_channel_name_, " \t") < std::strlen(buf_channel_name_);
             PushPrimaryBtnStyle();
-            if (ImGui::Button("Criar canal", ImVec2(bw, S(36.0f))) || enter) {
-                core_->CreateChannel(active_guild->id,
-                                     buf_channel_name_[0] ? buf_channel_name_ : (new_channel_type_ == 1 ? "Call" : "chat"),
+            ImGui::BeginDisabled(!has_name);
+            const bool create_clicked = ImGui::Button("Criar canal", ImVec2(bw, S(36.0f)));
+            ImGui::EndDisabled();
+            if (has_name && (create_clicked || enter)) {
+                core_->CreateChannel(active_guild->id, buf_channel_name_,
                                      new_channel_type_ == 1 ? ChannelType::Voice : ChannelType::Text);
                 ImGui::CloseCurrentPopup();
             }
@@ -8885,7 +9024,7 @@ void AppUI::RenderEditChannelModal(const GuildInfo* active_guild) {
     }
 
     bool should_close = false;
-    if (BeginCleanModal("Editar canal", ImVec2(488, 336), should_close, true, false, true)) {
+    if (BeginCleanModal("Editar canal", ImVec2(488, 336), should_close, true, true)) {
         if (active_guild && edit_channel_id_ != 0) {
             const float avail_w = ImGui::GetContentRegionAvail().x;
             ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -8899,6 +9038,7 @@ void AppUI::RenderEditChannelModal(const GuildInfo* active_guild) {
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "NOME DO CANAL");
             if (font_small_) ImGui::PopFont();
             ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
             bool enter_n = ImGui::InputTextWithHint("##ed_ch_name", "Nome do canal",
                                                     buf_edit_ch_name_, sizeof(buf_edit_ch_name_),
                                                     ImGuiInputTextFlags_EnterReturnsTrue);
@@ -8923,8 +9063,12 @@ void AppUI::RenderEditChannelModal(const GuildInfo* active_guild) {
             }
             ImGui::Dummy(ImVec2(0, S(8.0f)));
             const float bw = (avail_w - S(10.0f)) * 0.5f;
+            const bool has_name = std::strspn(buf_edit_ch_name_, " \t") < std::strlen(buf_edit_ch_name_);
             PushPrimaryBtnStyle();
-            if ((ImGui::Button("Salvar alterações", ImVec2(bw, S(36.0f))) || enter_n || enter_t) && buf_edit_ch_name_[0] != '\0') {
+            ImGui::BeginDisabled(!has_name);
+            const bool save_clicked = ImGui::Button("Salvar alterações", ImVec2(bw, S(36.0f)));
+            ImGui::EndDisabled();
+            if ((save_clicked || enter_n || enter_t) && has_name) {
                 core_->UpdateChannel(active_guild->id, edit_channel_id_, buf_edit_ch_name_, buf_edit_ch_topic_);
                 ShowToast("Canal atualizado!", ToastKind::Success, 2200);
                 ImGui::CloseCurrentPopup();
@@ -8940,18 +9084,16 @@ void AppUI::RenderEditChannelModal(const GuildInfo* active_guild) {
 }
 
 void AppUI::RenderScreenShareModal(const ClientSnapshot& snap) {
-    (void)snap;
     if (open_share_modal_) {
-        RefreshDevicesAndMonitors();
         ImGui::OpenPopup("Compartilhar tela");
         open_share_modal_ = false;
     }
 
     bool should_close = false;
-    const float modal_h = show_share_advanced_ ? 708.0f : 534.0f;
-    if (BeginCleanModal("Compartilhar tela", ImVec2(560.0f, modal_h), should_close, true, true, true)) {
+    const float modal_h = show_share_advanced_ ? 714.0f : 540.0f;
+    if (BeginCleanModal("Compartilhar tela", ImVec2(560.0f, modal_h), should_close, true, true)) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        const float footer_h = S(62.0f);
+        const float footer_h = S(68.0f);
         const float body_h = std::max(S(140.0f), ImGui::GetContentRegionAvail().y - footer_h);
 
         // 1. Área de conteúdo rolável — alinhada à esquerda/direita com o rodapé, sem padding interno sobrando!
@@ -8979,7 +9121,10 @@ void AppUI::RenderScreenShareModal(const ClientSnapshot& snap) {
                 ImGui::EndCombo();
             }
         } else {
-            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColRed), "Nenhum monitor detectado via DXGI.");
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColRed), "O Windows não informou nenhuma tela.");
+            ImGui::SameLine(0.0f, S(12.0f));
+            if (ImGui::Button("Procurar de novo")) monitors_ = ScreenCapture::EnumerateMonitors();
         }
 
         // Predefinições de resolução
@@ -9068,9 +9213,16 @@ void AppUI::RenderScreenShareModal(const ClientSnapshot& snap) {
             else if (draft_stream_.preset == ResolutionPreset::QHD_1440p) res_s = "2K (1440p)";
             else if (draft_stream_.preset == ResolutionPreset::UHD_4K) res_s = "4K (2160p)";
             char sum[128];
-            std::snprintf(sum, sizeof(sum), "Perfil atual: %s  •  %u FPS  •  %s  •  %.0f Mbps",
-                          res_s, draft_stream_.fps, VideoCodecLabel(draft_stream_.codec),
-                          static_cast<float>(draft_stream_.bitrate_kbps) / 1000.0f);
+            if (core_->IsRelayConnection()) {
+                // Mostra o que vai sair de verdade: pelo retransmissor a transmissão é limitada ao iniciar
+                std::snprintf(sum, sizeof(sum), "Conexão pela nuvem: sai em %s  •  até %u FPS  •  até %.1f Mbps", res_s,
+                              std::min(draft_stream_.fps, 60u),
+                              static_cast<float>(std::min(draft_stream_.bitrate_kbps, 3800u)) / 1000.0f);
+            } else {
+                std::snprintf(sum, sizeof(sum), "Perfil atual: %s  •  %u FPS  •  %s  •  %.0f Mbps",
+                              res_s, draft_stream_.fps, VideoCodecLabel(draft_stream_.codec),
+                              static_cast<float>(draft_stream_.bitrate_kbps) / 1000.0f);
+            }
             ImVec2 bp = ImGui::GetCursorScreenPos();
             float bh = S(28.0f);
             ImDrawList* bdl = ImGui::GetWindowDrawList();
@@ -9112,9 +9264,16 @@ void AppUI::RenderScreenShareModal(const ClientSnapshot& snap) {
                               ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
                               ImGuiWindowFlags_NoScrollbar);
             int cidx = (draft_stream_.codec == VideoCodec::HEVC) ? 1 : 0;
+            const VideoCodec codec_before = draft_stream_.codec;
+            const uint32_t suggested_before = RecommendedBitrateKbps(draft_stream_.preset, draft_stream_.fps, codec_before);
             if (ImGui::RadioButton("H.264 (Compatibilidade máxima)", &cidx, 0)) draft_stream_.codec = VideoCodec::H264;
             ImGui::SameLine(0.0f, S(16.0f));
             if (ImGui::RadioButton("HEVC (H.265 / 4K)", &cidx, 1)) draft_stream_.codec = VideoCodec::HEVC;
+            // O HEVC precisa de menos internet para a mesma imagem: troca o valor sugerido junto, mas respeita
+            // quem escolheu o próprio bitrate
+            if (draft_stream_.codec != codec_before && draft_stream_.bitrate_kbps == suggested_before) {
+                draft_stream_.bitrate_kbps = RecommendedBitrateKbps(draft_stream_.preset, draft_stream_.fps, draft_stream_.codec);
+            }
             ImGui::Dummy(ImVec2(0, S(6.0f)));
             float mbps = static_cast<float>(draft_stream_.bitrate_kbps) / 1000.0f;
             {
@@ -9166,12 +9325,17 @@ void AppUI::RenderScreenShareModal(const ClientSnapshot& snap) {
         ImGui::SameLine(0.0f, act_gap);
         PushPrimaryBtnStyle();
         if (font_semibold_) ImGui::PushFont(font_semibold_);
-        if (ImGui::Button("Iniciar transmissão", ImVec2(start_w, S(42.0f)))) {
-            if (core_->StartScreenShare(draft_stream_)) {
+        ImGui::BeginDisabled(monitors_.empty() || snap.active_voice_channel_id == 0);
+        const bool start_clicked = ImGui::Button(snap.active_voice_channel_id == 0 ? "Entre em uma call para transmitir"
+                                                                                  : "Iniciar transmissão", ImVec2(start_w, S(42.0f)));
+        ImGui::EndDisabled();
+        if (start_clicked) {
+            std::string why;
+            if (core_->StartScreenShare(draft_stream_, &why)) {
                 viewing_voice_stage_ = true;
                 ImGui::CloseCurrentPopup();
             } else {
-                ShowToast("Entre em um canal de voz antes de compartilhar a tela.", 3200);
+                ShowToast(why.empty() ? "Não consegui iniciar a transmissão." : why, ToastKind::Error, 3600);
             }
         }
         if (font_semibold_) ImGui::PopFont();
@@ -9195,7 +9359,7 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
     bool capturing_any = capturing_ptt_key_ || capturing_mute_key_ || capturing_deafen_key_ || capturing_leave_key_;
     bool should_close = false;
     bool is_open = BeginCleanModal("Configurações", ImVec2(900, 696), should_close,
-                                   !capturing_any && !crop_modal_active_, false, true);
+                                   !capturing_any && !crop_modal_active_, true);
 
     if (!is_open) {
         if (settings_was_open_) {
@@ -9210,7 +9374,7 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
 
     const float modal_avail_w = ImGui::GetContentRegionAvail().x;
     const float nav_w = S(212.0f);
-    const float footer_h = S(60.0f);
+    const float footer_h = S(74.0f);
     const float body_h = std::max(S(180.0f), ImGui::GetContentRegionAvail().y - footer_h);
 
     // Navegação de configurações à esquerda, L1 Obsidian distinta (#151821 + borda #2E3548 + barra ativa Blurple)
@@ -9218,7 +9382,8 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
     ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(kColBorderPane));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, S(10.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
-    ImGui::BeginChild("##CfgNav", ImVec2(nav_w, body_h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
+    ImGui::BeginChild("##CfgNav", ImVec2(nav_w, body_h), ImGuiChildFlags_Borders,
+                      cfg_nav_scrolls_ ? 0 : (ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse));
     {
         ImDrawList* ndl = ImGui::GetWindowDrawList();
         ImGui::Dummy(ImVec2(0, S(10.0f)));
@@ -9263,8 +9428,13 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         // Ações destrutivas embaixo, separadas por uma linha fina
         const bool in_srv = (snap.conn_state == ConnectionState::Connected || snap.host_running);
         const bool show_leave_srv = in_srv && !kSingleOfficialServerMode;
-        const float sep_y = body_h - S(show_leave_srv ? 104.0f : 58.0f);
+        // Janela baixa ou zoom alto: ficam depois da lista (que rola) em vez de "Sair da conta" cair por cima das abas
+        const float danger_h = S(show_leave_srv ? 104.0f : 58.0f);
+        const float nav_bottom = std::max(body_h, ImGui::GetCursorPosY() + S(4.0f) + danger_h);
+        cfg_nav_scrolls_ = nav_bottom > body_h + 1.0f;
+        const float sep_y = nav_bottom - danger_h;
         ImVec2 wp = ImGui::GetWindowPos();
+        wp.y -= ImGui::GetScrollY();
         ndl->AddLine(ImVec2(wp.x + S(12.0f), wp.y + sep_y), ImVec2(wp.x + nav_w - S(12.0f), wp.y + sep_y), kColBorderPane, 1.0f);
 
         auto draw_danger_nav = [&](const char* id, const char* label, float y_pos) -> bool {
@@ -9285,7 +9455,7 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         if (in_srv && !kSingleOfficialServerMode) {
             const bool own_local_host = (snap.host_running && !snap.host_is_failover);
             if (draw_danger_nav("##cfg_leave_srv", own_local_host ? "Encerrar servidor" : "Sair do servidor",
-                                body_h - S(94.0f))) {
+                                nav_bottom - S(94.0f))) {
                 const std::string srv_name = snap.server_name.empty() ? std::string("servidor") : snap.server_name;
                 if (own_local_host) {
                     RequestConfirm("Encerrar servidor", "Encerrar o servidor \"" + srv_name + "\" que está rodando neste PC? Todo mundo nele cai.",
@@ -9298,7 +9468,7 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
                 ImGui::CloseCurrentPopup();
             }
         }
-        if (draw_danger_nav("##cfg_logout", "Sair da conta", body_h - S(48.0f))) {
+        if (draw_danger_nav("##cfg_logout", "Sair da conta", nav_bottom - S(48.0f))) {
             const std::string who = (snap.self_account.email.empty() || core_->IsStreamerMode())
                                         ? core_->Config().username : snap.self_account.email;
             RequestConfirm("Sair da conta", "Sair da conta " + who + " neste PC? Você vai precisar entrar de novo com e-mail e senha.",
@@ -9961,25 +10131,30 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
 
         // Card de atalhos internos com precisão de pixel (larguras de tecla uniformes, divisores de linha discretos, alinhamento bem no centro!)
         {
-            const std::pair<const char*, const char*> shortcuts[4] = {
+            const std::pair<const char*, const char*> shortcuts[] = {
                 { "Ctrl+K", "Busca rápida de canais, servidores e membros" },
                 { "Ctrl+F", "Buscar mensagens no canal atual" },
-                { "F",      "Alternar tela cheia ao assistir transmissão" },
+                { "F / Esc", "Entrar e sair da tela cheia ao assistir transmissão" },
+                { "Ctrl+Shift+M", "Ligar e desligar o microfone na call" },
+                { "Ctrl+Shift+D", "Ensurdecer e voltar a ouvir na call" },
+                { "Alt+Setas", "Ir para o canal de texto de cima ou de baixo" },
+                { "Ctrl + / -", "Aumentar e diminuir o zoom (Ctrl+0 volta ao normal)" },
                 { "Ctrl+V", "Colar captura de tela ou arquivo direto no chat" }
             };
+            const int n_shortcuts = static_cast<int>(std::size(shortcuts));
             const float cw = ImGui::GetContentRegionAvail().x;
             const float pad_x = S(16.0f);
             const float pad_y = S(8.0f);
             const float row_h = S(38.0f);
-            const float card_h = pad_y * 2.0f + row_h * 4.0f;
-            const float pill_w = S(78.0f);
+            const float card_h = pad_y * 2.0f + row_h * static_cast<float>(n_shortcuts);
+            const float pill_w = S(112.0f);
             const float pill_h = S(26.0f);
 
             const ImVec2 cp = ImGui::GetCursorScreenPos();
             bdl->AddRectFilled(cp, ImVec2(cp.x + cw, cp.y + card_h), kColSidebarBg, S(10.0f));
             bdl->AddRect(cp, ImVec2(cp.x + cw, cp.y + card_h), kColBorderPane, S(10.0f), 0, 1.0f);
 
-            for (int si = 0; si < 4; ++si) {
+            for (int si = 0; si < n_shortcuts; ++si) {
                 const float ry = cp.y + pad_y + static_cast<float>(si) * row_h;
                 if (si > 0) {
                     bdl->AddLine(ImVec2(cp.x + pad_x, ry), ImVec2(cp.x + cw - pad_x, ry), kColHairline, 1.0f);
@@ -10156,16 +10331,36 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         ImGui::Dummy(ImVec2(0, S(6.0f)));
 
         const float opt_aw = ImGui::GetContentRegionAvail().x;
-        if (ImGui::Checkbox("Modo PC Fraco (economia máxima de CPU, RAM e GPU)", &cfg.low_power_mode)) {
+        if (ImGui::Checkbox("Modo leve", &cfg.modo_leve)) {
+            cfg.low_power_mode = cfg.modo_leve;
             perf_changed = true;
         }
         if (font_small_) ImGui::PushFont(font_small_);
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + S(26.0f));
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(S(140.0f), opt_aw - S(30.0f)));
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted),
-                           "Reduz o FPS ocioso da interface (~10 FPS) e congela GIFs animados enquanto você joga.");
+                           "Menos animação, menos quadros por segundo e menos efeitos. A voz e a transmissão continuam iguais.");
         ImGui::PopTextWrapPos();
         if (font_small_) ImGui::PopFont();
+
+        ImGui::Dummy(ImVec2(0, S(8.0f)));
+        ImGui::BeginDisabled(cfg.modo_leve); // já está sempre ligado: a chave automática não muda nada
+        if (ImGui::Checkbox("Ligar o modo leve sozinho com um jogo aberto", &cfg.modo_leve_com_jogo)) {
+            perf_changed = true;
+        }
+        ImGui::EndDisabled();
+        {
+            const std::string game = core_->CurrentGameName();
+            const bool leve = core_->ModoLeveAtivo();
+            const std::string agora = !leve ? std::string("Agora: desligado")
+                                      : (cfg.modo_leve ? std::string("Agora: ligado")
+                                                       : "Agora: ligado por causa do " + game);
+            if (font_small_) ImGui::PushFont(font_small_);
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + S(26.0f));
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(leve ? kColGreen : kColTextMuted), "%s",
+                               TruncateToWidth(agora, std::max(S(140.0f), opt_aw - S(30.0f))).c_str());
+            if (font_small_) ImGui::PopFont();
+        }
 
         ImGui::Dummy(ImVec2(0, S(8.0f)));
         if (ImGui::Checkbox("Minimizar para a bandeja do Windows ao clicar no X (padrão Discord)", &cfg.minimize_to_tray)) {
@@ -10354,7 +10549,7 @@ void AppUI::RenderMediaCropModal(const ClientSnapshot& snap) {
 
     const ImVec2 modal_sz = crop_is_banner_ ? ImVec2(704.0f, 514.0f) : ImVec2(624.0f, 566.0f);
     bool should_close = false;
-    if (!BeginCleanModal(title.c_str(), modal_sz, should_close, true, true, true)) {
+    if (!BeginCleanModal(title.c_str(), modal_sz, should_close, true, true)) {
         if (crop_modal_active_) {
             ReleaseMediaCropResources();
         }

@@ -1,8 +1,10 @@
 #pragma once
 
 #include "audio/wasapi_audio.hpp"
+#include "client/background_writer.hpp"
 #include "client/app_updater.hpp"
 #include "client/client_config.hpp"
+#include "client/control_sender.hpp"
 #include "client/client_extras_config.hpp"
 #include "common/chat_extras.hpp"
 #include "common/auth_crypto.hpp"
@@ -28,6 +30,7 @@
 #include <array>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -290,10 +293,18 @@ public:
     bool IsMuted() const { return audio_.IsMuted(); }
     bool IsDeafened() const { return audio_.IsDeafened(); }
 
-    bool StartScreenShare(const StreamSettings& settings);
+    // Em caso de recusa, `why` recebe o motivo já pronto para mostrar na tela
+    bool StartScreenShare(const StreamSettings& settings, std::string* why = nullptr);
+    // Conexão pelo retransmissor da nuvem: a transmissão sai limitada a 60 FPS e 3,8 Mbps
+    bool IsRelayConnection() const { return relay_mode_.load(std::memory_order_relaxed); }
     void StopScreenShare();
     void WatchStream(uint32_t streamer_id); // 0 = parar de assistir
     void SetWindowVisible(bool visible);
+    void ReleaseHiddenMemory(); // solta da RAM o que é fácil de refazer (janela escondida)
+    // A interface avisa se a aba Amigos está na tela (decide o ritmo das consultas à nuvem)
+    void SetFriendsViewOpen(bool open);
+    // O vídeo da transmissão está aparecendo agora? Fora da tela ele chega, mas não é decodificado (o som continua)
+    void SetStreamVideoVisible(bool visible);
     uint32_t RemoteStreamViewers() const { return remote_stream_viewers_.load(std::memory_order_relaxed); }
 
     // Câmera na call (webcam ou qualquer câmera). Só liga dentro de um canal de voz; pode ficar junto com a tela.
@@ -348,6 +359,7 @@ public:
     void ClearUiWakePending();
     bool ConsumeHasUnread(uint64_t channel_id);
     bool HasUnread(uint64_t channel_id) const;
+    uint32_t MentionCount(uint64_t channel_id) const; // menções a você ainda não vistas no canal
 
     bool ConsumeLatestVideoFrame(DecodedNv12Frame& out_frame);
     VideoTelemetry GetVideoTelemetry() const;
@@ -369,6 +381,8 @@ public:
     // Canal de texto aberto na tela (0 = nenhum): mensagem dele com a janela em foco não toca som
     void SetViewedChannel(uint64_t channel_id);
     bool IsMatchModeActive() const;
+    // Modo leve valendo agora: ligado nas configurações ou, se a pessoa deixou, com um jogo aberto
+    bool ModoLeveAtivo() const;
     bool IsStreamerMode() const;
     // Jogo aberto agora ("" = nenhum) e o texto de atividade mandado para os outros
     std::string CurrentGameName() const;
@@ -421,6 +435,7 @@ private:
     // Mensagens novas do servidor (call_invite, call_ping_result); true = tratou
     bool HandleExtrasMessage(const std::string& type, const nlohmann::json& msg);
     uint32_t extras_next_game_check_ms_ = 0;
+    std::future<std::string> extras_game_scan_;
     uint32_t extras_next_ping_ms_ = 0;
     uint32_t extras_next_idle_check_ms_ = 0;
     uint32_t extras_next_flush_ms_ = 0;
@@ -497,6 +512,18 @@ private:
                                    const std::string& file_id, uint64_t expected_size, const std::string& expected_sha);
     void ApplySupabaseAuthResult(const SupabaseAuthResult& r, bool silent_refresh = false);
     void RefreshCloudFriendsAsync();
+    void RecheckCloudFriendsPace();
+    // Último perfil que a nuvem confirmou; salvar sem mudar nada não gera pedido
+    struct CloudProfileSent {
+        bool valid = false;
+        std::string name;
+        uint32_t accent = 0;
+        uint32_t banner = 0;
+        std::string status;
+        std::string bio;
+        bool operator==(const CloudProfileSent&) const = default;
+    };
+    bool PushCloudProfile(CloudProfileSent& last);
 
     bool SendControl(const nlohmann::json& j);
     void HandleSoundboardMessage(const std::string& type, const nlohmann::json& msg);
@@ -528,6 +555,8 @@ private:
     bool config_loaded_ = false;
     mutable std::recursive_mutex config_mtx_;
     mutable std::mutex config_write_mtx_; // uma gravação do arquivo por vez
+    BackgroundFileWriter file_writer_;
+    uint32_t config_posted_ms_ = 0;       // só a thread da interface usa
     std::mutex config_edits_mtx_;
     std::vector<std::function<void(ClientConfig&)>> config_edits_;
     mutable std::atomic<bool> config_dirty_{false};
@@ -585,6 +614,7 @@ private:
     std::vector<PeerInfo> peers_;
     std::unordered_map<uint64_t, std::vector<ChatMessage>> messages_;
     std::unordered_map<uint64_t, bool> unread_channels_;
+    std::unordered_map<uint64_t, uint32_t> mention_counts_;
     std::deque<std::string> pending_notifications_;
     std::unordered_set<std::string> online_saved_codes_;
     struct TypingEntry {
@@ -594,6 +624,7 @@ private:
     };
     std::unordered_map<uint64_t, std::vector<TypingEntry>> typing_state_;
     uint32_t last_typing_sent_ms_ = 0;
+    uint64_t last_typing_channel_ = 0;
     std::string pending_flash_title_;
     std::string pending_flash_body_;
     bool has_pending_flash_ = false;
@@ -633,6 +664,9 @@ private:
     std::thread email_confirm_thread_;
     std::atomic<bool> cloud_friends_running_{false};
     std::atomic<bool> cloud_friends_poll_now_{false};
+    std::atomic<bool> cloud_friends_recheck_{false};   // o ritmo mudou: refaz a conta do próximo prazo
+    std::atomic<bool> friends_view_open_{false};
+    std::atomic<uint32_t> cloud_profile_dirty_ms_{0}; // hora da última edição do perfil ainda não gravada na nuvem
     std::mutex cloud_friends_wake_mtx_;            // a thread de amigos dorme até o próximo prazo
     std::condition_variable cloud_friends_wake_cv_;
     std::thread cloud_friends_thread_;
@@ -686,7 +720,7 @@ private:
     std::thread connect_thread_;
     std::atomic<bool> net_running_{false};
     TcpSocket tcp_;
-    std::mutex tcp_send_mtx_;
+    ControlSender control_out_;
     UdpSocket udp_;
     std::mutex udp_send_mtx_;
     std::mutex udp_cipher_mtx_;
@@ -725,6 +759,7 @@ private:
     std::atomic<bool> streaming_active_{false};
     std::atomic<bool> local_preview_enabled_{false};
     std::atomic<bool> window_visible_{true};
+    std::atomic<bool> stream_video_visible_{true};
     std::atomic<uint32_t> remote_stream_viewers_{0};
     std::atomic<bool> force_keyframe_{false};
     std::atomic<bool> fallback_h264_requested_{false};
@@ -777,6 +812,7 @@ private:
         VideoReassembler reassembler;
         std::deque<AssembledVideoFrame> queue;
         bool wait_keyframe = false; // fila transbordou: descarta até o próximo quadro-chave
+        uint32_t last_pli_ms = 0;   // último pedido de quadro-chave feito por causa disso
     };
     std::mutex cam_rx_mtx_;
     std::condition_variable cam_rx_cv_;

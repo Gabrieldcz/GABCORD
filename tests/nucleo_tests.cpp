@@ -1,20 +1,29 @@
 // Testes das correções do núcleo do cliente e da rede (versões, protocolo, config, cache).
 // Rodam junto com a suíte toda ou sozinhos com --nucleo-only. Nenhum deles fala com a internet.
 
+#include "client/background_writer.hpp"
 #include "client/client_config.hpp"
+#include "client/cloud_poll_policy.hpp"
+#include "client/control_sender.hpp"
+#include "client/link_watchdog.hpp"
 #include "client/media_cache.hpp"
 #include "common/app_version.hpp"
 #include "common/nat_traversal.hpp"
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"
+#include "common/supabase_client.hpp"
 
 #include <nlohmann/json.hpp>
 
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace velox;
@@ -197,6 +206,301 @@ void TestBase64RoundTrip() {
            "Base64 do link: nome comprido com acento volta igual");
 }
 
+// Finge ser o Supabase: guarda os caminhos pedidos e responde a tabela de amigos
+struct FakeCloud {
+    std::vector<std::string> paths; // "GET /rest/v1/..."
+    std::string friendships = R"([{"requester_id":"eu","addressee_id":"ana","status":"accepted"},
+                                  {"requester_id":"bia","addressee_id":"eu","status":"pending"}])";
+    std::string last_seen;
+    std::string online_ids = "[]";
+    unsigned status = 200;
+    std::time_t server_utc = 0;
+
+    FakeCloud() {
+        SetSupabaseMockForTests([this](const std::string& m, const std::string& p, const std::string&) {
+            paths.push_back(m + " " + p);
+            SupabaseMockReply r;
+            r.status = status;
+            r.server_utc = server_utc;
+            if (p.find("/friendships") != std::string::npos) {
+                r.body = friendships;
+            } else if (p.find("last_seen_at=gte") != std::string::npos) {
+                r.body = online_ids;
+            } else {
+                r.body = R"([{"id":"ana","handle":"ana","display_name":"Ana","accent_color":1,"banner_color":2,)"
+                         R"("custom_status":"oi","bio":"b","avatar_hash":"","banner_hash":"","is_app_owner":false,)"
+                         R"("last_seen_at":")" + last_seen + R"("},)"
+                         R"({"id":"bia","handle":"bia","display_name":"Bia","last_seen_at":""}])";
+            }
+            return r;
+        });
+    }
+    ~FakeCloud() { SetSupabaseMockForTests({}); }
+    size_t Count(const char* piece) const {
+        size_t n = 0;
+        for (const auto& p : paths) if (p.find(piece) != std::string::npos) ++n;
+        return n;
+    }
+};
+
+std::string IsoUtcText(std::time_t t) {
+    std::tm g{};
+    gmtime_s(&g, &t);
+    char b[40];
+    std::strftime(b, sizeof(b), "%Y-%m-%dT%H:%M:%S+00:00", &g);
+    return b;
+}
+
+void TestCloudFriendsColumns() {
+    FakeCloud cloud;
+    cloud.last_seen = IsoUtcText(std::time(nullptr) - 10);
+    AuthServerConfig cfg;
+    const SupabaseFriendsResult r = SupabaseFetchFriends(cfg, "tok", "eu");
+    NCHECK(r.ok && r.friends.size() == 1 && r.friends[0].display_name == "Ana" && r.friends[0].online &&
+               r.friends[0].custom_status == "oi" && r.requests.size() == 1 && r.requests[0].incoming &&
+               r.requests[0].display_name == "Bia",
+           "Nuvem: amigos e pedidos montados com as colunas pedidas");
+    NCHECK(cloud.paths.size() == 2 && cloud.Count("select=*") == 0,
+           "Nuvem: a lista de amigos não pede a tabela inteira (select=*)");
+}
+
+void TestCloudFriendsCache() {
+    FakeCloud cloud;
+    AuthServerConfig cfg;
+    SupabaseFriendsCache cache;
+    SupabaseFriendsResult r = SupabaseFetchFriends(cfg, "tok", "eu", &cache);
+    NCHECK(r.ok && r.friends.size() == 1 && !r.friends[0].online && cloud.Count("display_name") == 1,
+           "Nuvem: primeira consulta baixa os perfis");
+    cloud.online_ids = R"([{"id":"ana"}])";
+    r = SupabaseFetchFriends(cfg, "tok", "eu", &cache);
+    NCHECK(r.ok && r.friends.size() == 1 && r.friends[0].online && r.friends[0].display_name == "Ana" &&
+               r.requests.size() == 1 && r.requests[0].display_name == "Bia" && cloud.Count("display_name") == 1 &&
+               cloud.Count("last_seen_at=gte") == 1,
+           "Nuvem: consulta seguinte pede só quem está online e usa os perfis guardados");
+    cloud.friendships = R"([{"requester_id":"eu","addressee_id":"ana","status":"accepted"}])";
+    r = SupabaseFetchFriends(cfg, "tok", "eu", &cache);
+    NCHECK(r.ok && r.requests.empty() && cloud.Count("display_name") == 2,
+           "Nuvem: lista de amizades mudou, os perfis são baixados de novo");
+    cache.fetched_ms -= SupabaseFriendsCache::kProfilesMaxAgeMs;
+    r = SupabaseFetchFriends(cfg, "tok", "eu", &cache);
+    NCHECK(r.ok && cloud.Count("display_name") == 3, "Nuvem: perfis guardados vencem em 10 minutos");
+    cloud.status = 500;
+    r = SupabaseFetchFriends(cfg, "tok", "eu", &cache);
+    NCHECK(!r.ok && cache.valid && cache.profiles.size() == 2, "Nuvem: erro do servidor não apaga os perfis guardados");
+}
+
+void TestCloudClockOffset() {
+    FakeCloud cloud;
+    AuthServerConfig cfg;
+    const std::time_t srv = std::time(nullptr) + 3600; // relógio deste PC uma hora atrasado
+    cloud.server_utc = srv;
+    cloud.last_seen = IsoUtcText(srv - 10);
+    SupabaseFriendsCache cache;
+    SupabaseFriendsResult r = SupabaseFetchFriends(cfg, "tok", "eu", &cache);
+    NCHECK(r.ok && r.friends.size() == 1 && r.friends[0].online,
+           "Nuvem: com o relógio do PC errado, amigo com sinal recente aparece online");
+    SupabaseFetchFriends(cfg, "tok", "eu", &cache);
+    const std::string want = "gte." + IsoUtcText(srv - 100).substr(0, 10);
+    NCHECK(cloud.paths.back().find(want) != std::string::npos, "Nuvem: o corte de 'online' usa a hora do servidor");
+    std::string body;
+    SetSupabaseMockForTests([&](const std::string&, const std::string&, const std::string& b) {
+        body = b;
+        SupabaseMockReply rep;
+        rep.status = 204;
+        rep.server_utc = std::time(nullptr); // e já devolve o acerto a zero para os próximos testes
+        return rep;
+    });
+    SupabaseSendPresenceHeartbeat(cfg, "tok", "eu");
+    NCHECK(body.find(IsoUtcText(srv).substr(0, 13)) != std::string::npos,
+           "Nuvem: o sinal de presença é gravado com a hora do servidor");
+}
+
+void TestCloudPollPolicy() {
+    // Pior caso: o sinal sai no prazo, demora 12 s (tempo limite), falha, e o próximo ainda chega a tempo
+    NCHECK(PresenceHeartbeatDelayMs(true) + PresenceHeartbeatDelayMs(false) + 12000u < kFriendOnlineWindowMs,
+           "Nuvem: uma falha do sinal de presença não faz o usuário aparecer offline");
+    NCHECK(FriendsPollIntervalMs(true, true) == 20000u && FriendsPollIntervalMs(true, false) == 60000u &&
+               FriendsPollIntervalMs(false, true) == 180000u,
+           "Nuvem: amigos a cada 20 s com a aba aberta, 1 min com ela fechada e 3 min na bandeja");
+    NCHECK(CloudBackoffMs(20000u, 0, 20) == 20000u && CloudBackoffMs(20000u, 1, 0) == 40000u &&
+               CloudBackoffMs(20000u, 2, -20) == 64000u && CloudBackoffMs(180000u, 500, 20) == 720000u,
+           "Nuvem: erros seguidos espaçam as consultas até 10 min, com variação");
+    NCHECK(RefusedRefreshDelayMs(1) == 300000u && RefusedRefreshDelayMs(3) == 1200000u &&
+               RefusedRefreshDelayMs(5) == 3600000u && RefusedRefreshDelayMs(90) == 3600000u,
+           "Nuvem: renovação recusada é tentada em 5, 10, 20, 40 e no máximo 60 min");
+}
+
+void TestCloudFriendsExpiredToken() {
+    FakeCloud cloud;
+    cloud.status = 401;
+    AuthServerConfig cfg;
+    const SupabaseFriendsResult r = SupabaseFetchFriends(cfg, "velho", "eu");
+    NCHECK(!r.ok && r.http_status == 401 && cloud.paths.size() == 1,
+           "Nuvem: token vencido é avisado como 401 e não gera outros pedidos");
+}
+
+void TestCloudRefreshWithoutProfile() {
+    size_t calls = 0;
+    SetSupabaseMockForTests([&](const std::string&, const std::string&, const std::string&) {
+        ++calls;
+        SupabaseMockReply r;
+        r.body = R"({"access_token":"novo","refresh_token":"r2","expires_in":3600,"user":{"id":"eu","email":"a@b.c"}})";
+        return r;
+    });
+    AuthServerConfig cfg;
+    const SupabaseAuthResult r = SupabaseRefreshSession(cfg, "r1", false);
+    SetSupabaseMockForTests({});
+    NCHECK(r.ok && r.access_token == "novo" && r.refresh_token == "r2" && calls == 1,
+           "Nuvem: renovar o token no meio do uso faz um pedido só");
+}
+
+void TestNewIncomingRequest() {
+    auto req = [](uint64_t id, bool in) {
+        FriendRequestEntry r;
+        r.account_id = id;
+        r.incoming = in;
+        return r;
+    };
+    NCHECK(!HasNewIncomingRequest({}, {req(1, false)}) && HasNewIncomingRequest({}, {req(1, true)}) &&
+               !HasNewIncomingRequest({req(1, true)}, {req(1, true), req(2, false)}) &&
+               HasNewIncomingRequest({req(1, true)}, {req(3, true)}),
+           "Amigos: aviso só para pedido recebido que é novo, mesmo quando outro saiu da lista");
+}
+
+void TestLinkWatchdog() {
+    LinkWatchdog w;
+    uint32_t t = 0xFFFFF000u; // passa pela volta do relógio de 32 bits no meio
+    const uint32_t rx = t;
+    bool dead = false;
+    uint32_t el = 0;
+    for (; el < 40000 && !dead; el += 500) {
+        w.Tick(t + el);
+        dead = w.Dead(t + el, rx, 26000);
+    }
+    NCHECK(dead && el > 26000 && el < 27500, "Conexão: silêncio de 26 s com o PC acordado derruba como antes");
+
+    LinkWatchdog s;
+    s.Tick(1000);
+    const bool stalled = s.Tick(41000); // 40 s congelado
+    NCHECK(stalled && !s.Dead(41000, 1000, 26000), "Conexão: PC congelado por 40 s não é conexão morta");
+    uint32_t now = 41000;
+    bool ok = true;
+    for (; now < 50500; now += 500) {
+        s.Tick(now);
+        ok = ok && !s.Dead(now, 1000, 26000);
+    }
+    s.Tick(51500);
+    NCHECK(ok && s.Dead(51500, 1000, 26000) && !s.Dead(51500, 45000, 26000),
+           "Conexão: depois da trava o servidor tem 10 s para responder; se respondeu, segue viva");
+    NCHECK(ReconnectBaseDelayMs(0) == 300u && ReconnectBaseDelayMs(1) == 1500u && ReconnectBaseDelayMs(3) == 6000u &&
+               ReconnectBaseDelayMs(6) == 30000u && ReconnectBaseDelayMs(64) == 30000u,
+           "Reconexão: primeira tentativa quase imediata, depois 1,5 s dobrando até 30 s");
+}
+
+void TestHalfSentFrameClosesLink() {
+    WinsockGuard wsa;
+    TcpSocket lis, cli, srv;
+    if (!lis.Listen(0, "127.0.0.1") || !cli.Connect("127.0.0.1", lis.BoundPort(), 1000) || !lis.Accept(srv, nullptr, 1000)) {
+        NCHECK(false, "Quadro pela metade: conexão local de teste");
+        return;
+    }
+    // Ninguém lê do outro lado: os buffers enchem e o envio estoura o prazo com o quadro no meio
+    const nlohmann::json big{{"type", "x"}, {"d", std::string(900 * 1024, 'a')}};
+    bool sent = true;
+    for (int i = 0; i < 40 && sent; ++i) sent = cli.SendJsonFrame(big);
+    nlohmann::json j;
+    NCHECK(!sent && cli.RecvJsonFrame(j, 500) < 0, "Quadro pela metade: a conexão é encerrada em vez de seguir estragada");
+}
+
+void TestUdpBatchDrainsQueue() {
+    WinsockGuard wsa;
+    UdpSocket rx, tx;
+    Endpoint to;
+    if (!rx.BindIPv4(0, "127.0.0.1") || !tx.BindIPv4(0, "127.0.0.1") ||
+        !ResolveEndpoint("127.0.0.1", rx.BoundPort(), to, AF_INET)) {
+        NCHECK(false, "UDP em lote: sockets locais de teste");
+        return;
+    }
+    for (uint8_t i = 1; i <= 5; ++i) {
+        const uint8_t pkt[3] = {i, i, i};
+        tx.SendTo(pkt, i % 3 + 1u, to);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    uint8_t mem[4][64]{};
+    UdpSocket::BatchRecvSlot s[4];
+    for (int i = 0; i < 4; ++i) { s[i].data = mem[i]; s[i].cap = sizeof(mem[i]); }
+    const int a = rx.RecvBatch(s, 4, 200);
+    const bool order = a == 4 && mem[0][0] == 1 && mem[3][0] == 4 && s[0].len == 2 && s[1].len == 3 && s[2].len == 1;
+    const int b = rx.RecvBatch(s, 4, 200);
+    NCHECK(order && b == 1 && mem[0][0] == 5 && rx.RecvBatch(s, 4, 10) == 0,
+           "UDP em lote: esvazia a fila de uma vez, em ordem, sem esperar por mais");
+}
+
+void TestBackgroundWriter() {
+    std::error_code ec;
+    const auto f = std::filesystem::temp_directory_path(ec) / "gabcord_bgwriter_test.txt";
+    std::filesystem::remove(f, ec);
+    auto read = [&] {
+        std::ifstream in(f, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    BackgroundFileWriter w;
+    for (int i = 0; i <= 200; ++i) w.Post(f.string(), "versao " + std::to_string(i));
+    w.Stop();
+    const uint32_t first = w.WritesDone();
+    NCHECK(read() == "versao 200" && first >= 1 && first <= 201, "Gravação de fundo: fica a versão mais nova, gravada antes de encerrar");
+    w.Post(f.string(), "versao 200");
+    w.Stop();
+    NCHECK(w.WritesDone() == first, "Gravação de fundo: texto igual ao do disco não é regravado");
+    w.Post(f.string(), "outra");
+    w.Stop();
+    NCHECK(read() == "outra" && w.WritesDone() == first + 1, "Gravação de fundo: volta a gravar quando muda");
+    std::filesystem::remove(f, ec);
+
+    ClientConfig c;
+    c.username = "Gabriel";
+    const std::string a = c.ToText();
+    c.username = "Outro";
+    NCHECK(!a.empty() && a != c.ToText() && a.find("Gabriel") != std::string::npos,
+           "Config: o texto gravado em segundo plano é o mesmo do Save");
+}
+
+void TestControlSender() {
+    std::vector<int> sent, lost;
+    std::mutex m;
+    int fail_at = -1;
+    auto send = [&](const nlohmann::json& j) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5)); // rede lenta
+        std::lock_guard<std::mutex> lk(m);
+        if (j["n"] == fail_at) return false;
+        sent.push_back(j["n"]);
+        return true;
+    };
+    auto on_lost = [&](const nlohmann::json& j) {
+        std::lock_guard<std::mutex> lk(m);
+        lost.push_back(j["n"]);
+    };
+    ControlSender s;
+    NCHECK(!s.Push({{"n", 0}}), "Envio: sem conexão a mensagem é recusada");
+    s.Start(send, on_lost);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 10; ++i) s.Push({{"n", i}});
+    const auto push_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    s.Drain(5000);
+    s.Stop();
+    NCHECK(sent == std::vector<int>({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) && lost.empty() && push_ms < 40,
+           "Envio: sai tudo em ordem e quem pediu não espera a rede");
+    sent.clear();
+    fail_at = 2;
+    s.Start(send, on_lost);
+    for (int i = 0; i < 5; ++i) s.Push({{"n", i}});
+    s.Drain(5000);
+    const bool refused = !s.Push({{"n", 9}});
+    s.Stop();
+    NCHECK(sent == std::vector<int>({0, 1}) && lost == std::vector<int>({2, 3, 4}) && refused,
+           "Envio: a conexão cai no meio e tudo que não saiu é avisado");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -212,5 +516,17 @@ int RunNucleoTests() {
     TestConfigLoadBrokenKeepsCopy();
     TestInvitePortRange();
     TestBase64RoundTrip();
+    TestCloudFriendsColumns();
+    TestCloudFriendsCache();
+    TestCloudClockOffset();
+    TestCloudPollPolicy();
+    TestCloudFriendsExpiredToken();
+    TestCloudRefreshWithoutProfile();
+    TestNewIncomingRequest();
+    TestLinkWatchdog();
+    TestHalfSentFrameClosesLink();
+    TestUdpBatchDrainsQueue();
+    TestBackgroundWriter();
+    TestControlSender();
     return g_nuc_failures;
 }

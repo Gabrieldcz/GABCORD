@@ -310,7 +310,7 @@ std::string FormatHumanBytes(uint64_t bytes) {
     return buf;
 }
 
-bool WriteFileAtomicUtf8(const std::string& utf8_path, const void* data, size_t len) {
+bool WriteFileAtomicUtf8(const std::string& utf8_path, const void* data, size_t len, [[maybe_unused]] bool durable) {
     if (utf8_path.empty()) return false;
     std::filesystem::path dst = PathFromUtf8(utf8_path);
     if (dst.has_parent_path()) {
@@ -339,6 +339,14 @@ bool WriteFileAtomicUtf8(const std::string& utf8_path, const void* data, size_t 
             std::error_code ec;
             std::filesystem::remove(tmp, ec);
             return false;
+        }
+    }
+    if (durable) {
+        // Sem isto a troca de nome pode chegar ao disco antes do conteúdo: queda de energia deixava o arquivo zerado
+        HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            FlushFileBuffers(h);
+            CloseHandle(h);
         }
     }
 #else

@@ -697,6 +697,15 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
 
     cs.push_back({"login", [](UiVitrine&) {}, nullptr});
     cs.push_back({"login-cadastro", [](UiVitrine& v) { v.ui.auth_mode_ = 1; }, nullptr});
+    cs.push_back({"login-cadastro-baixo", [](UiVitrine& v) {
+        v.ui.auth_mode_ = 1;
+        v.core.auth_feedback_msg_ = "Este e-mail já tem uma conta. Entre com ela ou use outro e-mail.";
+        v.core.auth_feedback_is_error_ = true;
+    }, nullptr, 840.0f, 460.0f});
+    cs.push_back({"login-codigo", [](UiVitrine& v) {
+        v.core.auth_needs_verification_ = true;
+        v.core.auth_pending_email_ = "voce@exemplo.com";
+    }, nullptr});
     cs.push_back({"conectando", [](UiVitrine& v) {
         v.MontaLogado();
         v.core.guilds_.clear();
@@ -742,6 +751,32 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         if (q == 2) v.ui.stream_theatre_mode_ = true;
         if (q > 0 && q < 4) v.QuadroDeTela();
     }});
+    cs.push_back({"chamado-pra-call", [](UiVitrine& v) {
+        v.MontaLogado();
+        ClientCore::CallInvite ci;
+        ci.guild_id = 1;
+        ci.channel_id = 987654;
+        ci.from_name = "Tonho do Acordeão Comprido Demais Para Caber Em Qualquer Aviso do Mundo";
+        ci.channel_name = "canal-com-um-nome-bem-comprido-para-testar-o-aviso";
+        ci.guild_name = "GABCORD Squad";
+        ci.until_ms = NowSteadyMs() + 60000;
+        v.core.extras_call_invite_ = ci;
+    }, nullptr, 840.0f, 560.0f});
+    cs.push_back({"config-janela-pequena", [](UiVitrine& v) {
+        v.MontaLogado();
+        v.ui.settings_section_ = 1;
+    }, [](UiVitrine& v, int q) {
+        if (q == 0) v.ui.open_settings_modal_ = true;
+    }, 840.0f, 420.0f});
+    cs.push_back({"call-tela-estreita", [](UiVitrine& v) {
+        v.MontaLogado();
+        v.EntraNaCall(false);
+        v.AssisteTela();
+    }, [](UiVitrine& v, int q) {
+        v.ui.viewing_voice_stage_ = true;
+        if (q == 2) v.ui.sb_panel_open_ = true;
+        if (q > 0 && q < 4) v.QuadroDeTela();
+    }, 1010.0f, 620.0f});
     cs.push_back({"soundboard", em_call, [](UiVitrine& v, int q) {
         v.ui.viewing_voice_stage_ = true;
         if (q == 2) v.ui.sb_panel_open_ = true;

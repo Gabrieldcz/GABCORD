@@ -401,7 +401,8 @@ void ClientCore::HandleCameraFragment(const UdpVideoFragmentHeader& hdr, const u
         p.reassembler.SetNetworkProfile(relay_mode_.load(std::memory_order_relaxed),
                                         rtt_ms_.load(std::memory_order_relaxed));
         AssembledVideoFrame frame;
-        if (p.reassembler.PushFragment(hdr, payload, payload_len, NowSteadyMs(), frame, need_pli)) {
+        const uint32_t now_ms = NowSteadyMs();
+        if (p.reassembler.PushFragment(hdr, payload, payload_len, now_ms, frame, need_pli)) {
             if (frame.keyframe) {
                 p.queue.clear();
                 p.wait_keyframe = false;
@@ -410,7 +411,10 @@ void ClientCore::HandleCameraFragment(const UdpVideoFragmentHeader& hdr, const u
                 p.queue.clear();
                 p.wait_keyframe = true;
                 need_pli = true;
+            } else if (p.wait_keyframe && (now_ms - p.last_pli_ms) >= 700u) {
+                need_pli = true; // o pedido (ou o quadro-chave) se perdeu no caminho: pede de novo
             }
+            if (p.wait_keyframe && need_pli) p.last_pli_ms = now_ms;
             if (!p.wait_keyframe) {
                 p.queue.push_back(std::move(frame));
                 queued = true;

@@ -5,7 +5,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <ctime>
+#include <functional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -37,10 +40,21 @@ struct SupabaseAuthResult {
 
 struct SupabaseFriendsResult {
     bool ok = false;
+    int http_status = 0; // do último pedido; 0 = sem resposta
     std::string error;
     std::vector<FriendEntry> friends;
     std::vector<FriendRequestEntry> requests;
 };
+
+// Só para os testes: troca a rede por uma função que recebe (método, caminho, corpo). Função vazia volta ao normal.
+struct SupabaseMockReply {
+    unsigned status = 200;
+    std::string body;
+    std::time_t server_utc = 0;
+};
+using SupabaseMockFn = std::function<SupabaseMockReply(const std::string& method, const std::string& path,
+                                                       const std::string& body)>;
+void SetSupabaseMockForTests(SupabaseMockFn fn);
 
 // ID numérico de 64 bits, determinístico e diferente de zero, derivado de uma string UUID do Supabase
 uint64_t UuidToAccountId(const std::string& uuid);
@@ -70,8 +84,10 @@ SupabaseAuthResult SupabaseSignInPassword(const AuthServerConfig& cfg,
                                           const std::string& email,
                                           const std::string& password);
 
+// fetch_profile = false troca só o token, sem baixar o perfil de novo
 SupabaseAuthResult SupabaseRefreshSession(const AuthServerConfig& cfg,
-                                          const std::string& refresh_token);
+                                          const std::string& refresh_token,
+                                          bool fetch_profile = true);
 
 // Login com Google em 1 clique via OAuth do Supabase (abre o navegador padrão do usuário no seletor de contas do Google)
 SupabaseAuthResult SupabaseSignInWithGoogle(const AuthServerConfig& cfg,
@@ -103,16 +119,29 @@ bool SupabaseUpdateCloudProfile(const AuthServerConfig& cfg,
                                 uint32_t accent_color,
                                 uint32_t banner_color,
                                 const std::string& custom_status,
-                                const std::string& bio);
+                                const std::string& bio,
+                                bool mark_seen = true);
 
 bool SupabaseSendPresenceHeartbeat(const AuthServerConfig& cfg,
                                    const std::string& access_token,
                                    const std::string& user_uuid);
 
+// Guarda os perfis dos amigos entre uma consulta e outra. Nome, foto e bio mudam pouco; quem está online muda
+// sempre. Com o perfil guardado, a consulta pede só os ids de quem deu sinal de vida há pouco.
+struct SupabaseFriendsCache {
+    static constexpr uint32_t kProfilesMaxAgeMs = 10u * 60u * 1000u;
+    bool valid = false;
+    uint32_t fetched_ms = 0;
+    std::string self_uuid;
+    std::vector<std::string> ids; // amizades e pedidos de quando os perfis foram baixados
+    std::unordered_map<std::string, FriendEntry> profiles;
+};
+
 // Operações de amigos na nuvem (public.friendships + public.profiles)
 SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
                                            const std::string& access_token,
-                                           const std::string& self_uuid);
+                                           const std::string& self_uuid,
+                                           SupabaseFriendsCache* cache = nullptr);
 
 bool SupabaseSendFriendRequest(const AuthServerConfig& cfg,
                                const std::string& access_token,
@@ -272,12 +301,6 @@ bool SupabaseFetchCloudGuild(const AuthServerConfig& cfg,
                              const std::string& invite_code,
                              CloudGuildRecord& out_guild,
                              bool* out_not_found = nullptr);
-
-// Verificação leve em lote de quais invite_codes salvos têm snapshots de guild 24/7 na nuvem prontos para acordar.
-bool SupabaseCheckCloudGuildsExist(const AuthServerConfig& cfg,
-                                   const std::string& access_token,
-                                   const std::vector<std::string>& invite_codes,
-                                   std::unordered_set<std::string>& out_cloud_codes);
 
 // Upsert em lote das mensagens de chat (novas, editadas, fixadas, com reação ou com exclusão lógica) em public.cloud_messages.
 bool SupabaseUpsertCloudMessages(const AuthServerConfig& cfg,

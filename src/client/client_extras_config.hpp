@@ -48,6 +48,7 @@ struct ExtrasConfig {
 
     bool Load(const std::string& path = "");
     bool Save(const std::string& path = "") const;
+    std::string ToText() const; // o conteúdo que o Save grava
     static std::string DefaultPath();
 
     int NotifyModeFor(uint64_t channel_id) const;

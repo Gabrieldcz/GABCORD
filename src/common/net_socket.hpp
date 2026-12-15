@@ -1,6 +1,7 @@
 #pragma once
 
 #ifdef _WIN32
+#include <atomic>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
@@ -120,9 +121,14 @@ private:
     int ReadSome(void* data, size_t max_len, int timeout_ms);
     SOCKET sock_ = INVALID_SOCKET;
     bool dual_stack_ = false;
+    std::atomic<bool> aborted_{false}; // Shutdown() chamado: no Windows isso não acorda quem espera por dados
     std::unique_ptr<TlsSession> tls_;
     std::string rbuf_; // texto puro já decifrado e ainda não consumido (PeekMagic sobre TLS)
 };
+
+// Fila de recebimento UDP do cliente. Uma transmissão de 12 Mbps enche 2 MB em pouco mais de 1 s: com um jogo
+// segurando a CPU o Windows descartava voz e vídeo. Com 8 MB cabem uns 5 s; a memória só é usada se encher
+constexpr int kClientUdpBufferBytes = 8 * 1024 * 1024;
 
 class UdpSocket {
 public:
@@ -156,7 +162,7 @@ public:
     size_t SendToMany(const void* data, size_t len, const Endpoint* eps, size_t count);
     // Retorna os bytes recebidos (>0), 0 no timeout, -1 em erro
     int RecvFrom(void* buf, size_t max_len, Endpoint& out_from, int timeout_ms = 20);
-    // Recebe até max_pkts datagramas num único lote do kernel (recvmmsg no Linux, RecvFrom no Windows).
+    // Recebe até max_pkts datagramas num único lote do kernel (recvmmsg no Linux; no Windows esvazia a fila).
     // Retorna a quantidade de pacotes (>0), 0 no timeout, -1 em erro.
     int RecvBatch(BatchRecvSlot* slots, int max_pkts, int timeout_ms = 20);
 
