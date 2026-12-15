@@ -6103,6 +6103,14 @@ void ClientCore::TickUi() {
 
     RestoreMediaAfterReconnect();
 
+    // Os avisos só saem da fila quando a janela desenha (um por quadro). Na bandeja ou minimizado nada
+    // desenha, e dias de quedas/reconexões enchiam a fila sem limite e despejavam centenas de avisos
+    // velhos ao abrir a janela: guarda só os mais recentes
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        while (pending_notifications_.size() > 16) pending_notifications_.pop_front();
+    }
+
     // Inicia sozinho o servidor local salvo e/ou reconecta ao último servidor de amigo logo depois da autenticação!
     RunAutoResumeIfNeeded();
 
