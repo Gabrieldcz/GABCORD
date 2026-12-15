@@ -4080,12 +4080,20 @@ void ClientCore::StartDownloadStreamWorker(const std::string& req_id, const std:
         if (dst_p.has_parent_path()) {
             std::error_code ec;
             std::filesystem::create_directories(dst_p.parent_path(), ec);
+            // Confere o espaço antes: um arquivo grande só falhava depois de baixar até encher o disco
+            const auto sp = std::filesystem::space(dst_p.parent_path(), ec);
+            if (!ec && sp.available < total) {
+                sock.Close();
+                finish_err("Disco cheio: faltam " + std::to_string((total - sp.available) / (1024u * 1024u) + 1) +
+                           " MB para baixar " + tr->info.filename + ".");
+                return;
+            }
         }
         HANDLE hf = CreateFileW(part_p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (hf == INVALID_HANDLE_VALUE) {
             sock.Close();
-            finish_err("Não foi possível criar o arquivo de destino.");
+            finish_err("Não foi possível salvar na pasta escolhida (sem permissão ou arquivo em uso).");
             return;
         }
 
@@ -4097,6 +4105,7 @@ void ClientCore::StartDownloadStreamWorker(const std::string& req_id, const std:
         auto t_start = std::chrono::steady_clock::now();
         auto last_ui = t_start;
         bool ok = true;
+        std::string disk_err;
 
         while (recvd < total && !tr->cancel.load() && net_running_.load()) {
             size_t want = static_cast<size_t>(std::min<uint64_t>(total - recvd, buf.size()));
@@ -4108,6 +4117,8 @@ void ClientCore::StartDownloadStreamWorker(const std::string& req_id, const std:
             DWORD written = 0;
             if (!WriteFile(hf, buf.data(), static_cast<DWORD>(got), &written, nullptr) ||
                 written != static_cast<DWORD>(got)) {
+                disk_err = GetLastError() == ERROR_DISK_FULL ? "Disco cheio: libere espaço para baixar " + tr->info.filename + "."
+                                                             : "Falha ao gravar o arquivo no disco.";
                 ok = false;
                 break;
             }
@@ -4132,7 +4143,7 @@ void ClientCore::StartDownloadStreamWorker(const std::string& req_id, const std:
             return;
         }
         if (!ok || recvd != total) {
-            finish_err("Download interrompido antes de concluir.");
+            finish_err(disk_err.empty() ? "Download interrompido antes de concluir." : disk_err);
             return;
         }
 
