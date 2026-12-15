@@ -2374,6 +2374,11 @@ void AppUI::ApplyThemeAndFonts(float dpi_scale) {
         font_small_    = font_regular_;
     }
 
+    // Depois de desenhar as letras no atlas, os arquivos das fontes não servem para mais nada: só a de emoji tem
+    // 12 MB, e todos ficavam na memória até o app fechar. Trocar a escala passa por aqui de novo e os relê.
+    io.Fonts->Build();
+    io.Fonts->ClearInputData();
+
     ImGuiStyle& st = ImGui::GetStyle();
     st = ImGuiStyle(); // Reseta antes de escalar para que WM_DPICHANGED / mudanças de ui_scale sejam 100% idempotentes
     st.WindowPadding = ImVec2(16.0f, 14.0f);
