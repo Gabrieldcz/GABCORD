@@ -476,6 +476,13 @@ void TestBackgroundWriter() {
     w.Stop();
     const uint32_t parou = NowSteadyMs() - t0;
     CloseHandle(preso);
+    preso = CreateFileW(f.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    w.Post(f.string(), "avisa");
+    for (int i = 0; i < 1000 && !w.Stuck(); ++i) Sleep(10);
+    const bool avisou = w.Stuck();
+    CloseHandle(preso);
+    for (int i = 0; i < 1000 && w.Stuck(); ++i) Sleep(10);
+    NCHECK(avisou && !w.Stuck() && read() == "avisa", "Gravação de fundo: falha que continua é avisada, e o aviso some quando volta a gravar");
     NCHECK(parou < 2500, "Gravação de fundo: arquivo que não solta não prende o fechamento do app");
     std::filesystem::remove(f, ec);
 

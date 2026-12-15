@@ -6406,6 +6406,15 @@ void ClientCore::TickUi() {
         config_dirty_.store(false, std::memory_order_release);
         file_writer_.Post(GetClientConfigPath(), config_.ToText());
     }
+    if (const bool stuck = file_writer_.Stuck(); stuck != save_stuck_warned_) {
+        save_stuck_warned_ = stuck;
+        if (stuck) {
+            AppendAppLog("[Config] Não consigo gravar em " + GetAppDataDirUtf8() + " (disco cheio ou sem permissão).");
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            pending_notifications_.push_back("Não consigo salvar suas configurações: disco cheio ou pasta sem permissão.");
+            BumpStateVersion();
+        }
+    }
 
     RestoreMediaAfterReconnect();
 
