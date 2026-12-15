@@ -2514,9 +2514,14 @@ void AppUI::RenderImageLightbox() {
         }
 
         ImGui::Dummy(ImVec2(0, S(8.0f)));
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextPrimary),
-                           "%s  (%s)", lightbox_att_.filename.c_str(),
-                           FormatHumanBytes(lightbox_att_.size_bytes).c_str());
+        // Nome comprido cortado: a janela tem largura máxima e os botões Baixar/Fechar ficavam fora dela
+        const std::string lb_label = TruncateToWidth(
+            lightbox_att_.filename + "  (" + FormatHumanBytes(lightbox_att_.size_bytes) + ")",
+            max_w - S(28.0f) - S(128.0f) - S(86.0f) - S(24.0f) - S(16.0f));
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextPrimary), "%s", lb_label.c_str());
+        if (ImGui::IsItemHovered() && lb_label.size() >= 3 && lb_label.compare(lb_label.size() - 3, 3, "...") == 0) {
+            ImGui::SetTooltip("%s", lightbox_att_.filename.c_str());
+        }
         ImGui::SameLine(0, S(16.0f));
         PushPrimaryBtnStyle();
         if (ImGui::Button("Baixar original", ImVec2(S(128.0f), S(30.0f)))) {
