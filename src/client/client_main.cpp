@@ -61,6 +61,7 @@ UINT g_resize_w = 0;
 UINT g_resize_h = 0;
 UINT g_pending_dpi = 0;
 DWORD g_last_input_tick = 0;
+HANDLE g_frame_ready = nullptr; // o monitor já pegou o quadro anterior: dá para desenhar o próximo sem esperar no Present
 bool g_redraw_requested = true; // clique, tecla, roda, mouse ou evento da janela ainda não desenhado
 bool g_force_exit = false;
 bool g_tray_installed = false;
@@ -249,7 +250,7 @@ bool CreateDeviceD3D(HWND hwnd) {
     sd.BufferDesc.RefreshRate.Numerator = 0;
     sd.BufferDesc.RefreshRate.Denominator = 1;
     // Swap chain em janela: usa exatamente as mesmas flags de criação no ResizeBuffers (essencial nas trocas para resolução 4:3 do CS2!)
-    g_swapchain_flags = g_allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    g_swapchain_flags = (g_allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0) | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     sd.Flags = g_swapchain_flags;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.OutputWindow = hwnd;
@@ -275,6 +276,16 @@ bool CreateDeviceD3D(HWND hwnd) {
     }
     if (FAILED(hr)) return false;
 
+    // Um quadro na fila, e a espera pelo monitor num objeto do Windows: dentro do Present(1) o driver de
+    // vídeo espera girando a CPU, e a janela fica surda a mensagens enquanto um jogo ocupa a placa
+    IDXGISwapChain2* sc2 = nullptr;
+    if ((g_swapchain_flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) &&
+        SUCCEEDED(g_swap_chain->QueryInterface(__uuidof(IDXGISwapChain2), reinterpret_cast<void**>(&sc2))) && sc2) {
+        sc2->SetMaximumFrameLatency(1);
+        g_frame_ready = sc2->GetFrameLatencyWaitableObject();
+        sc2->Release();
+    }
+
     CreateRenderTarget();
     return g_main_rtv != nullptr;
 }
@@ -296,6 +307,7 @@ void TrimProcessMemoryForBackground(ID3D11Device* dev) {
 
 void CleanupDeviceD3D() {
     CleanupRenderTarget();
+    if (g_frame_ready) { CloseHandle(g_frame_ready); g_frame_ready = nullptr; }
     if (g_swap_chain) { g_swap_chain->Release(); g_swap_chain = nullptr; }
     if (g_d3d_ctx) { g_d3d_ctx->Release(); g_d3d_ctx = nullptr; }
     if (g_d3d_device) { g_d3d_device->Release(); g_d3d_device = nullptr; }
@@ -890,6 +902,25 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
                 continue;
             }
         }
+        // Assistindo stream: quadro de vídeo novo sai na hora (sem esperar o vsync, menor atraso);
+        // o resto (mouse, animação) vai no vsync, que já limita à taxa do monitor
+        const bool now_without_vsync = woke_by_video && g_allow_tearing && ui.WantsHighFps();
+        // O quadro anterior ainda não saiu (monitor ou placa ocupada com o jogo): espera sem parar de atender
+        // mensagens e atalhos. O teto de 250 ms é para o caso de o Windows nunca avisar.
+        // O aviso é um contador: sempre consumir um por quadro, senão a fila fica um quadro adiantada e o Present
+        // volta a esperar.
+        if (g_frame_ready && WaitForSingleObject(g_frame_ready, 0) != WAIT_OBJECT_0 && !now_without_vsync) {
+            const DWORD since_present = GetTickCount() - last_render_tick;
+            if (since_present < 250u) {
+                const uint32_t tick_ms = in_voice_call ? velox::kPaceTickCallMs : velox::kPaceTickIdleMs;
+                if (GetTickCount() - last_ui_tick >= tick_ms) {
+                    last_ui_tick = GetTickCount();
+                    core.TickUi();
+                }
+                if (MsgWaitForMultipleObjects(1, &g_frame_ready, FALSE, std::min<DWORD>(tick_ms, 250u - since_present),
+                                              QS_ALLINPUT) != WAIT_OBJECT_0) continue;
+            }
+        }
         g_redraw_requested = false;
         last_render_tick = last_ui_tick = GetTickCount(); // o Render já chama o TickUi
         ImGui_ImplDX11_NewFrame();
@@ -910,9 +941,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         g_d3d_ctx->ClearRenderTargetView(g_main_rtv, clear_col);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 
-        // Assistindo stream: quadro de vídeo novo sai na hora (sem esperar o vsync, menor atraso);
-        // o resto (mouse, animação) vai no vsync, que já limita à taxa do monitor
-        const bool now_without_vsync = woke_by_video && g_allow_tearing && ui.WantsHighFps();
         woke_by_video = false;
         const HRESULT phr = now_without_vsync ? g_swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING)
                                               : g_swap_chain->Present(1, 0);
