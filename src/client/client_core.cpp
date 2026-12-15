@@ -283,7 +283,8 @@ void ClientCore::WriteConfigNow() const {
         copy = config_;
     }
     std::lock_guard<std::mutex> wk(config_write_mtx_);
-    copy.Save();
+    // Antivírus e backup seguram o arquivo por instantes; aqui é a última chance de gravar
+    for (int i = 0; i < 4 && !copy.Save(); ++i) Sleep(100);
 }
 
 // Muda o config. Na thread da interface (ou sem interface) aplica na hora; numa thread de fundo

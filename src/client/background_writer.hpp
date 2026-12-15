@@ -2,7 +2,10 @@
 
 #include "common/app_paths.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <string>
@@ -48,8 +51,11 @@ public:
     }
 
 private:
+    static constexpr uint32_t kStopTries = 4;
+
     void Run() {
         std::unique_lock<std::mutex> lk(mtx_);
+        uint32_t failures = 0, stop_failures = 0;
         for (;;) {
             cv_.wait(lk, [&] { return stop_ || !pending_.empty(); });
             if (pending_.empty()) return; // só sai com tudo gravado
@@ -62,7 +68,15 @@ private:
             if (ok) {
                 ++writes_;
                 written_[node.key()] = std::move(node.mapped());
+                failures = 0;
+                continue;
             }
+            // Disco cheio ou antivírus segurando o arquivo: guarda (se não chegou versão mais nova) e tenta de novo.
+            // Encerrando, insiste só por um instante para não prender o fechamento do app
+            if (stop_ && ++stop_failures >= kStopTries) continue;
+            pending_.insert(std::move(node));
+            const uint32_t wait_ms = stop_ ? 150u : std::min(500u << std::min(failures++, 4u), 5000u);
+            cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&, stopping = stop_] { return stop_ && !stopping; });
         }
     }
 

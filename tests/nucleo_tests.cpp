@@ -461,6 +461,24 @@ void TestBackgroundWriter() {
     NCHECK(read() == "outra" && w.WritesDone() == first + 1, "Gravação de fundo: volta a gravar quando muda");
     std::filesystem::remove(f, ec);
 
+    // Arquivo preso por outro programa (antivírus, backup): a versão não pode se perder
+    w.Post(f.string(), "antes");
+    w.Stop();
+    HANDLE preso = CreateFileW(f.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    w.Post(f.string(), "durante");
+    Sleep(150);
+    CloseHandle(preso);
+    for (int i = 0; i < 300 && read() != "durante"; ++i) Sleep(10);
+    NCHECK(read() == "durante", "Gravação de fundo: arquivo preso por outro programa é gravado quando solta");
+    preso = CreateFileW(f.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    w.Post(f.string(), "nunca");
+    const uint32_t t0 = NowSteadyMs();
+    w.Stop();
+    const uint32_t parou = NowSteadyMs() - t0;
+    CloseHandle(preso);
+    NCHECK(parou < 2500, "Gravação de fundo: arquivo que não solta não prende o fechamento do app");
+    std::filesystem::remove(f, ec);
+
     ClientConfig c;
     c.username = "Gabriel";
     const std::string a = c.ToText();
