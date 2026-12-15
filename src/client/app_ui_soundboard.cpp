@@ -156,6 +156,7 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
     if (!visible) {
         sb_panel_open_ = false;
         sb_popup_id_ = 0;
+        sb_capture_key_.clear(); // fechou (ou Esc) gravando um atalho: não continua gravando na próxima abertura
         sb_add_mode_ = false;
         sb_panel_closed_ms_ = static_cast<uint32_t>(ImGui::GetTime() * 1000.0);
         if (sb_panel_closed_ms_ == 0) sb_panel_closed_ms_ = 1;
