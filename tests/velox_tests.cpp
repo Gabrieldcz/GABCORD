@@ -603,6 +603,8 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
     WinsockGuard wsa;
 
     // 1. Verificação do local de armazenamento no AppData + PBKDF2-HMAC-SHA256 via CNG e CSPRNG de 6 dígitos
+    const std::string dir_da_rodada = GetAppDataDirUtf8();
+    SetAppDataDirForTests(""); // só aqui: a pasta de verdade, sem gravar nada nela
     std::string app_dir = GetAppDataDirUtf8();
     CHECK(!app_dir.empty() && app_dir.find("GABCORD") != std::string::npos &&
           GetClientConfigPath().rfind(app_dir, 0) == 0 &&
@@ -610,6 +612,7 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
           GetAccountsPath().rfind(app_dir, 0) == 0 &&
           GetAuthConfigPath().rfind(app_dir, 0) == 0,
           "All app storage paths resolve cleanly inside %LOCALAPPDATA%\\GABCORD");
+    SetAppDataDirForTests(dir_da_rodada);
 
     std::string pwhash;
     CHECK(HashPasswordPbkdf2("SenhaForte123!", pwhash) &&
@@ -3501,6 +3504,7 @@ void TestV28ChatActionsZeroCopyAndWakeup() {
 
     // Registra o client.json do usuário antes do teste para garantir que um ClientCore não inicializado NUNCA o sobrescreva
     const auto cfg_disk_path = PathFromUtf8(GetClientConfigPath());
+    if (!std::filesystem::exists(cfg_disk_path)) std::ofstream(cfg_disk_path, std::ios::binary) << "{\"username\":\"dono\"}";
     std::string cfg_before;
     bool had_cfg_before = false;
     {
@@ -6514,7 +6518,10 @@ public:
         std::error_code ec;
         const fs::path geral = fs::temp_directory_path(ec);
         const std::wstring prefixo = L"gabcord-testes-";
-        if ((geral.has_filename() ? geral : geral.parent_path()).filename().wstring().rfind(prefixo, 0) == 0) return;
+        if ((geral.has_filename() ? geral : geral.parent_path()).filename().wstring().rfind(prefixo, 0) == 0) {
+            UsaDados(geral);
+            return;
+        }
         for (const auto& e : fs::directory_iterator(geral, ec)) { // sobra de rodada que caiu ou foi fechada à força
             const std::wstring n = e.path().filename().wstring();
             if (n.rfind(prefixo, 0) != 0) continue;
@@ -6529,6 +6536,7 @@ public:
         SetEnvironmentVariableW(L"TMP", minha.c_str());
         SetEnvironmentVariableW(L"TEMP", minha.c_str());
         pasta_ = minha;
+        UsaDados(minha);
     }
     ~PastaTempDaRodada() {
         std::error_code ec;
@@ -6538,6 +6546,14 @@ public:
     PastaTempDaRodada& operator=(const PastaTempDaRodada&) = delete;
 
 private:
+    // Log, anexos e colados dos testes também ficam aqui, e não na pasta de quem usa o GABCORD neste PC
+    static void UsaDados(const std::filesystem::path& temp) {
+        std::error_code ec;
+        std::filesystem::create_directories(temp / "dados", ec);
+        const auto u8 = (temp / "dados").u8string();
+        SetAppDataDirForTests(std::string(u8.begin(), u8.end()));
+    }
+
     std::filesystem::path pasta_;
 };
 
