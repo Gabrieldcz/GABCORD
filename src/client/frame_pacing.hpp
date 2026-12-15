@@ -20,8 +20,12 @@ struct FramePace {
     uint32_t since_draw_ms = 0;
 };
 
-constexpr uint32_t kPaceTickCallMs = 45;  // de quanto em quanto tempo o TickUi roda numa call
-constexpr uint32_t kPaceTickIdleMs = 150; // e fora dela
+// De quanto em quanto tempo o TickUi roda. Tecla global e mudança de estado acordam o laço na hora; só precisam
+// de ronda curta o aviso de "está falando" da call, atalho em botão do mouse e a reconexão (hora marcada).
+inline uint32_t UiTickMs(bool in_call, bool needs_polling) {
+    if (in_call) return 45;
+    return needs_polling ? 150u : 500u;
+}
 
 // Intervalo entre quadros nesta situação (0 = no ritmo do monitor)
 inline uint32_t FrameIntervalMs(const FramePace& p) {

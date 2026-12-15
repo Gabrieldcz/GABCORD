@@ -65,6 +65,7 @@ UINT g_pending_dpi = 0;
 DWORD g_last_input_tick = 0;
 INT g_gpu_priority = 0;
 HANDLE g_frame_ready = nullptr; // o monitor já pegou o quadro anterior: dá para desenhar o próximo sem esperar no Present
+bool g_state_changed = false;   // o ClientCore avisou de estado novo (WM_STATE_WAKE): o TickUi roda sem esperar a ronda
 bool g_mouse_moved = false;     // o mouse andou por cima sem botão apertado (pede quadro, mas sem pressa)
 bool g_redraw_requested = true; // clique, tecla, roda, mouse ou evento da janela ainda não desenhado
 bool g_force_exit = false;
@@ -717,6 +718,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             if ((msg.message == WM_MOUSEMOVE && (msg.wParam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0) ||
                 msg.message == WM_MOUSELEAVE) g_mouse_moved = true;
             else if (msg.message != WM_INPUT && msg.message != WM_STATE_WAKE && msg.message != WM_TRAYICON) g_redraw_requested = true;
+            if (msg.message == WM_STATE_WAKE) g_state_changed = true;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
             if (msg.message == WM_QUIT) done = true;
@@ -767,8 +769,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
 
         // Mantém o tooltip de hover da bandeja refletindo a call de voz ativa / estado de mute
         bool in_voice_call = false;
+        bool connected = false;
         {
             auto snap_tip = core.GetSnapshotPtr();
+            connected = snap_tip && snap_tip->conn_state == velox::ConnectionState::Connected;
             in_voice_call = (snap_tip && snap_tip->active_voice_channel_id != 0);
             if (in_voice_call) {
                 if (core.IsDeafened()) UpdateTrayTooltip(L"GABCORD — Em call (Ensurdecido)");
@@ -778,6 +782,27 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
                 UpdateTrayTooltip(L"GABCORD");
             }
         }
+
+        auto is_mouse_vk = [](int vk) { return vk == VK_LBUTTON || vk == VK_RBUTTON || (vk >= VK_MBUTTON && vk <= VK_XBUTTON2); };
+        const auto& hk = core.Config();
+        const uint32_t tick_ms = velox::UiTickMs(in_voice_call, !connected || !velox::global_keys::IsActive() ||
+                                                                    is_mouse_vk(hk.hotkey_mute_vk) || is_mouse_vk(hk.hotkey_deafen_vk) ||
+                                                                    is_mouse_vk(hk.hotkey_leave_call_vk));
+        // Atalho apertado vale na hora. As outras teclas do jogo também acordam o laço, mas não pedem trabalho nenhum.
+        const bool hotkey_now = velox::global_keys::HasPress(hk.hotkey_mute_vk) ||
+                                velox::global_keys::HasPress(hk.hotkey_deafen_vk) ||
+                                velox::global_keys::HasPress(hk.hotkey_leave_call_vk);
+        auto tick_if_due = [&]() {
+            const DWORD now_tick = GetTickCount();
+            if (!hotkey_now && !g_state_changed && now_tick - last_ui_tick + 16u < tick_ms) return; // 16 = passo do GetTickCount
+            g_state_changed = false;
+            last_ui_tick = now_tick;
+            core.TickUi();
+        };
+        auto ms_until_tick = [&]() {
+            const DWORD since = GetTickCount() - last_ui_tick;
+            return since >= tick_ms ? 1u : static_cast<uint32_t>(tick_ms - since);
+        };
 
         // Corte único do DXGI depois da inicialização libera a memória de rascunho do compilador de shaders mesmo com a janela visível!
         if (!did_startup_dxgi_trim && (GetTickCount() - startup_tick) >= 2200u) {
@@ -811,9 +836,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             trim_process_once();
             set_power(velox::PowerMode::Economy);
             core.SetWindowVisible(false);
-            core.TickUi();
+            tick_if_due();
             if (ui.PollReadyUpdate()) continue; // atualização baixada com o app na bandeja: instala e reabre
-            MsgWaitForMultipleObjects(0, nullptr, FALSE, in_voice_call ? 45u : 150u, QS_ALLINPUT);
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, ms_until_tick(), QS_ALLINPUT);
             continue;
         }
 
@@ -838,13 +863,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             if (was_background) trim_process_once();
             set_power(velox::PowerMode::Economy);
             core.SetWindowVisible(false);
-            core.TickUi();
+            tick_if_due();
             if (g_swapchain_occluded && g_swap_chain && g_swap_chain->Present(0, DXGI_PRESENT_TEST) != DXGI_STATUS_OCCLUDED) {
                 g_swapchain_occluded = false;
             }
             if (g_swapchain_occluded || covered_checks >= 2) {
                 g_redraw_requested = true; // ao reaparecer, o primeiro quadro sai na hora
-                MsgWaitForMultipleObjects(0, nullptr, FALSE, in_voice_call ? 45u : 120u, QS_ALLINPUT);
+                MsgWaitForMultipleObjects(0, nullptr, FALSE, std::min(ms_until_tick(), 250u), QS_ALLINPUT);
                 continue;
             }
         }
@@ -946,9 +971,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             pace.since_draw_ms = now_tick - last_render_tick;
             const uint32_t wait_ms = velox::MsUntilNextFrame(pace);
             if (wait_ms > 0) {
-                const uint32_t tick_ms = in_voice_call ? velox::kPaceTickCallMs : velox::kPaceTickIdleMs;
                 const uint32_t since_tick = now_tick - last_ui_tick;
-                if (since_tick >= tick_ms) {
+                if (hotkey_now || since_tick >= tick_ms) {
                     last_ui_tick = now_tick;
                     core.TickUi();
                     continue; // o tick pode ter mudado alguma coisa: decide de novo
@@ -970,7 +994,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         if (g_frame_ready && WaitForSingleObject(g_frame_ready, 0) != WAIT_OBJECT_0 && !now_without_vsync) {
             const DWORD since_present = GetTickCount() - last_render_tick;
             if (since_present < 250u) {
-                const uint32_t tick_ms = in_voice_call ? velox::kPaceTickCallMs : velox::kPaceTickIdleMs;
                 if (GetTickCount() - last_ui_tick >= tick_ms) {
                     last_ui_tick = GetTickCount();
                     core.TickUi();

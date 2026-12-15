@@ -46,6 +46,8 @@ bool IsActive();
 bool IsDown(int vk);
 // Houve toque (tecla descendo) desde a última chamada para esta tecla? Cada tecla tem um só consumidor.
 bool ConsumePress(int vk);
+// Tem toque guardado esperando o ConsumePress? Só olha, não consome (botões do mouse: sempre não).
+bool HasPress(int vk);
 // Tecla marcada apertada mas o sistema diz que está solta (perdeu a soltura): corrige. Barato.
 void RevalidateStuckKeys();
 // Só para testes: simula o pacote de tecla do Raw Input (vk, apertada/solta) e liga o modo Raw Input sem janela.

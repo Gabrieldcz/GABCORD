@@ -2,6 +2,7 @@
 // Rodam na suíte completa e sozinhos com "gabcord_tests.exe --leveza-only".
 
 #include "client/frame_pacing.hpp"
+#include "common/global_keys.hpp"
 #include "client/process_power.hpp"
 #include "client/window_cover.hpp"
 
@@ -48,6 +49,15 @@ void TestFramePacing() {
     LCHECK(away <= 1000 && away >= 850, "alguém falando com um jogo em foco: %d quadros por minuto", away);
     const int away_busy = FramesPerMinute([](FramePace& p, uint32_t t) { p.changed = t % 20 == 0; p.focused = false; });
     LCHECK(away_busy <= 1000, "call agitada (50 mudanças por segundo) sem foco: %d quadros por minuto", away_busy);
+    LCHECK(UiTickMs(true, false) == 45 && UiTickMs(false, true) == 150 && UiTickMs(false, false) == 500,
+           "ronda do TickUi: curta em call, longa com tudo parado");
+    global_keys::InjectForTest(0x78, true);
+    LCHECK(global_keys::HasPress(0x78) && global_keys::HasPress(0x78) && !global_keys::HasPress(0x79),
+           "atalho apertado aparece sem ser consumido");
+    global_keys::InjectForTest(0x78, false);
+    global_keys::SetActiveForTest(true);
+    LCHECK(global_keys::ConsumePress(0x78) && !global_keys::HasPress(0x78), "e some depois de atendido");
+    global_keys::SetActiveForTest(false);
     const int away_idle = FramesPerMinute([](FramePace& p, uint32_t) { p.focused = false; });
     LCHECK(away_idle <= 60, "parada e sem foco: %d quadros por minuto", away_idle);
     FramePace touch;

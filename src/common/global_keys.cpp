@@ -118,6 +118,10 @@ bool ConsumePress(int vk) {
     return g_presses[vk].exchange(0, std::memory_order_acq_rel) != 0;
 }
 
+bool HasPress(int vk) {
+    return vk > 0 && vk <= 255 && g_presses[vk].load(std::memory_order_acquire) != 0;
+}
+
 void RevalidateStuckKeys() {
 #ifdef _WIN32
     if (!IsActive() || g_down_count.load(std::memory_order_relaxed) <= 0) return;
