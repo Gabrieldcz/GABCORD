@@ -1865,11 +1865,15 @@ size_t VeloxServer::MediaBlobsBytes() const {
 
 std::shared_ptr<const std::string> VeloxServer::MakeWireFrame(const nlohmann::json& j) {
     // UTF-8 inválido vira U+FFFD: um texto ruim nunca derruba a thread que está mandando
-    std::string payload = j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-    if (payload.size() > kMaxTcpFrameBytes) return nullptr;
-    const uint32_t hdr[2] = {kTcpFrameMagic, static_cast<uint32_t>(payload.size())};
-    auto wire = std::make_shared<std::string>(reinterpret_cast<const char*>(hdr), sizeof(hdr));
-    *wire += payload;
+    // Serializa direto no quadro, depois do cabeçalho: sem a cópia extra (um state_sync ou histórico tem centenas de KB)
+    auto wire = std::make_shared<std::string>(sizeof(uint32_t) * 2, '\0');
+    nlohmann::detail::serializer<nlohmann::json> out(
+        nlohmann::detail::output_adapter<char, std::string>(*wire), ' ', nlohmann::json::error_handler_t::replace);
+    out.dump(j, false, false, 0);
+    const size_t payload = wire->size() - sizeof(uint32_t) * 2;
+    if (payload > kMaxTcpFrameBytes) return nullptr;
+    const uint32_t hdr[2] = {kTcpFrameMagic, static_cast<uint32_t>(payload)};
+    std::memcpy(wire->data(), hdr, sizeof(hdr));
     return wire;
 }
 
