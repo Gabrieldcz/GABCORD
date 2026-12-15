@@ -1295,10 +1295,12 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
         }
     }
     // O arquivo tem o histórico inteiro e era regravado a cada 1,5 s de conversa. A espera passa a ser 20x o que a
-    // gravação custou (no máximo 10 s): ela nunca ocupa mais que ~5% do tempo. Desligar o servidor grava na hora
+    // gravação custou (ela nunca ocupa mais que ~5% do tempo) ou o tamanho a 400 KB/s, o que for maior, até 10 s.
+    // Uma queda feia perde no máximo essa espera; desligar o servidor grava na hora
     const uint32_t cost_ms = NowSteadyMs() - t0;
+    const uint32_t size_ms = static_cast<uint32_t>(std::min<size_t>(payload.size() / 400u, 10000u));
     std::lock_guard<std::mutex> lk(state_mtx_);
-    state_flush_gap_ms_ = std::clamp<uint32_t>(cost_ms * 20u, 1500u, 10000u);
+    state_flush_gap_ms_ = std::clamp<uint32_t>(std::max(cost_ms * 20u, size_ms), 1500u, 10000u);
 }
 
 void VeloxServer::StoreMediaBlobLocked(const std::string& hash, std::string data_b64) {
