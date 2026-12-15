@@ -1632,6 +1632,7 @@ bool ClientCore::StartLocalHost(uint16_t port, const std::string& server_name, u
         std::lock_guard<std::mutex> lk(state_mtx_);
         status_message_ = "Porta " + std::to_string(port) + " ocupada.";
         pending_notifications_.push_back("Não foi possível iniciar o servidor (porta ocupada).");
+        BumpStateVersion();
         return false;
     }
 
@@ -2990,6 +2991,7 @@ bool ClientCore::SendAction(const nlohmann::json& j) {
     const std::string msg = "Sem conexão com o servidor. Tente de novo quando ela voltar.";
     if (std::find(pending_notifications_.begin(), pending_notifications_.end(), msg) == pending_notifications_.end()) {
         pending_notifications_.push_back(msg); // clicou 10 vezes: um aviso
+        BumpStateVersion(); // o aviso não faz parte do estado: sem acordar, a janela parada o mostrava até 1 s depois
     }
     return false;
 }
@@ -3353,6 +3355,7 @@ void ClientCore::SendFriendRequest(const std::string& handle_or_email) {
             if (!msg.empty()) {
                 std::lock_guard<std::mutex> lk(state_mtx_);
                 pending_notifications_.push_back(msg);
+                BumpStateVersion();
             }
             if (ok) RefreshCloudFriendsAsync();
         });
@@ -3379,6 +3382,7 @@ void ClientCore::RespondFriendRequest(uint64_t account_id, bool accept) {
             if (!SupabaseRespondFriendRequest(sb_cfg, sb_tok, sb_uuid, other_uuid, accept, err) && !err.empty()) {
                 std::lock_guard<std::mutex> lk(state_mtx_);
                 pending_notifications_.push_back(err);
+                BumpStateVersion();
             }
             RefreshCloudFriendsAsync();
         });
@@ -3405,6 +3409,7 @@ void ClientCore::RemoveFriend(uint64_t account_id) {
             if (!SupabaseRemoveFriend(sb_cfg, sb_tok, sb_uuid, other_uuid, err) && !err.empty()) {
                 std::lock_guard<std::mutex> lk(state_mtx_);
                 pending_notifications_.push_back(err);
+                BumpStateVersion();
             }
             RefreshCloudFriendsAsync();
         });
@@ -4459,6 +4464,7 @@ void ClientCore::SetMuted(bool muted) {
     audio_.SetMuted(muted);
     if (changed) {
         audio_.PlaySoundCue(muted ? SoundCue::Mute : SoundCue::Unmute);
+        BumpStateVersion(); // atalho global com a janela ao lado do jogo: o ícone e a dica da bandeja trocam na hora
     }
     SendControl({
         {"type", "voice_state"},
@@ -4473,6 +4479,7 @@ void ClientCore::SetDeafened(bool deafened) {
     audio_.SetDeafened(deafened);
     if (changed) {
         audio_.PlaySoundCue(deafened ? SoundCue::Deafen : SoundCue::Undeafen);
+        BumpStateVersion();
     }
     SendControl({
         {"type", "voice_state"},

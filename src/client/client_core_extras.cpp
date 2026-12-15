@@ -333,7 +333,10 @@ bool ClientCore::HandleExtrasMessage(const std::string& type, const nlohmann::js
     if (type == "call_ping_result") {
         std::lock_guard<std::mutex> lk(state_mtx_);
         const std::string m = SanitizeActivity(msg.value("message", std::string{}));
-        if (!m.empty()) pending_notifications_.push_back(m);
+        if (!m.empty()) {
+            pending_notifications_.push_back(m);
+            BumpStateVersion();
+        }
         return true;
     }
     return false;
@@ -397,6 +400,7 @@ void ClientCore::TickSoundboardHotkeys(bool authed) {
         if (!why.empty()) {
             std::lock_guard<std::mutex> lk(sb_mtx_);
             if (sb_notices_.size() < 8) sb_notices_.emplace_back(why, true);
+            BumpStateVersion(); // a tecla foi apertada com o jogo na frente: ninguém mais pede o quadro do aviso
         }
     }
 }
