@@ -411,6 +411,60 @@ struct UiVitrine {
         msg(12, "fechou então, até já!", 0);
     }
 
+    // Uma mensagem de cada formatação
+    void Formatacao() {
+        auto& ms = core.messages_[kCanalGeral];
+        const char* textos[] = {
+            "**negrito**, *itálico*, ***os dois***, ~~riscado~~ e `código`, com **emoji 🔥 no negrito**.",
+            "> citação de uma linha\n> e a segunda, com *itálico* e https://exemplo.com\nresposta embaixo, fora da citação",
+            "```cpp\nint main() {\n    return 0; // **aqui nada muda**\n}\n```",
+            "antes ||o **assassino** é o mordomo|| depois",
+            "aberto: ||o **assassino** é o mordomo|| depois",
+            "@everyone link comprido: https://exemplo.com/um/caminho/bem/comprido/que/nao/cabe/em/uma/linha/so/de/jeito/nenhum/mesmo?com=parametros&e=mais 2*3*4 = 24",
+        };
+        for (const char* s : textos) {
+            ChatMessage m = ms.back();
+            m.edited = false;
+            m.id = ms.back().id + 1;
+            m.content = s;
+            m.timestamp_ms += 1000;
+            ms.push_back(std::move(m));
+        }
+        ui.revealed_spoilers_.insert(ms.back().id - 1);
+        core.BumpStateVersion();
+    }
+
+    // Canal no teto da memória: 2000 mensagens, uma foto a cada 25 (16 fotos diferentes), para medir a leveza do feed
+    void CanalLongo() {
+        std::vector<std::string> fotos;
+        for (uint32_t i = 0; i < 16; ++i) {
+            fotos.push_back(GuardaFoto(FotoInventada(640, 360 + i * 8, 0x112233u + i * 0x0A0703u, 0xDD9955u - i * 0x050A08u)));
+        }
+        auto& ms = core.messages_[kCanalGeral];
+        const std::vector<ChatMessage> base = ms;
+        ms.clear();
+        const int64_t inicio = HojeAs(0, 10) - 40ll * 3600 * 1000;
+        for (uint64_t i = 0; i < 2000; ++i) {
+            ChatMessage m = base[static_cast<size_t>(i) % base.size()];
+            m.id = 200000 + i;
+            if (m.reply_to_id != 0) m.reply_to_id = m.id - 1;
+            m.timestamp_ms = inicio + static_cast<int64_t>(i) * 70000;
+            if (i % 25 == 0) {
+                ChatAttachment a;
+                a.file_id = "longo-" + std::to_string(i);
+                a.filename = "print-" + std::to_string(i) + ".png";
+                a.size_bytes = 300000 + i;
+                a.mime_type = "image/png";
+                a.is_image = true;
+                a.thumb_hash = fotos[static_cast<size_t>(i / 25) % fotos.size()];
+                m.attachments = {a};
+            }
+            ms.push_back(std::move(m));
+        }
+        core.InvalidateChannelMsgCacheLocked(kCanalGeral);
+        core.BumpStateVersion();
+    }
+
     void EntraNaCall(bool com_bot) {
         core.active_voice_guild_id_ = kGuild;
         core.active_voice_channel_id_ = kCanalVoz;
@@ -495,6 +549,11 @@ struct UiVitrine {
         core.mem_mb_.store(80.0f);
         core.cpu_pct_.store(0.4f);
         ui.cam_devices_loaded_ = true;
+    }
+
+    static const std::vector<uint8_t>& FotoTardia() {
+        static const std::vector<uint8_t> png = FotoInventada(640, 400, 0x663311, 0x2299DD);
+        return png;
     }
 
     struct Cena {
@@ -713,6 +772,116 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         v.core.status_message_ = "Restaurando conexão...";
     }, nullptr});
     cs.push_back({"chat", logado, nullptr});
+    const auto longo = [](UiVitrine& v) {
+        v.MontaLogado();
+        v.CanalLongo();
+    };
+    cs.push_back({"chat-longo", longo, nullptr});
+    cs.push_back({"chat-longo-meio", longo, [](UiVitrine& v, int q) {
+        if (q == 4) v.ui.jump_to_msg_id_ = 201003;
+    }});
+    cs.push_back({"chat-busca", longo, [](UiVitrine& v, int q) {
+        if (q != 2) return;
+        v.ui.show_chat_search_ = true;
+        std::snprintf(v.ui.buf_chat_search_, sizeof(v.ui.buf_chat_search_), "patch");
+    }});
+    cs.push_back({"chat-topo", longo, [](UiVitrine& v, int q) {
+        if (q == 3) v.ui.jump_to_msg_id_ = v.core.messages_[kCanalGeral].front().id;
+    }});
+    cs.push_back({"chat-data", logado, [](UiVitrine& v, int q) {
+        if (q == 3) v.ui.jump_to_msg_id_ = v.core.messages_[kCanalGeral].back().id - 5;
+        Mouse(472.0f, 555.0f);
+    }});
+    cs.push_back({"chat-selecao", logado, [](UiVitrine& v, int q) {
+        if (q == 3) v.ui.jump_to_msg_id_ = v.core.messages_[kCanalGeral].back().id - 5; // "olha o print", logo acima da foto
+        Mouse(q < 8 ? 440.0f : 500.0f, 300.0f);
+        if (q == 7) ImGui::GetIO().AddMouseButtonEvent(0, true);
+    }});
+    cs.push_back({"chat-foto-menu", logado, [](UiVitrine& v, int q) {
+        if (q == 3) v.ui.jump_to_msg_id_ = v.core.messages_[kCanalGeral].back().id - 5;
+        Mouse(600.0f, 420.0f);
+        if (q == 7 || q == 8) ImGui::GetIO().AddMouseButtonEvent(1, q == 7);
+    }});
+    cs.push_back({"canal-vazio", [logado](UiVitrine& v) {
+        logado(v);
+        v.core.messages_[kCanalGeral].clear();
+        v.core.cached_channel_msgs_.clear();
+    }, nullptr});
+    cs.push_back({"canal-carregando", [logado](UiVitrine& v) {
+        logado(v);
+        v.core.messages_.erase(kCanalGeral);
+        v.core.cached_channel_msgs_.clear();
+    }, nullptr});
+    // Resultado da busca com o mouse em cima, e a conversa depois de "Ver na conversa"
+    cs.push_back({"chat-busca-mouse", longo, [](UiVitrine& v, int q) {
+        if (q == 2) {
+            v.ui.show_chat_search_ = true;
+            std::snprintf(v.ui.buf_chat_search_, sizeof(v.ui.buf_chat_search_), "de:luna patch");
+        }
+        Mouse(600.0f, 390.0f);
+    }});
+    cs.push_back({"chat-busca-ir", longo, [](UiVitrine& v, int q) {
+        if (q == 2) {
+            v.ui.show_chat_search_ = true;
+            std::snprintf(v.ui.buf_chat_search_, sizeof(v.ui.buf_chat_search_), "patch");
+        }
+        if (q == 4) v.ui.jump_to_msg_id_ = v.core.messages_[kCanalGeral][40].id;
+    }});
+    const auto escreve = [](const char* texto) {
+        return [texto](UiVitrine& v, int q) {
+            if (q != 3) return;
+            v.ui.SetComposerText(texto);
+            v.ui.focus_chat_input_ = true;
+        };
+    };
+    cs.push_back({"chat-formatacao", [logado](UiVitrine& v) { logado(v); v.Formatacao(); }, nullptr});
+    cs.push_back({"chat-texto-comprido", logado, escreve(
+        "essa mensagem de uma linha só é bem mais comprida do que o campo, então o pedaço final dela precisa continuar "
+        "aparecendo enquanto se digita: FIM")});
+    cs.push_back({"chat-emoji-nome", logado, escreve("que jogada :co")});
+    cs.push_back({"chat-tres-linhas", logado, escreve("primeira linha\nsegunda linha\nterceira linha")});
+    cs.push_back({"chat-mencao", logado, escreve("fala aí @n")});
+    cs.push_back({"chat-comandos", logado, escreve("/p")});
+    cs.push_back({"chat-formatar", logado, [](UiVitrine&, int q) {
+        Mouse(442.0f, 742.0f);
+        if (q == 4 || q == 5) ImGui::GetIO().AddMouseButtonEvent(0, q == 4);
+    }});
+    cs.push_back({"chat-foto-mouse", logado, [](UiVitrine& v, int q) {
+        if (q == 3) v.ui.jump_to_msg_id_ = v.core.messages_[kCanalGeral].back().id - 5; // a da foto
+        Mouse(600.0f, 420.0f);
+    }});
+    // Seta para baixo duas vezes e Enter: o nome escolhido entra no texto e nada é enviado
+    cs.push_back({"chat-mencao-teclado", logado, [](UiVitrine& v, int q) {
+        if (q == 3) {
+            v.ui.SetComposerText("fala aí @n");
+            v.ui.focus_chat_input_ = true;
+        }
+        ImGuiIO& io = ImGui::GetIO();
+        if (q == 8 || q == 10) io.AddKeyEvent(ImGuiKey_DownArrow, true);
+        if (q == 9 || q == 11) io.AddKeyEvent(ImGuiKey_DownArrow, false);
+        if (q == 12) io.AddKeyEvent(ImGuiKey_Enter, true);
+        if (q == 13) io.AddKeyEvent(ImGuiKey_Enter, false);
+    }});
+    // No fim do canal: a foto da última mensagem chega depois e alguém começa a digitar. O fim tem de continuar à vista
+    cs.push_back({"chat-fim-cresce", [](UiVitrine& v) {
+        v.MontaLogado();
+        ChatMessage m = v.core.messages_[kCanalGeral].back();
+        ++m.id;
+        ChatAttachment a;
+        a.file_id = "tarde";
+        a.filename = "chegou-depois.png";
+        a.size_bytes = 512000;
+        a.mime_type = "image/png";
+        a.is_image = true;
+        a.thumb_hash = ComputeMediaHashHex(FotoTardia().data(), FotoTardia().size());
+        m.attachments.push_back(a);
+        v.core.messages_[kCanalGeral].push_back(m);
+    }, [](UiVitrine& v, int q) {
+        if (q == 10) v.GuardaFoto(FotoTardia());
+        if (q != 15) return;
+        v.core.typing_state_[kCanalGeral].push_back({12, "Bia", NowSteadyMs() + 0x0FFFFFFFu});
+        v.core.BumpStateVersion();
+    }});
     cs.push_back({"chat-digitando", [](UiVitrine& v) {
         v.MontaLogado();
         v.core.typing_state_[kCanalGeral].push_back({12, "Bia", NowSteadyMs() + 0x0FFFFFFFu});

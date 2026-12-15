@@ -87,6 +87,7 @@ struct ChannelMessageSnapshot {
     uint64_t version = 0;
     int pinned_count = 0;
     int files_count = 0;
+    bool loading = false;        // o histórico deste canal ainda não chegou do servidor
     bool has_more_older = false; // o servidor tem mensagens mais antigas (RequestOlderHistory ao rolar até o topo)
     std::vector<ChatMessage> messages;
 };

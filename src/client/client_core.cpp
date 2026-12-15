@@ -6639,11 +6639,17 @@ void ClientCore::InvalidateChannelMsgCacheLocked(uint64_t channel_id) {
 std::shared_ptr<const ChannelMessageSnapshot> ClientCore::GetChannelMessagesPtr(uint64_t channel_id) const {
     static const std::shared_ptr<const ChannelMessageSnapshot> kEmptySnap =
         std::make_shared<const ChannelMessageSnapshot>();
+    static const std::shared_ptr<const ChannelMessageSnapshot> kLoadingSnap = [] {
+        auto s = std::make_shared<ChannelMessageSnapshot>();
+        s->loading = true;
+        return s;
+    }();
     std::lock_guard<std::mutex> lk(state_mtx_);
     auto cit = cached_channel_msgs_.find(channel_id);
     if (cit != cached_channel_msgs_.end() && cit->second) {
         return cit->second;
     }
+    if (!messages_.count(channel_id)) return kLoadingSnap; // a resposta cria a entrada, mesmo com o canal vazio
     auto it = messages_.find(channel_id);
     if (it == messages_.end() || it->second.empty()) {
         return kEmptySnap;
