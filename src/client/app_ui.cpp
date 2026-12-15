@@ -6551,7 +6551,12 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     last_chat_head_y_ = search_filter_low.empty() ? head_row_y : -1.0f;
 
     // Pular até a mensagem (resposta, fixada): rola para ela e marca com uma faixa por um instante
-    if (jump_to_msg_id_ != 0) {
+    if (jump_to_msg_id_ != 0 && !search_filter_low.empty()) {
+        // Com a busca aberta as posições são as da lista filtrada (a conversa rolava para o lugar errado): fecha a busca
+        // e rola no próximo quadro, já com todas as mensagens
+        buf_chat_search_[0] = '\0';
+        show_chat_search_ = false;
+    } else if (jump_to_msg_id_ != 0) {
         if (jump_target_y >= 0.0f) {
             ImGui::SetScrollY(std::max(0.0f, jump_target_y - ImGui::GetWindowHeight() * 0.3f));
             chat_at_bottom_ = false;
@@ -6559,7 +6564,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             flash_msg_until_ms_ = now_ms_chat + 1800;
             jump_to_msg_id_ = 0;
             jump_load_ms_ = 0;
-        } else if (search_filter_low.empty()) {
+        } else {
             // Não está na memória: busca as páginas antigas até chegar nela (antes só avisava que não dava)
             const uint64_t first_id = msgs.empty() ? 0 : msgs.front().id;
             const MissingMessage miss = ClassifyMissingMessage(jump_to_msg_id_, first_id, msg_snap->has_more_older);
@@ -6584,7 +6589,6 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             }
             if (give_up) { jump_to_msg_id_ = 0; jump_load_ms_ = 0; }
         }
-        if (!search_filter_low.empty()) { buf_chat_search_[0] = '\0'; show_chat_search_ = false; }
     }
 
     auto begin_reply_to = [&](const ChatMessage& tm) {
@@ -6633,7 +6637,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         const ChatMessage& hm = *hover_target.msg;
         const float ib_sz = S(30.0f);
         const float ib_gap = S(2.0f);
-        int n_btns = 2; // Reagir + Responder
+        const bool searching = !search_filter_low.empty();
+        int n_btns = searching ? 3 : 2; // Reagir + Responder (+ Ver na conversa, nos resultados da busca)
         if (hover_target.can_edit) ++n_btns;
         if (hover_target.can_pin) ++n_btns;
         if (!hm.content.empty()) ++n_btns;
@@ -6662,6 +6667,17 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         PushId64(hm.id);
         float bx = bp.x + S(4.0f);
         float by = bp.y + S(3.0f);
+
+        if (searching) {
+            ImGui::SetCursorScreenPos(ImVec2(bx, by));
+            if (icons::IconButton("##q_goto", ImVec2(ib_sz, ib_sz), 0, kColHoverRow,
+                                  [this](ImDrawList* d, ImVec2 c, bool h) {
+                                      icons::DrawChatBubble(d, c, S(16.0f), h ? kColTextPrimary : kColTextSecondary);
+                                  }, "Ver na conversa", S(6.0f))) {
+                jump_to_msg_id_ = hm.id;
+            }
+            bx += ib_sz + ib_gap;
+        }
 
         ImGui::SetCursorScreenPos(ImVec2(bx, by));
         if (icons::IconButton("##q_react", ImVec2(ib_sz, ib_sz), 0, kColHoverRow,
