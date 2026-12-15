@@ -1954,6 +1954,17 @@ void VeloxServer::Stop() {
             cw->worker_thread.join();
         }
     }
+    {
+        // A primeira gravação garante o principal mesmo se o sistema matar o processo enquanto espera as threads; esta
+        // leva o que elas ainda fizeram ao sair (o "visto por último" de quem estava conectado, um pedido no meio)
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (state_dirty_) SaveStateNowLocked();
+        if (accounts_dirty_ && !accounts_file_.empty()) {
+            const std::string payload = BuildAccountsJsonLocked();
+            if (!payload.empty()) WriteAccountsFileToDisk(payload);
+            accounts_dirty_ = false;
+        }
+    }
     Log("[Server] Velox Server encerrado.");
 }
 

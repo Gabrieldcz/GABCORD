@@ -7269,6 +7269,30 @@ void TestMobileDualSession() {
                          RegisterAudioTestAccount(pc, port, outbox, "bia@mob.test", "bia_mob", "Bia", bia_aid);
         CHECK(reg, "Celular: duas contas registradas (a da Bia entra pelo PC)");
 
+        // 0. Desligar o servidor com gente conectada: o "visto por último" gravado é o da hora do desligamento
+        {
+            const std::string st2 = (dir / "state2.json").string();
+            VeloxServer s2;
+            s2.SetAuthConfig(acfg);
+            AudioTestClient c;
+            uint64_t aid = 0;
+            const bool in = s2.Start(0, st2, "MobHub2") &&
+                            RegisterAudioTestAccount(c, s2.TcpPort(), outbox, "ceu@mob.test", "ceu_mob", "Ceu", aid);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+            const int64_t before = NowEpochMs();
+            s2.Stop();
+            int64_t seen = 0;
+            std::ifstream f(st2, std::ios::binary);
+            const nlohmann::json root = nlohmann::json::parse(f, nullptr, false);
+            if (root.is_object()) {
+                for (const auto& g : root.value("guilds", nlohmann::json::array())) {
+                    for (const auto& m : g["info"].get<GuildInfo>().members) if (m.account_id == aid) seen = std::max(seen, m.last_seen_ms);
+                }
+            }
+            std::printf("    visto por último gravado %lld ms depois do pedido de desligar\n", static_cast<long long>(seen - before));
+            CHECK(in && seen >= before, "Servidor: o que acontece durante o desligamento também é gravado");
+        }
+
         // 1. Mesma conta no PC (windows, sem device_id) e no celular (android): as duas ficam conectadas
         AudioTestClient cel;
         const bool cel_ok = LoginTestDevice(cel, port, "bia@mob.test",
