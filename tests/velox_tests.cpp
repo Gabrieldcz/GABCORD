@@ -4528,10 +4528,12 @@ void TestCameraCalls() {
             std::vector<EncodedVideoFrame> encoded;
             std::vector<std::vector<uint8_t>> packets;
             uint32_t fid = 1;
+            bool chave_entrou = false;
             for (uint32_t i = 0; i < 45 && !got_frame; ++i) {
                 FillSyntheticNv12(nv12, W, H, i);
                 encoded.clear();
-                enc.EncodeCpuNv12(nv12.data(), W, static_cast<uint64_t>(i) * 333333ULL, 333333ULL, i == 0, encoded);
+                // Placa ocupada recusa o quadro: o pedido de quadro-chave vale até um entrar, como na câmera do app
+                if (enc.EncodeCpuNv12(nv12.data(), W, static_cast<uint64_t>(i) * 333333ULL, 333333ULL, !chave_entrou, encoded)) chave_entrou = true;
                 for (auto& ef : encoded) {
                     if (ef.data.empty()) continue;
                     if (!VideoPacketizer::Packetize(A.id, A.tok, fid++, VideoCodec::H264, ef.keyframe, W, H, NowSteadyMs(),
