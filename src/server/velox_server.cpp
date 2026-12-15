@@ -3647,7 +3647,13 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             SendToClient(session, {{"type", "error"}, {"message", "Você não pode adicionar a si mesmo."}});
             return;
         }
-        StoredAccount& self = accounts_[session->account_id];
+        // Conta da nuvem (Supabase) não está em accounts_: o operator[] criava um registro vazio (id 0) no arquivo
+        auto self_it = accounts_.find(session->account_id);
+        if (self_it == accounts_.end()) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sua conta não tem lista de amigos neste servidor."}});
+            return;
+        }
+        StoredAccount& self = self_it->second;
         if (self.friends.count(target->id) > 0) {
             SendToClient(session, {{"type", "error"}, {"message", "@" + target->handle + " já é seu amigo."}});
             return;
@@ -3674,8 +3680,9 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t target_aid = msg.value("account_id", uint64_t{0});
         bool accept = msg.value("accept", false);
         auto tit = accounts_.find(target_aid);
-        if (tit == accounts_.end()) return;
-        StoredAccount& self = accounts_[session->account_id];
+        auto self_it = accounts_.find(session->account_id);
+        if (tit == accounts_.end() || self_it == accounts_.end()) return;
+        StoredAccount& self = self_it->second;
         StoredAccount& other = tit->second;
 
         if (accept && self.incoming_requests.count(target_aid) > 0) {
@@ -3699,7 +3706,9 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         if (!session->authenticated || session->account_id == 0) return;
         uint64_t target_aid = msg.value("account_id", uint64_t{0});
         auto tit = accounts_.find(target_aid);
-        StoredAccount& self = accounts_[session->account_id];
+        auto self_it = accounts_.find(session->account_id);
+        if (self_it == accounts_.end()) return; // idem: não cria conta vazia
+        StoredAccount& self = self_it->second;
         self.friends.erase(target_aid);
         self.incoming_requests.erase(target_aid);
         self.outgoing_requests.erase(target_aid);
