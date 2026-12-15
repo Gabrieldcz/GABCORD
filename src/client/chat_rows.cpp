@@ -107,6 +107,18 @@ bool ChatRows::Sync(const std::vector<ChatMessage>& msgs, uint64_t channel_id, c
     return true;
 }
 
+bool CanSkipChatRow(const ChatRow& r, bool grouped, float y, float view_top, float view_bottom, float margin) {
+    if (r.height < 0.0f || r.height_grouped != grouped) return false; // precisa desenhar para medir
+    return y + r.height < view_top - margin || y > view_bottom + margin;
+}
+
+void ChatRows::SetLayoutKey(float width, float font_size) {
+    if (width == layout_w_ && font_size == layout_font_) return;
+    layout_w_ = width;
+    layout_font_ = font_size;
+    for (auto& r : rows_) r.height = -1.0f;
+}
+
 void ChatRows::SetSelfNames(const std::vector<ChatMessage>& msgs, const std::string& handle, const std::string& username) {
     if (handle == self_handle_ && username == self_username_) return;
     self_handle_ = handle;

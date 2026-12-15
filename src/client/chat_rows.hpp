@@ -20,6 +20,8 @@ struct ChatRow {
     bool mentions_self = false;
     std::vector<std::string> links;        // até 3 links clicáveis do texto
     std::vector<std::string> links_masked; // os que aparecem com o spoiler ainda fechado
+    float height = -1.0f;     // altura no feed, medida quando foi desenhada (-1 = ainda não medida)
+    bool height_grouped = false; // a altura vale para a mensagem com (false) ou sem (true) avatar e nome em cima
     bool match = true;        // passa no filtro da busca aberta
     bool search_ready = false;
     std::string search_text;  // autor, texto e nomes de arquivo sem acento e em minúsculas (só quando há busca)
@@ -36,6 +38,9 @@ public:
     // Nomes de quem usa o app, em minúsculas, para destacar as mensagens que o mencionam
     void SetSelfNames(const std::vector<ChatMessage>& msgs, const std::string& handle, const std::string& username);
 
+    // Largura do feed, fonte ou escala mudou: as alturas guardadas não valem mais
+    void SetLayoutKey(float width, float font_size);
+
     ChatRow& operator[](size_t i) { return rows_[i]; }
     const ChatRow& operator[](size_t i) const { return rows_[i]; }
     size_t size() const { return rows_.size(); }
@@ -48,9 +53,13 @@ private:
     const void* stamp_ = nullptr;
     std::string filter_;
     bool filter_dirty_ = true;
+    float layout_w_ = 0.0f, layout_font_ = 0.0f;
     std::string self_handle_, self_username_;
     int matches_ = 0;
 };
+
+// A mensagem pode ser pulada (só ocupa o lugar) porque está fora da parte visível do feed, com folga?
+bool CanSkipChatRow(const ChatRow& r, bool grouped, float y, float view_top, float view_bottom, float margin);
 
 // Dia local de um horário (AAAAMMDD)
 int64_t LocalDayKey(int64_t epoch_ms);

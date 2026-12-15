@@ -209,6 +209,25 @@ void TestChatRowsFacts() {
     RCHECK(rows.size() == 1 && rows[0].links.empty(), "Linhas: trocar de canal começa do zero");
 }
 
+void TestChatRowsHeights() {
+    std::vector<ChatMessage> msgs = {MakeMsg(1, "Gab", "a"), MakeMsg(2, "Gab", "b")};
+    ChatRows rows;
+    int s1 = 0, s2 = 0;
+    rows.Sync(msgs, 7, &s1);
+    rows.SetLayoutKey(600.0f, 16.0f);
+    RCHECK(!CanSkipChatRow(rows[0], false, 5000.0f, 0.0f, 500.0f, 100.0f), "Leveza: mensagem sem altura medida é desenhada");
+    rows[0].height = rows[1].height = 40.0f;
+    RCHECK(CanSkipChatRow(rows[0], false, 601.0f, 0.0f, 500.0f, 100.0f), "Leveza: abaixo da folga é pulada");
+    RCHECK(!CanSkipChatRow(rows[0], false, 590.0f, 0.0f, 500.0f, 100.0f), "Leveza: dentro da folga é desenhada");
+    RCHECK(CanSkipChatRow(rows[0], false, 100.0f, 1000.0f, 1500.0f, 100.0f), "Leveza: acima da tela é pulada");
+    RCHECK(!CanSkipChatRow(rows[0], true, 100.0f, 1000.0f, 1500.0f, 100.0f), "Leveza: mudou o agrupamento, mede de novo");
+    msgs[1].reactions.push_back({"like", {1}});
+    rows.Sync(msgs, 7, &s2);
+    RCHECK(rows[0].height == 40.0f && rows[1].height < 0.0f, "Leveza: reação nova só invalida a altura dela");
+    rows.SetLayoutKey(700.0f, 16.0f);
+    RCHECK(rows[0].height < 0.0f, "Leveza: mudar a largura invalida as alturas");
+}
+
 void TestChatLinks() {
     auto l = ExtractChatLinks("veja http://a.com/x e https://b.com/y.");
     RCHECK(l.size() == 2 && l[0] == "http://a.com/x" && l[1] == "https://b.com/y",
@@ -401,6 +420,7 @@ int RunRecursosTests() {
     TestInsertAtCursor();
     TestChatRowsSearch();
     TestChatRowsFacts();
+    TestChatRowsHeights();
     TestMissingMessage();
     TestChatLinks();
     TestEmojiAndActivity();

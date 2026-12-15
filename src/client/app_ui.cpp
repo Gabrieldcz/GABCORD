@@ -5699,10 +5699,18 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     chat_rows_.ApplyFilter(msgs, search_filter_low);
     last_search_match_count_ = chat_rows_.matches();
 
+    // Só desenha o que está na tela (com folga de meia tela para cada lado); do resto usa a altura já medida
+    chat_rows_.SetLayoutKey(feed_avail_w, ImGui::GetFontSize());
+    const float view_top = ImGui::GetScrollY();
+    const float view_bottom = view_top + feed_h;
+    const float view_margin = feed_h * 0.5f;
+    const float row_spacing = ImGui::GetStyle().ItemSpacing.y;
+    bool last_row_skipped = false;
+
     ImGui::PushID("##msg_rows");
     for (size_t mi = 0; mi < msgs.size(); ++mi) {
         const auto& m = msgs[mi];
-        const ChatRow& row = chat_rows_[mi];
+        ChatRow& row = chat_rows_[mi];
         if (!row.match) continue;
         const int64_t cur_day = row.day_key;
         if (m.timestamp_ms > 0 && cur_day != prev_day) {
@@ -5746,6 +5754,17 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
         // Nunca agrupa respostas, para o cabeçalho da resposta sempre aparecer claramente
         bool grouped = (m.reply_to_id == 0 && row.author_key == prev_author && (m.timestamp_ms - prev_ts) < 180000);
+        const float row_y0 = ImGui::GetCursorPosY();
+        const bool must_draw = editing_msg_id_ == m.id ||
+                               (!pending_autoplay_voice_file_id_.empty() && !m.attachments.empty());
+        if (!must_draw && CanSkipChatRow(row, grouped, row_y0, view_top, view_bottom, view_margin)) {
+            ImGui::SetCursorPosY(row_y0 + row.height);
+            last_row_skipped = true;
+            prev_author = row.author_key;
+            prev_ts = m.timestamp_ms;
+            continue;
+        }
+        last_row_skipped = false;
         if (!grouped) ImGui::Dummy(ImVec2(0, S(8.0f)));
 
         ImGui::PushID(static_cast<int>(m.id & 0x7FFFFFFFu));
@@ -6486,8 +6505,15 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
         ImGui::PopID();
 
+        row.height = ImGui::GetCursorPosY() - row_y0;
+        row.height_grouped = grouped;
         prev_author = row.author_key;
         prev_ts = m.timestamp_ms;
+    }
+    if (last_row_skipped) {
+        // O ImGui só conta a altura do que foi desenhado: marca o fim do feed (sem isso a rolagem encolheria)
+        ImGui::SetCursorPosY(std::max(0.0f, ImGui::GetCursorPosY() - row_spacing));
+        ImGui::Dummy(ImVec2(0.0f, 0.0f));
     }
     ImGui::PopID(); // "##msg_rows"
 
