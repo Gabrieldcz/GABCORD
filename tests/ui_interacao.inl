@@ -579,6 +579,44 @@ int UiVitrine::TestaInteracao(Alvo& a) {
         s.Quadros(3);
     }
 
+    // Perfil editado e não salvo: fechar avisa uma vez, e só a segunda descarta
+    {
+        Sessao s(a, Cena{"perfil-editado", logado, nullptr});
+        auto abre = [&]() {
+            s.Ui().settings_section_ = 1;
+            s.Clica("##dock_cfg");
+            s.Quadros(4);
+        };
+        const std::string nome = s.Core().config_.username;
+        abre();
+        s.Clica("##nick");
+        s.Tecla(ImGuiKey_End);
+        s.Digita(" JR");
+        s.Esquece();
+        s.Clica("##sw"); // uma cor: salva só a cor
+        UCHECK(s.Core().config_.username == nome, "Perfil: escolher uma cor não salva o apelido pela metade");
+        UCHECK(s.Clica("###cfg_fechar") || s.Clica("Fechar###cfg_fechar"), "Perfil: o botão Fechar está lá");
+        s.Quadros(3);
+        UCHECK(Sessao::PopupDeCima() == "Configurações" && s.Ui().settings_section_ == 1, "Perfil: fechar sem salvar avisa e mantém a janela");
+        UCHECK(std::string(s.Ui().buf_username_) == nome + " JR", "Perfil: o texto digitado continua lá");
+        s.Clica("Salvar perfil");
+        UCHECK(s.Core().config_.username == nome + " JR", "Perfil: Salvar perfil no rodapé salva");
+        s.Tecla(ImGuiKey_Escape);
+        s.Quadros(3);
+        UCHECK(!Sessao::PopupAberto(), "Perfil: salvo, Esc fecha direto");
+        abre();
+        s.Clica("##nick");
+        s.Digita("xyz");
+        s.Tecla(ImGuiKey_Escape);
+        UCHECK(Sessao::PopupAberto() && s.Ui().PerfilMudou(), "Perfil: digitando, Esc só sai do campo e não perde o texto");
+        s.ClicaNoX();
+        s.Quadros(3);
+        UCHECK(Sessao::PopupAberto(), "Perfil: o X também avisa");
+        s.ClicaNoX();
+        s.Quadros(3);
+        UCHECK(!Sessao::PopupAberto() && s.Core().config_.username == nome + " JR", "Perfil: fechar de novo descarta");
+    }
+
     // Menus do botão direito
     {
         Sessao s(a, Cena{"menus", em_call, nullptr});

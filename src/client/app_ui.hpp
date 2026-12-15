@@ -281,6 +281,10 @@ private:
     bool open_auth_cfg_modal_ = false;
     bool auto_open_invite_on_connect_ = false;
     bool settings_was_open_ = false;
+    bool perfil_avisado_ = false; // já avisou que o perfil mudou e não foi salvo: fechar de novo descarta
+    void CarregaCamposDoPerfil();
+    bool PerfilMudou() const;
+    void SalvaPerfil();
     uint32_t copied_btn_until_ms_ = 0;
     uint32_t modal_ignore_outside_until_ms_ = 0;
 

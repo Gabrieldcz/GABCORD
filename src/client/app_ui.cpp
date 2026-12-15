@@ -499,9 +499,7 @@ bool AppUI::Init(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* ctx, Clie
     media_cache_.Init(device);
 
     const auto& cfg = core_->Config();
-    std::snprintf(buf_username_, sizeof(buf_username_), "%s", cfg.username.c_str());
-    std::snprintf(buf_custom_status_, sizeof(buf_custom_status_), "%s", cfg.custom_status.c_str());
-    std::snprintf(buf_bio_, sizeof(buf_bio_), "%s", cfg.bio.c_str());
+    CarregaCamposDoPerfil();
     std::snprintf(buf_auth_email_, sizeof(buf_auth_email_), "%s", cfg.saved_email.c_str());
     buf_new_server_name_[0] = '\0';
     input_host_port_ = cfg.host_port;
@@ -9428,12 +9426,35 @@ void AppUI::RenderScreenShareModal(const ClientSnapshot& snap) {
     }
 }
 
+void AppUI::CarregaCamposDoPerfil() {
+    const auto& cfg = core_->Config();
+    std::snprintf(buf_username_, sizeof(buf_username_), "%s", cfg.username.c_str());
+    std::snprintf(buf_custom_status_, sizeof(buf_custom_status_), "%s", cfg.custom_status.c_str());
+    std::snprintf(buf_bio_, sizeof(buf_bio_), "%s", cfg.bio.c_str());
+}
+
+bool AppUI::PerfilMudou() const {
+    const auto& cfg = core_->Config();
+    return cfg.username != buf_username_ || cfg.custom_status != buf_custom_status_ || cfg.bio != buf_bio_;
+}
+
+void AppUI::SalvaPerfil() {
+    const auto& cfg = core_->Config();
+    // Apelido só com espaços virava um nome invisível na lista e na call; espaços nas pontas também saem
+    std::string nick = buf_username_;
+    const size_t nb = nick.find_first_not_of(" \t");
+    nick = (nb == std::string::npos) ? std::string() : nick.substr(nb, nick.find_last_not_of(" \t") - nb + 1);
+    if (nick.empty()) nick = cfg.username;
+    std::snprintf(buf_username_, sizeof(buf_username_), "%s", nick.c_str());
+    core_->UpdateProfile(buf_username_, cfg.accent_color, cfg.banner_color, buf_custom_status_, buf_bio_);
+    perfil_avisado_ = false;
+    ShowToast("Perfil salvo!", ToastKind::Success, 2400);
+}
+
 void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
     if (open_settings_modal_) {
-        const auto& cfg = core_->Config();
-        std::snprintf(buf_username_, sizeof(buf_username_), "%s", cfg.username.c_str());
-        std::snprintf(buf_custom_status_, sizeof(buf_custom_status_), "%s", cfg.custom_status.c_str());
-        std::snprintf(buf_bio_, sizeof(buf_bio_), "%s", cfg.bio.c_str());
+        CarregaCamposDoPerfil();
+        perfil_avisado_ = false;
         ImGui::OpenPopup("Configurações");
         open_settings_modal_ = false;
     }
@@ -9441,8 +9462,17 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
     bool capturing_any = capturing_ptt_key_ || capturing_mute_key_ || capturing_deafen_key_ || capturing_leave_key_;
     bool should_close = false;
     bool is_open = BeginCleanModal("Configurações", ImVec2(900, 696), should_close,
-                                   !capturing_any && !crop_modal_active_, true);
+                                   !capturing_any && !crop_modal_active_ &&
+                                       !ImGui::GetIO().WantTextInput, true); // digitando, Esc só sai do campo
 
+    if (!is_open && settings_was_open_ && !perfil_avisado_ && PerfilMudou()) {
+        // Esc, X, clique fora ou Fechar com o perfil editado: volta para o perfil e avisa antes de jogar fora
+        perfil_avisado_ = true;
+        settings_section_ = 1;
+        ImGui::OpenPopup("Configurações");
+        ShowToast("Você mudou o perfil e não salvou. Salve, ou feche de novo para descartar.", ToastKind::Error, 5200);
+        return;
+    }
     if (!is_open) {
         if (settings_was_open_) {
             settings_was_open_ = false;
@@ -9902,8 +9932,14 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         if (font_small_) ImGui::PushFont(font_small_);
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "APELIDO");
         if (font_small_) ImGui::PopFont();
+        // O ImGui desfaz o texto do campo no Esc; aqui ele fica (dá para descartar ao fechar)
+        auto mantem_no_esc = [](char* buf, size_t cap, const std::string& antes) {
+            if (ImGui::IsItemDeactivated() && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) std::snprintf(buf, cap, "%s", antes.c_str());
+        };
+        const std::string nick_antes = buf_username_, status_antes = buf_custom_status_, bio_antes = buf_bio_;
         ImGui::SetNextItemWidth(-1);
         bool enter_nick = ImGui::InputText("##nick", buf_username_, sizeof(buf_username_), ImGuiInputTextFlags_EnterReturnsTrue);
+        mantem_no_esc(buf_username_, sizeof(buf_username_), nick_antes);
         DrawItemFocusBorder(S(7.0f));
 
         ImGui::Dummy(ImVec2(0, S(4.0f)));
@@ -9914,6 +9950,7 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         bool enter_status = ImGui::InputTextWithHint("##cstatus", "Ex: Jogando rankeada...",
                                                      buf_custom_status_, sizeof(buf_custom_status_),
                                                      ImGuiInputTextFlags_EnterReturnsTrue);
+        mantem_no_esc(buf_custom_status_, sizeof(buf_custom_status_), status_antes);
         DrawItemFocusBorder(S(7.0f));
 
         ImGui::Dummy(ImVec2(0, S(2.0f)));
@@ -9921,6 +9958,7 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "SOBRE MIM");
         if (font_small_) ImGui::PopFont();
         ImGui::InputTextMultiline("##bio", buf_bio_, sizeof(buf_bio_), ImVec2(-1, S(52.0f)));
+        mantem_no_esc(buf_bio_, sizeof(buf_bio_), bio_antes);
         DrawItemFocusBorder(S(7.0f));
 
         ImGui::Dummy(ImVec2(0, S(4.0f)));
@@ -9992,14 +10030,7 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         ImGui::Dummy(ImVec2(0, S(6.0f)));
         PushSuccessBtnStyle();
         if (ImGui::Button("Salvar alterações", ImVec2(-1, S(38.0f))) || enter_nick || enter_status) {
-            // Apelido só com espaços virava um nome invisível na lista e na call; espaços nas pontas também saem
-            std::string nick = buf_username_;
-            const size_t nb = nick.find_first_not_of(" \t");
-            nick = (nb == std::string::npos) ? std::string() : nick.substr(nb, nick.find_last_not_of(" \t") - nb + 1);
-            if (nick.empty()) nick = cfg.username;
-            std::snprintf(buf_username_, sizeof(buf_username_), "%s", nick.c_str());
-            core_->UpdateProfile(buf_username_, cfg.accent_color, cfg.banner_color, buf_custom_status_, buf_bio_);
-            ShowToast("Perfil salvo!", ToastKind::Success, 2400);
+            SalvaPerfil();
         }
         if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         PopSuccessBtnStyle();
@@ -10552,12 +10583,23 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         ImGui::GetWindowDrawList()->AddLine(sp, ImVec2(sp.x + modal_avail_w, sp.y), kColBorderPane, 1.0f);
     }
     ImGui::Dummy(ImVec2(0, S(8.0f)));
-    if (ImGui::Button("Fechar", ImVec2(-1, S(38.0f)))) {
+    const bool perfil_mudou = PerfilMudou();
+    const float foot_w = perfil_mudou ? (modal_avail_w - S(10.0f)) * 0.5f : modal_avail_w;
+    if (perfil_mudou) { // à vista em qualquer aba: o botão do formulário pode estar fora da tela em janela baixa
+        PushSuccessBtnStyle();
+        if (ImGui::Button("Salvar perfil", ImVec2(foot_w, S(38.0f)))) SalvaPerfil();
+        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        PopSuccessBtnStyle();
+        ImGui::SameLine(0, S(10.0f));
+    } else {
+        perfil_avisado_ = false;
+    }
+    if (ImGui::Button(perfil_mudou && perfil_avisado_ ? "Descartar e fechar###cfg_fechar" : "Fechar###cfg_fechar", ImVec2(foot_w, S(38.0f)))) {
         should_close = true;
         ImGui::CloseCurrentPopup();
     }
     if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    if (should_close) {
+    if (should_close && (perfil_avisado_ || !perfil_mudou)) {
         capturing_ptt_key_ = capturing_mute_key_ = capturing_deafen_key_ = capturing_leave_key_ = false;
         core_->Audio().SetMicTestEnabled(false);
         core_->SaveConfig();
