@@ -4417,6 +4417,7 @@ void ClientCore::SendVideoPli(uint32_t streamer_id) {
 }
 
 void ClientCore::TcpRecvLoop() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST); // keepalive e controle da call com a CPU cheia
     last_tcp_rx_ms_.store(NowSteadyMs());
     // O keepalive sai daqui, e não da thread de UDP: com a rede engasgada o envio TCP pode esperar segundos,
     // e lá isso calava a voz de todo mundo
@@ -5220,7 +5221,9 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
 }
 
 void ClientCore::UdpRecvLoop() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    // Jogo em prioridade "Alta" roda acima de ABOVE_NORMAL e, com a CPU cheia, deixava a voz sem ser lida.
+    // Esta thread só decifra e entrega nas filas (o áudio e o vídeo são decodificados em outras): usa quase nada
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     std::vector<uint8_t> buf(kMaxUdpDatagramBytes + 64);
     VideoReassembler reassembler;
     uint32_t active_watch_id = 0;
