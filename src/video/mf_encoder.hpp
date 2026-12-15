@@ -61,6 +61,7 @@ private:
     bool SubmitSample(IMFSample* sample, bool force_keyframe, std::vector<EncodedVideoFrame>& out_frames);
     bool DrainAvailableOutputs(std::vector<EncodedVideoFrame>& out_frames);
     void ProcessEncodedSample(IMFSample* sample, std::vector<EncodedVideoFrame>& out_frames);
+    void FinishAsyncWork();
     void PumpAsyncEvents(uint32_t max_wait_ms, bool wait_for_need_input, std::vector<EncodedVideoFrame>& out_frames);
     void InspectAndFixBitstream(EncodedVideoFrame& frame);
     IMFSample* GetOutputSample(DWORD need_bytes);
@@ -84,6 +85,7 @@ private:
     IMFDXGIDeviceManager* dxgi_mgr_ = nullptr;
     UINT dxgi_reset_token_ = 0;
     int pending_need_input_ = 0;
+    int in_flight_ = 0; // quadros entregues ao MFT assíncrono que ainda não viraram METransformHaveOutput
     IMFSample* out_sample_ = nullptr; // amostra de saída reaproveitada nos encoders que não alocam a própria
     DWORD out_sample_bytes_ = 0;
 

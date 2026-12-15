@@ -282,6 +282,7 @@ bool MfVideoEncoder::TryActivateAndConfigure(bool hardware, VideoCodec codec, ID
         uses_d3d11_input_ = d3d_bound;
         output_provides_samples_ = provides_samples;
         pending_need_input_ = 0;
+        in_flight_ = 0;
         encoder_name_ = friendly + (hardware ? " (HW)" : " (SW)");
         configured = true;
     }
@@ -291,14 +292,53 @@ bool MfVideoEncoder::TryActivateAndConfigure(bool hardware, VideoCodec codec, ID
     return configured;
 }
 
+// Espera o encoder assíncrono terminar o que já está na GPU antes de soltar o MFT. O MFT da NVIDIA avisa
+// "quadro pronto" por uma thread do sistema (RTWorkQ) que usa o encoder sem segurar referência: soltar com
+// aviso pendente fazia essa thread travar uma seção crítica já destruída e derrubava o app inteiro.
+// O DRAIN sozinho não basta: ele cancela os avisos e responde na hora, mas um aviso já despachado roda mesmo
+// assim, depois do Release. Por isso cada quadro entregue sai primeiro pelo caminho normal.
+void MfVideoEncoder::FinishAsyncWork() {
+    std::vector<EncodedVideoFrame> descartados;
+    const auto espera = [&](bool drain, int ms) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while ((drain || in_flight_ > 0) && std::chrono::steady_clock::now() < deadline) {
+            IMFMediaEvent* ev = nullptr;
+            const HRESULT hr = event_gen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
+            if (FAILED(hr) || !ev) {
+                if (hr != MF_E_NO_EVENTS_AVAILABLE) return; // MFT já encerrado ou GPU removida
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            MediaEventType met = MEUnknown;
+            ev->GetType(&met);
+            ev->Release();
+            if (met == METransformHaveOutput) {
+                if (in_flight_ > 0) --in_flight_;
+                DrainAvailableOutputs(descartados);
+            }
+            if (met == METransformDrainComplete) return;
+        }
+    };
+    espera(false, 1000);
+    const bool sobrou = in_flight_ > 0; // GPU afogada: o DRAIN abaixo vai cancelar avisos
+    mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+    if (SUCCEEDED(mft_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0))) espera(true, 500);
+    if (sobrou) std::this_thread::sleep_for(std::chrono::milliseconds(100)); // tempo para o aviso já despachado acabar
+}
+
 void MfVideoEncoder::Shutdown() {
     if (codec_api_) {
         codec_api_->Release();
         codec_api_ = nullptr;
     }
     if (mft_) {
-        mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-        mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        if (is_async_ && event_gen_) {
+            FinishAsyncWork();
+        } else {
+            mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        }
+        mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
         mft_->Release();
         mft_ = nullptr;
     }
@@ -330,6 +370,7 @@ void MfVideoEncoder::Shutdown() {
     is_hardware_ = false;
     uses_d3d11_input_ = false;
     pending_need_input_ = 0;
+    in_flight_ = 0;
     cached_param_sets_.clear();
 }
 
@@ -379,6 +420,7 @@ void MfVideoEncoder::PumpAsyncEvents(uint32_t max_wait_ms, bool wait_for_need_in
             if (met == METransformNeedInput) {
                 pending_need_input_++;
             } else if (met == METransformHaveOutput) {
+                if (in_flight_ > 0) --in_flight_;
                 DrainAvailableOutputs(out_frames);
             }
             continue;
@@ -502,6 +544,7 @@ bool MfVideoEncoder::SubmitSample(IMFSample* sample, bool force_keyframe,
             last_error_ = errb;
             return false;
         }
+        ++in_flight_;
         // Puxa a saída imediata (NVENC em baixa latência normalmente termina em 1-4ms)
         PumpAsyncEvents(2, false, out_frames);
         return true;
