@@ -1103,7 +1103,9 @@ bool DecodeMediaBytes(const uint8_t* bytes, size_t len, bool is_banner, DecodedM
         ComPtr<IWICBitmapFrameDecode> frame;
         if (FAILED(decoder->GetFrame(0, frame.Put())) || !frame) return false;
         UINT sw = 0, sh = 0;
-        if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0 || sw > 16384 || sh > 16384) return false;
+        // Foto de perfil vinda da rede: quem envia já reduz para 256/560 px. Um PNG pequeno declarando
+        // 16384x16384 faria alocar 1 GiB aqui (bomba de descompressão), então o teto é 4096
+        if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0 || sw > 4096 || sh > 4096) return false;
 
         ComPtr<IWICFormatConverter> conv;
         if (FAILED(factory->CreateFormatConverter(conv.Put())) || !conv) return false;
