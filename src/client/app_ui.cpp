@@ -6191,6 +6191,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             // No chat estreito ao lado da call o nome comprido encurta para a hora (e o "Fixada") caberem
             const std::string shown_name = TruncateToWidth(author_peer.username, std::max(S(60.0f), feed_avail_w - S(m.pinned ? 184.0f : 120.0f)));
             ImVec2 nsz = ImGui::CalcTextSize(shown_name.c_str());
+            ImGui::SetNextItemAllowOverlap(); // nome comprido passa por baixo da barra "Reagir/Responder": o clique é dela
             if (ImGui::InvisibleButton("##chat_name", ImVec2(std::max(nsz.x, S(16.0f)) + S(2.0f), std::max(nsz.y, S(14.0f))))) {
                 OpenProfilePopout(author_peer, author_is_self, ImVec2(npos.x + nsz.x + S(12.0f), npos.y), false);
             }

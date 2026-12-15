@@ -340,6 +340,28 @@ int UiVitrine::TestaInteracao(Alvo& a) {
         UCHECK(std::string(s.Ui().buf_chat_input_) == "a@b_c", "Chat: continua digitando sem clicar de novo, com @ e _");
     }
 
+    // Na menor janela o nome comprido passa por baixo da barra de "Reagir/Responder"
+    {
+        Cena pequena{"chat", [](UiVitrine& v) { v.MontaLogado(); v.Estica(); }, nullptr};
+        pequena.w = 840;
+        pequena.h = 560;
+        Sessao s(a, pequena);
+        bool em_cima_do_nome = false;
+        for (const ItemVisto& it : std::vector<ItemVisto>(g_itens)) {
+            if (it.nome != "##chat_name" || !it.NaTela()) continue;
+            s.VaiPara(ImVec2(it.area.Min.x + 20.0f, it.area.Max.y + 6.0f));
+            const ItemVisto* reagir = s.Acha("##q_react");
+            if (!reagir || !reagir->area.Overlaps(it.area)) continue;
+            ImRect r = reagir->area;
+            r.ClipWith(it.area);
+            s.ClicaEm(r.GetCenter());
+            em_cima_do_nome = true;
+            break;
+        }
+        UCHECK(em_cima_do_nome && s.Ui().reaction_picker_msg_id_ != 0 && Sessao::PopupAberto(),
+               "Chat: Reagir funciona mesmo com um nome comprido por baixo do botão");
+    }
+
     // Editar: seta para cima abre a última mensagem, com as mesmas teclas do campo normal
     {
         Sessao s(a, Cena{"chat", logado, nullptr});

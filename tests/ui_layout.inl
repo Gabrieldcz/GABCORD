@@ -171,6 +171,7 @@ void UiVitrine::ConfereQuadro(Sessao& s, Alvo& a, float escala, std::vector<std:
         for (size_t j = i + 1; j < itens.size(); ++j) {
             const ItemVisto &x = *itens[i], &y = *itens[j];
             if (x.win != y.win || x.id == y.id) continue;
+            if (x.opcoes & ImGuiItemFlags_AllowOverlap) continue; // feito para ficar por baixo: o clique é de quem está em cima
             ImRect r = x.area;
             if (!r.Overlaps(y.area) || x.area.Contains(y.area) || y.area.Contains(x.area)) continue;
             r.ClipWith(y.area);
