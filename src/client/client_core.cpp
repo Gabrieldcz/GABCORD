@@ -5756,8 +5756,10 @@ void ClientCore::EnqueueVideoForDecode(AssembledVideoFrame&& frame) {
 
 void ClientCore::StreamCaptureLoop(StreamSettings settings) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    // Prioridade menor que a dos jogos (ex.: CS2) para o compartilhamento de tela NUNCA roubar quadros de CPU do jogo ativo!
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    // Abre captura e encoder na frente da fila (~0,3 s de CPU, uma vez só): na prioridade baixa, com todos os núcleos
+    // ocupados, isso levava mais de 20 s e quem assistia ficava com a tela vazia. Depois de aberta, a prioridade é menor
+    // que a dos jogos (ex.: CS2) para o compartilhamento de tela NUNCA roubar quadros de CPU do jogo ativo!
+    VideoThreadPriority priority;
     // Timer de 1 ms do Windows só enquanto codifica (ele deixa o sistema inteiro acordando mais vezes)
     bool timer_1ms = false;
     auto period_on = [&]() { if (!timer_1ms) { timeBeginPeriod(1); timer_1ms = true; } };
@@ -5878,9 +5880,10 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
 
     // PC sem folga: baixa fps e depois resolução sozinho, e volta quando sobra (nada de fila acumulando)
     VideoLoadGuard load_guard;
-    StarvationBoost cpu_boost;
     uint32_t applied_scale_pct = 100;
+    bool boost_logged = false;
     auto reopen_at = [&](uint32_t w, uint32_t h) -> bool {
+        priority.Idle(); // reabrir acontece justo com o PC afogado: também na frente da fila
         encoder.Shutdown();
         if (!vproc.Init(capture.Device(), capture.Context(), vproc_in_w, vproc_in_h, w, h) ||
             !encoder.Init(active_codec, w, h, effective_max_fps, cur_bitrate_kbps, capture.Device())) {
@@ -5896,12 +5899,12 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
 
     while (streaming_active_.load()) {
         const bool guard_changed = load_guard.Evaluate(NowSteadyMs());
-        if (!cpu_boost.Active()) {
-            cpu_boost.Update(load_guard.CpuStarved());
-            if (load_guard.TakeProbe()) cpu_boost.Probe();
-            if (cpu_boost.Active()) {
-                AppendAppLog("[Stream] Jogo em prioridade alta segurando a CPU: captura da tela subiu de prioridade.");
-            }
+        priority.Working(NowSteadyMs());
+        if (load_guard.CpuStarved()) priority.Starved();
+        if (load_guard.TakeProbe()) priority.Probe();
+        if (priority.Boosted() && !boost_logged) {
+            boost_logged = true;
+            AppendAppLog("[Stream] CPU toda ocupada: captura da tela subiu de prioridade.");
         }
         if (guard_changed) {
             AppendAppLog("[Stream] Folga do PC mudou: degrau " + std::to_string(load_guard.level()) + " (" +
@@ -5927,6 +5930,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
         if (fallback_h264_requested_.exchange(false, std::memory_order_acq_rel) &&
             active_codec != VideoCodec::H264) {
             const VideoCodec prev_codec = active_codec;
+            priority.Idle();
             encoder.Shutdown();
             if (encoder.Init(VideoCodec::H264, out_w, out_h, cur_target_fps, cur_bitrate_kbps, capture.Device())) {
                 active_codec = encoder.ActiveCodec();
@@ -5954,7 +5958,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
         if (!has_viewers && !want_preview) {
             // Sem ninguém assistindo: dorme até alguém chegar (antes acordava ~28x/s)
             period_off();
-            cpu_boost.Release();
+            priority.Idle();
             load_guard.Pause();
             {
                 std::unique_lock<std::mutex> wlk(stream_wake_mtx_);
@@ -6215,7 +6219,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
 
 void ClientCore::VideoDecodeLoop() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    VideoThreadPriority priority;
 
     MfVideoDecoder decoder;
     bool dec_ready = false;
@@ -6233,6 +6237,7 @@ void ClientCore::VideoDecodeLoop() {
         {
             std::unique_lock<std::mutex> lk(decode_q_mtx_);
             if (!dec_ready) {
+                priority.Idle();
                 // Standby profundo sem nenhum despertar quando não há decoder de vídeo ativo!
                 decode_q_cv_.wait(lk, [&] {
                     return !decode_running_.load() || !decode_queue_.empty();
@@ -6313,6 +6318,7 @@ void ClientCore::VideoDecodeLoop() {
                                                static_cast<uint64_t>(frame.timestamp_ms) * 10000ULL, decoded, n_dec);
         auto t1 = std::chrono::steady_clock::now();
         float dec_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
+        priority.Working(NowSteadyMs());
 
         if (!dec_ok) {
             // Quadro quebrado: não decodifica mais nada até o próximo quadro-chave

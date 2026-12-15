@@ -1121,6 +1121,28 @@ void TestEncoderSameCall() {
     MCHECK(na_hora >= 9, "Vídeo: o quadro-chave sai do encoder na hora, sem esperar o quadro seguinte");
 }
 
+void TestCpuUsageWatch() {
+    using W = CpuUsageWatch;
+    const uint64_t seg = 10000000ull * 8; // um segundo em 8 núcleos
+    MCHECK(W::Judge(seg / 2, seg, 8) == W::State::Spare && W::Judge(seg / 10, seg, 8) == W::State::Spare &&
+           W::Judge(seg / 50, seg, 8) == W::State::Full && W::Judge(0, seg, 8) == W::State::Full,
+           "Vídeo: só passa na frente do jogo quando não sobra CPU nenhuma");
+    MCHECK(W::Judge(0, 0, 8) == W::State::Unknown && W::Judge(0, seg / 100, 8) == W::State::Unknown,
+           "Vídeo: medida curta demais da CPU não decide nada");
+    int abrindo = 0, depois = 0;
+    bool cheia = false;
+    std::thread([&] {
+        VideoThreadPriority p;
+        abrindo = GetThreadPriority(GetCurrentThread());
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        p.Working(1000);
+        depois = GetThreadPriority(GetCurrentThread());
+        cheia = p.Boosted();
+    }).join();
+    MCHECK(abrindo == THREAD_PRIORITY_TIME_CRITICAL && (cheia || depois == THREAD_PRIORITY_BELOW_NORMAL),
+           "Vídeo: abre na frente da fila e, com CPU sobrando, fica abaixo do jogo");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -1163,6 +1185,7 @@ int RunMidiaTests() {
     TestCameraGridBitrate();
     TestOnsetBurstLatency();
     TestEncoderSameCall();
+    TestCpuUsageWatch();
     return g_midia_failures;
 }
 

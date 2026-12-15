@@ -97,6 +97,51 @@ struct Chamada {
     }
 };
 
+// Todos os núcleos ocupados por outro programa em prioridade normal (compilação, jogo pesado) na hora de abrir a
+// primeira transmissão do processo: quem assiste tem que ver a imagem logo
+void TestPrimeiraImagemComCpuCheia(Chamada& c) {
+    StreamSettings s;
+    s.preset = ResolutionPreset::HD_720p;
+    s.fps = 30;
+    s.local_preview = false;
+    s.capture_system_audio = false;
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --carga-filho 20000";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    c.bob.SetWindowVisible(true);
+    c.bob.SetStreamVideoVisible(true);
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool abriu = c.alice.StartScreenShare(s);
+    Espera([&] {
+        for (const auto& p : c.bob.GetSnapshotPtr()->peers) {
+            if (p.id == c.alice_id && p.streaming) return true;
+        }
+        return false;
+    }, 3000);
+    c.bob.WatchStream(c.alice_id);
+    DecodedNv12Frame f;
+    const bool viu = abriu && Espera([&] { return c.bob.ConsumeLatestVideoFrame(f); }, 12000);
+    const int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    TerminateProcess(pi.hProcess, 0);
+    WaitForSingleObject(pi.hProcess, 3000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (!abriu) {
+        std::printf("  [PULADO] não deu para capturar a tela neste PC\n");
+        return;
+    }
+    std::printf("  primeira transmissão com todos os núcleos ocupados: %s em %d ms\n", viu ? "imagem" : "nada", ms);
+    HCHECK(viu && ms < 4000, "Com a CPU toda ocupada, a transmissão abre e quem assiste vê a imagem logo");
+    c.bob.WatchStream(0);
+    c.alice.StopScreenShare();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+}
+
 // A pessoa minimiza e volta várias vezes: a imagem tem que voltar rápido e com um quadro-chave só por volta
 void TestVoltarParaAJanela(Chamada& c) {
     StreamSettings s;
@@ -119,6 +164,13 @@ void TestVoltarParaAJanela(Chamada& c) {
     c.bob.SetStreamVideoVisible(true);
     DecodedNv12Frame f;
     const bool abriu = Espera([&] { return c.bob.ConsumeLatestVideoFrame(f); }, 6000);
+    if (!abriu) {
+        const auto ta = c.alice.GetVideoTelemetry(), tb = c.bob.GetVideoTelemetry();
+        std::printf("  sem imagem na primeira vez: %u assistindo, %u pedidos, envio %.1f fps %.2f Mbps '%s' '%s', chegada %.2f Mbps %.1f fps '%s' '%s'\n",
+                    c.alice.RemoteStreamViewers(), c.alice.StreamKeyframeRequests(), ta.encode_fps, ta.tx_bitrate_mbps,
+                    ta.encoder_name.c_str(), ta.stream_error.c_str(), tb.rx_bitrate_mbps, tb.decode_fps,
+                    tb.decoder_name.c_str(), tb.stream_error.c_str());
+    }
     HCHECK(abriu, "Bob assiste a tela da Alice");
     if (!abriu) return;
     std::this_thread::sleep_for(std::chrono::milliseconds(1500));
@@ -222,6 +274,7 @@ int RunChamadaTests() {
     {
         Chamada c;
         HCHECK(c.ok, "Duas pessoas no mesmo canal de voz");
+        if (c.ok) TestPrimeiraImagemComCpuCheia(c);
         if (c.ok) TestVoltarParaAJanela(c);
         c.alice.StopScreenShare();
         TestCompartilharMuitasVezes(c);
