@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <utility>
 
 namespace velox {
 
@@ -51,8 +52,12 @@ public:
         // afogado ela roda vários seguidos quando enfim ganha a CPU)
         const float late = late_sum_ / static_cast<float>(now_ms - window_ms_);
         cpu_starved_ = late > 0.25f;
+        const bool few = interval_sum_ < 0.7f * static_cast<float>(now_ms - window_ms_);
         const bool over = load > 0.75f || busy > 0.15f || cpu_starved_;
         const bool calm = load < 0.45f && busy_ == 0 && late < 0.05f;
+        // Menos quadros do que cabiam na janela também levanta a suspeita (a thread pode perder a vez fora da conta
+        // medida). Tela parada cai aqui à toa, mas a conferência custa 5 ms por segundo.
+        probe_ = !cpu_starved_ && (over || few);
         window_ms_ = now_ms;
         n_ = busy_ = 0;
         work_sum_ = interval_sum_ = late_sum_ = 0.0f;
@@ -84,12 +89,15 @@ public:
 
     // A thread não está conseguindo a CPU na hora marcada (jogo em prioridade alta)
     bool CpuStarved() const { return cpu_starved_; }
+    // Uma vez por janela sobrecarregada: vale conferir se a culpa é da CPU que não vem (StarvationBoost::Probe)
+    bool TakeProbe() { return std::exchange(probe_, false); }
 
 private:
     int max_level_ = kMaxLevel;
     int level_ = 0;
     bool started_ = false;
     bool cpu_starved_ = false;
+    bool probe_ = false;
     uint32_t window_ms_ = 0;
     uint32_t n_ = 0, busy_ = 0;
     float work_sum_ = 0.0f, interval_sum_ = 0.0f, late_sum_ = 0.0f;

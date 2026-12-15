@@ -5829,9 +5829,12 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
 
     while (streaming_active_.load()) {
         const bool guard_changed = load_guard.Evaluate(NowSteadyMs());
-        if (load_guard.CpuStarved() && !cpu_boost.Active()) {
-            AppendAppLog("[Stream] Jogo em prioridade alta segurando a CPU: captura da tela subiu de prioridade.");
-            cpu_boost.Update(true);
+        if (!cpu_boost.Active()) {
+            cpu_boost.Update(load_guard.CpuStarved());
+            if (load_guard.TakeProbe()) cpu_boost.Probe();
+            if (cpu_boost.Active()) {
+                AppendAppLog("[Stream] Jogo em prioridade alta segurando a CPU: captura da tela subiu de prioridade.");
+            }
         }
         if (guard_changed) {
             AppendAppLog("[Stream] Folga do PC mudou: degrau " + std::to_string(load_guard.level()) + " (" +

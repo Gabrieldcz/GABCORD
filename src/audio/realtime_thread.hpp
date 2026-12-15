@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <avrt.h>
 
+#include <chrono>
 #include <memory>
 #include <mutex>
 
@@ -108,6 +109,16 @@ class StarvationBoost {
 public:
     void Update(bool starved) {
         if (starved && !scope_) scope_ = std::make_unique<RealtimeThreadScope>(RealtimeThreadScope::Use::Network);
+    }
+    // O quadro demora mais do que devia: é o encoder que é lento ou é a CPU que não vem? Perdendo a vez no meio da
+    // conta, as duas coisas parecem iguais. Dormir 1 ms responde: com a CPU livre volta em 1 ou 2 ms; com um jogo em
+    // prioridade Alta volta em dezenas. Custa ~5 ms e só roda quando já está atrasado (no máximo uma vez por segundo).
+    void Probe() {
+        if (scope_) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 3; ++i) Sleep(1);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        Update(ms > 60); // sem o timer de 1 ms ligado, 3 x Sleep(1) folgado dá até ~47 ms
     }
     void Release() { scope_.reset(); }
     bool Active() const { return scope_ != nullptr; }

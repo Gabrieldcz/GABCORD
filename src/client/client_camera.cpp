@@ -230,6 +230,7 @@ void ClientCore::CameraCaptureLoop(int mode, CameraSettings settings) {
             AppendAppLog("[Camera] Folga do PC mudou: " + std::to_string(load_guard.FpsCap(fps)) + " fps.");
         }
         cpu_boost.Update(load_guard.CpuStarved());
+        if (load_guard.TakeProbe()) cpu_boost.Probe();
         if (mode == kCameraModeCall) {
             if (!net_running_.load()) break;
             std::lock_guard<std::mutex> lk(state_mtx_);
