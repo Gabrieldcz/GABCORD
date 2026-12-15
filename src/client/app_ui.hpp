@@ -141,6 +141,8 @@ private:
     static int64_t LocalDayKey(int64_t epoch_ms);
     static std::string FoldSearchText(const std::string& utf8);
     static std::string VirtualKeyName(int vk);
+    // Grava a tecla num atalho global sem deixar duas ações na mesma tecla (devolve false se recusou)
+    bool AssignHotkeyUnique(int& slot, int vk);
 
     HWND hwnd_ = nullptr;
     ID3D11Device* device_ = nullptr;

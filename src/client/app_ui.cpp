@@ -2547,6 +2547,35 @@ std::string AppUI::VirtualKeyName(int vk) {
     return hex;
 }
 
+bool AppUI::AssignHotkeyUnique(int& slot, int vk) {
+    auto& cfg = core_->Config();
+    int& ptt = cfg.audio.ptt_virtual_key;
+    // Com apertar para falar ligado, cada toque na tecla do rádio também alternaria o mudo/ensurdecer/sair da call
+    if (&slot != &ptt && cfg.audio.dsp.use_push_to_talk && vk == ptt) {
+        ShowToast(VirtualKeyName(vk) + " já é a tecla de apertar para falar. Escolha outra.", ToastKind::Error, 3200);
+        return false;
+    }
+    struct NamedSlot { int* vk; const char* name; };
+    NamedSlot others[3] = {
+        { &cfg.hotkey_mute_vk, "Silenciar microfone" },
+        { &cfg.hotkey_deafen_vk, "Ensurdecer áudio" },
+        { &cfg.hotkey_leave_call_vk, "Sair da call" },
+    };
+    std::string moved_from;
+    for (auto& o : others) {
+        if (o.vk != &slot && *o.vk == vk) {
+            *o.vk = 0;
+            moved_from = o.name;
+        }
+    }
+    slot = vk;
+    if (!moved_from.empty()) {
+        ShowToast(VirtualKeyName(vk) + " saiu do atalho \"" + moved_from + "\": cada tecla faz uma coisa só.",
+                  ToastKind::Info, 3200);
+    }
+    return true;
+}
+
 std::string AppUI::FormatCallDuration(uint32_t elapsed_ms) {
     uint32_t total_sec = elapsed_ms / 1000u;
     uint32_t hrs = total_sec / 3600u;
@@ -9247,7 +9276,8 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
                     for (int vk = 0x04; vk <= 0xFE; ++vk) {
                         if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_ESCAPE) continue;
                         if (GetAsyncKeyState(vk) & 0x8000) {
-                            acfg.ptt_virtual_key = vk; capturing_ptt_key_ = false; changed = true; break;
+                            AssignHotkeyUnique(acfg.ptt_virtual_key, vk);
+                            capturing_ptt_key_ = false; changed = true; break;
                         }
                     }
                 }
@@ -9699,9 +9729,9 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
                 for (int vk = 0x04; vk <= 0xFE; ++vk) {
                     if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_ESCAPE) continue;
                     if (GetAsyncKeyState(vk) & 0x8000) {
-                        if (capturing_mute_key_) { core_->Config().hotkey_mute_vk = vk; capturing_mute_key_ = false; }
-                        if (capturing_deafen_key_) { core_->Config().hotkey_deafen_vk = vk; capturing_deafen_key_ = false; }
-                        if (capturing_leave_key_) { core_->Config().hotkey_leave_call_vk = vk; capturing_leave_key_ = false; }
+                        if (capturing_mute_key_) { AssignHotkeyUnique(core_->Config().hotkey_mute_vk, vk); capturing_mute_key_ = false; }
+                        if (capturing_deafen_key_) { AssignHotkeyUnique(core_->Config().hotkey_deafen_vk, vk); capturing_deafen_key_ = false; }
+                        if (capturing_leave_key_) { AssignHotkeyUnique(core_->Config().hotkey_leave_call_vk, vk); capturing_leave_key_ = false; }
                         core_->SaveConfig();
                         break;
                     }
