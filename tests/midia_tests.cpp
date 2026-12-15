@@ -11,6 +11,7 @@
 #include "audio/jitter_buffer.hpp"
 #include "audio/dsp_guard.hpp"
 #include "video/mf_decoder.hpp"
+#include "video/keyframe_pacer.hpp"
 #include "video/video_load_guard.hpp"
 #include "video/mf_encoder.hpp"
 
@@ -469,6 +470,25 @@ void TestCaptureLag() {
     MCHECK(escuro < 3.0f && preso > 100.0f && sem_hora == 0.0f, "Câmera: webcam lenta no escuro não é confundida com PC afogado");
 }
 
+void TestKeyframePacer() {
+    KeyframePacer k;
+    int pedidos = 0;
+    k.OnOverflow(1000);
+    for (uint32_t t = 1000; t < 4000; t += 33) pedidos += k.ShouldRequest(t) ? 1 : 0;
+    const bool repete = pedidos >= 4 && pedidos <= 6; // na hora e a cada ~600 ms: pedido perdido não congela
+    k.OnOverflow(4000);
+    pedidos = 0;
+    for (uint32_t t = 4000; t < 5200; t += 33) pedidos += k.ShouldRequest(t) ? 1 : 0;
+    const bool segura = pedidos == 0 && k.ShouldRequest(5210); // transbordou de novo: espera 1,2 s
+    k.OnOverflow(6000);
+    k.OnOverflow(7000);
+    k.OnOverflow(8000);
+    const bool teto = !k.ShouldRequest(8000 + 4700) && k.ShouldRequest(8000 + 4810);
+    k.OnOverflow(40000);
+    MCHECK(repete && segura && teto && k.ShouldRequest(40001),
+           "Quadro-chave: pedido perdido é repetido e PC lento não vira tempestade de pedidos");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -493,6 +513,7 @@ int RunMidiaTests() {
     TestDspGuard();
     TestVideoLoadGuard();
     TestCaptureLag();
+    TestKeyframePacer();
     return g_midia_failures;
 }
 

@@ -425,8 +425,11 @@ void ClientCore::HandleCameraFragment(const UdpVideoFragmentHeader& hdr, const u
                 // Decodificação atrasou: joga fora e espera o próximo quadro-chave (sem imagem quebrada)
                 p.queue.clear();
                 p.wait_keyframe = true;
-                need_pli = true;
+                p.kf_pacer.OnOverflow(NowSteadyMs());
             }
+            // Repete enquanto espera: o pedido vai por UDP, e um só que se perdesse deixava a câmera congelada
+            // (ela não manda quadro-chave sozinha de tempos em tempos)
+            if (p.wait_keyframe && p.kf_pacer.ShouldRequest(NowSteadyMs())) need_pli = true;
             if (!p.wait_keyframe) {
                 p.queue.push_back(std::move(frame));
                 queued = true;

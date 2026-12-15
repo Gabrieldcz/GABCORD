@@ -16,6 +16,7 @@
 #include "common/types.hpp"
 #include "server/velox_server.hpp"
 #include "video/camera_capture.hpp"
+#include "video/keyframe_pacer.hpp"
 #include "video/mf_decoder.hpp"
 #include "video/mf_encoder.hpp"
 #include "video/screen_capture.hpp"
@@ -776,6 +777,7 @@ private:
         VideoReassembler reassembler;
         std::deque<AssembledVideoFrame> queue;
         bool wait_keyframe = false; // fila transbordou: descarta até o próximo quadro-chave
+        KeyframePacer kf_pacer;
     };
     std::mutex cam_rx_mtx_;
     std::condition_variable cam_rx_cv_;
