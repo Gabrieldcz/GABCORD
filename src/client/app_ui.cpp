@@ -5977,27 +5977,60 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 }
             }
 
+            // Menu do clique direito do anexo (o mesmo na foto e no cartão)
+            const auto attachment_menu = [&]() {
+                if (!BeginMenuPopup("##att_ctx", 0)) return;
+                if (ImGui::MenuItem("Baixar (pasta GABCORD)")) {
+                    core_->DownloadChatFile(att);
+                    ShowToast("Iniciando download: " + att.filename, ToastKind::Info);
+                }
+                if (ImGui::MenuItem("Salvar como...")) {
+                    std::string dst;
+                    if (SaveFileAsDialog(hwnd_, att.filename, dst)) {
+                        core_->DownloadChatFile(att, dst);
+                        ShowToast("Salvando: " + att.filename, ToastKind::Info);
+                    }
+                }
+                if (!local_dl.empty()) {
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Abrir arquivo")) {
+                        std::string ver = core_->GetDownloadedFilePath(att.file_id, true);
+                        if (!ver.empty()) OpenFileWithShell(ver, false);
+                        else { core_->DownloadChatFile(att); ShowToast("Arquivo movido — baixando novamente...", ToastKind::Info); }
+                    }
+                    if (ImGui::MenuItem("Mostrar na pasta")) {
+                        std::string ver = core_->GetDownloadedFilePath(att.file_id, true);
+                        if (!ver.empty()) OpenFileWithShell(ver, true);
+                        else { core_->DownloadChatFile(att); ShowToast("Arquivo movido — baixando novamente...", ToastKind::Info); }
+                    }
+                }
+                ImGui::EndPopup();
+            };
+
             if (att.is_image && !att.thumb_hash.empty()) {
                 uint32_t iw = 0, ih = 0;
                 ID3D11ShaderResourceView* psrv = ResolveChatPreviewSrv(att.thumb_hash, now_ms_chat, &iw, &ih);
-                if (psrv && iw > 0 && ih > 0) {
-                    float max_iw = std::min(S(360.0f), max_card_w);
-                    float max_ih = S(260.0f);
-                    float sc = std::min({ max_iw / static_cast<float>(iw), max_ih / static_cast<float>(ih), 1.0f });
-                    float dw = std::max(S(64.0f), std::round(static_cast<float>(iw) * sc));
-                    float dh = std::max(S(48.0f), std::round(static_cast<float>(ih) * sc));
-
-                    ImVec2 ip = ImGui::GetCursorScreenPos();
+                if (psrv || media_cache_.ChatPreviewSize(att.thumb_hash, iw, ih)) {
+                    const float sc = std::min({std::min(S(360.0f), max_card_w) / static_cast<float>(iw), S(260.0f) / static_cast<float>(ih), 1.0f});
+                    const float dw = std::max(S(64.0f), std::round(static_cast<float>(iw) * sc));
+                    const float dh = std::max(S(48.0f), std::round(static_cast<float>(ih) * sc));
+                    const ImVec2 ip = ImGui::GetCursorScreenPos();
+                    const ImVec2 ip1(ip.x + dw, ip.y + dh);
                     ImGui::SetNextItemAllowOverlap();
                     if (ImGui::InvisibleButton("##img_prev", ImVec2(dw, dh))) {
                         lightbox_att_ = att;
                         open_lightbox_ = true;
                     }
-                    bool ihov = ImGui::IsItemHovered();
+                    const bool ihov = ImGui::IsItemHovered();
                     if (ihov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                    dl->AddImageRounded(reinterpret_cast<ImTextureID>(psrv), ip, ImVec2(ip.x + dw, ip.y + dh),
-                                        ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, 255), S(10.0f));
-                    dl->AddRect(ip, ImVec2(ip.x + dw, ip.y + dh), ihov ? kColBlurple : kColBorderElev, S(10.0f), 0, 1.0f);
+                    attachment_menu();
+                    if (psrv) {
+                        dl->AddImageRounded(reinterpret_cast<ImTextureID>(psrv), ip, ip1, ImVec2(0, 0), ImVec2(1, 1),
+                                            IM_COL32(255, 255, 255, 255), S(10.0f));
+                    } else {
+                        dl->AddRectFilled(ip, ip1, kColCardBg, S(10.0f)); // recarregando: guarda o lugar
+                    }
+                    dl->AddRect(ip, ip1, ihov ? kColBlurple : kColBorderElev, S(10.0f), 0, 1.0f);
                     if (att.is_gif) {
                         ImVec2 gp(ip.x + S(8.0f), ip.y + S(8.0f));
                         dl->AddRectFilled(gp, ImVec2(gp.x + S(32.0f), gp.y + S(18.0f)), WithAlpha(kColRailBg, 220), S(4.0f));
@@ -6005,7 +6038,42 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                         dl->AddText(ImVec2(gp.x + S(6.0f), gp.y + S(2.0f)), kColTextPrimary, "GIF");
                         if (font_small_) ImGui::PopFont();
                     }
-                    ImGui::SetCursorPosX(S(68.0f));
+                    if (!active_dl) {
+                        // A foto já diz o que é: sem o cartão de arquivo repetido embaixo. Com o mouse em cima, o nome e
+                        // o botão de baixar; o resto está no clique direito e em abrir a foto
+                        const bool over = ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(ip, ip1);
+                        if (over && dw >= S(120.0f)) {
+                            const float bh = S(34.0f);
+                            dl->AddRectFilled(ImVec2(ip.x + 1.0f, ip1.y - bh), ImVec2(ip1.x - 1.0f, ip1.y - 1.0f), WithAlpha(kColRailBg, 225),
+                                              S(10.0f), ImDrawFlags_RoundCornersBottom);
+                            if (font_small_) ImGui::PushFont(font_small_);
+                            const std::string sz = FormatHumanBytes(att.size_bytes);
+                            const float szw = ImGui::CalcTextSize(sz.c_str()).x;
+                            const float ty = ip1.y - bh + (bh - ImGui::GetTextLineHeight()) * 0.5f;
+                            const std::string nm = TruncateToWidth(att.filename, dw - szw - S(64.0f));
+                            dl->AddText(ImVec2(ip.x + S(10.0f), ty), kColTextPrimary, nm.c_str());
+                            dl->AddText(ImVec2(ip1.x - S(40.0f) - szw, ty), kColTextMuted, sz.c_str());
+                            if (font_small_) ImGui::PopFont();
+                            ImGui::SetCursorScreenPos(ImVec2(ip1.x - S(32.0f), ip1.y - bh + S(4.0f)));
+                            if (icons::IconButton("##img_dl", ImVec2(S(26.0f), S(26.0f)), 0, kColBlurple,
+                                                  [this, has = !local_dl.empty()](ImDrawList* d, ImVec2 c, bool) {
+                                                      if (has) icons::DrawFolder(d, c, S(14.0f), kColTextPrimary);
+                                                      else icons::DrawDownload(d, c, S(14.0f), kColTextPrimary);
+                                                  }, local_dl.empty() ? "Baixar foto" : "Mostrar na pasta", S(6.0f))) {
+                                const std::string ver = local_dl.empty() ? std::string() : core_->GetDownloadedFilePath(att.file_id, true);
+                                if (!ver.empty()) {
+                                    OpenFileWithShell(ver, true);
+                                } else {
+                                    core_->DownloadChatFile(att);
+                                    ShowToast("Baixando " + att.filename + "...", ToastKind::Info);
+                                }
+                            }
+                        }
+                        ImGui::SetCursorScreenPos(ImVec2(ip.x, ip1.y + S(6.0f)));
+                        ImGui::PopID();
+                        continue;
+                    }
+                    ImGui::SetCursorScreenPos(ImVec2(ip.x, ip1.y + S(6.0f)));
                 }
             }
 
@@ -6230,33 +6298,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 std::string sz_sub = FormatHumanBytes(att.size_bytes) + " · clique direito para mais opções";
                 icons::ShowItemTooltip(att.filename.c_str(), sz_sub.c_str());
             }
-            if (BeginMenuPopup("##att_ctx", 0)) {
-                if (ImGui::MenuItem("Baixar (pasta GABCORD)")) {
-                    core_->DownloadChatFile(att);
-                    ShowToast("Iniciando download: " + att.filename, ToastKind::Info);
-                }
-                if (ImGui::MenuItem("Salvar como...")) {
-                    std::string dst;
-                    if (SaveFileAsDialog(hwnd_, att.filename, dst)) {
-                        core_->DownloadChatFile(att, dst);
-                        ShowToast("Salvando: " + att.filename, ToastKind::Info);
-                    }
-                }
-                if (!local_dl.empty()) {
-                    ImGui::Separator();
-                    if (ImGui::MenuItem("Abrir arquivo")) {
-                        std::string ver = core_->GetDownloadedFilePath(att.file_id, true);
-                        if (!ver.empty()) OpenFileWithShell(ver, false);
-                        else { core_->DownloadChatFile(att); ShowToast("Arquivo movido — baixando novamente...", ToastKind::Info); }
-                    }
-                    if (ImGui::MenuItem("Mostrar na pasta")) {
-                        std::string ver = core_->GetDownloadedFilePath(att.file_id, true);
-                        if (!ver.empty()) OpenFileWithShell(ver, true);
-                        else { core_->DownloadChatFile(att); ShowToast("Arquivo movido — baixando novamente...", ToastKind::Info); }
-                    }
-                }
-                ImGui::EndPopup();
-            }
+            attachment_menu();
 
             // Botões de ação à direita
             if (active_dl) {
