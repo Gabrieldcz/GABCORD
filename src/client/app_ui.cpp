@@ -479,6 +479,11 @@ bool AppUI::Init(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* ctx, Clie
     if (!nv12_renderer_.Init(device, ctx)) return false;
     CreateLogoTexture(device, core_ ? core_->Config().ui_theme : 0);
     media_cache_.Init(device);
+    media_cache_.SetLoader([core](const std::string& hash, std::vector<uint8_t>& out) { // roda na thread que abre as imagens
+        if (!core->TryGetMediaBytes(hash, out)) return false;
+        core->ReleaseMediaBytes(hash);
+        return true;
+    });
 
     const auto& cfg = core_->Config();
     std::snprintf(buf_username_, sizeof(buf_username_), "%s", cfg.username.c_str());
@@ -540,27 +545,24 @@ void AppUI::OnEnterBackground() {
 
 ID3D11ShaderResourceView* AppUI::ResolveMediaSrv(const std::string& hash, bool is_banner, uint32_t now_ms) {
     if (!core_ || hash.empty()) return nullptr;
-    if (!media_cache_.HasEntry(hash, is_banner)) {
-        std::vector<uint8_t> raw;
-        if (core_->TryGetMediaBytes(hash, raw) && media_cache_.UploadFromBytes(hash, is_banner, raw)) {
-            core_->ReleaseMediaBytes(hash);
-        }
+    if (!media_cache_.HasEntry(hash, is_banner) && core_->CanLoadMedia(hash)) {
+        media_cache_.Request(is_banner ? MediaKind::Banner : MediaKind::Avatar, hash);
     }
     return media_cache_.GetSrv(hash, is_banner, now_ms);
 }
 
 ID3D11ShaderResourceView* AppUI::ResolveChatPreviewSrv(const std::string& hash, uint32_t now_ms,
-                                                       uint32_t* out_w, uint32_t* out_h) {
+                                                       uint32_t* out_w, uint32_t* out_h, bool large) {
     if (out_w) *out_w = 0;
     if (out_h) *out_h = 0;
     if (!core_ || hash.empty()) return nullptr;
-    if (!media_cache_.HasChatPreview(hash)) {
-        std::vector<uint8_t> raw;
-        if (core_->TryGetMediaBytes(hash, raw) && media_cache_.UploadChatPreview(hash, raw)) {
-            core_->ReleaseMediaBytes(hash);
-        }
+    // Na conversa a foto ocupa no máximo 360x260; a versão grande só é aberta para a tela inteira
+    if (ID3D11ShaderResourceView* srv = media_cache_.GetChatPreviewSrv(hash, now_ms, out_w, out_h, large)) return srv;
+    if (core_->CanLoadMedia(hash)) {
+        if (large) media_cache_.Request(MediaKind::PreviewLarge, hash);
+        else media_cache_.Request(MediaKind::Preview, hash, static_cast<uint32_t>(S(360.0f)), static_cast<uint32_t>(S(260.0f)));
     }
-    return media_cache_.GetChatPreviewSrv(hash, now_ms, out_w, out_h);
+    return large ? media_cache_.GetChatPreviewSrv(hash, now_ms, out_w, out_h) : nullptr; // a pequena enquanto a grande abre
 }
 
 void AppUI::DrawUserAvatar(ImDrawList* dl, ImVec2 center, float radius, uint32_t accent_rgb,
@@ -2286,6 +2288,7 @@ bool AppUI::ConsumePendingFontRebuild() {
 }
 
 void AppUI::ApplyThemeAndFonts(float dpi_scale) {
+    media_cache_.TrimChatPreviews(); // as fotos são abertas do tamanho em que aparecem, e ele muda com o zoom
     os_dpi_scale_ = std::clamp(dpi_scale, 1.0f, 2.25f);
     float user_scale = core_ ? std::clamp(core_->Config().ui_scale, 0.90f, 1.50f) : 1.0f;
     applied_ui_scale_ = user_scale;
@@ -2532,7 +2535,7 @@ void AppUI::RenderImageLightbox() {
         DrawSoftShadow(ImGui::GetBackgroundDrawList(), wp, ImVec2(wp.x + ws.x, wp.y + ws.y), S(12.0f), dpi_scale_);
 
         uint32_t iw = 0, ih = 0;
-        ID3D11ShaderResourceView* srv = ResolveChatPreviewSrv(lightbox_att_.thumb_hash, NowSteadyMs(), &iw, &ih);
+        ID3D11ShaderResourceView* srv = ResolveChatPreviewSrv(lightbox_att_.thumb_hash, NowSteadyMs(), &iw, &ih, true);
         if (srv && iw > 0 && ih > 0) {
             float avail_w = max_w - S(32.0f);
             float avail_h = max_h - S(84.0f);
@@ -3002,6 +3005,7 @@ void AppUI::Render() {
     }
     if (hwnd_ && GetForegroundWindow() != hwnd_) media_cache_.SetFreezeAnimations(true); // GIF para com a pessoa em outra janela
     media_cache_.DropIdleChatPreviews(20000);
+    media_cache_.Pump();
     icons::BeginFrameTooltips(dpi_scale_, WithAlpha(kColRailBg, 248), kColBorderElev, kColCardBg, kColSidebarBg);
     const uint32_t topo_ver = core_->Audio().DeviceTopologyVersion();
     if (topo_ver != last_audio_topo_ver_) {
@@ -3127,7 +3131,8 @@ void AppUI::Render() {
                          // as outras abas das configurações redesenhavam a janela inteira sem parar
                          (settings_was_open_ && (settings_section_ == 0 || settings_section_ == 4 || capturing_ptt_key_ ||
                                                  capturing_mute_key_ || capturing_deafen_key_ || capturing_leave_key_)) ||
-                         media_cache_.HasActiveAnimatedEntries();
+                         media_cache_.HasActiveAnimatedEntries() ||
+                         media_cache_.Busy(); // foto abrindo: aparece assim que ficar pronta
     any_rail_animating_ = false;
 
     const GuildInfo* active_guild = nullptr;
@@ -6201,7 +6206,12 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             if (att.is_image && !att.thumb_hash.empty()) {
                 uint32_t iw = 0, ih = 0;
                 ID3D11ShaderResourceView* psrv = ResolveChatPreviewSrv(att.thumb_hash, now_ms_chat, &iw, &ih);
-                if (psrv || media_cache_.ChatPreviewSize(att.thumb_hash, iw, ih)) {
+                bool known = psrv || media_cache_.ChatPreviewSize(att.thumb_hash, iw, ih);
+                if (!known && media_cache_.IsLoading(MediaKind::Preview, att.thumb_hash)) {
+                    iw = 640; ih = 360; // abrindo pela primeira vez: guarda o lugar de um print de tela (16:9)
+                    known = true;
+                }
+                if (known) {
                     const float sc = std::min({std::min(S(360.0f), max_card_w) / static_cast<float>(iw), S(260.0f) / static_cast<float>(ih), 1.0f});
                     const float dw = std::max(S(64.0f), std::round(static_cast<float>(iw) * sc));
                     const float dh = std::max(S(48.0f), std::round(static_cast<float>(ih) * sc));
@@ -10423,7 +10433,8 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             std::snprintf(cpu_buf, sizeof(cpu_buf), "%.1f%%", cpu_pct);
             std::snprintf(net_buf, sizeof(net_buf), "%u ms · variação %u ms · perda %u%%",
                           net_now.rtt_ms, net_now.jitter_ms, static_cast<unsigned>(net_now.loss_pct));
-            std::snprintf(gpu_buf, sizeof(gpu_buf), "%zu de %zu imagens", media_cache_.EntryCount(), media_cache_.MaxEntries());
+            std::snprintf(gpu_buf, sizeof(gpu_buf), "%zu imagens (%.1f MB)", media_cache_.EntryCount(),
+                          static_cast<double>(media_cache_.GpuBytes()) / (1024.0 * 1024.0));
 
             struct TelemRow { const char* label; std::string value; ImU32 color; };
             const TelemRow rows[6] = {

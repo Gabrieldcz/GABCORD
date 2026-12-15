@@ -1327,7 +1327,7 @@ bool DecodeMediaBytes(const uint8_t* bytes, size_t len, bool is_banner, DecodedM
     return !out.frames.empty();
 }
 
-bool DecodeChatPreviewBytes(const uint8_t* bytes, size_t len, DecodedMedia& out) {
+bool DecodeChatPreviewBytes(const uint8_t* bytes, size_t len, DecodedMedia& out, uint32_t max_w, uint32_t max_h) {
     out = DecodedMedia{};
     if (!bytes || len == 0 || len > kMaxProfileStaticFileBytes) return false;
 
@@ -1370,6 +1370,8 @@ bool DecodeChatPreviewBytes(const uint8_t* bytes, size_t len, DecodedMedia& out)
         canvas_h = fh;
     }
     if (canvas_w == 0 || canvas_h == 0 || canvas_w > 8192 || canvas_h > 8192) return false;
+    // O GIF é montado num quadro inteiro do tamanho original: 16 milhões de pontos já são 64 MB
+    if (max_frames > 1 && static_cast<uint64_t>(canvas_w) * canvas_h > 16'000'000ull) return false;
 
     const uint32_t max_dim = (max_frames > 1) ? 420u : 640u;
     uint32_t out_w = canvas_w, out_h = canvas_h;
@@ -1380,26 +1382,36 @@ bool DecodeChatPreviewBytes(const uint8_t* bytes, size_t len, DecodedMedia& out)
         out_h = std::max<uint32_t>(1u, static_cast<uint32_t>(std::round(out_h * sc)));
     }
 
+    out.width = out_w;
+    out.height = out_h;
+    // Textura do tamanho em que aparece: a foto de 640 px ocupava 4 vezes mais memória do que os 320 px mostrados
+    if (max_w != 0 && max_h != 0 && (out_w > max_w || out_h > max_h)) {
+        const double sc = std::min(static_cast<double>(max_w) / out_w, static_cast<double>(max_h) / out_h);
+        out_w = std::max<uint32_t>(1u, static_cast<uint32_t>(std::ceil(out_w * sc)));
+        out_h = std::max<uint32_t>(1u, static_cast<uint32_t>(std::ceil(out_h * sc)));
+    }
+
     if (max_frames == 1) {
+        // O redutor do Windows lê a imagem por faixas: um PNG de 8192x8192 não aloca mais 256 MB de uma vez
         ComPtr<IWICBitmapFrameDecode> frame;
-        if (FAILED(decoder->GetFrame(0, frame.Put())) || !frame) return false;
-        ComPtr<IWICFormatConverter> conv;
-        if (FAILED(factory->CreateFormatConverter(conv.Put())) || !conv) return false;
-        if (FAILED(conv->Initialize(frame.p, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
-                                    nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-            return false;
-        }
-        std::vector<uint8_t> src_rgba(static_cast<size_t>(canvas_w) * canvas_h * 4u);
-        if (FAILED(conv->CopyPixels(nullptr, canvas_w * 4u, static_cast<UINT>(src_rgba.size()), src_rgba.data()))) {
+        ComPtr<IWICFormatConverter> pre, conv;
+        ComPtr<IWICBitmapScaler> scaler;
+        const auto convert = [](IWICFormatConverter* c, IWICBitmapSource* src, REFWICPixelFormatGUID fmt) {
+            return SUCCEEDED(c->Initialize(src, fmt, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom));
+        };
+        if (FAILED(decoder->GetFrame(0, frame.Put())) || FAILED(factory->CreateFormatConverter(pre.Put())) ||
+            FAILED(factory->CreateFormatConverter(conv.Put())) || FAILED(factory->CreateBitmapScaler(scaler.Put())) ||
+            !convert(pre.p, frame.p, GUID_WICPixelFormat32bppPRGBA) || // com alfa multiplicado a borda não fica escura
+            FAILED(scaler->Initialize(pre.p, out_w, out_h, WICBitmapInterpolationModeFant)) ||
+            !convert(conv.p, scaler.p, GUID_WICPixelFormat32bppRGBA)) {
             return false;
         }
         DecodedMediaFrame df;
         df.width = out_w;
         df.height = out_h;
         df.delay_ms = 100;
-        CoverCropResizeRgba(src_rgba.data(), canvas_w, canvas_h, out_w, out_h, df.rgba);
-        out.width = out_w;
-        out.height = out_h;
+        df.rgba.resize(static_cast<size_t>(out_w) * out_h * 4u);
+        if (FAILED(conv->CopyPixels(nullptr, out_w * 4u, static_cast<UINT>(df.rgba.size()), df.rgba.data()))) return false;
         out.is_animated = false;
         out.frames.push_back(std::move(df));
         return true;
@@ -1408,8 +1420,6 @@ bool DecodeChatPreviewBytes(const uint8_t* bytes, size_t len, DecodedMedia& out)
     std::vector<uint8_t> canvas(static_cast<size_t>(canvas_w) * canvas_h * 4u, 0);
     std::vector<uint8_t> prev_canvas;
     std::vector<uint8_t> frame_buf;
-    out.width = out_w;
-    out.height = out_h;
     out.is_animated = true;
     out.frames.reserve(max_frames);
 
@@ -1507,11 +1517,12 @@ void MediaTextureCache::Shutdown() {
     entries_.clear();
     lru_clock_ = 0;
     device_ = nullptr;
+    StopWorker();
 }
 
 void MediaTextureCache::TrimChatPreviews() {
     for (auto it = entries_.begin(); it != entries_.end(); ) {
-        if (it->first.rfind("ch:", 0) == 0) {
+        if (it->first[0] == 'c') {
             ReleaseEntry(it->second);
             it = entries_.erase(it);
         } else {
@@ -1525,7 +1536,7 @@ size_t MediaTextureCache::DropIdleChatPreviews(uint32_t idle_ms) {
     size_t dropped = 0;
     for (auto it = entries_.begin(); it != entries_.end(); ) {
         // A que não abriu (arquivo estragado) fica marcada, senão seria lida do disco de novo a cada quadro
-        if (it->second.ready && it->first.rfind("ch:", 0) == 0 && now - it->second.last_drawn_ms >= idle_ms) {
+        if (it->second.ready && it->first[0] == 'c' && now - it->second.last_drawn_ms >= idle_ms) {
             ReleaseEntry(it->second);
             it = entries_.erase(it);
             ++dropped;
@@ -1552,7 +1563,7 @@ void MediaTextureCache::SetMaxEntries(size_t max_entries) {
 bool MediaTextureCache::HasActiveAnimatedEntries() const {
     if (freeze_animations_) return false;
     for (const auto& [k, e] : entries_) {
-        if (e.ready && e.is_animated && e.frames.size() > 1) return true;
+        if (e.ready && e.is_animated && !e.loading && e.frames.size() > 1) return true;
     }
     return false;
 }
@@ -1567,12 +1578,19 @@ void MediaTextureCache::ReleaseEntry(Entry& e) {
         if (f.tex) { f.tex->Release(); f.tex = nullptr; }
     }
     e.frames.clear();
+    gpu_bytes_ -= std::min(gpu_bytes_, e.bytes);
+    e.bytes = 0;
     e.ready = false;
+}
+
+std::string MediaTextureCache::KeyFor(MediaKind kind, const std::string& hash) {
+    static const char* kPrefix[] = {"av:", "bn:", "ch:", "cl:"}; // as do chat começam com 'c'
+    return kPrefix[static_cast<size_t>(kind)] + hash;
 }
 
 void MediaTextureCache::EvictIfNeeded() {
     const uint64_t now = GetTickCount64();
-    while (entries_.size() > max_entries_) {
+    while (entries_.size() > max_entries_ || gpu_bytes_ > 48u * 1024u * 1024u) {
         auto victim = entries_.end();
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             // O que está na tela não sai: com mais imagens visíveis do que o limite, uma expulsava a outra e todas
@@ -1594,59 +1612,221 @@ bool MediaTextureCache::HasEntry(const std::string& hash, bool is_banner) const 
     return entries_.find(MakeKey(hash, is_banner)) != entries_.end();
 }
 
-bool MediaTextureCache::UploadFromBytes(const std::string& hash, bool is_banner, const std::vector<uint8_t>& raw_bytes) {
-    if (!device_ || hash.empty()) return false;
-    std::string key = MakeKey(hash, is_banner);
-    auto existing = entries_.find(key);
-    if (existing != entries_.end()) {
-        existing->second.last_used_tick = ++lru_clock_;
-        return existing->second.ready;
-    }
+bool MediaTextureCache::AddFrame(Entry& entry, const DecodedMediaFrame& df) {
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = df.width;
+    td.Height = df.height;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = df.rgba.data();
+    init.SysMemPitch = df.width * 4u;
 
+    ID3D11Texture2D* tex = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    if (FAILED(device_->CreateTexture2D(&td, &init, &tex)) || !tex) return false;
+    if (FAILED(device_->CreateShaderResourceView(tex, nullptr, &srv)) || !srv) {
+        tex->Release();
+        return false;
+    }
+    entry.frames.push_back(GpuFrame{tex, srv, df.delay_ms});
+    entry.total_duration_ms += df.delay_ms;
+    entry.bytes += df.rgba.size();
+    gpu_bytes_ += df.rgba.size();
+    return true;
+}
+
+// Guarda a entrada, mesmo a que não abriu: sem isso ela seria lida e tentada de novo a cada quadro
+void MediaTextureCache::Finish(const std::string& key, const std::string& hash, Entry&& e) {
+    e.ready = !e.frames.empty();
+    e.last_used_tick = ++lru_clock_;
+    if (e.ready && key[0] == 'c') {
+        if (chat_sizes_.size() > 4000) chat_sizes_.clear();
+        chat_sizes_[hash] = {e.width, e.height};
+        e.last_drawn_ms = GetTickCount64(); // acabou de ser pedida: não é solta antes de aparecer
+    }
+    if (auto it = entries_.find(key); it != entries_.end()) ReleaseEntry(it->second);
+    entries_[key] = std::move(e);
+    EvictIfNeeded();
+}
+
+bool MediaTextureCache::UploadNow(const std::string& key, const std::string& hash, DecodedMedia& dec, bool ok) {
     Entry entry;
-    entry.last_used_tick = ++lru_clock_;
-    DecodedMedia dec;
-    if (!raw_bytes.empty() && DecodeMediaBytes(raw_bytes.data(), raw_bytes.size(), is_banner, dec) && !dec.frames.empty()) {
+    if (ok) {
         entry.width = dec.width;
         entry.height = dec.height;
-        entry.is_animated = dec.is_animated && (dec.frames.size() > 1);
+        entry.is_animated = dec.is_animated && dec.frames.size() > 1;
         entry.frames.reserve(dec.frames.size());
-
-        uint32_t total_ms = 0;
-        for (const auto& df : dec.frames) {
-            D3D11_TEXTURE2D_DESC td{};
-            td.Width = df.width;
-            td.Height = df.height;
-            td.MipLevels = 1;
-            td.ArraySize = 1;
-            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            td.SampleDesc.Count = 1;
-            td.Usage = D3D11_USAGE_IMMUTABLE;
-            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
-            D3D11_SUBRESOURCE_DATA init{};
-            init.pSysMem = df.rgba.data();
-            init.SysMemPitch = df.width * 4;
-
-            ID3D11Texture2D* tex = nullptr;
-            ID3D11ShaderResourceView* srv = nullptr;
-            if (SUCCEEDED(device_->CreateTexture2D(&td, &init, &tex)) && tex) {
-                if (SUCCEEDED(device_->CreateShaderResourceView(tex, nullptr, &srv)) && srv) {
-                    entry.frames.push_back(GpuFrame{tex, srv, df.delay_ms});
-                    total_ms += df.delay_ms;
-                } else {
-                    tex->Release();
-                }
-            }
-        }
-        entry.total_duration_ms = std::max<uint32_t>(total_ms, 100u);
-        entry.ready = !entry.frames.empty();
+        for (const auto& df : dec.frames) AddFrame(entry, df);
     }
+    const bool ready = !entry.frames.empty();
+    Finish(key, hash, std::move(entry));
+    return ready && entries_.count(key) != 0;
+}
 
-    bool ok = entry.ready;
-    entries_[key] = std::move(entry);
+bool MediaTextureCache::Decode(const Job& job, const std::vector<uint8_t>& raw, DecodedMedia& out) {
+    if (raw.empty()) return false;
+    const bool ok = job.kind == MediaKind::Avatar || job.kind == MediaKind::Banner
+                        ? DecodeMediaBytes(raw.data(), raw.size(), job.kind == MediaKind::Banner, out)
+                        : DecodeChatPreviewBytes(raw.data(), raw.size(), out, job.max_w, job.max_h);
+    return ok && !out.frames.empty();
+}
+
+void MediaTextureCache::WorkerMain(Worker* w, Loader loader) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); // quem joga não sente a foto abrindo
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::unique_lock<std::mutex> lk(w->mtx);
+    for (;;) {
+        // Com 6 prontas esperando a interface, para: cada GIF aberto são vários MB de RAM
+        w->cv.wait(lk, [&] { return w->stop || (!w->queue.empty() && w->done.size() < 6); });
+        if (w->stop) break;
+        // A pedida mais recentemente primeiro: é a que está na tela agora
+        const auto it = std::max_element(w->queue.begin(), w->queue.end(), [](const Job& a, const Job& b) { return a.frame < b.frame; });
+        Done d;
+        d.job = std::move(*it);
+        w->queue.erase(it);
+        if (d.job.frame + 20 >= w->frame) { // a que já passou rolando não é aberta à toa
+            lk.unlock();
+            std::vector<uint8_t> raw;
+            d.have_bytes = loader && loader(d.job.hash, raw) && !raw.empty();
+            if (d.have_bytes && !Decode(d.job, raw, d.dec)) d.dec = DecodedMedia{};
+            lk.lock();
+        } else {
+            d.job.frame = 0; // deixada de lado: pode ser pedida de novo já
+        }
+        w->done.push_back(std::move(d));
+    }
+    lk.unlock();
+    if (SUCCEEDED(com)) CoUninitialize();
+}
+
+void MediaTextureCache::StopWorker() {
+    if (worker_) {
+        {
+            std::lock_guard<std::mutex> lk(worker_->mtx);
+            worker_->stop = true;
+        }
+        worker_->cv.notify_all();
+        if (worker_->th.joinable()) worker_->th.join();
+        worker_.reset();
+    }
+    in_flight_.clear();
+    uploads_.clear();
+    retry_at_.clear();
+}
+
+bool MediaTextureCache::IsLoading(MediaKind kind, const std::string& hash) const {
+    return in_flight_.count(KeyFor(kind, hash)) != 0;
+}
+
+void MediaTextureCache::Request(MediaKind kind, const std::string& hash, uint32_t max_w, uint32_t max_h) {
+    if (!device_ || !loader_ || hash.empty()) return;
+    const std::string key = KeyFor(kind, hash);
+    if (entries_.count(key)) return;
+    if (auto it = retry_at_.find(key); it != retry_at_.end() && GetTickCount64() < it->second) return;
+    Job job{key, hash, kind, max_w, max_h, 1};
+    if (synchronous_) {
+        std::vector<uint8_t> raw;
+        DecodedMedia dec;
+        if (loader_(hash, raw) && UploadNow(key, hash, dec, Decode(job, raw, dec))) entries_[key].last_drawn_ms = GetTickCount64();
+        return;
+    }
+    if (!worker_) {
+        worker_ = std::make_unique<Worker>();
+        worker_->frame = 1;
+        worker_->th = std::thread(WorkerMain, worker_.get(), loader_);
+    }
+    {
+        std::lock_guard<std::mutex> lk(worker_->mtx);
+        job.frame = worker_->frame;
+        if (!in_flight_.insert(key).second) {
+            for (auto& j : worker_->queue) if (j.key == key) j.frame = job.frame;
+            return;
+        }
+        worker_->queue.push_back(std::move(job));
+    }
+    worker_->cv.notify_one();
+}
+
+void MediaTextureCache::Pump(size_t max_bytes, uint32_t max_us) {
+    if (!device_ || !worker_) return;
+    std::vector<Done> done;
+    {
+        std::lock_guard<std::mutex> lk(worker_->mtx);
+        ++worker_->frame;
+        done.swap(worker_->done);
+    }
+    if (!done.empty()) worker_->cv.notify_one();
+    for (auto& d : done) {
+        if (!d.have_bytes) {
+            in_flight_.erase(d.job.key);
+            if (retry_at_.size() > 500) retry_at_.clear();
+            if (d.job.frame != 0) retry_at_[d.job.key] = GetTickCount64() + 2000;
+        } else if (d.dec.frames.empty()) {
+            in_flight_.erase(d.job.key);
+            Finish(d.job.key, d.job.hash, Entry{});
+        } else {
+            uploads_.push_back(Upload{d.job.key, d.job.hash, std::move(d.dec), 0});
+        }
+    }
+    if (uploads_.empty()) return;
+
+    LARGE_INTEGER freq, t0, t1;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+    size_t sent = 0;
+    const auto spent = [&] {
+        QueryPerformanceCounter(&t1);
+        return sent >= max_bytes || static_cast<uint64_t>(t1.QuadPart - t0.QuadPart) * 1000000ull / static_cast<uint64_t>(freq.QuadPart) >= max_us;
+    };
+    // Primeiro o quadro inicial de cada uma (todas aparecem logo), depois o resto dos GIFs
+    for (auto& u : uploads_) {
+        if (u.next != 0) continue;
+        if (sent != 0 && spent()) return;
+        Entry e;
+        e.width = u.dec.width;
+        e.height = u.dec.height;
+        e.is_animated = u.dec.is_animated && u.dec.frames.size() > 1;
+        e.loading = e.is_animated;
+        e.last_drawn_ms = GetTickCount64(); // senão a próxima que chega neste mesmo quadro expulsaria esta
+        AddFrame(e, u.dec.frames[0]);
+        sent += u.dec.frames[0].rgba.size();
+        u.next = 1;
+        in_flight_.erase(u.key);
+        Finish(u.key, u.hash, std::move(e));
+    }
+    while (!uploads_.empty()) {
+        Upload& u = uploads_.front();
+        const auto it = entries_.find(u.key);
+        if (it != entries_.end() && it->second.ready) {
+            while (u.next < u.dec.frames.size()) {
+                if (sent != 0 && spent()) return;
+                DecodedMediaFrame& df = u.dec.frames[u.next++];
+                AddFrame(it->second, df);
+                sent += df.rgba.size();
+                std::vector<uint8_t>().swap(df.rgba); // já está na placa: solta da RAM
+            }
+            it->second.loading = false;
+        }
+        uploads_.erase(uploads_.begin());
+    }
     EvictIfNeeded();
-    return ok;
+}
+
+bool MediaTextureCache::UploadFromBytes(const std::string& hash, bool is_banner, const std::vector<uint8_t>& raw_bytes) {
+    if (!device_ || hash.empty()) return false;
+    const std::string key = MakeKey(hash, is_banner);
+    if (auto it = entries_.find(key); it != entries_.end()) {
+        it->second.last_used_tick = ++lru_clock_;
+        return it->second.ready;
+    }
+    DecodedMedia dec;
+    const bool ok = !raw_bytes.empty() && DecodeMediaBytes(raw_bytes.data(), raw_bytes.size(), is_banner, dec);
+    return UploadNow(key, hash, dec, ok);
 }
 
 ID3D11ShaderResourceView* MediaTextureCache::GetSrv(const std::string& hash, bool is_banner, uint32_t now_ms,
@@ -1663,7 +1843,7 @@ ID3D11ShaderResourceView* MediaTextureCache::GetSrv(const std::string& hash, boo
     e.last_used_tick = ++lru_clock_;
     e.last_drawn_ms = GetTickCount64();
     if (out_is_animated) *out_is_animated = e.is_animated && !freeze_animations_;
-    if (freeze_animations_ || e.frames.size() == 1 || e.total_duration_ms == 0) {
+    if (freeze_animations_ || e.loading || e.frames.size() == 1 || e.total_duration_ms == 0) {
         return e.frames[0].srv;
     }
 
@@ -1685,71 +1865,23 @@ bool MediaTextureCache::HasChatPreview(const std::string& hash) const {
 
 bool MediaTextureCache::UploadChatPreview(const std::string& hash, const std::vector<uint8_t>& raw_bytes) {
     if (!device_ || hash.empty()) return false;
-    std::string key = "ch:" + hash;
-    auto existing = entries_.find(key);
-    if (existing != entries_.end()) {
-        existing->second.last_used_tick = ++lru_clock_;
-        return existing->second.ready;
+    const std::string key = "ch:" + hash;
+    if (auto it = entries_.find(key); it != entries_.end()) {
+        it->second.last_used_tick = ++lru_clock_;
+        return it->second.ready;
     }
-
-    Entry entry;
-    entry.last_used_tick = ++lru_clock_;
     DecodedMedia dec;
-    if (!raw_bytes.empty() && DecodeChatPreviewBytes(raw_bytes.data(), raw_bytes.size(), dec) && !dec.frames.empty()) {
-        entry.width = dec.width;
-        entry.height = dec.height;
-        entry.is_animated = dec.is_animated && (dec.frames.size() > 1);
-        entry.frames.reserve(dec.frames.size());
-
-        uint32_t total_ms = 0;
-        for (const auto& df : dec.frames) {
-            D3D11_TEXTURE2D_DESC td{};
-            td.Width = df.width;
-            td.Height = df.height;
-            td.MipLevels = 1;
-            td.ArraySize = 1;
-            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            td.SampleDesc.Count = 1;
-            td.Usage = D3D11_USAGE_IMMUTABLE;
-            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
-            D3D11_SUBRESOURCE_DATA init{};
-            init.pSysMem = df.rgba.data();
-            init.SysMemPitch = df.width * 4u;
-
-            ID3D11Texture2D* tex = nullptr;
-            ID3D11ShaderResourceView* srv = nullptr;
-            if (SUCCEEDED(device_->CreateTexture2D(&td, &init, &tex)) && tex) {
-                if (SUCCEEDED(device_->CreateShaderResourceView(tex, nullptr, &srv)) && srv) {
-                    entry.frames.push_back(GpuFrame{tex, srv, df.delay_ms});
-                    total_ms += df.delay_ms;
-                } else {
-                    tex->Release();
-                }
-            }
-        }
-        entry.total_duration_ms = std::max<uint32_t>(total_ms, 100u);
-        entry.ready = !entry.frames.empty();
-    }
-
-    bool ok = entry.ready;
-    if (ok) {
-        if (chat_sizes_.size() > 4000) chat_sizes_.clear();
-        chat_sizes_[hash] = {entry.width, entry.height};
-        entry.last_drawn_ms = GetTickCount64(); // acabou de ser pedida: não é solta antes de aparecer
-    }
-    entries_[key] = std::move(entry);
-    EvictIfNeeded();
-    return ok;
+    const bool ok = !raw_bytes.empty() && DecodeChatPreviewBytes(raw_bytes.data(), raw_bytes.size(), dec);
+    return UploadNow(key, hash, dec, ok);
 }
 
 ID3D11ShaderResourceView* MediaTextureCache::GetChatPreviewSrv(const std::string& hash, uint32_t now_ms,
-                                                               uint32_t* out_w, uint32_t* out_h) const {
+                                                               uint32_t* out_w, uint32_t* out_h, bool large) const {
     if (out_w) *out_w = 0;
     if (out_h) *out_h = 0;
     if (hash.empty()) return nullptr;
 
-    auto it = entries_.find("ch:" + hash);
+    auto it = entries_.find((large ? "cl:" : "ch:") + hash);
     if (it == entries_.end() || !it->second.ready || it->second.frames.empty()) return nullptr;
 
     const Entry& e = it->second;
@@ -1757,7 +1889,7 @@ ID3D11ShaderResourceView* MediaTextureCache::GetChatPreviewSrv(const std::string
     e.last_drawn_ms = GetTickCount64();
     if (out_w) *out_w = e.width;
     if (out_h) *out_h = e.height;
-    if (freeze_animations_ || e.frames.size() == 1 || e.total_duration_ms == 0) {
+    if (freeze_animations_ || e.loading || e.frames.size() == 1 || e.total_duration_ms == 0) {
         return e.frames[0].srv;
     }
     uint32_t t = now_ms % e.total_duration_ms;

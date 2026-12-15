@@ -60,7 +60,7 @@ private:
     uint32_t ResolveServerColorRgb(uint32_t guild_accent_rgb) const;
     ID3D11ShaderResourceView* ResolveMediaSrv(const std::string& hash, bool is_banner, uint32_t now_ms);
     ID3D11ShaderResourceView* ResolveChatPreviewSrv(const std::string& hash, uint32_t now_ms,
-                                                    uint32_t* out_w = nullptr, uint32_t* out_h = nullptr);
+                                                    uint32_t* out_w = nullptr, uint32_t* out_h = nullptr, bool large = false);
     void DrawUserAvatar(ImDrawList* dl, ImVec2 center, float radius, uint32_t accent_rgb,
                         const std::string& username, const std::string& avatar_hash,
                         ImFont* initials_font, uint32_t now_ms);

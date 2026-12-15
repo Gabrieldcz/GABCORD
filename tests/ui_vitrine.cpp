@@ -697,6 +697,7 @@ struct UiVitrine {
             QueryPerformanceFrequency(&f);
             v->ui.Init(nullptr, a.dev, a.ctx, &v->core);
             v->AparelhosInventados();
+            v->ui.media_cache_.SetSynchronous(true); // a imagem sai igual toda vez
             QueryPerformanceCounter(&t0);
             v->ui.ApplyThemeAndFonts(escala);
             ImGui_ImplDX11_CreateDeviceObjects();

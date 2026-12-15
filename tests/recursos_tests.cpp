@@ -13,6 +13,9 @@
 
 #include <imgui.h>
 
+#include <wincodec.h>
+
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -339,6 +342,95 @@ void TestEmojiNames() {
     RCHECK(ReplaceEmojiNames("a :fogo::FIRE: b") == "a " + fogo + fogo + " b", "Emoji por nome: :fogo: vira emoji ao enviar");
     RCHECK(ReplaceEmojiNames("`:fogo:` 12:100:30 a:b:c :nada:") == "`:fogo:` 12:100:30 a:b:c :nada:",
            "Emoji por nome: código, placar e nome que não existe ficam como estão");
+}
+
+// PNG de uma cor só, do tamanho pedido
+std::vector<uint8_t> TestPng(uint32_t w, uint32_t h) {
+    std::vector<uint8_t> out;
+    IWICImagingFactory* f = nullptr;
+    IStream* st = nullptr;
+    IWICBitmapEncoder* enc = nullptr;
+    IWICBitmapFrameEncode* fr = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) &&
+        SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &st)) && SUCCEEDED(f->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) &&
+        SUCCEEDED(enc->Initialize(st, WICBitmapEncoderNoCache)) && SUCCEEDED(enc->CreateNewFrame(&fr, nullptr)) &&
+        SUCCEEDED(fr->Initialize(nullptr)) && SUCCEEDED(fr->SetSize(w, h))) {
+        WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+        fr->SetPixelFormat(&fmt);
+        std::vector<uint8_t> px(static_cast<size_t>(w) * h * 4, 200);
+        fr->WritePixels(h, w * 4, static_cast<UINT>(px.size()), px.data());
+        fr->Commit();
+        enc->Commit();
+        HGLOBAL mem = nullptr;
+        STATSTG stat{};
+        if (SUCCEEDED(GetHGlobalFromStream(st, &mem)) && SUCCEEDED(st->Stat(&stat, STATFLAG_NONAME))) {
+            const auto* p = static_cast<const uint8_t*>(GlobalLock(mem));
+            out.assign(p, p + stat.cbSize.QuadPart);
+            GlobalUnlock(mem);
+        }
+    }
+    if (fr) fr->Release();
+    if (enc) enc->Release();
+    if (st) st->Release();
+    if (f) f->Release();
+    return out;
+}
+
+void TestPreviewWorker() {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const std::vector<uint8_t> big = TestPng(1600, 900);
+    DecodedMedia dec;
+    RCHECK(DecodeChatPreviewBytes(big.data(), big.size(), dec, 360, 260) && dec.width == 640 && dec.height == 360 &&
+               dec.frames[0].width == 360 && dec.frames[0].height == 203 && dec.frames[0].rgba[0] == 200,
+           "Fotos: textura do tamanho em que aparece, e o lugar na conversa continua o mesmo");
+    const std::vector<uint8_t> huge = TestPng(5000, 5000);
+    RCHECK(DecodeChatPreviewBytes(huge.data(), huge.size(), dec, 360, 260) && dec.frames[0].width == 260, "Fotos: imagem enorme abre reduzida");
+
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
+        MediaTextureCache c;
+        c.Init(dev);
+        std::atomic<int> reads{0};
+        std::atomic<bool> other_thread{true};
+        const std::thread::id me = std::this_thread::get_id();
+        c.SetLoader([&](const std::string& h, std::vector<uint8_t>& out) {
+            ++reads;
+            if (std::this_thread::get_id() == me) other_thread = false;
+            if (h == "sumiu") return false;
+            out = h == "ruim" ? std::vector<uint8_t>{1, 2, 3} : big;
+            return true;
+        });
+        // Como na tela: o que está visível é pedido de novo a cada quadro
+        const auto visible = [&] { for (const char* h : {"a", "b", "c", "ruim", "sumiu"}) c.Request(MediaKind::Preview, h, 360, 260); };
+        visible();
+        visible();
+        RCHECK(c.Busy() && c.IsLoading(MediaKind::Preview, "a") && !c.HasChatPreview("a"), "Fotos: pedir não espera abrir");
+        int frames_with_upload = 0;
+        size_t before = 0;
+        for (int i = 0; i < 2000 && c.Busy(); ++i) {
+            visible();
+            c.Pump(1, 0); // o mínimo por quadro: uma foto
+            if (c.GpuBytes() > before) ++frames_with_upload;
+            RCHECK(c.GpuBytes() - before <= 360u * 203u * 4u, "Fotos: o envio para a placa respeita o limite por quadro");
+            before = c.GpuBytes();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        RCHECK(!c.Busy() && frames_with_upload == 3 && c.GetChatPreviewSrv("a", 0) && c.GetChatPreviewSrv("c", 0) && other_thread,
+               "Fotos: abertas noutra thread, uma por quadro");
+        RCHECK(reads == 5 && c.HasChatPreview("ruim") && !c.GetChatPreviewSrv("ruim", 0) && !c.HasChatPreview("sumiu"),
+               "Fotos: a estragada não é tentada de novo; a que sumiu pode ser");
+        c.Request(MediaKind::Preview, "sumiu", 360, 260);
+        RCHECK(!c.Busy(), "Fotos: a que não deu para ler espera antes de tentar de novo");
+        c.TrimChatPreviews();
+        RCHECK(c.GpuBytes() == 0, "Fotos: conta de memória da placa volta a zero");
+        for (int i = 0; i < 50; ++i) c.Request(MediaKind::Preview, "x" + std::to_string(i), 360, 260);
+        c.Shutdown(); // fechar o app com fotos na fila não trava nem cai
+        RCHECK(!c.Busy(), "Fotos: fechar com fotos na fila");
+        ctx->Release();
+        dev->Release();
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
 }
 
 void TestImageToDib() {
@@ -751,6 +843,7 @@ int RunRecursosTests() {
     TestChatPreviewCache();
     TestChatTextSelection();
     TestEmojiNames();
+    TestPreviewWorker();
     TestImageToDib();
     TestFullDate();
     TestWrapSelection();

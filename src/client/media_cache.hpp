@@ -3,11 +3,18 @@
 #include <windows.h>
 #include <d3d11.h>
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace velox {
@@ -87,7 +94,11 @@ bool PrepareChatPreviewForUpload(const std::string& utf8_path, std::vector<uint8
 // - Avatares (is_banner == false): recortados num quadrado central, redimensionados e com máscara alfa circular suavizada
 // - Banners (is_banner == true): recorte de cobertura na proporção 320:112 e redimensionados de forma limpa
 bool DecodeMediaBytes(const uint8_t* bytes, size_t len, bool is_banner, DecodedMedia& out);
-bool DecodeChatPreviewBytes(const uint8_t* bytes, size_t len, DecodedMedia& out);
+// Prévia do chat: width/height saem com o tamanho natural dela (até 640 px, GIF até 420) e os quadros já reduzidos
+// para caber em max_w x max_h, o espaço que ela ocupa na tela (0 = sem reduzir)
+bool DecodeChatPreviewBytes(const uint8_t* bytes, size_t len, DecodedMedia& out, uint32_t max_w = 0, uint32_t max_h = 0);
+
+enum class MediaKind : uint8_t { Avatar, Banner, Preview, PreviewLarge }; // PreviewLarge: a foto aberta na tela inteira
 
 class MediaTextureCache {
 public:
@@ -104,6 +115,18 @@ public:
     // canal). Elas voltam do disco quando aparecerem de novo. Devolve quantas soltou.
     size_t DropIdleChatPreviews(uint32_t idle_ms);
     void SetMaxEntries(size_t max_entries);
+
+    // Abrir em segundo plano: ler do disco e descomprimir acontecem numa thread à parte; a interface só manda o
+    // resultado para a placa de vídeo, um pouco por quadro.
+    using Loader = std::function<bool(const std::string& hash, std::vector<uint8_t>& out_bytes)>;
+    void SetLoader(Loader loader) { loader_ = std::move(loader); }
+    void SetSynchronous(bool on) { synchronous_ = on; } // testes e vitrine: abre na hora
+    void Request(MediaKind kind, const std::string& hash, uint32_t max_w = 0, uint32_t max_h = 0);
+    bool IsLoading(MediaKind kind, const std::string& hash) const;
+    // Uma vez por quadro: recebe o que ficou pronto e envia para a placa até gastar max_bytes ou max_us
+    void Pump(size_t max_bytes = 3u * 1024u * 1024u, uint32_t max_us = 2500);
+    bool Busy() const { return !in_flight_.empty() || !uploads_.empty(); } // há algo prestes a aparecer
+    size_t GpuBytes() const { return gpu_bytes_; }
     size_t EntryCount() const { return entries_.size(); }
     size_t MaxEntries() const { return max_entries_; }
     void SetFreezeAnimations(bool freeze) { freeze_animations_ = freeze; }
@@ -120,7 +143,7 @@ public:
     bool HasChatPreview(const std::string& hash) const;
     bool UploadChatPreview(const std::string& hash, const std::vector<uint8_t>& raw_bytes);
     ID3D11ShaderResourceView* GetChatPreviewSrv(const std::string& hash, uint32_t now_ms,
-                                                uint32_t* out_w = nullptr, uint32_t* out_h = nullptr) const;
+                                                uint32_t* out_w = nullptr, uint32_t* out_h = nullptr, bool large = false) const;
     // Tamanho de uma foto que já foi aberta, mesmo depois de solta: o lugar dela no feed não muda enquanto recarrega
     bool ChatPreviewSize(const std::string& hash, uint32_t& out_w, uint32_t& out_h) const;
 
@@ -131,23 +154,62 @@ private:
         uint32_t delay_ms = 100;
     };
 
+    struct Job {
+        std::string key, hash;
+        MediaKind kind = MediaKind::Avatar;
+        uint32_t max_w = 0, max_h = 0;
+        uint64_t frame = 0; // último quadro em que ela foi pedida
+    };
+    struct Done {
+        Job job;
+        bool have_bytes = false;
+        DecodedMedia dec;
+    };
+    // A thread que abre as imagens. Só ela e a interface mexem aqui, sempre com `mtx`
+    struct Worker {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::vector<Job> queue;
+        std::vector<Done> done;
+        uint64_t frame = 0;
+        bool stop = false;
+        std::thread th;
+    };
+
     struct Entry {
         bool ready = false;
         bool is_animated = false;
         uint32_t width = 0;
         uint32_t height = 0;
         uint32_t total_duration_ms = 0;
+        size_t bytes = 0;
+        bool loading = false; // GIF que ainda está indo para a placa: mostra o primeiro quadro
         mutable uint64_t last_used_tick = 0;
         mutable uint64_t last_drawn_ms = 0; // 0 = ainda não foi para a tela
         std::vector<GpuFrame> frames;
     };
 
     static std::string MakeKey(const std::string& hash, bool is_banner);
-    static void ReleaseEntry(Entry& e);
+    static std::string KeyFor(MediaKind kind, const std::string& hash);
+    static bool Decode(const Job& job, const std::vector<uint8_t>& raw, DecodedMedia& out);
+    void ReleaseEntry(Entry& e);
+    bool AddFrame(Entry& e, const DecodedMediaFrame& df);
+    void Finish(const std::string& key, const std::string& hash, Entry&& e);
+    bool UploadNow(const std::string& key, const std::string& hash, DecodedMedia& dec, bool ok);
     void EvictIfNeeded();
+    void StopWorker();
+    static void WorkerMain(Worker* w, Loader loader);
 
     ID3D11Device* device_ = nullptr;
-    size_t max_entries_ = 36;
+    size_t max_entries_ = 160;
+    size_t gpu_bytes_ = 0;
+    Loader loader_;
+    bool synchronous_ = false;
+    std::unique_ptr<Worker> worker_;
+    std::unordered_set<std::string> in_flight_;
+    std::unordered_map<std::string, uint64_t> retry_at_; // não deu para ler: quando tentar de novo
+    struct Upload { std::string key, hash; DecodedMedia dec; size_t next = 0; };
+    std::vector<Upload> uploads_;
     bool freeze_animations_ = false;
     mutable uint64_t lru_clock_ = 0;
     std::unordered_map<std::string, Entry> entries_;
