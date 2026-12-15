@@ -3461,7 +3461,29 @@ SupabaseAuthResult VeloxServer::VerifySupabaseTokenCached(const AuthServerConfig
 
     SupabaseAuthResult ver = SupabaseVerifyAccessToken(cfg, token);
     if (ver.ok) {
-        SupabaseFetchOwnProfile(cfg, token, ver);
+        uint64_t checked_at = now;
+        if (!SupabaseFetchOwnProfile(cfg, token, ver)) {
+            // Token bom, mas o perfil não veio (rede, 5xx): ia para o cache sem o @ e sem a marca de dono, e a pessoa
+            // ficava 10 min sem elas. Usa o último perfil conhecido dela e consulta de novo na próxima conexão após 30 s
+            checked_at = now - kFreshMs + 30u * 1000u;
+            std::lock_guard<std::mutex> lk(sb_token_cache_mtx_);
+            const SbTokenCacheEntry* best = nullptr;
+            for (const auto& [k, e] : sb_token_cache_) {
+                if (e.result.user_uuid == ver.user_uuid && !e.result.handle.empty() &&
+                    (!best || e.verified_at_ms > best->verified_at_ms)) {
+                    best = &e;
+                }
+            }
+            if (best) {
+                ver.handle = best->result.handle;
+                ver.display_name = best->result.display_name;
+                ver.accent_color = best->result.accent_color;
+                ver.banner_color = best->result.banner_color;
+                ver.custom_status = best->result.custom_status;
+                ver.bio = best->result.bio;
+                ver.is_app_owner = best->result.is_app_owner && ver.email_verified;
+            }
+        }
         uint64_t exp_ms = JwtExpiryEpochMs(token);
         if (exp_ms == 0) exp_ms = now + kFallbackLifeMs;
         std::lock_guard<std::mutex> lk(sb_token_cache_mtx_);
@@ -3472,7 +3494,7 @@ SupabaseAuthResult VeloxServer::VerifySupabaseTokenCached(const AuthServerConfig
             }
             if (sb_token_cache_.size() >= 2048) sb_token_cache_.clear();
         }
-        sb_token_cache_[key] = SbTokenCacheEntry{ver, now, exp_ms};
+        sb_token_cache_[key] = SbTokenCacheEntry{ver, checked_at, exp_ms};
         return ver;
     }
     // 429 (limite de chamadas do plano grátis) não diz nada sobre o token: contava como recusa e derrubava quem já
