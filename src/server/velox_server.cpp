@@ -18,6 +18,7 @@
 #include <fstream>
 #include <random>
 #include <stdexcept>
+#include <tuple>
 
 namespace velox {
 
@@ -48,12 +49,28 @@ double ControlMessageCost(const std::string& type) {
         return 3.0;
     }
     if (type == "update_profile" || type == "set_profile_media") return 5.0;
+    // Login: senha (PBKDF2 de 100 mil voltas), e-mail de código e state_sync para todos. Um cliente normal
+    // manda um ou dois por conexão; em loop travava a VM inteira
+    if (type == "hello" || type.rfind("auth_", 0) == 0) return 25.0;
     if (type.rfind("soundboard_", 0) == 0) return 2.0;
     return 0.0;
 }
 
+// Cada um destes vira aviso para todo mundo (ou quadro-chave no streamer) e eram de graça: alternar "falando" em loop
+// fazia a VM mandar milhares de avisos por segundo. Balde próprio: baixar histórico e imagens nunca atrapalha a call
+bool IsCallControlMessage(const std::string& type) {
+    return type == "voice_state" || type == "set_presence" || type == "join_voice" || type == "leave_voice" ||
+           type == "start_stream" || type == "stop_stream" || type == "watch_stream" || type == "request_keyframe" ||
+           type == "stream_codec_fallback" || type == "camera_state" || type == "camera_view";
+}
+constexpr double kCallBucketMax = 240.0;
+constexpr double kCallBucketPerSec = 40.0;
+
 constexpr uint64_t kMaxUploadBytes = 100ULL * 1024ULL * 1024ULL;     // anexo: até 100 MB por arquivo
 constexpr uint64_t kUploadDiskReserve = 1024ULL * 1024ULL * 1024ULL; // sempre sobra 1 GB livre no disco
+constexpr uint32_t kPliMinGapMs = 120; // pedidos de quadro-chave ao mesmo streamer dentro deste tempo viram um só
+constexpr size_t kMergeFramesUpTo = 16u * 1024u; // quadros de controle na fila são juntados até este tamanho
+constexpr uint32_t kStateSyncMinGapMs = 150; // intervalo mínimo entre dois state_sync para todos
 constexpr uint32_t kBackupEveryMs = 10u * 60u * 1000u; // cópia .bak do último estado bom a cada 10 min
 
 // Lê um JSON do disco com cuidado: se o arquivo estiver corrompido, ele é renomeado para .corrupt-<ms>
@@ -443,7 +460,28 @@ bool VeloxServer::ApplyAccountsJson(const nlohmann::json& root) {
 }
 
 void VeloxServer::SaveAccountsLocked() {
-    if (accounts_file_.empty()) return;
+    // Só marca: a thread de manutenção grava em até ~100 ms, fora da trava. Antes cada login, perfil ou amizade
+    // esperava o disco (fsync) com a trava principal na mão, e ninguém mais era atendido nesse tempo
+    if (!accounts_file_.empty()) accounts_dirty_ = true;
+}
+
+void VeloxServer::FlushAccountsIfNeeded() {
+    std::string payload;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (!accounts_dirty_ || accounts_file_.empty()) return;
+        if (NowSteadyMs() - last_accounts_fail_ms_ < 1500u) return; // a última falhou: tenta de novo com calma
+        payload = BuildAccountsJsonLocked();
+        accounts_dirty_ = false;
+    }
+    if (!payload.empty() && !WriteAccountsFileToDisk(payload)) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        accounts_dirty_ = true;
+        last_accounts_fail_ms_ = NowSteadyMs();
+    }
+}
+
+std::string VeloxServer::BuildAccountsJsonLocked() {
     try {
         nlohmann::json root;
         root["next_account_id"] = next_account_id_;
@@ -475,22 +513,37 @@ void VeloxServer::SaveAccountsLocked() {
         }
         root["accounts"] = std::move(arr);
 
-        const std::string payload = root.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
-        std::lock_guard<std::mutex> dlk(disk_io_mtx_);
-        const uint32_t now_ms = NowSteadyMs();
-        if (now_ms - last_accounts_backup_ms_ >= kBackupEveryMs) {
-            // O arquivo atual foi gravado por nós (é bom): vira a cópia de segurança antes de ser trocado
-            last_accounts_backup_ms_ = now_ms;
-            std::error_code ec;
-            std::filesystem::copy_file(PathFromUtf8(accounts_file_), PathFromUtf8(accounts_file_ + ".bak"),
-                                       std::filesystem::copy_options::overwrite_existing, ec);
-        }
-        if (!WriteFileAtomicUtf8(accounts_file_, payload)) {
-            Log("[Server] ERRO: não consegui gravar o arquivo de contas (" + accounts_file_ + ").");
-        }
+        return root.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
     } catch (const std::exception& e) {
         Log(std::string("[Server] ERRO ao montar o arquivo de contas: ") + e.what());
+        return {};
     }
+}
+
+bool VeloxServer::AlreadySaved(const SavedFileMark& mark, const std::string& path, const std::string& payload) {
+    if (mark.size == 0 || mark.size != payload.size() || mark.hash != std::hash<std::string>{}(payload)) return false;
+    std::error_code ec;
+    return std::filesystem::file_size(PathFromUtf8(path), ec) == payload.size() && !ec; // apagado por fora: grava
+}
+
+bool VeloxServer::WriteAccountsFileToDisk(const std::string& payload) {
+    std::lock_guard<std::mutex> dlk(disk_io_mtx_);
+    if (AlreadySaved(saved_accounts_, accounts_file_, payload)) return true;
+    const uint32_t now_ms = NowSteadyMs();
+    if (now_ms - last_accounts_backup_ms_ >= kBackupEveryMs) {
+        // O arquivo atual foi gravado por nós (é bom): vira a cópia de segurança antes de ser trocado
+        last_accounts_backup_ms_ = now_ms;
+        std::error_code ec;
+        std::filesystem::copy_file(PathFromUtf8(accounts_file_), PathFromUtf8(accounts_file_ + ".bak"),
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+    }
+    if (WriteFileAtomicUtf8(accounts_file_, payload)) {
+        saved_accounts_ = {payload.size(), std::hash<std::string>{}(payload)};
+        return true;
+    }
+    saved_accounts_ = {};
+    Log("[Server] ERRO: não consegui gravar o arquivo de contas (" + accounts_file_ + ").");
+    return false;
 }
 
 void VeloxServer::SendFriendsSyncLocked(const std::shared_ptr<ClientSession>& session) {
@@ -590,14 +643,7 @@ void VeloxServer::KickOtherVoiceSessionsLocked(const std::shared_ptr<ClientSessi
         // O mute/ensurdecer do servidor acompanha a pessoa de um aparelho para o outro
         session->info.server_muted = session->info.server_muted || other->info.server_muted;
         session->info.server_deafened = session->info.server_deafened || other->info.server_deafened;
-        const uint32_t prev_watching = other->watching_streamer_id;
-        other->info.voice_guild_id = 0;
-        other->info.voice_channel_id = 0;
-        other->info.speaking = false;
-        other->info.streaming = false;
-        other->watching_streamer_id = 0;
-        SyncSfuRoutesLocked();
-        if (prev_watching != 0) NotifyStreamerViewerCountLocked(prev_watching);
+        LeaveVoiceLocked(*other);
         SendToClient(other, {{"type", "force_voice_disconnect"},
                              {"message", "Você entrou na call por outro aparelho."}});
         BroadcastPeerUpdateLocked(other->info);
@@ -705,7 +751,7 @@ void VeloxServer::CompleteAuthenticatedLoginLocked(const std::shared_ptr<ClientS
     for (uint64_t fid : acc.friends) {
         PushFriendsSyncForAccountLocked(fid);
     }
-    BroadcastStateSyncLocked();
+    BroadcastStateSyncLocked(session->peer_id); // o welcome dele já levou tudo isto
 }
 
 void VeloxServer::Log(const std::string& msg) {
@@ -781,11 +827,31 @@ void VeloxServer::CreateDefaultGuildIfEmptyLocked(uint32_t accent_color, bool en
     guilds_[g.info.id] = std::move(g);
 }
 
-void VeloxServer::LoadState() {
-    if (state_file_.empty()) return;
-    LoadJsonFileWithBackup(state_file_, "Estado do servidor",
-                           [this](const nlohmann::json& root) { return ApplyStateJson(root); },
-                           [this](const std::string& m) { Log(m); });
+bool VeloxServer::LoadState() {
+    if (state_file_.empty()) return false;
+    return LoadJsonFileWithBackup(state_file_, "Estado do servidor",
+                                  [this](const nlohmann::json& root) { return ApplyStateJson(root); },
+                                  [this](const std::string& m) { Log(m); });
+}
+
+size_t VeloxServer::CleanupOrphanUploads(const std::string& dir_utf8, const std::unordered_set<std::string>* known_ids) {
+    size_t removed = 0;
+    std::error_code ec;
+    const auto now = std::filesystem::file_time_type::clock::now();
+    for (std::filesystem::directory_iterator it(PathFromUtf8(dir_utf8), ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code fec;
+        if (!it->is_regular_file(fec)) continue;
+        const std::string ext = it->path().extension().string();
+        const bool part = ext == ".part";
+        if (!part && (ext != ".bin" || !known_ids)) continue;
+        const std::string id = it->path().stem().string();
+        if (id.size() != 32 || id.find_first_not_of("0123456789abcdef") != std::string::npos) continue;
+        if (!part && known_ids->count(id) > 0) continue;
+        const auto written = it->last_write_time(fec);
+        if (fec || now - written < (part ? std::chrono::hours(1) : std::chrono::hours(24 * 7))) continue;
+        if (std::filesystem::remove(it->path(), fec)) ++removed;
+    }
+    return removed;
 }
 
 bool VeloxServer::ApplyStateJson(const nlohmann::json& root) {
@@ -915,7 +981,7 @@ bool VeloxServer::ApplyStateJson(const nlohmann::json& root) {
     }
 }
 
-std::string VeloxServer::BuildStateJsonStringLocked() const {
+nlohmann::json VeloxServer::BuildStateJsonLocked() const {
     nlohmann::json root;
     root["next_guild_id"] = next_guild_id_;
     root["next_channel_id"] = next_channel_id_;
@@ -964,7 +1030,10 @@ std::string VeloxServer::BuildStateJsonStringLocked() const {
         for (const auto& [code, rev] : guild_cloud_revs_) revs[code] = rev;
         root["guild_cloud_revs"] = std::move(revs);
     }
+    return root;
+}
 
+std::string VeloxServer::DumpStateJson(const nlohmann::json& root) {
     // JSON compacto corta ~40% do tamanho do arquivo de estado e da CPU de serialização em relação a dump(2).
     // UTF-8 inválido vira U+FFFD em vez de lançar exceção (senão o estado nunca mais seria salvo)
     return root.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
@@ -982,7 +1051,7 @@ void VeloxServer::SaveStateNowLocked() {
     // Gravação síncrona: só na subida e no desligamento
     if (state_file_.empty()) return;
     try {
-        std::string payload = BuildStateJsonStringLocked();
+        std::string payload = DumpStateJson(BuildStateJsonLocked());
         state_dirty_ = false;
         state_flush_asap_ = false;
         if (!WriteStateFileToDisk(state_file_, payload)) {
@@ -996,6 +1065,7 @@ void VeloxServer::SaveStateNowLocked() {
 
 bool VeloxServer::WriteStateFileToDisk(const std::string& path, const std::string& payload) {
     std::lock_guard<std::mutex> dlk(disk_io_mtx_);
+    if (AlreadySaved(saved_state_, path, payload)) return true;
     const uint32_t now_ms = NowSteadyMs();
     if (now_ms - last_state_backup_ms_ >= kBackupEveryMs) {
         // O arquivo atual foi gravado por nós (é bom): vira a cópia de segurança antes de ser trocado
@@ -1004,7 +1074,9 @@ bool VeloxServer::WriteStateFileToDisk(const std::string& path, const std::strin
         std::filesystem::copy_file(PathFromUtf8(path), PathFromUtf8(path + ".bak"),
                                    std::filesystem::copy_options::overwrite_existing, ec);
     }
-    return WriteFileAtomicUtf8(path, payload);
+    const bool ok = WriteFileAtomicUtf8(path, payload);
+    saved_state_ = ok ? SavedFileMark{payload.size(), std::hash<std::string>{}(payload)} : SavedFileMark{};
+    return ok;
 }
 
 void VeloxServer::MarkStateDirtyLocked() {
@@ -1017,15 +1089,15 @@ void VeloxServer::MarkStateDirtyLocked() {
 
 void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
     if (state_file_.empty()) return;
-    std::string payload;
+    nlohmann::json root;
     std::string target_file;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         if (!state_dirty_) return;
         const uint32_t now_ms = NowSteadyMs();
-        if (!force && !state_flush_asap_ && (now_ms - state_dirty_since_ms_) < 1500u) return;
+        if (!force && !state_flush_asap_ && (now_ms - state_dirty_since_ms_) < state_flush_gap_ms_) return;
         try {
-            payload = BuildStateJsonStringLocked();
+            root = BuildStateJsonLocked();
             target_file = state_file_;
             state_dirty_ = false;
             state_flush_asap_ = false;
@@ -1037,14 +1109,27 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
             return;
         }
     }
-    // Faz a gravação atômica em disco totalmente FORA de state_mtx_ para chat e controle nunca travarem!
-    if (!target_file.empty() && !payload.empty() && !WriteStateFileToDisk(target_file, payload)) {
+    const uint32_t t0 = NowSteadyMs();
+    // Vira texto e vai para o disco totalmente FORA de state_mtx_ para chat e controle nunca travarem!
+    std::string payload;
+    try {
+        payload = DumpStateJson(root);
+    } catch (const std::exception&) {
+        payload.clear(); // sem memória agora: continua sujo e tenta de novo, sem derrubar o servidor
+    }
+    root = nullptr; // a árvore ocupa várias vezes o tamanho do texto: solta antes de gravar
+    if (payload.empty() || !WriteStateFileToDisk(target_file, payload)) {
         std::lock_guard<std::mutex> lk(state_mtx_);
         MarkStateDirtyLocked(); // continua sujo: tenta de novo daqui a 1,5 s
         if (ShouldNotifyLegacyClient("log:state-write", 60u * 1000u)) {
             Log("[Server] ERRO: não consegui gravar o estado em disco (" + target_file + "); vou tentar de novo.");
         }
     }
+    // O arquivo tem o histórico inteiro e era regravado a cada 1,5 s de conversa. A espera passa a ser 20x o que a
+    // gravação custou (no máximo 10 s): ela nunca ocupa mais que ~5% do tempo. Desligar o servidor grava na hora
+    const uint32_t cost_ms = NowSteadyMs() - t0;
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    state_flush_gap_ms_ = std::clamp<uint32_t>(cost_ms * 20u, 1500u, 10000u);
 }
 
 void VeloxServer::StoreMediaBlobLocked(const std::string& hash, std::string data_b64) {
@@ -1150,6 +1235,9 @@ void VeloxServer::SyncSfuRoutesLocked() {
         for (const auto& prev : sfu_routes_) {
             if (prev.peer_id == r.peer_id) {
                 r.udp_ep = prev.udp_ep;
+                r.last_udp_ms = prev.last_udp_ms;
+                r.last_pli_ms[0] = prev.last_pli_ms[0];
+                r.last_pli_ms[1] = prev.last_pli_ms[1];
                 break;
             }
         }
@@ -1159,6 +1247,7 @@ void VeloxServer::SyncSfuRoutesLocked() {
 }
 
 void VeloxServer::MarkGuildCloudDirtyLocked(uint64_t guild_id) {
+    if (single_guild_mode_) return; // idem QueueCloudMessageDirtyLocked: ninguém esvazia esta fila na VM
     auto it = guilds_.find(guild_id);
     if (it == guilds_.end() || it->second.info.invite_code.empty()) return;
     const std::string& code = it->second.info.invite_code;
@@ -1168,6 +1257,9 @@ void VeloxServer::MarkGuildCloudDirtyLocked(uint64_t guild_id) {
 
 void VeloxServer::QueueCloudMessageDirtyLocked(uint64_t guild_id, uint64_t channel_id,
                                                const ChatMessage& msg, bool deleted) {
+    // A fila da nuvem é esvaziada pelo app do PC que hospeda o grupo (PopDirtyCloudWork). O servidor dedicado
+    // (modo de grupo único) não tem quem esvazie: cada mensagem ficava na memória para sempre
+    if (single_guild_mode_) return;
     auto it = guilds_.find(guild_id);
     if (it == guilds_.end() || it->second.info.invite_code.empty() || channel_id == 0 || msg.id == 0) return;
     const std::string& code = it->second.info.invite_code;
@@ -1472,6 +1564,11 @@ bool VeloxServer::Start(uint16_t port, const std::string& state_file, const std:
         auth_config_.Load();
     }
     {
+        std::lock_guard<std::mutex> dlk(disk_io_mtx_);
+        saved_state_ = {};
+        saved_accounts_ = {};
+    }
+    {
         std::lock_guard<std::mutex> lk(state_mtx_);
         media_blobs_.clear();
         media_blob_order_.clear();
@@ -1484,8 +1581,18 @@ bool VeloxServer::Start(uint16_t port, const std::string& state_file, const std:
     }
     if (!start_empty) {
         LoadAccounts();
-        LoadState();
+        const bool loaded = LoadState();
         std::lock_guard<std::mutex> lk(state_mtx_);
+        {
+            // No PC a pasta de arquivos é dividida entre servidores com estados diferentes: lá só saem os .part
+            std::unordered_set<std::string> ids;
+#ifndef _WIN32
+            if (loaded) for (const auto& [fid, rec] : stored_files_) ids.insert(fid);
+#endif
+            (void)loaded;
+            const size_t n = CleanupOrphanUploads(GetServerFilesDirUtf8(), ids.empty() ? nullptr : &ids);
+            if (n > 0) Log("[Server] " + std::to_string(n) + " arquivo(s) abandonado(s) apagado(s) do disco.");
+        }
         CreateDefaultGuildIfEmptyLocked(default_accent_color, ensure_named_guild);
         if (single_guild_mode_ && !guilds_.empty()) {
             uint64_t keep_id = UINT64_MAX;
@@ -1532,6 +1639,7 @@ bool VeloxServer::Start(uint16_t port, const std::string& state_file, const std:
     running_.store(true);
     accept_thread_ = std::thread(&VeloxServer::AcceptLoop, this);
     udp_thread_ = std::thread(&VeloxServer::UdpLoop, this);
+    save_thread_ = std::thread(&VeloxServer::SaveLoop, this);
 
     Log("[Server] GABCORD Server ativo em TCP:" + std::to_string(tcp_port_) + " / UDP:" + std::to_string(udp_port_) +
         (tcp_listener_.IsDualStack() ? " (Dual-Stack IPv4+IPv6)" : " (IPv4)"));
@@ -1802,6 +1910,7 @@ void VeloxServer::Stop() {
     if (accept_thread_.joinable()) accept_thread_.join();
     if (pulse_thread_.joinable()) pulse_thread_.join();
     if (udp_thread_.joinable()) udp_thread_.join();
+    if (save_thread_.joinable()) save_thread_.join();
 
     std::vector<std::shared_ptr<ClientSession>> to_join;
     std::vector<std::shared_ptr<ConnectionWorker>> workers_to_join;
@@ -1828,7 +1937,11 @@ void VeloxServer::Stop() {
         conn_workers_.clear();
         pending_transfers_.clear();
         if (!guilds_.empty() || state_dirty_) SaveStateNowLocked();
-        if (!accounts_.empty()) SaveAccountsLocked();
+        if (!accounts_.empty() || accounts_dirty_) {
+            const std::string payload = BuildAccountsJsonLocked();
+            if (!payload.empty() && !accounts_file_.empty()) WriteAccountsFileToDisk(payload);
+            accounts_dirty_ = false;
+        }
     }
 
     for (auto& s : to_join) {
@@ -1864,11 +1977,34 @@ size_t VeloxServer::MediaBlobsBytes() const {
 
 std::shared_ptr<const std::string> VeloxServer::MakeWireFrame(const nlohmann::json& j) {
     // UTF-8 inválido vira U+FFFD: um texto ruim nunca derruba a thread que está mandando
-    std::string payload = j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-    if (payload.size() > kMaxTcpFrameBytes) return nullptr;
-    const uint32_t hdr[2] = {kTcpFrameMagic, static_cast<uint32_t>(payload.size())};
-    auto wire = std::make_shared<std::string>(reinterpret_cast<const char*>(hdr), sizeof(hdr));
-    *wire += payload;
+    // Serializa direto no quadro, depois do cabeçalho: sem a cópia extra (um state_sync ou histórico tem centenas de KB)
+    auto wire = std::make_shared<std::string>(sizeof(uint32_t) * 2, '\0');
+    nlohmann::detail::serializer<nlohmann::json> out(
+        nlohmann::detail::output_adapter<char, std::string>(*wire), ' ', nlohmann::json::error_handler_t::replace);
+    out.dump(j, false, false, 0);
+    const size_t payload = wire->size() - sizeof(uint32_t) * 2;
+    if (payload > kMaxTcpFrameBytes) return nullptr;
+    const uint32_t hdr[2] = {kTcpFrameMagic, static_cast<uint32_t>(payload)};
+    std::memcpy(wire->data(), hdr, sizeof(hdr));
+    return wire;
+}
+
+// Resposta do get_peer_media montada direto: a imagem (até 3 MB) era copiada três vezes e escapada caractere a
+// caractere com a trava do servidor na mão. hash já vem só com hexadecimal; nullptr = não é base64 puro (vai pelo JSON)
+static std::shared_ptr<const std::string> MakePeerMediaWire(const std::string& hash, const std::string& b64) {
+    const bool plain = std::all_of(b64.begin(), b64.end(), [](char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=';
+    });
+    if (!plain) return nullptr;
+    const std::string head = "{\"type\":\"peer_media\",\"hash\":\"" + hash + "\",\"data_b64\":\"";
+    const uint32_t payload = static_cast<uint32_t>(head.size() + b64.size() + 2);
+    const uint32_t hdr[2] = {kTcpFrameMagic, payload};
+    auto wire = std::make_shared<std::string>();
+    wire->reserve(sizeof(hdr) + payload);
+    wire->append(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    wire->append(head);
+    wire->append(b64);
+    wire->append("\"}");
     return wire;
 }
 
@@ -1878,11 +2014,19 @@ bool VeloxServer::SendToClient(const std::shared_ptr<ClientSession>& session, co
 }
 
 bool VeloxServer::SendWireToClient(const std::shared_ptr<ClientSession>& session,
-                                   const std::shared_ptr<const std::string>& wire) {
+                                   const std::shared_ptr<const std::string>& wire, bool is_state_sync) {
     if (!session || !wire || !session->alive.load()) return false;
     {
         std::lock_guard<std::mutex> lk(session->out_mtx);
         if (session->out_stop) return false;
+        if (is_state_sync) {
+            // O novo traz o estado inteiro: o que ainda estava na fila de um cliente lento não serve mais
+            for (auto it = session->out_q.begin(); it != session->out_q.end();) {
+                if (!it->state_sync) { ++it; continue; }
+                session->out_bytes -= it->wire->size();
+                it = session->out_q.erase(it);
+            }
+        }
         if (session->out_bytes + wire->size() > kMaxSessionOutBytes) {
             // Cliente parado há muito tempo: derruba só ele (o app reconecta sozinho). Só shutdown aqui:
             // a thread de leitura vê o erro e faz a limpeza (HandleDisconnect) sem travar quem chamou
@@ -1893,28 +2037,48 @@ bool VeloxServer::SendWireToClient(const std::shared_ptr<ClientSession>& session
             return false;
         }
         session->out_bytes += wire->size();
-        session->out_q.push_back(wire);
+        session->out_q.push_back({wire, is_state_sync});
     }
     session->out_cv.notify_one();
+    return true;
+}
+
+// Manda em pedaços de 16 KB (um registro TLS). O SendAll tem prazo total de 5 s por chamada: um quadro de 3 MB ou um
+// pedaço de 256 KB de arquivo derrubava quem tem internet lenta, mesmo recebendo sem parar
+static bool SendInPieces(TcpSocket& sock, const void* data, size_t len) {
+    constexpr size_t kPiece = 16u * 1024u;
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t off = 0; off < len; off += kPiece) {
+        if (!sock.SendAll(p + off, std::min(kPiece, len - off))) return false;
+    }
     return true;
 }
 
 void VeloxServer::SessionWriterLoop(std::shared_ptr<ClientSession> session) {
     for (;;) {
         std::shared_ptr<const std::string> frame;
+        std::string merged; // quadros pequenos seguidos saem juntos: um registro TLS e um send em vez de um por quadro
         {
             std::unique_lock<std::mutex> lk(session->out_mtx);
             session->out_cv.wait(lk, [&] { return session->out_stop || !session->out_q.empty(); });
             if (session->out_q.empty()) return; // parado e sem nada pendente
-            frame = std::move(session->out_q.front());
+            frame = std::move(session->out_q.front().wire);
             session->out_q.pop_front();
             session->out_bytes -= frame->size();
+            while (!session->out_q.empty() &&
+                   (merged.empty() ? frame->size() : merged.size()) + session->out_q.front().wire->size() <= kMergeFramesUpTo) {
+                if (merged.empty()) merged = *frame;
+                merged += *session->out_q.front().wire;
+                session->out_bytes -= session->out_q.front().wire->size();
+                session->out_q.pop_front();
+            }
             session->out_busy = true;
         }
         bool ok;
         {
             std::lock_guard<std::mutex> slk(session->send_mtx);
-            ok = session->tcp.SendAll(frame->data(), frame->size());
+            const std::string& out = merged.empty() ? *frame : merged;
+            ok = SendInPieces(session->tcp, out.data(), out.size());
         }
         {
             std::lock_guard<std::mutex> lk(session->out_mtx);
@@ -1965,7 +2129,8 @@ std::vector<PeerInfo> VeloxServer::SnapshotPeersLocked() const {
     std::vector<PeerInfo> out;
     out.reserve(sessions_.size());
     for (const auto& [id, s] : sessions_) {
-        if (s->alive.load()) {
+        // Quem ainda não fez login não aparece como "JogadorN" na lista de todo mundo
+        if (ReceivesBroadcastsLocked(*s)) {
             out.push_back(s->info);
         }
     }
@@ -1974,12 +2139,36 @@ std::vector<PeerInfo> VeloxServer::SnapshotPeersLocked() const {
     return out;
 }
 
-void VeloxServer::BroadcastStateSyncLocked() {
+void VeloxServer::BroadcastStateSyncLocked(uint32_t except_peer_id) {
+    // O primeiro sai na hora; os seguintes em menos de 150 ms viram um só. Quando a VM reinicia, todos reconectam
+    // juntos: eram N logins x N pessoas x estado inteiro, tudo com a trava do servidor na mão
+    const uint32_t now_ms = NowSteadyMs();
+    if (state_sync_pending_.load() || now_ms - last_state_sync_ms_ < kStateSyncMinGapMs) {
+        state_sync_pending_.store(true);
+        // O estado é montado na hora do envio: só quem recebeu o welcome da última mudança já está em dia
+        state_sync_pending_except_ = except_peer_id;
+        return;
+    }
+    SendStateSyncNowLocked(except_peer_id);
+}
+
+void VeloxServer::FlushPendingStateSync() {
+    if (!state_sync_pending_.load()) return;
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    if (!state_sync_pending_.load() || NowSteadyMs() - last_state_sync_ms_ < kStateSyncMinGapMs) return;
+    SendStateSyncNowLocked(state_sync_pending_except_);
+}
+
+void VeloxServer::SendStateSyncNowLocked(uint32_t except_peer_id) {
+    last_state_sync_ms_ = NowSteadyMs();
+    state_sync_pending_.store(false);
+    state_sync_pending_except_ = 0;
     // Quem enxerga o mesmo conjunto de servidores recebe exatamente o mesmo quadro: serializa uma vez por grupo
     const nlohmann::json peers = SnapshotPeersLocked();
     std::unordered_map<std::string, std::shared_ptr<const std::string>> by_view;
     for (const auto& [id, s] : sessions_) {
-        if (!s->alive.load()) continue;
+        // Conexão sem login não recebe a lista de grupos (nome, canais, membros, convite) nem a de pessoas
+        if (!ReceivesBroadcastsLocked(*s) || (except_peer_id != 0 && id == except_peer_id)) continue;
         std::vector<GuildInfo> vis = VisibleGuildsForLocked(*s);
         std::string key;
         key.reserve(vis.size() * 8);
@@ -1988,14 +2177,14 @@ void VeloxServer::BroadcastStateSyncLocked() {
         if (!wire) {
             wire = MakeWireFrame(nlohmann::json{{"type", "state_sync"}, {"guilds", std::move(vis)}, {"peers", peers}});
         }
-        SendWireToClient(s, wire);
+        SendWireToClient(s, wire, true);
     }
 }
 
 void VeloxServer::BroadcastPeerUpdateLocked(const PeerInfo& peer) {
     const auto wire = MakeWireFrame(nlohmann::json{{"type", "peer_update"}, {"peer", peer}});
     for (const auto& [id, s] : sessions_) {
-        if (s->alive.load()) SendWireToClient(s, wire);
+        if (ReceivesBroadcastsLocked(*s)) SendWireToClient(s, wire);
     }
 }
 
@@ -2005,7 +2194,8 @@ void VeloxServer::BroadcastToGuildMembersLocked(uint64_t guild_id, const nlohman
     const auto& sg = git->second;
     std::shared_ptr<const std::string> wire; // serializado só se alguém for receber
     for (const auto& [id, s] : sessions_) {
-        if (!s->alive.load() || (exclude_peer_id != 0 && id == exclude_peer_id)) continue;
+        // Sem login não recebe nada do grupo (antes um grupo aberto mandava o chat para qualquer conexão TLS)
+        if (!ReceivesBroadcastsLocked(*s) || (exclude_peer_id != 0 && id == exclude_peer_id)) continue;
         bool to_this = s->info.is_app_owner;
         if (!to_this) {
             if (s->account_id != 0 && IsAccountBannedLocked(sg, s->account_id)) continue;
@@ -2120,6 +2310,21 @@ void VeloxServer::EvictOverflowMessagesLocked(uint64_t channel_id) {
     }
 }
 
+size_t VeloxServer::CountPendingTransfersLocked(uint32_t peer_id, bool uploads) {
+    // Tira os vencidos (5 min sem começar) e conta os desta sessão na direção pedida
+    const int64_t now_ms = NowEpochMs();
+    size_t n = 0;
+    for (auto it = pending_transfers_.begin(); it != pending_transfers_.end();) {
+        if (now_ms > it->second.expires_ms) {
+            it = pending_transfers_.erase(it);
+            continue;
+        }
+        if (it->second.peer_id == peer_id && it->second.is_upload == uploads) ++n;
+        ++it;
+    }
+    return n;
+}
+
 void VeloxServer::ReapRetiredWorkersLocked() {
     for (auto it = conn_workers_.begin(); it != conn_workers_.end(); ) {
         if ((*it)->done.load()) {
@@ -2139,16 +2344,35 @@ void VeloxServer::ReapRetiredWorkersLocked() {
     }
 }
 
+void VeloxServer::SaveLoop() {
+    // Thread própria: um fsync demorado no disco da VM segurava a AcceptLoop, e com ela quem estava conectando e os
+    // avisos de estado para todos. Pedidos "já" saem em até ~100 ms; o resto com 1,5 s de atraso
+    while (running_.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        FlushDeferredStateIfNeeded(false);
+        FlushAccountsIfNeeded();
+    }
+}
+
 void VeloxServer::AcceptLoop() {
     uint32_t last_reap_ms = NowSteadyMs();
+    uint32_t last_sb_log_ms = last_reap_ms;
     // Pulso no Supabase logo ao subir e depois a cada 12 h (mantém o projeto grátis acordado mesmo sem ninguém entrar)
     uint32_t last_keepalive_ms = NowSteadyMs() - 12u * 3600u * 1000u + 60u * 1000u;
     while (running_.load()) {
         TcpSocket client_sock;
         Endpoint ep;
-        if (!tcp_listener_.Accept(client_sock, &ep, 100)) {
+        const bool accepted = tcp_listener_.Accept(client_sock, &ep, 100);
+        // Manutenção roda a cada volta, com ou sem conexão nova (antes só quando o Accept dava tempo esgotado:
+        // com conexões chegando sem parar, o estado nunca era gravado e as threads encerradas não eram recolhidas)
+        {
             const uint32_t now_ms = NowSteadyMs();
-            if (now_ms - last_keepalive_ms >= 12u * 3600u * 1000u) {
+            // Pulso que falhou (rede da VM ainda subindo, Supabase fora) tenta de novo em 30 min, não em 12 h
+            const uint32_t pulse_every_ms = pulse_failed_.load() ? 30u * 60u * 1000u : 12u * 3600u * 1000u;
+            if (const uint32_t used = sb_last_profile_ms_.load(); used != 0 && now_ms - used < now_ms - last_keepalive_ms) {
+                last_keepalive_ms = used; // alguém entrou e o banco já foi usado: o pulso seria uma chamada à toa
+            }
+            if (now_ms - last_keepalive_ms >= pulse_every_ms) {
                 last_keepalive_ms = now_ms;
                 AuthServerConfig cfg_copy;
                 {
@@ -2161,9 +2385,16 @@ void VeloxServer::AcceptLoop() {
                     pulse_thread_ = std::thread([this, cfg_copy]() {
                         int st = 0;
                         const bool ok = SupabaseKeepalivePing(cfg_copy, &st);
+                        pulse_failed_.store(!ok);
                         Log(std::string("[Supabase] Pulso de atividade: ") + (ok ? "ok" : "falhou") + " (HTTP " + std::to_string(st) + ")");
                     });
                 }
+            }
+            if (now_ms - last_sb_log_ms >= 24u * 3600u * 1000u) {
+                last_sb_log_ms = now_ms;
+                const uint32_t calls = sb_calls_.exchange(0), saved = sb_saved_.exchange(0);
+                Log("[Supabase] Últimas 24 h: " + std::to_string(calls) + " login(s) consultado(s), " +
+                    std::to_string(saved) + " respondido(s) sem consultar.");
             }
             if (now_ms - last_reap_ms >= 1500u) {
                 last_reap_ms = now_ms;
@@ -2171,10 +2402,9 @@ void VeloxServer::AcceptLoop() {
                 ReapRetiredWorkersLocked();
                 if (soundboard_index_dirty_) SaveSoundboardIndexLocked();
             }
-            // Gravação do estado fora da trava (pedidos "já" saem em até ~100 ms; o resto com 1,5 s de atraso)
-            FlushDeferredStateIfNeeded(false);
-            continue;
+            FlushPendingStateSync();
         }
+        if (!accepted) continue;
         if (!running_.load()) break;
 
         auto cw = std::make_shared<ConnectionWorker>();
@@ -2329,6 +2559,28 @@ void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
     cw->done.store(true);
 }
 
+void VeloxServer::PaceDownload(size_t bytes) {
+    bool in_call = false;
+    {
+        const uint32_t now_ms = NowSteadyMs();
+        std::lock_guard<std::mutex> slk(sfu_mtx_);
+        for (const auto& r : sfu_routes_) {
+            if (r.voice_channel_id != 0 && CanReceiveMedia(r, now_ms)) { in_call = true; break; }
+        }
+    }
+    if (!in_call) return;
+    constexpr double kBytesPerSec = 4.0 * 1024.0 * 1024.0;
+    std::chrono::steady_clock::time_point until;
+    {
+        std::lock_guard<std::mutex> lk(pace_mtx_);
+        const auto now = std::chrono::steady_clock::now();
+        if (pace_next_ < now) pace_next_ = now;
+        pace_next_ += std::chrono::microseconds(static_cast<int64_t>(static_cast<double>(bytes) * 1e6 / kBytesPerSec));
+        until = pace_next_;
+    }
+    std::this_thread::sleep_until(until);
+}
+
 void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
     uint8_t hdr[72]{};
     if (!sock.RecvExact(hdr, sizeof(hdr), 10000)) return;
@@ -2375,7 +2627,8 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
             return;
         }
 #else
-        int fd = ::open(part_p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        // O_CLOEXEC: sem ele o yt-dlp do bot herdava o arquivo aberto e o disco não era liberado ao apagar
+        int fd = ::open(part_p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd < 0) {
             uint8_t fail = 0;
             sock.SendAll(&fail, 1);
@@ -2463,8 +2716,27 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
             return;
         }
 
+        // O mesmo arquivo de novo (meme repostado, vídeo mandado em dois canais): aponta para a cópia que já está no
+        // disco em vez de guardar outra. Cada mensagem tem o próprio nome, então apagar uma não afeta a outra
+        bool linked = false;
+        if (xfer.size_bytes > 0) {
+            std::string twin;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                for (const auto& [fid, rec] : stored_files_) {
+                    if (rec.size_bytes == xfer.size_bytes && rec.sha256 == sha_hex) { twin = rec.disk_path; break; }
+                }
+            }
+            std::error_code ec;
+            if (!twin.empty() && std::filesystem::file_size(PathFromUtf8(twin), ec) == xfer.size_bytes && !ec) {
+                std::filesystem::create_hard_link(PathFromUtf8(twin), final_p, ec);
+                linked = !ec;
+                if (linked) std::filesystem::remove(part_p, ec);
+            }
+        }
+
 #ifdef _WIN32
-        if (!MoveFileExW(part_p.c_str(), final_p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (!linked && !MoveFileExW(part_p.c_str(), final_p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             DeleteFileW(part_p.c_str());
             uint8_t fail = 0;
             sock.SendAll(&fail, 1);
@@ -2472,7 +2744,7 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
         }
         std::string disk_utf8 = GetServerFilesDirUtf8() + "\\" + xfer.file_id + ".bin";
 #else
-        if (std::rename(part_p.c_str(), final_p.c_str()) != 0) {
+        if (!linked && std::rename(part_p.c_str(), final_p.c_str()) != 0) {
             ::unlink(part_p.c_str());
             uint8_t fail = 0;
             sock.SendAll(&fail, 1);
@@ -2512,10 +2784,25 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
 
                 std::string author_name = "Jogador";
                 uint32_t author_color = 0x5865F2u;
+                // Quem pediu o envio pode ter reconectado (celular trocando de rede) ou fechado o app no meio:
+                // a sessão do pedido, senão outra sessão da mesma conta, senão o cadastro de membro do grupo
+                std::shared_ptr<ClientSession> author_sess;
                 auto sit = sessions_.find(xfer.peer_id);
-                if (sit != sessions_.end()) {
-                    author_name = sit->second->info.username;
-                    author_color = ResolveMemberDisplayColor(git->second.info, sit->second->info);
+                if (sit != sessions_.end() && sit->second->account_id == xfer.account_id) author_sess = sit->second;
+                if (!author_sess && xfer.account_id != 0) {
+                    const auto others = AccountSessionsLocked(xfer.account_id);
+                    if (!others.empty()) author_sess = others.front();
+                }
+                if (author_sess) {
+                    author_name = author_sess->info.username;
+                    author_color = ResolveMemberDisplayColor(git->second.info, author_sess->info);
+                } else if (xfer.account_id != 0) {
+                    for (const auto& m : git->second.info.members) {
+                        if (m.account_id != xfer.account_id) continue;
+                        if (!m.username.empty()) author_name = m.username;
+                        author_color = ResolveMemberDisplayColor(git->second.info, m.account_id, m.is_app_owner, m.accent_color);
+                        break;
+                    }
                 }
 
                 ChatAttachment att{};
@@ -2599,7 +2886,7 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
         }
         uint64_t total_sz = static_cast<uint64_t>(li.QuadPart);
 #else
-        int fd = ::open(PathFromUtf8(disk_path).c_str(), O_RDONLY);
+        int fd = ::open(PathFromUtf8(disk_path).c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
             uint8_t fail = 0;
             sock.SendAll(&fail, 1);
@@ -2627,18 +2914,20 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
         }
 
         uint64_t remaining = total_sz;
+        buf.resize(64u * 1024u); // pedaços pequenos: com o limite da call, o envio sai espaçado em vez de em rajadas
         while (remaining > 0 && running_.load()) {
+            PaceDownload(static_cast<size_t>(std::min<uint64_t>(remaining, buf.size())));
 #ifdef _WIN32
             DWORD want = static_cast<DWORD>(std::min<uint64_t>(remaining, buf.size()));
             DWORD got = 0;
             if (!ReadFile(hf, buf.data(), want, &got, nullptr) || got == 0) break;
-            if (!sock.SendAll(buf.data(), static_cast<size_t>(got))) break;
+            if (!SendInPieces(sock, buf.data(), static_cast<size_t>(got))) break;
             remaining -= static_cast<uint64_t>(got);
 #else
             size_t want = static_cast<size_t>(std::min<uint64_t>(remaining, buf.size()));
             ssize_t got = ::read(fd, buf.data(), want);
             if (got <= 0) break;
-            if (!sock.SendAll(buf.data(), static_cast<size_t>(got))) break;
+            if (!SendInPieces(sock, buf.data(), static_cast<size_t>(got))) break;
             remaining -= static_cast<uint64_t>(got);
 #endif
         }
@@ -2655,7 +2944,9 @@ void VeloxServer::ClientLoop(std::shared_ptr<ClientSession> session) {
     session->rate_last_ms = NowSteadyMs();
     while (running_.load() && session->alive.load()) {
         nlohmann::json msg;
-        int r = session->tcp.RecvJsonFrame(msg, 150);
+        // Mensagem, queda e desligamento acordam na hora; o tempo só serve para o prazo de login. Com 150 ms, cada
+        // pessoa parada acordava a CPU da VM ~7 vezes por segundo
+        int r = session->tcp.RecvJsonFrame(msg, session->greeted ? 2000 : 250);
         if (r == 0) {
             // Conectou e não mandou hello/login em 20 s: cai (não segura vaga de conexão)
             if (!session->greeted && static_cast<int32_t>(NowSteadyMs() - login_deadline_ms) >= 0) break;
@@ -2693,6 +2984,8 @@ void VeloxServer::HandleDisconnect(const std::shared_ptr<ClientSession>& session
     session->tcp.Close();
 
     std::lock_guard<std::mutex> lk(state_mtx_);
+    // Quem nunca fez login não aparecia para ninguém: a saída dele não precisa de state_sync para todos
+    const bool was_visible = session->authenticated || allow_guests_for_testing_;
     uint32_t pid = session->peer_id;
     uint64_t aid = session->account_id;
     uint32_t prev_watching = session->watching_streamer_id;
@@ -2713,6 +3006,7 @@ void VeloxServer::HandleDisconnect(const std::shared_ptr<ClientSession>& session
             for (auto& m : git->second.info.members) {
                 if (m.account_id == aid) {
                     m.last_seen_ms = now_ms;
+                    MarkStateDirtyLocked(); // sem isto o "visto por último" voltava no tempo ao reiniciar o servidor
                     break;
                 }
             }
@@ -2727,7 +3021,7 @@ void VeloxServer::HandleDisconnect(const std::shared_ptr<ClientSession>& session
     if (prev_watching != 0) {
         NotifyStreamerViewerCountLocked(prev_watching);
     }
-    if (running_.load()) {
+    if (running_.load() && was_visible) {
         if (aid != 0) {
             auto ait = accounts_.find(aid);
             if (ait != accounts_.end()) {
@@ -2738,7 +3032,7 @@ void VeloxServer::HandleDisconnect(const std::shared_ptr<ClientSession>& session
         }
         BroadcastStateSyncLocked();
     }
-    Log("[Server] Desconectado: " + uname + " (#" + std::to_string(pid) + ")");
+    if (was_visible) Log("[Server] Desconectado: " + uname + " (#" + std::to_string(pid) + ")");
 }
 
 void VeloxServer::HandleAuthRegister(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
@@ -2897,6 +3191,59 @@ void VeloxServer::HandleAuthResendCode(const std::shared_ptr<ClientSession>& ses
         {"email", email},
         {"message", "Novo código enviado para " + email + "."}
     });
+}
+
+void VeloxServer::HandleAuthLogin(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
+    const std::string email_or_handle = NormalizeEmail(msg.value("email", std::string{}));
+    const std::string handle_key = NormalizeHandle(msg.value("email", std::string{}));
+    const std::string password = msg.value("password", std::string{});
+    auto bad_login = [&]() {
+        SendToClient(session, nlohmann::json{
+            {"type", "auth_result"}, {"ok", false}, {"needs_verification", false},
+            {"message", "E-mail ou senha inválidos."}
+        });
+    };
+
+    // 1. Acha a conta e copia o hash da senha (rápido, na trava)
+    uint64_t aid = 0;
+    std::string stored_hash;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        for (const auto& [id, acc] : accounts_) {
+            if (acc.email == email_or_handle || (!handle_key.empty() && acc.handle == handle_key)) {
+                aid = id;
+                stored_hash = acc.password_hash;
+                break;
+            }
+        }
+    }
+    // 2. PBKDF2 de 100 mil voltas FORA de state_mtx_ (na VM de 1/8 de OCPU leva quase 1 s: antes travava chat e voz)
+    if (aid == 0 || stored_hash.empty() || !VerifyPasswordPbkdf2(password, stored_hash)) {
+        bad_login();
+        return;
+    }
+
+    // 3. Confirma que a conta não mudou de senha nesse meio-tempo e completa o login
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    auto it = accounts_.find(aid);
+    if (it == accounts_.end() || it->second.password_hash != stored_hash) {
+        bad_login();
+        return;
+    }
+    StoredAccount& found = it->second;
+    if (!found.email_verified) {
+        SendToClient(session, nlohmann::json{
+            {"type", "auth_result"}, {"ok", false}, {"needs_verification", true},
+            {"email", found.email},
+            {"message", "Confirme o código de 6 dígitos enviado para " + found.email + "."}
+        });
+        return;
+    }
+
+    std::string raw_tok = GenerateRandomHexToken(32);
+    found.session_token_hash = Sha256Hex(raw_tok);
+    SaveAccountsLocked();
+    CompleteAuthenticatedLoginLocked(session, found, raw_tok);
 }
 
 void VeloxServer::HandleAuthGoogle(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
@@ -3091,18 +3438,51 @@ void VeloxServer::SendUpdateOfferLocked(const std::shared_ptr<ClientSession>& se
     });
 }
 
+bool VeloxServer::IsHopelessSupabaseToken(const std::string& token, uint64_t now_ms) {
+    if (token.size() < 20 || token.size() > 16384) return true;
+    size_t dots = 0;
+    for (char c : token) {
+        const bool b64url = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+        if (c == '.') ++dots;
+        else if (!b64url && c != '=') return true;
+    }
+    if (dots != 2) return true;
+    const uint64_t exp_ms = JwtExpiryEpochMs(token); // 0 = sem "exp" legível: deixa o Supabase decidir
+    return exp_ms != 0 && now_ms > exp_ms + 120000u;
+}
+
 SupabaseAuthResult VeloxServer::VerifySupabaseTokenCached(const AuthServerConfig& cfg, const std::string& token) {
+    struct Counter { // conta como evitada toda resposta que não chegou a consultar
+        std::atomic<uint32_t>* to;
+        ~Counter() { to->fetch_add(1, std::memory_order_relaxed); }
+    } count{&sb_saved_};
     // Cache por sha256(token): reconexões não consultam o Supabase de novo por até 10 min (ou até o token vencer).
     // Se o Supabase estiver fora do ar, aceita o token que já foi validado e ainda não venceu
     constexpr uint64_t kFreshMs = 10ull * 60ull * 1000ull;
     constexpr uint64_t kFallbackLifeMs = 60ull * 60ull * 1000ull; // sem "exp" legível: vale 1 h desde a validação
     const std::string key = Sha256Hex(token);
     const uint64_t now = NowEpochMs();
+    if (IsHopelessSupabaseToken(token, now)) {
+        // App com a sessão vencida fica tentando reconectar: cada tentativa gastava uma chamada só para ouvir "não"
+        SupabaseAuthResult no{};
+        no.http_status = 401;
+        no.error = "Token vencido ou inválido.";
+        return no;
+    }
     SupabaseAuthResult cached{};
     bool have = false;
     uint64_t verified_at = 0, expires_at = 0;
     {
         std::lock_guard<std::mutex> lk(sb_token_cache_mtx_);
+        if (auto rit = sb_refused_until_.find(key); rit != sb_refused_until_.end()) {
+            if (now < rit->second) {
+                SupabaseAuthResult no{};
+                no.http_status = 401;
+                no.error = "Token recusado há pouco.";
+                return no;
+            }
+            sb_refused_until_.erase(rit);
+        }
         auto it = sb_token_cache_.find(key);
         if (it != sb_token_cache_.end()) {
             if (now >= it->second.expires_at_ms) {
@@ -3117,9 +3497,34 @@ SupabaseAuthResult VeloxServer::VerifySupabaseTokenCached(const AuthServerConfig
     }
     if (have && now - verified_at < kFreshMs) return cached;
 
+    count.to = &sb_calls_;
     SupabaseAuthResult ver = SupabaseVerifyAccessToken(cfg, token);
     if (ver.ok) {
-        SupabaseFetchOwnProfile(cfg, token, ver);
+        uint64_t checked_at = now;
+        if (SupabaseFetchOwnProfile(cfg, token, ver)) {
+            sb_last_profile_ms_.store(std::max(1u, NowSteadyMs()));
+        } else {
+            // Token bom, mas o perfil não veio (rede, 5xx): ia para o cache sem o @ e sem a marca de dono, e a pessoa
+            // ficava 10 min sem elas. Usa o último perfil conhecido dela e consulta de novo na próxima conexão após 30 s
+            checked_at = now - kFreshMs + 30u * 1000u;
+            std::lock_guard<std::mutex> lk(sb_token_cache_mtx_);
+            const SbTokenCacheEntry* best = nullptr;
+            for (const auto& [k, e] : sb_token_cache_) {
+                if (e.result.user_uuid == ver.user_uuid && !e.result.handle.empty() &&
+                    (!best || e.verified_at_ms > best->verified_at_ms)) {
+                    best = &e;
+                }
+            }
+            if (best) {
+                ver.handle = best->result.handle;
+                ver.display_name = best->result.display_name;
+                ver.accent_color = best->result.accent_color;
+                ver.banner_color = best->result.banner_color;
+                ver.custom_status = best->result.custom_status;
+                ver.bio = best->result.bio;
+                ver.is_app_owner = best->result.is_app_owner && ver.email_verified;
+            }
+        }
         uint64_t exp_ms = JwtExpiryEpochMs(token);
         if (exp_ms == 0) exp_ms = now + kFallbackLifeMs;
         std::lock_guard<std::mutex> lk(sb_token_cache_mtx_);
@@ -3130,20 +3535,25 @@ SupabaseAuthResult VeloxServer::VerifySupabaseTokenCached(const AuthServerConfig
             }
             if (sb_token_cache_.size() >= 2048) sb_token_cache_.clear();
         }
-        sb_token_cache_[key] = SbTokenCacheEntry{ver, now, exp_ms};
+        sb_token_cache_[key] = SbTokenCacheEntry{ver, checked_at, exp_ms};
         return ver;
     }
-    const bool outage = ver.http_status == 0 || ver.http_status >= 500;
+    // 429 (limite de chamadas do plano grátis) não diz nada sobre o token: contava como recusa e derrubava quem já
+    // estava validado justo quando havia muita gente reconectando
+    const bool outage = ver.http_status == 0 || ver.http_status == 429 || ver.http_status >= 500;
     if (have && outage && now < expires_at) {
         if (ShouldNotifyLegacyClient("log:sb-outage", 60u * 1000u)) {
             Log("[Supabase] Fora do ar (" + ver.error + "): aceitando tokens validados recentemente.");
         }
         return cached;
     }
-    if (have) {
-        // O Supabase respondeu que o token não vale mais (ex.: sessão revogada): sai do cache
+    if (!outage) {
+        // O Supabase respondeu que o token não vale (ex.: sessão revogada): sai do cache, e as tentativas seguintes
+        // do app com o mesmo token são recusadas aqui por 1 min, sem outra chamada
         std::lock_guard<std::mutex> lk(sb_token_cache_mtx_);
         sb_token_cache_.erase(key);
+        if (sb_refused_until_.size() >= 1024) sb_refused_until_.clear();
+        sb_refused_until_[key] = now + 60u * 1000u;
     }
     return ver;
 }
@@ -3276,7 +3686,7 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
     };
     SendToClient(session, welcome);
     SendUpdateOfferLocked(session);
-    BroadcastStateSyncLocked();
+    BroadcastStateSyncLocked(session->peer_id); // o welcome dele já levou tudo isto
     Log("[Server] Conectado: " + session->info.username + " (#" + std::to_string(session->peer_id) + ")" +
         (session->info.is_app_owner ? " [DONO DO APP]" : "") +
         " v" + (session->app_version.empty() ? std::string("1.1") : session->app_version));
@@ -3322,6 +3732,15 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         session->rate_tokens -= cost;
     }
 
+    if (IsCallControlMessage(type)) {
+        const uint32_t now_ms = NowSteadyMs();
+        session->call_tokens = std::min(kCallBucketMax, session->call_tokens + (now_ms - session->call_tokens_ms) *
+                                                                                   (kCallBucketPerSec / 1000.0));
+        session->call_tokens_ms = now_ms;
+        if (session->call_tokens < 1.0) return;
+        session->call_tokens -= 1.0;
+    }
+
     // Heartbeat leve de aplicação via TCP, sem lock (evita quedas de TCP ocioso por NAT/roteador durante calls longas)
     if (type == "keepalive") {
         SendToClient(session, nlohmann::json{{"type", "keepalive_ack"}});
@@ -3333,6 +3752,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     if (type == "auth_register") { HandleAuthRegister(session, msg); return; }
     if (type == "auth_resend_code") { HandleAuthResendCode(session, msg); return; }
     if (type == "auth_google") { HandleAuthGoogle(session, msg); return; }
+    if (type == "auth_login") { HandleAuthLogin(session, msg); return; }
 
     std::lock_guard<std::mutex> lk(state_mtx_);
 
@@ -3380,41 +3800,6 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         return;
     }
 
-    if (type == "auth_login") {
-        std::string email_or_handle = NormalizeEmail(msg.value("email", std::string{}));
-        std::string handle_key = NormalizeHandle(msg.value("email", std::string{}));
-        std::string password = msg.value("password", std::string{});
-
-        StoredAccount* found = nullptr;
-        for (auto& [id, acc] : accounts_) {
-            if (acc.email == email_or_handle || (!handle_key.empty() && acc.handle == handle_key)) {
-                found = &acc;
-                break;
-            }
-        }
-        if (!found || found->password_hash.empty() || !VerifyPasswordPbkdf2(password, found->password_hash)) {
-            SendToClient(session, nlohmann::json{
-                {"type", "auth_result"}, {"ok", false}, {"needs_verification", false},
-                {"message", "E-mail ou senha inválidos."}
-            });
-            return;
-        }
-        if (!found->email_verified) {
-            SendToClient(session, nlohmann::json{
-                {"type", "auth_result"}, {"ok", false}, {"needs_verification", true},
-                {"email", found->email},
-                {"message", "Confirme o código de 6 dígitos enviado para " + found->email + "."}
-            });
-            return;
-        }
-
-        std::string raw_tok = GenerateRandomHexToken(32);
-        found->session_token_hash = Sha256Hex(raw_tok);
-        SaveAccountsLocked();
-        CompleteAuthenticatedLoginLocked(session, *found, raw_tok);
-        return;
-    }
-
     if (type == "auth_session") {
         std::string raw_tok = msg.value("session_token", std::string{});
         std::string tok_hash = raw_tok.empty() ? std::string{} : Sha256Hex(raw_tok);
@@ -3454,10 +3839,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         session->account_id = 0;
         session->info.account_id = 0;
         session->info.is_app_owner = false;
-        session->info.voice_guild_id = 0;
-        session->info.voice_channel_id = 0;
-        session->info.streaming = false;
-        SyncSfuRoutesLocked();
+        LeaveVoiceLocked(*session);
         BroadcastStateSyncLocked();
         return;
     }
@@ -3482,6 +3864,10 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     if (HandleExtrasMessageLocked(session, type, msg)) return;
 
     if (type == "update_profile") {
+        const auto look = [](const PeerInfo& p) {
+            return std::make_tuple(p.username, p.accent_color, p.banner_color, p.custom_status, p.bio);
+        };
+        const auto before = look(session->info);
         session->info.username = SanitizeName(msg.value("username", session->info.username), 32, "Jogador");
         session->info.accent_color = msg.value("accent_color", session->info.accent_color) & 0xFFFFFFu;
         if (msg.contains("banner_color")) {
@@ -3492,6 +3878,11 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         }
         if (msg.contains("bio")) {
             session->info.bio = SanitizeMultiline(msg.value("bio", std::string{}), 240);
+        }
+        if (look(session->info) == before) {
+            // Perfil igual (o app reenvia ao abrir e ao fechar a tela de perfil): não grava nem avisa todo mundo
+            SendToClient(session, nlohmann::json{{"type", "peer_update"}, {"peer", session->info}});
+            return;
         }
         if (session->authenticated && session->account_id != 0) {
             auto ait = accounts_.find(session->account_id);
@@ -3515,6 +3906,8 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
 
     if (type == "set_presence") {
         int pr = std::clamp(msg.value("presence", 0), 0, 3);
+        // Mesma presença de antes (o app reenvia ao voltar do ausente): nada para avisar
+        if (session->info.presence == static_cast<PresenceStatus>(pr)) return;
         session->info.presence = static_cast<PresenceStatus>(pr);
         BroadcastPeerUpdateLocked(session->info);
         return;
@@ -3595,7 +3988,13 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             SendToClient(session, {{"type", "error"}, {"message", "Você não pode adicionar a si mesmo."}});
             return;
         }
-        StoredAccount& self = accounts_[session->account_id];
+        // Conta da nuvem (Supabase) não está em accounts_: o operator[] criava um registro vazio (id 0) no arquivo
+        auto self_it = accounts_.find(session->account_id);
+        if (self_it == accounts_.end()) {
+            SendToClient(session, {{"type", "error"}, {"message", "Sua conta não tem lista de amigos neste servidor."}});
+            return;
+        }
+        StoredAccount& self = self_it->second;
         if (self.friends.count(target->id) > 0) {
             SendToClient(session, {{"type", "error"}, {"message", "@" + target->handle + " já é seu amigo."}});
             return;
@@ -3622,8 +4021,9 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         uint64_t target_aid = msg.value("account_id", uint64_t{0});
         bool accept = msg.value("accept", false);
         auto tit = accounts_.find(target_aid);
-        if (tit == accounts_.end()) return;
-        StoredAccount& self = accounts_[session->account_id];
+        auto self_it = accounts_.find(session->account_id);
+        if (tit == accounts_.end() || self_it == accounts_.end()) return;
+        StoredAccount& self = self_it->second;
         StoredAccount& other = tit->second;
 
         if (accept && self.incoming_requests.count(target_aid) > 0) {
@@ -3647,7 +4047,9 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         if (!session->authenticated || session->account_id == 0) return;
         uint64_t target_aid = msg.value("account_id", uint64_t{0});
         auto tit = accounts_.find(target_aid);
-        StoredAccount& self = accounts_[session->account_id];
+        auto self_it = accounts_.find(session->account_id);
+        if (self_it == accounts_.end()) return; // idem: não cria conta vazia
+        StoredAccount& self = self_it->second;
         self.friends.erase(target_aid);
         self.incoming_requests.erase(target_aid);
         self.outgoing_requests.erase(target_aid);
@@ -3665,16 +4067,26 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     if (type == "get_peer_media") {
         std::string hash = SanitizeMediaHash(msg.value("hash", std::string{}));
         if (hash.empty()) return;
-        std::string blob;
+        static const std::string kNoBlob;
         auto it = media_blobs_.find(hash);
+        const std::string& blob = (it != media_blobs_.end()) ? it->second : kNoBlob;
         if (it != media_blobs_.end()) {
-            blob = it->second;
+            // Quem foi usada agora vai para o fim da fila de descarte: antes saía a mais antiga, e o avatar de todo
+            // mundo era apagado por miniaturas novas e tinha de ser enviado de novo
+            auto oit = std::find(media_blob_order_.begin(), media_blob_order_.end(), hash);
+            if (oit != media_blob_order_.end() && oit + 1 != media_blob_order_.end()) {
+                media_blob_order_.erase(oit);
+                media_blob_order_.push_back(hash);
+            }
+            // Imagem grande custa mais no balde de fichas (1 ficha a cada 256 KB): até 3 MB por pedido em loop
+            // ocupavam a CPU e a banda da VM com um cliente só
+            session->rate_tokens -= static_cast<double>(blob.size()) / (256.0 * 1024.0);
         }
-        SendToClient(session, nlohmann::json{
-            {"type", "peer_media"},
-            {"hash", hash},
-            {"data_b64", blob}
-        });
+        if (const auto wire = MakePeerMediaWire(hash, blob)) {
+            SendWireToClient(session, wire);
+        } else {
+            SendToClient(session, nlohmann::json{{"type", "peer_media"}, {"hash", hash}, {"data_b64", blob}});
+        }
         return;
     }
 
@@ -3773,11 +4185,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             DeleteStoredFilesForGuildLocked(gid);
             DeleteSoundboardForGuildLocked(gid);
             for (auto& [id, s] : sessions_) {
-                if (s->info.voice_guild_id == gid) {
-                    s->info.voice_guild_id = 0;
-                    s->info.voice_channel_id = 0;
-                    s->info.streaming = false;
-                }
+                if (s->info.voice_guild_id == gid) LeaveVoiceLocked(*s);
                 s->member_guilds.erase(gid);
             }
             SyncSfuRoutesLocked();
@@ -3798,6 +4206,13 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             return;
         }
 
+        // Teto de canais: cada um vai no state_sync de todo mundo e no arquivo; sem teto, um moderador (ou cliente
+        // modificado) enchia o grupo até o state_sync ficar grande demais para os celulares
+        if (it->second.info.channels.size() >= kMaxChannelsPerGuild) {
+            SendToClient(session, {{"type", "error"}, {"message", "Limite de " + std::to_string(kMaxChannelsPerGuild) +
+                                                                  " canais por grupo atingido."}});
+            return;
+        }
         ChannelType ctype = (msg.value("channel_type", 0) == 1) ? ChannelType::Voice : ChannelType::Text;
         std::string cname = SanitizeName(msg.value("name", std::string{}), 36,
                                          ctype == ChannelType::Voice ? "Nova Call" : "novo-chat");
@@ -3858,11 +4273,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             channel_messages_.erase(cid);
             DeleteStoredFilesForChannelLocked(cid);
             for (auto& [id, s] : sessions_) {
-                if (s->info.voice_channel_id == cid) {
-                    s->info.voice_guild_id = 0;
-                    s->info.voice_channel_id = 0;
-                    s->info.streaming = false;
-                }
+                if (s->info.voice_channel_id == cid) LeaveVoiceLocked(*s);
             }
             SyncSfuRoutesLocked();
             MarkGuildCloudDirtyLocked(gid);
@@ -4050,6 +4461,13 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         auto& mroles = it->second.info.member_roles;
         auto mit = std::find_if(mroles.begin(), mroles.end(), [&](const MemberRoleEntry& e) { return e.account_id == target_aid; });
         if (assign) {
+            // Só membro do grupo recebe cargo: com qualquer número de conta a lista de cargos crescia sem limite
+            // (cada entrada vai para o arquivo e para todo state_sync)
+            const auto& mems = it->second.info.members;
+            if (std::none_of(mems.begin(), mems.end(), [&](const GuildMemberRecord& m) { return m.account_id == target_aid; })) {
+                SendToClient(session, {{"type", "error"}, {"message", "Essa pessoa não é membro do grupo."}});
+                return;
+            }
             if (mit == mroles.end()) {
                 mroles.push_back(MemberRoleEntry{target_aid, {rid}});
             } else if (std::find(mit->role_ids.begin(), mit->role_ids.end(), rid) == mit->role_ids.end()) {
@@ -4158,12 +4576,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             if (targets.empty()) return;
             for (const auto& t : targets) {
                 if (t->info.voice_channel_id == 0 && t != target_sess) continue;
-                t->info.voice_guild_id = 0;
-                t->info.voice_channel_id = 0;
-                t->info.speaking = false;
-                t->info.streaming = false;
-                t->watching_streamer_id = 0;
-                SyncSfuRoutesLocked();
+                LeaveVoiceLocked(*t);
                 SendToClient(t, {{"type", "force_voice_disconnect"},
                     {"message", "Você foi desconectado da call por um moderador."}});
                 BroadcastPeerUpdateLocked(t->info);
@@ -4206,12 +4619,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                 git->second.allowed_usernames.erase(t->info.username);
                 t->member_guilds.erase(gid);
                 if (t->info.voice_guild_id == gid) {
-                    t->info.voice_guild_id = 0;
-                    t->info.voice_channel_id = 0;
-                    t->info.speaking = false;
-                    t->info.streaming = false;
-                    t->watching_streamer_id = 0;
-                    SyncSfuRoutesLocked();
+                    LeaveVoiceLocked(*t);
                     SendToClient(t, {{"type", "force_voice_disconnect"},
                         {"message", action == "ban_guild" ? "Você foi banido do servidor." : "Você foi expulso do servidor."}});
                 } else {
@@ -4300,6 +4708,11 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             fail("Arquivo grande demais: máximo 100 MB.");
             return;
         }
+        // Cada pedido reserva espaço em disco por 5 min: sem teto, um cliente travava os envios de todo mundo
+        if (CountPendingTransfersLocked(session->peer_id, true) >= kMaxPendingUploadsPerSession) {
+            fail("Muitos envios em andamento. Espere os anteriores terminarem.");
+            return;
+        }
         // Espaço livre: conta também os envios já autorizados e os que estão chegando agora, e deixa 1 GB de folga
         uint64_t pending_bytes = uploads_in_progress_bytes_;
         for (const auto& [tok, pt] : pending_transfers_) {
@@ -4324,12 +4737,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             thumb_hash.clear();
         }
 
-        // Remove os tokens de transferência pendentes expirados
         const int64_t now_ms = NowEpochMs();
-        for (auto it = pending_transfers_.begin(); it != pending_transfers_.end(); ) {
-            if (now_ms > it->second.expires_ms) it = pending_transfers_.erase(it);
-            else ++it;
-        }
 
         std::string token = GenerateRandomHexToken(32); // 64 caracteres hex
         std::string file_id = GenerateRandomHexToken(16); // 32 caracteres hex
@@ -4392,6 +4800,10 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             return;
         }
 
+        if (CountPendingTransfersLocked(session->peer_id, false) >= kMaxPendingDownloadsPerSession) {
+            fail("Muitos downloads em andamento. Espere os anteriores terminarem.");
+            return;
+        }
         std::string token = GenerateRandomHexToken(32);
         if (token.size() != 64) { fail("Falha ao gerar token de download."); return; }
 
@@ -4506,6 +4918,18 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                 SendToClient(session, {{"type", "error"}, {"message", "Você só pode editar suas próprias mensagens."}});
                 return;
             }
+            // Quem perdeu a permissão de mandar mensagens (silenciado pelo cargo) também não reescreve as antigas
+            if (session->authenticated &&
+                !GuildMemberHasPermission(git->second.info, session->account_id, session->info.is_app_owner, Perm_SendMessages)) {
+                SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para editar mensagens neste servidor."}});
+                return;
+            }
+            if (m.content == content) {
+                // Salvou sem mudar nada: só confirma para quem pediu (nem "(editado)", nem disco, nem aviso ao grupo)
+                SendToClient(session, nlohmann::json{
+                    {"type", "message_updated"}, {"guild_id", gid}, {"channel_id", cid}, {"message", m}});
+                return;
+            }
             m.content = content;
             m.edited = true;
             QueueCloudMessageDirtyLocked(gid, cid, m, false);
@@ -4539,6 +4963,12 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         }
         for (auto& m : cit->second) {
             if (m.id != mid) continue;
+            if (msg.contains("pinned") && msg["pinned"].is_boolean() && msg["pinned"].get<bool>() == m.pinned) {
+                // Já estava assim (dois cliques, dois moderadores): só confirma para quem pediu
+                SendToClient(session, nlohmann::json{
+                    {"type", "message_updated"}, {"guild_id", gid}, {"channel_id", cid}, {"message", m}});
+                return;
+            }
             if (msg.contains("pinned") && msg["pinned"].is_boolean()) {
                 m.pinned = msg["pinned"].get<bool>();
             } else {
@@ -4679,6 +5109,9 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             });
             return;
         }
+        // Página grande custa mais no balde de fichas (1 ficha a cada 50 mensagens além da do pedido): 500 mensagens
+        // por pedido em loop faziam a VM serializar megabytes por segundo para um cliente só
+        session->rate_tokens -= static_cast<double>(total) / 50.0;
 
         // Quadros de até 250 mensagens (longe do teto de kMaxTcpFrameBytes). Página mais antiga (before_id) só
         // acrescenta; "has_more" diz se ainda há mensagens antes de "oldest_id"
@@ -4722,6 +5155,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
 
         // Um aparelho por vez na voz: o outro (PC ou celular) da mesma conta sai da call, sem eco
         KickOtherVoiceSessionsLocked(session);
+        if (session->info.voice_guild_id == gid && session->info.voice_channel_id == cid) return; // já está nela
         session->info.voice_guild_id = gid;
         session->info.voice_channel_id = cid;
         SyncSfuRoutesLocked();
@@ -4730,27 +5164,27 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     }
 
     if (type == "leave_voice") {
-        uint32_t prev_watching = session->watching_streamer_id;
-        session->info.voice_guild_id = 0;
-        session->info.voice_channel_id = 0;
-        session->info.speaking = false;
-        session->info.streaming = false;
-        session->watching_streamer_id = 0;
-        SyncSfuRoutesLocked();
-        if (prev_watching != 0) {
-            NotifyStreamerViewerCountLocked(prev_watching);
-        }
-        BroadcastPeerUpdateLocked(session->info);
+        // Fora de call (o app manda ao fechar e ao trocar de grupo): não há o que avisar
+        const bool was_in = session->info.voice_channel_id != 0 || session->info.streaming;
+        LeaveVoiceLocked(*session);
+        if (was_in) BroadcastPeerUpdateLocked(session->info);
         return;
     }
 
     if (type == "voice_state") {
         const bool prev_deaf = session->info.deafened;
+        const bool prev_muted = session->info.muted;
+        const bool prev_speaking = session->info.speaking;
         session->info.muted = msg.value("muted", session->info.muted);
         session->info.deafened = msg.value("deafened", session->info.deafened);
         session->info.speaking = session->info.server_muted ? false : msg.value("speaking", session->info.speaking);
         if (session->info.deafened != prev_deaf) {
             SyncSfuRoutesLocked();
+        }
+        // Estado repetido (o app reenvia o mesmo ao reconectar/trocar de tela): não manda peer_update para todos
+        if (session->info.deafened == prev_deaf && session->info.muted == prev_muted &&
+            session->info.speaking == prev_speaking) {
+            return;
         }
         BroadcastPeerUpdateLocked(session->info);
         return;
@@ -4802,6 +5236,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     }
 
     if (type == "stop_stream") {
+        if (!session->info.streaming) return;
         session->info.streaming = false;
         uint32_t sid = session->peer_id;
         for (auto& [id, s] : sessions_) {
@@ -4845,6 +5280,9 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
 
     if (type == "request_keyframe") {
         uint32_t target_id = msg.value("streamer_id", 0u);
+        // Só quem está assistindo a transmissão pede quadro-chave (cada pedido força um quadro grande no streamer;
+        // antes qualquer pessoa, até de outro grupo, podia pedir em loop)
+        if (target_id == 0 || session->watching_streamer_id != target_id) return;
         auto sit = sessions_.find(target_id);
         if (sit != sessions_.end() && sit->second->alive.load() && sit->second->info.streaming) {
             SendToClient(sit->second, nlohmann::json{
@@ -4857,6 +5295,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
 
     if (type == "stream_codec_fallback") {
         uint32_t target_id = msg.value("streamer_id", 0u);
+        if (target_id == 0 || session->watching_streamer_id != target_id) return; // idem: só quem assiste
         uint8_t codec = static_cast<uint8_t>(msg.value("codec", static_cast<int>(VideoCodec::H264)));
         auto sit = sessions_.find(target_id);
         if (sit != sessions_.end() && sit->second->alive.load() && sit->second->info.streaming) {
@@ -4868,6 +5307,25 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         }
         return;
     }
+}
+
+void VeloxServer::LeaveVoiceLocked(ClientSession& s) {
+    const uint32_t prev_watching = s.watching_streamer_id;
+    const bool was_streaming = s.info.streaming;
+    s.info.voice_guild_id = 0;
+    s.info.voice_channel_id = 0;
+    s.info.speaking = false;
+    s.info.streaming = false;
+    s.watching_streamer_id = 0;
+    // Quem assistia a transmissão dela deixa de assistir (igual ao stop_stream)
+    if (was_streaming) {
+        for (auto& [id, o] : sessions_) {
+            if (o && o->watching_streamer_id == s.peer_id) o->watching_streamer_id = 0;
+        }
+    }
+    SyncSfuRoutesLocked();
+    // O streamer que ela assistia recebe o número novo de espectadores (antes ficava contando quem já tinha saído)
+    if (prev_watching != 0) NotifyStreamerViewerCountLocked(prev_watching);
 }
 
 void VeloxServer::NotifyStreamerViewerCountLocked(uint32_t streamer_id) {
@@ -5011,6 +5469,8 @@ void VeloxServer::SendSfuSealed(const uint8_t* data, size_t len, const Endpoint&
 void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from, uint32_t envelope_peer_id) {
     if (!buf || n == 0) return;
     const auto ptype = static_cast<UdpPacketType>(buf[0]);
+    // Quem recebe o pacote atual. Reaproveitada: são milhares de pacotes por segundo com vídeo, e cada um alocava uma
+    static thread_local std::vector<std::pair<Endpoint, std::shared_ptr<UdpCipher>>> targets;
 
     // Controle do SFU em tempo real / Voice / StreamAudio / Video — trava SÓ sfu_mtx_ (NUNCA state_mtx_ nem I/O de disco!)
     if (ptype == UdpPacketType::Hello || ptype == UdpPacketType::Ping || ptype == UdpPacketType::VideoPli) {
@@ -5031,6 +5491,7 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
             }
             if (!sender || sender->udp_token != ctrl.udp_token) return;
             sender->udp_ep = from;
+            sender->last_udp_ms = NowSteadyMs();
             reply_cipher = sender->cipher;
 
             if (ptype == UdpPacketType::Hello) {
@@ -5040,11 +5501,17 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
                 should_reply = true;
             } else if (ptype == UdpPacketType::VideoPli) {
                 const bool cam = (ctrl.flags & kPliFlagCamera) != 0;
-                for (const auto& r : sfu_routes_) {
+                for (auto& r : sfu_routes_) {
                     if (r.peer_id == ctrl.target_id && r.udp_ep.valid) {
                         // Pedido de quadro-chave da câmera: só entre quem está no mesmo canal de voz e com a câmera ligada
                         if (cam && (!r.camera_on || r.voice_channel_id == 0 ||
                                     r.voice_channel_id != sender->voice_channel_id)) break;
+                        // Da tela: só quem está assistindo essa transmissão
+                        if (!cam && (!r.streaming || sender->watching_streamer_id != r.peer_id)) break;
+                        // Perda na rede faz todos pedirem juntos, e um quadro-chave (enorme) já serve a todos: só o
+                        // primeiro pedido passa; quem continuar sem imagem pede de novo
+                        if (sender->last_udp_ms - r.last_pli_ms[cam ? 1 : 0] < kPliMinGapMs) break;
+                        r.last_pli_ms[cam ? 1 : 0] = sender->last_udp_ms;
                         pli_target = r.udp_ep;
                         pli_cipher = r.cipher;
                         break;
@@ -5071,7 +5538,7 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
         if (!DeserializeUdpAudioHeader(buf, n, hdr)) return;
         if (hdr.sender_id != envelope_peer_id) return;
 
-        std::vector<std::pair<Endpoint, std::shared_ptr<UdpCipher>>> targets;
+        targets.clear();
         {
             std::lock_guard<std::mutex> slk(sfu_mtx_);
             SfuPeerRoute* sender = nullptr;
@@ -5080,14 +5547,15 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
             }
             if (!sender || sender->udp_token != hdr.udp_token) return;
             sender->udp_ep = from;
+            const uint32_t now_ms = NowSteadyMs();
+            sender->last_udp_ms = now_ms;
 
             const uint64_t ch_id = sender->voice_channel_id;
             if (ch_id == 0) return;
             if (ptype == UdpPacketType::VoiceAudio && sender->server_muted) return;
 
-            targets.reserve(16);
             for (const auto& peer : sfu_routes_) {
-                if (peer.peer_id == hdr.sender_id || !peer.alive || !peer.udp_ep.valid || peer.deafened) continue;
+                if (peer.peer_id == hdr.sender_id || peer.deafened || !CanReceiveMedia(peer, now_ms)) continue;
                 bool match = (ptype == UdpPacketType::VoiceAudio)
                                  ? (peer.voice_channel_id == ch_id)
                                  : (peer.watching_streamer_id == hdr.sender_id);
@@ -5110,7 +5578,7 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
         if (!DeserializeUdpVideoFragmentHeader(buf, n, hdr)) return;
         if (hdr.sender_id != envelope_peer_id) return;
 
-        std::vector<std::pair<Endpoint, std::shared_ptr<UdpCipher>>> targets;
+        targets.clear();
         {
             std::lock_guard<std::mutex> slk(sfu_mtx_);
             SfuPeerRoute* sender = nullptr;
@@ -5119,20 +5587,21 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
             }
             if (!sender || sender->udp_token != hdr.udp_token) return;
             sender->udp_ep = from;
+            const uint32_t now_ms = NowSteadyMs();
+            sender->last_udp_ms = now_ms;
 
-            targets.reserve(16);
             if (hdr.kind == kVideoKindCamera) {
                 // Câmera: vai para todos do mesmo canal de voz que estão com a tela da call aberta
                 const uint64_t ch_id = sender->voice_channel_id;
                 if (!sender->camera_on || ch_id == 0) return;
                 for (const auto& peer : sfu_routes_) {
-                    if (peer.peer_id == hdr.sender_id || !peer.alive || !peer.udp_ep.valid) continue;
+                    if (peer.peer_id == hdr.sender_id || !CanReceiveMedia(peer, now_ms)) continue;
                     if (peer.voice_channel_id == ch_id && peer.camera_view) targets.emplace_back(peer.udp_ep, peer.cipher);
                 }
             } else {
                 if (!sender->streaming) return;
                 for (const auto& peer : sfu_routes_) {
-                    if (peer.peer_id == hdr.sender_id || !peer.alive || !peer.udp_ep.valid) continue;
+                    if (peer.peer_id == hdr.sender_id || !CanReceiveMedia(peer, now_ms)) continue;
                     if (peer.watching_streamer_id == hdr.sender_id) targets.emplace_back(peer.udp_ep, peer.cipher);
                 }
             }
@@ -5162,9 +5631,12 @@ void VeloxServer::UdpLoop() {
         slots[i].cap = kSlotCap;
     }
     uint32_t last_maint_ms = NowSteadyMs();
+    bool punching = false;
 
     while (running_.load()) {
-        int got = udp_socket_.RecvBatch(slots, kBatch, 20);
+        // Pacote que chega acorda a thread na hora; o tempo só vale para a manutenção (abrir NAT pede rajadas rápidas).
+        // Sem ninguém falando eram 50 voltas por segundo à toa
+        int got = udp_socket_.RecvBatch(slots, kBatch, punching ? 20 : 150);
 
         const uint32_t now_ms = NowSteadyMs();
         if (now_ms - last_maint_ms >= 150u) {
@@ -5191,6 +5663,7 @@ void VeloxServer::UdpLoop() {
                         ++it;
                     }
                 }
+                punching = !pending_punches_.empty();
                 for (auto it = rudp_peers_.begin(); it != rudp_peers_.end(); ) {
                     if (!it->second->IsAlive(60000u)) {
                         dead_bridges.push_back(it->second);
