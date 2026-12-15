@@ -1217,7 +1217,7 @@ void AppUI::RenderAuthScreen(const ClientSnapshot& snap) {
         cdl->ChannelsSplit(2);
         cdl->ChannelsSetCurrent(1);
         ImGui::SetCursorScreenPos(ImVec2(fb_p.x + S(10.0f), fb_p.y + S(8.0f)));
-        ImGui::PushTextWrapPos(fb_p.x + inner_w - S(10.0f));
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner_w - S(20.0f)); // posição dentro do cartão, não na tela
         ImGui::TextColored(tc, "%s", snap.auth_feedback_msg.c_str());
         ImGui::PopTextWrapPos();
         float fb_end_y = ImGui::GetItemRectMax().y + S(8.0f);
