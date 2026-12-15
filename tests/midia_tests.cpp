@@ -14,6 +14,7 @@
 #include "d3d10.h"
 #include "audio/echo_canceller.hpp"
 #include "audio/capture_converter.hpp"
+#include "audio/device_fallback.hpp"
 #include "video/mf_decoder.hpp"
 #include "video/video_processor.hpp"
 #include "video/keyframe_pacer.hpp"
@@ -950,6 +951,32 @@ void TestOneSidedMic() {
            "Microfone em interface com um canal mudo não perde 6 dB, nem no começo da frase");
 }
 
+void TestBusyDevice() {
+    BusyDevicePolicy p;
+    const std::string fone = "fone";
+    uint32_t t = 1000;
+    for (int i = 0; i < BusyDevicePolicy::kTries; ++i, t += 400) {
+        MCHECK(!p.Avoid(fone), "Aparelho preso: insiste um pouco no escolhido antes de trocar");
+        p.OnOpenFailed(fone, false, t);
+    }
+    MCHECK(p.Avoid(fone) && !p.Avoid("outro") && !p.Avoid(""), "Aparelho preso por outro programa: cai no padrão do Windows");
+    p.OnOpened(fone, true);
+    MCHECK(p.Avoid(fone) && !p.ProbeDue(t + 1000) && p.ProbeDue(t + 9000) && !p.ProbeDue(t + 9001), "Aparelho preso: confere de tempos em tempos se soltou");
+    p.OnOpenFailed(fone, true, t);
+    MCHECK(!p.Avoid(fone), "Nem o padrão abriu: volta a tentar o escolhido");
+    for (int i = 0; i < BusyDevicePolicy::kTries; ++i) p.OnOpenFailed(fone, false, t);
+    p.OnOpened(fone, false);
+    MCHECK(!p.Avoid(fone), "O escolhido abriu: esquece as falhas");
+
+    DeviceProbe probe;
+    std::atomic<int> chamadas{0};
+    for (int i = 0; i < 50 && !probe.TakeFree(); ++i) {
+        probe.Start([&chamadas] { return ++chamadas >= 3; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    MCHECK(chamadas.load() >= 3, "A conferência do aparelho roda em outra thread e avisa quando ele solta");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -985,6 +1012,7 @@ int RunMidiaTests() {
     TestEchoCanceller();
     TestCaptureConverter();
     TestOneSidedMic();
+    TestBusyDevice();
     return g_midia_failures;
 }
 

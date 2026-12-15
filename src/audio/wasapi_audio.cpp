@@ -1,5 +1,6 @@
 #include "audio/wasapi_audio.hpp"
 #include "audio/capture_converter.hpp"
+#include "audio/device_fallback.hpp"
 #include "audio/realtime_thread.hpp"
 #include "audio/voice_note.hpp"
 #include "common/app_paths.hpp"
@@ -291,6 +292,27 @@ bool OpenEndpointDevice(IMMDeviceEnumerator* enumerator, EDataFlow flow, const s
         return true;
     }
     return SUCCEEDED(enumerator->GetDefaultAudioEndpoint(flow, eConsole, out_dev)) && *out_dev;
+}
+
+// O aparelho aceita abrir agora? (some e volta em modo exclusivo de outro programa)
+bool EndpointOpens(const std::string& device_id) {
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool ok = false;
+    {
+        ComPtr<IMMDeviceEnumerator> enumerator;
+        ComPtr<IMMDevice> device;
+        ComPtr<IAudioClient> client;
+        WAVEFORMATEX* fmt = nullptr;
+        ok = SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                        reinterpret_cast<void**>(enumerator.Addr()))) &&
+             SUCCEEDED(enumerator->GetDevice(Utf8ToWide(device_id).c_str(), device.Addr())) && device.ptr &&
+             SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.Addr()))) &&
+             SUCCEEDED(client->GetMixFormat(&fmt)) && fmt &&
+             SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 200000, 0, fmt, nullptr));
+        if (fmt) CoTaskMemFree(fmt);
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
+    return ok;
 }
 
 // IMMNotificationClient COM para hot-plug instantâneo e sem cortes de dispositivos de áudio USB / Bluetooth
@@ -963,6 +985,9 @@ void AudioEngine::CaptureLoop() {
     int guard_level = DspGuard::kFull;
     VoiceDspConfig dsp_cfg;
 
+    BusyDevicePolicy busy_device; // aparelho escolhido preso por outro programa: usa o padrão até ele soltar
+    DeviceProbe busy_probe;
+
     while (running_.load()) {
         // Standby com zero CPU: fora de call de voz, sem teste de microfone e sem gravar mensagem de voz, libera a captura WASAPI por completo!
         if (!call_active_.load() && !mic_test_.load() && !voice_note_recording_.load(std::memory_order_acquire)) {
@@ -1010,15 +1035,18 @@ void AudioEngine::CaptureLoop() {
         ComPtr<IAudioClient> client;
         ComPtr<IAudioCaptureClient> cap_client;
         bool cap_fell_back = false;
+        const bool avoid = busy_device.Avoid(dev_id);
 
         if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                     __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Addr()))) ||
-            !OpenEndpointDevice(enumerator.ptr, eCapture, dev_id, device.Addr(), &cap_fell_back) ||
+            !OpenEndpointDevice(enumerator.ptr, eCapture, avoid ? std::string() : dev_id, device.Addr(), &cap_fell_back) ||
             FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.Addr())))) {
             SetOpenedDevice(true, std::string(), !dev_id.empty());
+            busy_device.OnOpenFailed(dev_id, cap_fell_back || avoid, NowSteadyMs());
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
             continue;
         }
+        cap_fell_back = cap_fell_back || avoid;
         SetOpenedDevice(true, EndpointIdOf(device.ptr), cap_fell_back);
         ApplyCaptureCategory(client.ptr, echo_cancel);
 
@@ -1051,6 +1079,7 @@ void AudioEngine::CaptureLoop() {
                 client.Reset();
                 if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.Addr())))) {
                     CloseHandle(cap_event);
+                    busy_device.OnOpenFailed(dev_id, cap_fell_back, NowSteadyMs());
                     std::this_thread::sleep_for(std::chrono::milliseconds(400));
                     continue;
                 }
@@ -1086,10 +1115,12 @@ void AudioEngine::CaptureLoop() {
             FAILED(client->Start())) {
             if (own_fmt && actual_fmt) CoTaskMemFree(actual_fmt);
             if (cap_event) CloseHandle(cap_event);
+            busy_device.OnOpenFailed(dev_id, cap_fell_back, NowSteadyMs());
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
             continue;
         }
 
+        busy_device.OnOpened(dev_id, cap_fell_back);
         auto realtime = std::make_unique<RealtimeThreadScope>(RealtimeThreadScope::Use::Audio);
 
         pcm_accum.clear();
@@ -1115,6 +1146,11 @@ void AudioEngine::CaptureLoop() {
 
         while (!dev_failed && running_.load() && !restart_capture_.load() &&
                (call_active_.load() || mic_test_.load() || voice_note_recording_.load(std::memory_order_acquire))) {
+            if (busy_device.ProbeDue(NowSteadyMs())) busy_probe.Start([dev_id] { return EndpointOpens(dev_id); });
+            if (busy_probe.TakeFree()) { // o escolhido soltou: volta para ele
+                busy_device.Clear();
+                restart_capture_.store(true);
+            }
             UINT32 pkt_len = 0;
             if (FAILED(cap_client->GetNextPacketSize(&pkt_len))) {
                 dev_failed = true;
@@ -1638,6 +1674,9 @@ void AudioEngine::RenderLoop() {
         return false;
     };
 
+    BusyDevicePolicy busy_device; // aparelho escolhido preso por outro programa: usa o padrão até ele soltar
+    DeviceProbe busy_probe;
+
     while (running_.load()) {
         // Standby com zero CPU: fora de call e sem sons/áudio pendentes, para a renderização WASAPI por completo!
         if (!needs_render()) {
@@ -1664,15 +1703,18 @@ void AudioEngine::RenderLoop() {
         ComPtr<IAudioClient> client;
         ComPtr<IAudioRenderClient> render_client;
         bool ren_fell_back = false;
+        const bool avoid = busy_device.Avoid(dev_id);
 
         if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                     __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Addr()))) ||
-            !OpenEndpointDevice(enumerator.ptr, eRender, dev_id, device.Addr(), &ren_fell_back) ||
+            !OpenEndpointDevice(enumerator.ptr, eRender, avoid ? std::string() : dev_id, device.Addr(), &ren_fell_back) ||
             FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.Addr())))) {
             SetOpenedDevice(false, std::string(), !dev_id.empty());
+            busy_device.OnOpenFailed(dev_id, ren_fell_back || avoid, NowSteadyMs());
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
             continue;
         }
+        ren_fell_back = ren_fell_back || avoid;
         SetOpenedDevice(false, EndpointIdOf(device.ptr), ren_fell_back);
 
         WAVEFORMATEXTENSIBLE desired = MakeFloatFormat(kAudioSampleRate, 2);
@@ -1690,6 +1732,7 @@ void AudioEngine::RenderLoop() {
                 client.Reset();
                 if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.Addr())))) {
                     CloseHandle(ren_event);
+                    busy_device.OnOpenFailed(dev_id, ren_fell_back, NowSteadyMs());
                     std::this_thread::sleep_for(std::chrono::milliseconds(400));
                     continue;
                 }
@@ -1701,6 +1744,7 @@ void AudioEngine::RenderLoop() {
         }
         if (FAILED(hr)) {
             if (ren_event) CloseHandle(ren_event);
+            busy_device.OnOpenFailed(dev_id, ren_fell_back, NowSteadyMs());
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
             continue;
         }
@@ -1710,10 +1754,12 @@ void AudioEngine::RenderLoop() {
         if (FAILED(client->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(render_client.Addr()))) ||
             FAILED(client->Start())) {
             if (ren_event) CloseHandle(ren_event);
+            busy_device.OnOpenFailed(dev_id, ren_fell_back, NowSteadyMs());
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
             continue;
         }
 
+        busy_device.OnOpened(dev_id, ren_fell_back);
         auto realtime = std::make_unique<RealtimeThreadScope>(RealtimeThreadScope::Use::Audio);
         uint32_t last_active_audio_ms = NowSteadyMs();
         bool dev_failed = false; // a saída deu erro (fone desconectado, driver travou): reabre com uma pausa curta
@@ -1722,6 +1768,11 @@ void AudioEngine::RenderLoop() {
         float applied_master_vol = -1.0f; // volume geral do último quadro (mudança vira rampa); < 0 = ainda nenhum
 
         while (running_.load() && !restart_render_.load()) {
+            if (busy_device.ProbeDue(NowSteadyMs())) busy_probe.Start([dev_id] { return EndpointOpens(dev_id); });
+            if (busy_probe.TakeFree()) { // o escolhido soltou: volta para ele
+                busy_device.Clear();
+                restart_render_.store(true);
+            }
             UINT32 padding = 0;
             if (FAILED(client->GetCurrentPadding(&padding))) {
                 dev_failed = true;
