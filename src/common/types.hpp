@@ -167,6 +167,7 @@ struct FileTransferProgress {
     uint64_t total_bytes = 0;
     float speed_mbps = 0.0f;
     bool active = false;
+    bool queued = false; // esperando a vez (também conta como active)
     bool completed = false;
     bool failed = false;
     bool cancelled = false;

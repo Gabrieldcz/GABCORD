@@ -280,12 +280,13 @@ public:
     // Pede a página anterior (before_id) quando o usuário rola até o topo. false = nada a pedir agora.
     bool RequestOlderHistory(uint64_t guild_id, uint64_t channel_id);
 
-    // Transferências de arquivo no chat por streaming, sem limite de tamanho (stream binário de 256 KiB com RAM O(1) sobre 'VLF1')
+    // Transferências de arquivo no chat por streaming, até 100 MB cada (stream binário de 256 KiB com RAM O(1) sobre 'VLF1')
     std::string UploadChatFile(uint64_t guild_id, uint64_t channel_id, const std::string& local_path,
                                const std::string& caption = "");
     std::string DownloadChatFile(const ChatAttachment& att, const std::string& custom_dest_path = "");
     void CancelFileTransfer(const std::string& transfer_id);
     void DismissFileTransfer(const std::string& transfer_id);
+    bool RetryFileTransfer(const std::string& transfer_id); // põe de novo na fila uma que falhou
     std::vector<FileTransferProgress> GetFileTransfers() const;
     std::string GetDownloadedFilePath(const std::string& file_id, bool verify_on_disk = false) const;
 
@@ -508,9 +509,9 @@ private:
     void PostUiWake() const;
     void BumpStateVersion();
     void InvalidateChannelMsgCacheLocked(uint64_t channel_id);
-    void StopAllFileTransfers();
+    void StopAllFileTransfers(bool keep_for_reconnect = false);
     // Falha os envios/downloads que ainda esperam a resposta do servidor (nenhuma thread começou ainda)
-    void FailWaitingFileTransfers(const std::string& why);
+    void RequeueWaitingTransfers();
     void StartUploadStreamWorker(const std::string& req_id, const std::string& token, const std::string& file_id);
     void StartDownloadStreamWorker(const std::string& req_id, const std::string& token,
                                    const std::string& file_id, uint64_t expected_size, const std::string& expected_sha);
@@ -706,14 +707,25 @@ private:
     std::unordered_set<std::string> media_requested_;
     std::unordered_set<std::string> media_on_disk_; // soltas da RAM, relidas do disco se precisar de novo
 
-    // Transferências de arquivo no chat por streaming, sem limite de tamanho
+    // Transferências de arquivo no chat por streaming: fila, 2 envios e 2 downloads por vez
     struct ActiveTransfer {
         FileTransferProgress info;
         std::string expected_sha256;
         std::atomic<bool> cancel{false};
         std::atomic<bool> done{false};
         std::thread worker;
+        nlohmann::json init;      // pedido que vai ao servidor quando chegar a vez (com transfer_mtx_)
+        bool user_cancel = false; // a pessoa desistiu (e não a conexão que caiu)
+        int attempts = 0;
     };
+    std::shared_ptr<ActiveTransfer> RequeueCopy(const ActiveTransfer& t);
+    void EnqueueTransfer(const std::shared_ptr<ActiveTransfer>& tr);
+    void StartQueuedTransfer(const std::shared_ptr<ActiveTransfer>& tr);
+    void TransferPumpLoop();
+    static bool CheckUploadFile(const std::string& local_path, uint64_t& out_size, std::string& out_error);
+    std::thread transfer_pump_;
+    std::condition_variable transfer_cv_;
+    bool transfer_stop_ = false; // com transfer_mtx_
     mutable std::mutex transfer_mtx_;
     std::vector<std::shared_ptr<ActiveTransfer>> file_transfers_;
     std::unordered_map<std::string, std::string> downloaded_files_; // file_id -> caminho local

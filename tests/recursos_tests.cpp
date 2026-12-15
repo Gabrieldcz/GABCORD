@@ -2,6 +2,7 @@
 // e as mensagens novas do servidor). Rodam junto com a suíte toda ou sozinhos com --recursos-only.
 
 #include "client/chat_rows.hpp"
+#include "client/client_core.hpp"
 #include "client/client_extras_config.hpp"
 #include "client/wrapped_input.hpp"
 #include "client/chat_text.hpp"
@@ -533,6 +534,134 @@ void TestClipboard() {
     if (SUCCEEDED(com)) CoUninitialize();
 }
 
+// Anexos de ponta a ponta, com servidor e cliente de verdade neste PC
+void TestAttachments() {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("gabcord-anexos-" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::create_directories(dir);
+    const auto u8 = [](const std::filesystem::path& p) {
+        const auto s = p.u8string();
+        return std::string(s.begin(), s.end());
+    };
+    const std::string st = u8(dir / "estado.json");
+    const std::string real_data = GetAppDataDirUtf8();
+    SetAppDataDirForTests(u8(dir / "dados")); // nada vai para a pasta de quem usa o PC
+    const auto until = [](auto pred, int ms) {
+        for (int t = 0; t < ms && !pred(); t += 10) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return static_cast<bool>(pred());
+    };
+    {
+        VeloxServer srv;
+        srv.SetAllowGuestsForTesting(true);
+        RCHECK(srv.Start(0, st, "Anexos", 0x5865F2, true), "Anexos: servidor de teste");
+        const uint16_t port = srv.TcpPort();
+        ClientCore cli;
+        cli.ConnectAsync("127.0.0.1", port, "");
+        uint64_t gid = 0, cid = 0;
+        const bool online = until([&] {
+            const auto s = cli.GetSnapshotPtr();
+            if (s->conn_state != ConnectionState::Connected || s->guilds.empty()) return false;
+            gid = s->guilds[0].id;
+            for (const auto& ch : s->guilds[0].channels) if (ch.type == ChannelType::Text && cid == 0) cid = ch.id;
+            return cid != 0;
+        }, 4000);
+        RCHECK(online, "Anexos: cliente de teste conectado");
+        const auto msgs = [&] { return cli.GetChannelMessagesPtr(cid)->messages; };
+        const auto notice = [&] {
+            std::string last, one;
+            while (cli.PopNotification(one)) last = one;
+            return last;
+        };
+        const auto write = [&](const std::string& name, const std::vector<uint8_t>& b) {
+            const std::filesystem::path p = dir / PathFromUtf8(name);
+            std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+            return u8(p);
+        };
+        if (online) {
+            // 15 arquivos soltos de uma vez: o servidor aceita 8 conexões por pessoa
+            const std::vector<uint8_t> photo = TestPng(900, 600);
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 15; ++i) cli.UploadChatFile(gid, cid, write("foto " + std::to_string(i) + ".png", photo));
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            RCHECK(ms < 250, "Anexos: soltar 15 fotos não segura a interface");
+            RCHECK(until([&] { return msgs().size() >= 15; }, 20000), "Anexos: 15 fotos de uma vez chegam todas");
+            const auto m = msgs();
+            RCHECK(m.size() == 15 && std::all_of(m.begin(), m.end(), [](const ChatMessage& x) {
+                       return x.attachments.size() == 1 && x.attachments[0].is_image && !x.attachments[0].thumb_hash.empty();
+                   }), "Anexos: cada uma com a sua miniatura");
+            RCHECK(until([&] { return cli.GetFileTransfers().empty(); }, 3000), "Anexos: o que terminou sai da lista");
+
+            // Arquivos com problema: cada um diz o que houve
+            notice();
+            RCHECK(cli.UploadChatFile(gid, cid, write("vazio.txt", {})).empty() && notice() == "vazio.txt está vazio.", "Anexos: arquivo vazio");
+            RCHECK(cli.UploadChatFile(gid, cid, u8(dir / "nunca.txt")).empty() && notice() == "nunca.txt não existe mais nesta pasta.",
+                   "Anexos: arquivo que sumiu");
+            RCHECK(cli.UploadChatFile(gid, cid, u8(dir)).empty() && notice().find("é uma pasta") != std::string::npos, "Anexos: pasta");
+            const std::string busy = write("ação.txt", {1, 2, 3});
+            HANDLE lock = CreateFileW(PathFromUtf8(busy).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            RCHECK(cli.UploadChatFile(gid, cid, busy).empty() && notice().find("ação.txt está aberto em outro programa") == 0,
+                   "Anexos: arquivo aberto por outro programa");
+            CloseHandle(lock);
+
+            // Some entre entrar na fila e chegar a vez; volta e "tentar de novo" envia
+            const std::string gone = write("some.bin", std::vector<uint8_t>(300000, 7));
+            for (int i = 0; i < 4; ++i) cli.UploadChatFile(gid, cid, write("antes " + std::to_string(i) + ".png", photo));
+            const std::string gone_id = cli.UploadChatFile(gid, cid, gone);
+            std::filesystem::remove(PathFromUtf8(gone));
+            const auto failed = [&] {
+                for (const auto& t : cli.GetFileTransfers()) if (t.failed) return t.transfer_id;
+                return std::string{};
+            };
+            RCHECK(until([&] { return !failed().empty(); }, 10000) && failed() == gone_id, "Anexos: sumiu na fila vira falha, não fica enviando");
+            RCHECK(!cli.RetryFileTransfer(failed()) && !failed().empty(), "Anexos: tentar de novo sem o arquivo continua falhando");
+            write("some.bin", std::vector<uint8_t>(300000, 7));
+            RCHECK(cli.RetryFileTransfer(failed()) && until([&] { return msgs().size() == 20; }, 8000), "Anexos: tentar de novo envia");
+
+            // Cancelar na fila e no meio
+            const std::string big = write("grande.bin", std::vector<uint8_t>(30u * 1024u * 1024u, 9));
+            const std::string a = cli.UploadChatFile(gid, cid, big), b = cli.UploadChatFile(gid, cid, big), c = cli.UploadChatFile(gid, cid, big);
+            cli.CancelFileTransfer(c);
+            cli.CancelFileTransfer(a);
+            cli.CancelFileTransfer(b);
+            RCHECK(until([&] { return cli.GetFileTransfers().empty(); }, 8000), "Anexos: cancelar tira da lista");
+
+            // Baixar dois de mesmo nome ao mesmo tempo
+            ChatAttachment d0 = msgs()[0].attachments[0], d1 = msgs()[1].attachments[0];
+            d0.filename = d1.filename = "igual " + std::to_string(GetCurrentProcessId()) + ".png";
+            const std::string i0 = cli.DownloadChatFile(d0);
+            RCHECK(cli.DownloadChatFile(d0) == i0, "Baixar: clicar duas vezes não baixa em dobro");
+            cli.DownloadChatFile(d1);
+            RCHECK(until([&] { return !cli.GetDownloadedFilePath(d0.file_id, true).empty() && !cli.GetDownloadedFilePath(d1.file_id, true).empty(); }, 8000) &&
+                       cli.GetDownloadedFilePath(d0.file_id) != cli.GetDownloadedFilePath(d1.file_id),
+                   "Baixar: dois arquivos de mesmo nome juntos não se atropelam");
+
+            // A conexão cai com arquivos na fila: continuam sozinhos quando ela volta
+            const std::string link = cli.BuildShareableInviteLink(gid);
+            InviteLinkData inv;
+            RCHECK(DecodeInviteLink(link, inv), "Anexos: convite do servidor de teste");
+            inv.public_ipv4.clear();
+            inv.public_ipv6.clear();
+            inv.custom_host.clear();
+            inv.lan_ipv4 = "127.0.0.1";
+            inv.port = port;
+            cli.JoinByInviteLink(EncodeInviteLink(inv));
+            until([&] { return cli.GetSnapshotPtr()->conn_state == ConnectionState::Connected && msgs().size() == 20; }, 8000);
+            for (int i = 0; i < 6; ++i) cli.UploadChatFile(gid, cid, u8(dir / ("foto " + std::to_string(i) + ".png")));
+            srv.Stop();
+            until([&] { return cli.GetSnapshotPtr()->conn_state != ConnectionState::Connected; }, 5000);
+            RCHECK(cli.GetFileTransfers().size() >= 4, "Anexos: com a conexão caída a fila continua lá");
+            srv.Start(port, st, "Anexos", 0x5865F2, true);
+            cli.JoinByInviteLink(EncodeInviteLink(inv), true); // o que a interface faz sozinha com a conta conectada
+            RCHECK(until([&] { return msgs().size() >= 26; }, 25000), "Anexos: a fila continua depois de reconectar");
+            RCHECK(until([&] { return cli.GetFileTransfers().empty(); }, 3000), "Anexos: e a fila esvazia");
+        }
+        cli.Shutdown();
+        srv.Stop();
+    }
+    SetAppDataDirForTests(real_data);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 void TestImageToDib() {
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     // GIF 2x2 de uma cor (a 1ª da paleta, vermelho)
@@ -945,6 +1074,7 @@ int RunRecursosTests() {
     TestEmojiNames();
     TestPreviewWorker();
     TestClipboard();
+    TestAttachments();
     TestImageToDib();
     TestFullDate();
     TestWrapSelection();
