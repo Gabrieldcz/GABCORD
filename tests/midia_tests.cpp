@@ -2,10 +2,12 @@
 // Rodam junto com a suíte toda ou com --audio-only.
 
 #include "audio/audio_dsp.hpp"
+#include "audio/soundboard.hpp"
 #include "audio/voice_note.hpp"
 
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <vector>
 
 using namespace velox;
@@ -62,6 +64,24 @@ void TestVoiceNoteLoudPeaks() {
     MCHECK(ok && peak > 0.93f && peak < 1.0f, "Mensagem de voz: pico de 0,95 sai suave perto de 0,95, sem degrau");
 }
 
+void TestSoundboardMixSaturation() {
+    // Voz alta + efeito alto: o resultado fica abaixo de 0,98 mas sem virar um platô cortado reto
+    auto pcm = std::make_shared<const std::vector<float>>(static_cast<size_t>(kAudioFrameSamples), 0.6f);
+    PcmOneShotMixer mixer;
+    mixer.Play(pcm, 1.0f);
+    std::vector<float> frame(static_cast<size_t>(kAudioFrameSamples));
+    for (size_t i = 0; i < frame.size(); ++i) frame[i] = 0.8f * static_cast<float>(i) / static_cast<float>(frame.size());
+    const bool mixed = MixSoundboardIntoVoiceFrame(mixer, frame.data(), frame.size(), false);
+    bool bounded = true;
+    bool rising = true;
+    for (size_t i = 0; i < frame.size(); ++i) {
+        if (std::fabs(frame[i]) > 0.98f) bounded = false;
+        if (i > 0 && frame[i] <= frame[i - 1]) rising = false;
+    }
+    MCHECK(mixed && bounded && rising, "Soundboard na voz: soma alta satura suave (sem platô) e fica abaixo de 0,98");
+    MCHECK(!mixer.HasActive(), "Soundboard na voz: efeito de um quadro termina e libera o mixer");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -69,5 +89,6 @@ int RunMidiaTests() {
     g_midia_failures = 0;
     TestSoftClip();
     TestVoiceNoteLoudPeaks();
+    TestSoundboardMixSaturation();
     return g_midia_failures;
 }

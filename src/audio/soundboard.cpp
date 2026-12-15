@@ -568,7 +568,8 @@ bool MixSoundboardIntoVoiceFrame(PcmOneShotMixer& mixer, float* mono_frame, size
     if (!mixer.HasActive()) return false;
     const bool mixed = mixer.MixMono(mono_frame, frames);
     if (mixed) {
-        for (size_t i = 0; i < frames; ++i) mono_frame[i] = std::clamp(mono_frame[i], -0.98f, 0.98f);
+        // Voz + efeito pode passar de 1: satura suave em vez de cortar reto (o corte reto chiava nos sons altos)
+        for (size_t i = 0; i < frames; ++i) mono_frame[i] = SoftClipSample(mono_frame[i], 0.80f, 0.98f);
     }
     return mixed;
 }
