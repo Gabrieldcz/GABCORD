@@ -8426,7 +8426,10 @@ void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active
         ImGui::Dummy(ImVec2(0, S(8.0f)));
         ImGui::SetCursorPosX(S(14.0f));
         if (font_small_) ImGui::PushFont(font_small_);
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(sec.title_col), "%s — %zu", sec.title.c_str(), sec.peers.size());
+        // O nome do cargo encurta; a contagem aparece sempre
+        const std::string sec_n = " — " + std::to_string(sec.peers.size());
+        const float sec_w = avail_w - S(28.0f) - ImGui::CalcTextSize(sec_n.c_str()).x;
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(sec.title_col), "%s%s", TruncateToWidth(sec.title, sec_w).c_str(), sec_n.c_str());
         if (font_small_) ImGui::PopFont();
 
         for (const PeerInfo* peer : sec.peers) {
