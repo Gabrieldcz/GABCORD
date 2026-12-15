@@ -49,13 +49,10 @@ void TestHotkeyWake() {
     global_keys::ConsumePress(0x78); // F9 passa a ser um atalho
     global_keys::InjectForTest(0x57, true); // W, a tecla de andar do jogo
     global_keys::InjectForTest(0x57, false);
-    LCHECK(!woke() && GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL, "tecla do jogo não acorda a interface");
+    LCHECK(!woke(), "tecla do jogo não acorda a interface");
     global_keys::InjectForTest(0x78, true);
-    LCHECK(woke() && GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_TIME_CRITICAL,
-           "atalho acorda a interface com prioridade para atender na hora");
+    LCHECK(woke(), "atalho acorda a interface na hora");
     LCHECK(global_keys::ConsumePress(0x78), "e o toque está lá para ser atendido");
-    global_keys::HotkeyHandled();
-    LCHECK(GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL, "depois de atender, a prioridade volta ao normal");
     global_keys::RevalidateStuckKeys();
     LCHECK(global_keys::IsDown(0x78), "tecla recém-apertada não é tomada por presa");
     global_keys::InjectForTest(0x78, false);

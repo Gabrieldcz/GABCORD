@@ -25,7 +25,6 @@
 #include <mutex>
 #include <string>
 #include <thread>
-#include <utility>
 #include <vector>
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -727,6 +726,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     int covered_checks = 0; // conferências seguidas em que outra janela tapava a nossa inteira
     DWORD d3d_retry_tick = 0; // device perdido e a recriação falhou: tenta de novo a cada ~1 s
 
+    // Com um jogo em prioridade alta ocupando todos os núcleos, uma thread normal não roda: a janela congelava por
+    // segundos, inclusive para voltar da bandeja. A interface gasta 1 a 2% de um núcleo e dorme o resto do tempo,
+    // então passar na frente não faz falta ao jogo. As threads de som continuam acima dela.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+
     while (!done) {
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
@@ -805,11 +809,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
                                                                     is_mouse_vk(hk.hotkey_mute_vk) || is_mouse_vk(hk.hotkey_deafen_vk) ||
                                                                     is_mouse_vk(hk.hotkey_leave_call_vk));
         auto run_tick = [&]() {
-            const bool hotkey = std::exchange(g_hotkey_pressed, false); // antes do tick: um toque novo pede outro
-            g_state_changed = false;
+            g_hotkey_pressed = g_state_changed = false;
             last_ui_tick = GetTickCount();
             core.TickUi();
-            if (hotkey) velox::global_keys::HotkeyHandled();
         };
         if (g_hotkey_pressed) run_tick(); // atalho apertado vale na hora, com a janela em qualquer estado
         auto tick_if_due = [&]() {
@@ -1064,6 +1066,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         }
     }
 
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL); // fechar pode demorar: sem pressa
     core.SetUiWakeWindow(nullptr, 0);
     velox::global_keys::Stop();
     RemoveTrayIcon();

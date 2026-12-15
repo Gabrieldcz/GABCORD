@@ -22,16 +22,12 @@ std::thread g_thread;
 std::atomic<DWORD> g_thread_id{0};
 std::atomic<HWND> g_wake_hwnd{nullptr};
 std::atomic<UINT> g_wake_msg{0};
-HANDLE g_ui_thread = nullptr; // criado antes da thread das teclas e fechado depois dela
 #endif
 
 void WakeConsumer() {
 #ifdef _WIN32
     const HWND hwnd = g_wake_hwnd.load(std::memory_order_acquire);
-    if (!hwnd) return;
-    // Com a CPU tomada pelo jogo, a interface em prioridade normal levaria até segundos para ganhar a vez
-    if (g_ui_thread) SetThreadPriority(g_ui_thread, THREAD_PRIORITY_TIME_CRITICAL);
-    PostMessageW(hwnd, g_wake_msg.load(std::memory_order_relaxed), 0, 0);
+    if (hwnd) PostMessageW(hwnd, g_wake_msg.load(std::memory_order_relaxed), 0, 0);
 #endif
 }
 
@@ -98,11 +94,6 @@ void KeyThread(HANDLE ready) {
 } // namespace
 
 void SetWakeForTest(HWND wake_hwnd, UINT wake_msg) {
-    g_wake_hwnd.store(nullptr, std::memory_order_release);
-    if (g_ui_thread) CloseHandle(g_ui_thread);
-    g_ui_thread = nullptr;
-    if (!wake_hwnd) return;
-    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_ui_thread, THREAD_SET_INFORMATION, FALSE, 0);
     g_wake_msg.store(wake_msg, std::memory_order_relaxed);
     g_wake_hwnd.store(wake_hwnd, std::memory_order_release);
 }
@@ -124,10 +115,6 @@ void Stop() {
     }
     g_active.store(false, std::memory_order_release);
     SetWakeForTest(nullptr, 0);
-}
-
-void HotkeyHandled() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
 }
 
 namespace {

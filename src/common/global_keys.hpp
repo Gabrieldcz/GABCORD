@@ -36,11 +36,9 @@
 namespace velox::global_keys {
 
 #ifdef _WIN32
-// Liga a thread das teclas. Quem chama é a thread da interface: quando uma tecla com consumidor é apertada, ela
-// ganha prioridade máxima e a janela recebe wake_msg; depois de atender, chame HotkeyHandled.
+// Liga a thread das teclas. Quando uma tecla com consumidor (ConsumePress) é apertada, a janela recebe wake_msg.
 bool Start(HWND wake_hwnd, UINT wake_msg);
 void Stop();
-void HotkeyHandled();
 #endif
 
 // Raw Input ligado (com janela). Sem ele (testes, sem janela) tudo cai no GetAsyncKeyState.
