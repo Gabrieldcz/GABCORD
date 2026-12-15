@@ -7121,7 +7121,7 @@ void TestAppRevisionFixes() {
         const std::string path = (std::filesystem::temp_directory_path() / "gabcord_rev_atomic_test.json").string();
         std::atomic<int> fails{0};
         std::vector<std::thread> ths;
-        for (int t = 0; t < 6; ++t) {
+        for (int t = 0; t < 24; ++t) {
             ths.emplace_back([&, t] {
                 const std::string body(4096 + t * 977, static_cast<char>('a' + t));
                 for (int i = 0; i < 40; ++i) {
