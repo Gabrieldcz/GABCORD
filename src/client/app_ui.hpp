@@ -1,8 +1,10 @@
 #pragma once
 
 #include "audio/voice_note.hpp"
+#include "client/chat_rows.hpp"
 #include "client/client_core.hpp"
 #include "client/media_cache.hpp"
+#include "client/wrapped_input.hpp"
 #include "video/video_processor.hpp"
 
 #include <windows.h>
@@ -111,9 +113,9 @@ private:
     void RenderCreateChannelModal(const GuildInfo* active_guild);
     void RenderEditChannelModal(const GuildInfo* active_guild);
     void RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* active_guild);
-    void RenderFormattedChatText(const std::string& content, const GuildInfo* active_guild,
-                                 const ClientSnapshot& snap, float max_w,
-                                 const std::string& self_h_low, const std::string& self_u_low);
+    // Desenha o texto da mensagem; devolve o link embaixo do mouse (vazio = nenhum)
+    std::string RenderChatText(ChatRow& row, const ChatMessage& m, float max_w, bool spoilers_open,
+                               const std::string& self_h_low, const std::string& self_u_low);
     void RenderScreenShareModal(const ClientSnapshot& snap);
     void RenderSettingsModal(const ClientSnapshot& snap);
     void RenderMediaCropModal(const ClientSnapshot& snap);
@@ -145,8 +147,6 @@ private:
     static std::string InitialsOf(const std::string& name);
     static std::string FormatTimeHHMM(int64_t epoch_ms);
     static std::string FormatDateDayLabel(int64_t epoch_ms, int64_t today_day_key, int64_t yesterday_day_key);
-    static int64_t LocalDayKey(int64_t epoch_ms);
-    static std::string FoldSearchText(const std::string& utf8);
     static std::string VirtualKeyName(int vk);
     // Grava a tecla num atalho global sem deixar duas ações na mesma tecla (devolve false se recusou)
     bool AssignHotkeyUnique(int& slot, int vk);
@@ -180,6 +180,7 @@ private:
     ImFont* font_semibold_ = nullptr;
     ImFont* font_title_ = nullptr;
     ImFont* font_small_ = nullptr;
+    ImFont* font_mono_ = nullptr; // código nas mensagens (nulo se o Windows não tiver a Consolas)
 
     // Soundboard
     bool sb_panel_open_ = false;
@@ -247,6 +248,7 @@ private:
     bool focus_edit_input_ = false;
     bool show_chat_search_ = false;
     bool focus_chat_search_ = false;
+    bool chat_search_active_ = false; // o campo da busca estava com o foco no quadro anterior
     char buf_chat_search_[128]{};
     int last_search_match_count_ = 0;
     bool show_pinned_popup_ = false;
@@ -263,6 +265,13 @@ private:
     ImVec2 hovered_msg_bar_min_{0.0f, 0.0f};
     ImVec2 hovered_msg_bar_max_{0.0f, 0.0f};
     uint64_t ctx_menu_msg_id_ = 0;
+    // Trecho de uma mensagem selecionado com o mouse (Ctrl+C copia)
+    uint64_t text_sel_msg_ = 0;
+    size_t text_sel_a_ = 0, text_sel_b_ = 0;
+    bool text_sel_drag_ = false;
+    bool text_sel_blocked_ = false; // neste quadro o clique no feed é de outra coisa (barra de ações, menu aberto)
+    std::string text_sel_;
+    std::string ctx_menu_link_; // link clicado com o botão direito ("Copiar link")
     bool any_rail_animating_ = false;
     bool modo_leve_ui_ = false; // ClientCore::ModoLeveAtivo() lido uma vez por quadro
     uint32_t copied_code_until_ms_ = 0;
@@ -385,13 +394,40 @@ private:
     int new_channel_type_ = 0;
 
     char buf_chat_input_[2048]{};
-    std::string mention_tab_tok_; // 1ª opção da lista de @menção aberta (Tab completa com ela)
+    // Lista aberta por cima do campo: @menção ou /comando
+    struct ComposerSuggestion {
+        std::string insert; // "@gab" ou "/play"
+        std::string title;
+        std::string detail;
+        bool online = true;
+    };
+    std::vector<ComposerSuggestion> composer_sugs_;
+    std::string composer_sug_query_;      // o que foi digitado (mudou = volta para a primeira opção)
+    size_t composer_sug_at_ = 0;          // onde começa o que vai ser trocado
+    size_t composer_sug_closed_at_ = std::string::npos; // fechada com Esc: não abre de novo neste mesmo @ ou /
+    bool composer_sug_enter_ = false;     // Enter completa em vez de enviar
+    void UpdateComposerSuggestions(const ClientSnapshot& snap, const GuildInfo* guild);
+    float RenderComposerSuggestions(ImVec2 input_min, float max_w); // devolve a altura ocupada
+    int CompleteSuggestion(std::string& text, int cursor, int index) const; // nova posição do cursor (-1 = nada a fazer)
+    void AcceptSuggestion(int index);
+    WrappedInputState composer_;    // campo de mensagem
+    WrappedInputState edit_input_;  // campo de editar mensagem
+    bool composer_popup_inserted_ = false; // entrou emoji pelo popover: ao fechar, o foco volta para o campo
+    void InsertIntoComposer(const std::string& piece, bool pad_space);
+    void FormatComposer(const char* open, const char* close); // seleção do campo entre os marcadores
+    void SetComposerText(const std::string& text);      // troca o texto todo e deixa o cursor no fim
+    void BeginEditMessage(const ChatMessage& m);        // abre a edição com o cursor no fim do texto
+    ChatRows chat_rows_; // o que já foi calculado de cada mensagem do canal aberto
+    std::shared_ptr<const ChannelMessageSnapshot> chat_rows_snap_; // segura a lista para o endereço não ser reaproveitado
     std::unordered_map<uint64_t, std::string> chat_drafts_; // texto meio digitado de cada canal
     bool focus_chat_input_ = false;
     uint64_t last_scrolled_channel_id_ = 0;
     size_t last_chat_msg_count_ = 0;
     uint64_t last_chat_tail_id_ = 0;  // id da última mensagem no quadro anterior (para contar só as novas de baixo)
     uint64_t last_chat_head_id_ = 0;  // id da primeira mensagem no quadro anterior (para notar página antiga carregada)
+    float last_feed_content_h_ = 0.0f;   // altura do feed, da parte visível e rolagem máxima no quadro anterior:
+    float last_feed_h_ = 0.0f;           // se algo cresceu com a conversa no fim, ela continua no fim
+    float last_feed_scroll_max_ = 0.0f;
     float last_chat_head_y_ = -1.0f;  // posição dela no feed, para não pular a leitura quando chegam as antigas
     int settings_section_ = 0;
     bool show_share_advanced_ = false;
@@ -434,6 +470,8 @@ private:
     int start_with_windows_state_ = -1; // -1 = ainda não leu do registro
     // Chat: pular até a mensagem, spoilers revelados, linha "Novas mensagens"
     uint64_t jump_to_msg_id_ = 0;
+    uint32_t jump_load_ms_ = 0;       // "Ir até" buscando páginas antigas: hora da última página (0 = não está buscando)
+    uint64_t jump_load_head_id_ = 0;  // primeira mensagem carregada na última página pedida
     uint64_t flash_msg_id_ = 0;
     uint32_t flash_msg_until_ms_ = 0;
     std::unordered_set<uint64_t> revealed_spoilers_;
@@ -442,7 +480,6 @@ private:
     // Enquete: votos e resultado ao vivo no lugar do texto "/enquete ..."
     void RenderPollMessage(const ChatMessage& m, uint64_t guild_id, uint64_t channel_id, const ClientSnapshot& snap, float width);
     // Lista de comandos "/" acima do campo de mensagem
-    void RenderSlashAutocomplete(ImVec2 input_min, float max_w);
     // Aviso de mensagem que não saiu, com "Tentar de novo"
     void RenderUnsentBanner(ImVec2 input_min, float max_w);
     // Atalhos novos: Ctrl+= / Ctrl+- / Ctrl+0 (zoom), Alt+setas (canal), Esc (marca como lido)

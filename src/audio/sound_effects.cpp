@@ -1,4 +1,5 @@
 #include "audio/sound_effects.hpp"
+#include "audio/realtime_thread.hpp"
 #include "audio/audio_dsp.hpp"
 
 #include <algorithm>
@@ -176,7 +177,17 @@ void SoundEffectsMixer::SynthesizeAllCues() {
 void SoundEffectsMixer::Play(SoundCue cue, float gain) {
     const size_t idx = static_cast<size_t>(cue);
     if (idx >= cues_.size() || cues_[idx].empty()) return;
-    std::lock_guard<std::mutex> lk(mtx_);
+    const RealtimeLock lk(mtx_);
+    // O mesmo som disparado de novo logo no começo (várias pessoas entrando juntas, rajada de mensagens)
+    // somava cópias na mesma fase: 5 avisos de mensagem = volume 5x, estourando no limitador.
+    // Se já tem esse som tocando há menos de 60 ms, só reaproveita a voz (com o ganho maior dos dois).
+    constexpr size_t kRetriggerFrames = static_cast<size_t>(kAudioSampleRate) * 60 / 1000;
+    for (auto& v : active_) {
+        if (v.cue == cue && v.pos_frame < kRetriggerFrames) {
+            v.gain = std::max(v.gain, std::clamp(gain, 0.0f, 2.0f));
+            return;
+        }
+    }
     if (active_.size() >= 8) {
         active_.erase(active_.begin());
     }
@@ -184,12 +195,12 @@ void SoundEffectsMixer::Play(SoundCue cue, float gain) {
 }
 
 void SoundEffectsMixer::Clear() {
-    std::lock_guard<std::mutex> lk(mtx_);
+    const RealtimeLock lk(mtx_);
     active_.clear();
 }
 
 bool SoundEffectsMixer::HasActiveVoices() const {
-    std::lock_guard<std::mutex> lk(mtx_);
+    const RealtimeLock lk(mtx_);
     return !active_.empty();
 }
 
@@ -205,7 +216,7 @@ void SoundEffectsMixer::MixInto(float* stereo_out, size_t frames, float master_s
         return;
     }
     const float vol = std::clamp(master_sfx_volume, 0.0f, 1.5f);
-    std::lock_guard<std::mutex> lk(mtx_);
+    const RealtimeLock lk(mtx_);
     if (active_.empty()) return;
 
     for (auto it = active_.begin(); it != active_.end(); ) {

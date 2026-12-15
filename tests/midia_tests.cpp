@@ -1,0 +1,629 @@
+// Testes de áudio e vídeo que rodam sem hardware (DSP, jitter buffer, mixers, soundboard).
+// Rodam junto com a suíte toda ou com --audio-only.
+
+#include "audio/audio_dsp.hpp"
+#include "audio/sound_effects.hpp"
+#include "audio/soundboard.hpp"
+#include "audio/voice_note.hpp"
+#include "audio/realtime_thread.hpp"
+#include "audio/recent_voice_table.hpp"
+#include "audio/render_queue.hpp"
+#include "audio/jitter_buffer.hpp"
+#include "audio/dsp_guard.hpp"
+#include "d3d11.h"
+#include "d3d10.h"
+#include "video/mf_decoder.hpp"
+#include "video/video_processor.hpp"
+#include "video/keyframe_pacer.hpp"
+#include "video/video_load_guard.hpp"
+#include "video/mf_encoder.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <memory>
+#include <thread>
+#include <vector>
+
+using namespace velox;
+
+namespace {
+
+int g_midia_failures = 0;
+
+#define MCHECK(cond, msg) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "  [FAIL] %s (line %d)\n", msg, __LINE__); \
+        ++g_midia_failures; \
+    } else { \
+        std::printf("  [PASS] %s\n", msg); \
+    } \
+} while (0)
+
+void TestSoftClip() {
+    // Sem degrau: varrendo a entrada, a saída nunca pula nem desce, e nunca passa do teto
+    bool monotonic = true;
+    bool bounded = true;
+    float max_step = 0.0f;
+    float prev = SoftClipSample(0.0f, 0.90f, 0.99f);
+    for (int i = 1; i <= 40000; ++i) {
+        const float x = static_cast<float>(i) * 0.0001f; // 0 .. 4
+        const float y = SoftClipSample(x, 0.90f, 0.99f);
+        if (y < prev) monotonic = false;
+        if (std::fabs(y) > 0.99f) bounded = false;
+        max_step = std::fmax(max_step, y - prev);
+        prev = y;
+        if (std::fabs(SoftClipSample(-x, 0.90f, 0.99f) + y) > 1e-6f) bounded = false; // simétrica
+    }
+    MCHECK(monotonic && bounded && max_step <= 0.00011f,
+           "SoftClipSample: curva contínua, simétrica e sempre abaixo do teto");
+    MCHECK(SoftClipSample(0.5f, 0.90f, 0.99f) == 0.5f && SoftClipSample(0.9f, 0.90f, 0.99f) == 0.9f,
+           "SoftClipSample: abaixo do joelho o sinal passa intacto");
+    MCHECK(SoftClipSample(0.9001f, 0.90f, 0.99f) > 0.899f,
+           "SoftClipSample: logo acima do joelho não cai para 0,69 como o tanh antigo");
+    MCHECK(SoftClipSample(NAN, 0.90f, 0.99f) == 0.0f && SoftClipSample(INFINITY, 0.90f, 0.99f) == 0.0f,
+           "SoftClipSample: NaN/infinito viram silêncio");
+}
+
+void TestVoiceNoteLoudPeaks() {
+    // Mensagem de voz com picos de 0,95: o limitador não pode derrubar o pico para ~0,70
+    std::vector<float> pcm(static_cast<size_t>(kAudioSampleRate) / 2);
+    for (size_t i = 0; i < pcm.size(); ++i) {
+        pcm[i] = 0.95f * static_cast<float>(std::sin(2.0 * 3.14159265358979 * 100.0 * static_cast<double>(i) / kAudioSampleRate));
+    }
+    std::vector<uint8_t> wav;
+    DecodedVoiceNote dec;
+    const bool ok = EncodeVoiceNoteWav24k(pcm.data(), pcm.size(), wav) && DecodeVoiceNoteWav(wav.data(), wav.size(), dec);
+    float peak = 0.0f;
+    for (float v : dec.pcm_48k_mono) peak = std::fmax(peak, std::fabs(v));
+    MCHECK(ok && peak > 0.93f && peak < 1.0f, "Mensagem de voz: pico de 0,95 sai suave perto de 0,95, sem degrau");
+}
+
+void TestSoundboardMixSaturation() {
+    // Voz alta + efeito alto: o resultado fica abaixo de 0,98 mas sem virar um platô cortado reto
+    auto pcm = std::make_shared<const std::vector<float>>(static_cast<size_t>(kAudioFrameSamples), 0.6f);
+    PcmOneShotMixer mixer;
+    mixer.Play(pcm, 1.0f);
+    std::vector<float> frame(static_cast<size_t>(kAudioFrameSamples));
+    for (size_t i = 0; i < frame.size(); ++i) frame[i] = 0.8f * static_cast<float>(i) / static_cast<float>(frame.size());
+    const bool mixed = MixSoundboardIntoVoiceFrame(mixer, frame.data(), frame.size(), false);
+    bool bounded = true;
+    bool rising = true;
+    for (size_t i = 0; i < frame.size(); ++i) {
+        if (std::fabs(frame[i]) > 0.98f) bounded = false;
+        if (i > 0 && frame[i] <= frame[i - 1]) rising = false;
+    }
+    MCHECK(mixed && bounded && rising, "Soundboard na voz: soma alta satura suave (sem platô) e fica abaixo de 0,98");
+    MCHECK(!mixer.HasActive(), "Soundboard na voz: efeito de um quadro termina e libera o mixer");
+}
+
+void TestDspResumeAfterMute() {
+    // Fala alta abre o gate; depois do mudo, o primeiro quadro (de silêncio) não pode trazer a fala de antes
+    VoiceDsp dsp;
+    VoiceDspConfig cfg{};
+    cfg.noise_suppression_enabled = false;
+    cfg.vad_threshold_db = -40.0f;
+    std::vector<float> frame(static_cast<size_t>(kAudioFrameSamples));
+    float db = 0.0f;
+    bool active = false;
+    for (int f = 0; f < 10; ++f) {
+        for (size_t i = 0; i < frame.size(); ++i) {
+            frame[i] = 0.3f * static_cast<float>(std::sin(2.0 * 3.14159265358979 * 300.0 * static_cast<double>(f * kAudioFrameSamples + static_cast<int>(i)) / kAudioSampleRate));
+        }
+        dsp.ProcessFrame(frame.data(), frame.size(), cfg, false, db, active);
+    }
+    const bool was_open = active;
+    dsp.ResumeAfterMute();
+    std::fill(frame.begin(), frame.end(), 0.0f);
+    dsp.ProcessFrame(frame.data(), frame.size(), cfg, false, db, active);
+    float peak = 0.0f;
+    for (float v : frame) peak = std::fmax(peak, std::fabs(v));
+    MCHECK(was_open && peak < 1e-4f && !active, "VoiceDsp: ao sair do mudo não vaza o pre-roll de antes do mudo");
+}
+
+void TestEncoderReopenCycles(int ciclos) {
+    // Abrir e fechar o encoder várias vezes (cada transmissão/câmera abre um) não pode esgotar as sessões
+    // de hardware da GPU: o NVENC dos drivers comuns aceita poucas sessões ao mesmo tempo
+    if (!MfVideoEncoder::IsHardwareEncoderAvailable(VideoCodec::H264)) {
+        std::printf("  (sem encoder H.264 de hardware: ciclo de reabertura pulado)\n");
+        return;
+    }
+    const uint32_t w = 320, h = 240;
+    std::vector<uint8_t> nv12(static_cast<size_t>(w) * h * 3 / 2, 128);
+    bool all_hw = true;
+    bool all_ok = true;
+    for (int i = 0; i < ciclos; ++i) {
+        MfVideoEncoder enc;
+        if (!enc.Init(VideoCodec::H264, w, h, 30, 800, nullptr)) {
+            all_ok = false;
+            break;
+        }
+        if (!enc.IsHardware()) all_hw = false;
+        // Fecha com 0 a 4 quadros entregues: o encerramento tem que aguentar quadro ainda na GPU
+        std::vector<EncodedVideoFrame> out;
+        for (int f = 0; f < i % 5; ++f) {
+            enc.EncodeCpuNv12(nv12.data(), w, static_cast<uint64_t>(f) * 333333ULL, 333333, f == 0, out);
+        }
+        enc.Shutdown();
+    }
+    MCHECK(all_ok && all_hw, "Encoder: aberturas seguidas continuam no hardware (sessões da GPU são devolvidas)");
+}
+
+void TestSoftwareEncoderKeyframes() {
+    // Encoder de software (sem GPU): 30 quadros, só o primeiro e o 15º pedidos como quadro-chave.
+    // Os outros não podem sair marcados como chave (nem ganhar SPS/PPS na frente) e tudo tem que decodificar.
+    const uint32_t w = 320, h = 240;
+    MfVideoEncoder enc;
+    if (!enc.Init(VideoCodec::H264, w, h, 30, 800, nullptr, false)) {
+        std::printf("  (sem encoder H.264 de software: teste pulado) %s\n", enc.LastError().c_str());
+        return;
+    }
+    MfVideoDecoder dec;
+    const bool dec_ok = dec.Init(VideoCodec::H264, w, h, false);
+    std::vector<uint8_t> nv12(static_cast<size_t>(w) * h * 3 / 2, 128);
+    int keyframes = 0;
+    int frames_out = 0;
+    int decoded = 0;
+    std::vector<DecodedNv12Frame> pool;
+    for (int i = 0; i < 30; ++i) {
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) nv12[y * w + x] = static_cast<uint8_t>((x + y + i * 7) & 0xFF);
+        }
+        std::vector<EncodedVideoFrame> out;
+        enc.EncodeCpuNv12(nv12.data(), w, static_cast<uint64_t>(i) * 333333ULL, 333333ULL, i == 0 || i == 15, out);
+        for (auto& f : out) {
+            ++frames_out;
+            if (f.keyframe) ++keyframes;
+            size_t n = 0;
+            if (dec_ok && dec.DecodeInto(f.data.data(), f.data.size(), f.pts_100ns, pool, n)) decoded += static_cast<int>(n);
+        }
+    }
+    MCHECK(!enc.IsHardware() && frames_out >= 25 && keyframes >= 1 && keyframes <= 3,
+           "Encoder de software: só os quadros pedidos saem como chave (amostra de saída reaproveitada limpa)");
+    MCHECK(!dec_ok || decoded >= 20, "Encoder de software: o que sai decodifica");
+}
+
+void TestSoundCueBurstDoesNotStack() {
+    // 5 avisos de mensagem no mesmo instante soam como um só, não 5x mais alto
+    auto peak_of = [](int plays) {
+        SoundEffectsMixer mix;
+        for (int i = 0; i < plays; ++i) mix.Play(SoundCue::MessageNotify, 1.0f);
+        std::vector<float> out(static_cast<size_t>(kAudioFrameSamples) * 2);
+        float peak = 0.0f;
+        for (int f = 0; f < 10; ++f) {
+            std::fill(out.begin(), out.end(), 0.0f);
+            mix.MixInto(out.data(), static_cast<size_t>(kAudioFrameSamples), 1.0f);
+            for (float v : out) peak = std::fmax(peak, std::fabs(v));
+        }
+        return peak;
+    };
+    const float one = peak_of(1);
+    const float five = peak_of(5);
+    MCHECK(one > 0.05f && five <= one * 1.01f, "Sons da call: rajada do mesmo aviso não empilha volume");
+
+    // Depois dos primeiros 60 ms, tocar de novo é um segundo aviso de verdade
+    SoundEffectsMixer mix;
+    mix.Play(SoundCue::PeerJoin, 1.0f);
+    std::vector<float> out(static_cast<size_t>(kAudioFrameSamples) * 2);
+    for (int f = 0; f < 4; ++f) mix.MixInto(out.data(), static_cast<size_t>(kAudioFrameSamples), 1.0f);
+    mix.Play(SoundCue::PeerJoin, 1.0f);
+    const size_t total = mix.CueFrameCount(SoundCue::PeerJoin);
+    size_t frames_left = 0;
+    while (mix.HasActiveVoices() && frames_left < 48000) {
+        mix.MixInto(out.data(), static_cast<size_t>(kAudioFrameSamples), 1.0f);
+        frames_left += static_cast<size_t>(kAudioFrameSamples);
+    }
+    MCHECK(frames_left + 4u * kAudioFrameSamples > total, "Sons da call: aviso repetido depois de 60 ms toca de novo");
+}
+
+void TestGainRamp() {
+    // Volume de 0,2 para 1,5 num quadro: sem degrau entre amostras vizinhas, termina no ganho novo
+    const size_t n = static_cast<size_t>(kAudioFrameSamples);
+    std::vector<float> src(n, 0.5f);
+    std::vector<float> dst(n * 2, 0.0f);
+    AddStereoWithGainRamp(dst.data(), src.data(), n, 1, 0.2f, 1.5f);
+    float max_step = 0.0f;
+    for (size_t i = 1; i < n; ++i) max_step = std::fmax(max_step, std::fabs(dst[i * 2] - dst[(i - 1) * 2]));
+    MCHECK(max_step < 0.01f && std::fabs(dst[(n - 1) * 2] - 0.75f) < 1e-3f && dst[1] == dst[0],
+           "Volume por pessoa: mudança vira rampa dentro do quadro e chega no valor novo");
+    // Estéreo mantém os canais separados
+    std::vector<float> st(n * 2);
+    for (size_t i = 0; i < n; ++i) { st[i * 2] = 0.4f; st[i * 2 + 1] = -0.4f; }
+    std::fill(dst.begin(), dst.end(), 0.0f);
+    AddStereoWithGainRamp(dst.data(), st.data(), n, 2, 1.0f, 1.0f);
+    MCHECK(std::fabs(dst[10] - 0.4f) < 1e-6f && std::fabs(dst[11] + 0.4f) < 1e-6f,
+           "Volume por pessoa: rampa em áudio estéreo preserva esquerda e direita");
+}
+
+void TestSoundboardVoiceStealFades() {
+    // Um som alto e 3 silenciosos tocando; o 5º (silencioso) entra e o alto, mais antigo, tem que sair.
+    // Antes ele sumia de uma amostra para a outra (degrau de 0,3 = clique); agora sai em rampa de 10 ms.
+    auto loud = std::make_shared<const std::vector<float>>(48000, 0.3f);
+    auto quiet = std::make_shared<const std::vector<float>>(48000, 0.0f);
+    PcmOneShotMixer mix;
+    mix.Play(loud, 1.0f);
+    for (int i = 0; i < 3; ++i) mix.Play(quiet, 1.0f);
+    std::vector<float> out(static_cast<size_t>(kAudioFrameSamples), 0.0f);
+    mix.MixMono(out.data(), out.size());
+    std::vector<float> seq(1, out.back());
+    mix.Play(quiet, 1.0f);
+    for (int f = 0; f < 3; ++f) {
+        std::fill(out.begin(), out.end(), 0.0f);
+        mix.MixMono(out.data(), out.size());
+        seq.insert(seq.end(), out.begin(), out.end());
+    }
+    float max_step = 0.0f;
+    for (size_t i = 1; i < seq.size(); ++i) max_step = std::fmax(max_step, std::fabs(seq[i] - seq[i - 1]));
+    MCHECK(std::fabs(seq[0] - 0.3f) < 1e-4f && max_step < 0.01f && std::fabs(seq.back()) < 1e-6f,
+           "Soundboard: 5º som substitui o mais antigo em rampa (sem clique)");
+}
+
+void TestRealtimeThreadScope() {
+    // A thread de som nunca fica em prioridade comum: com MMCSS ou, sem ele, no plano B (TIME_CRITICAL)
+    bool ok = false, plano_b = false, voltou = false, marca = false;
+    std::thread([&] {
+        {
+            RealtimeThreadScope rt(RealtimeThreadScope::Use::Audio);
+            ok = rt.Level() != RealtimeLevel::None;
+        }
+        {
+            RealtimeThreadScope rt(RealtimeThreadScope::Use::Audio, false);
+            plano_b = rt.Level() == RealtimeLevel::TimeCritical &&
+                      GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_TIME_CRITICAL;
+            marca = ThisThreadIsRealtime();
+        }
+        voltou = GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL && !ThisThreadIsRealtime();
+    }).join();
+    MCHECK(ok && plano_b && marca, "Prioridade de som: MMCSS ou plano B quando o serviço não está disponível");
+    MCHECK(voltou, "Prioridade de som: a thread volta ao normal quando o som para");
+}
+
+void TestRealtimeLock() {
+    // Quem divide trava com a thread de som não pode perder a CPU com ela na mão
+    std::mutex m;
+    int dentro = -99, depois = -99;
+    bool livre = false;
+    std::thread([&] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        {
+            const RealtimeLock lk(m);
+            dentro = GetThreadPriority(GetCurrentThread());
+        }
+        depois = GetThreadPriority(GetCurrentThread());
+        livre = m.try_lock();
+        if (livre) m.unlock();
+    }).join();
+    MCHECK(dentro == THREAD_PRIORITY_TIME_CRITICAL && depois == THREAD_PRIORITY_BELOW_NORMAL && livre,
+           "Trava dividida com o som: prioridade sobe só enquanto a trava está na mão");
+}
+
+void TestRecentVoiceTable() {
+    RecentVoiceTable t;
+    t.Touch(7, 1000);
+    t.Touch(7 + RecentVoiceTable::kSlots, 1100); // mesmo slot: os dois continuam separados
+    const bool basico = t.HeardWithin(7, 1200, 250) && !t.HeardWithin(7, 1260, 250) &&
+                        t.HeardWithin(7 + RecentVoiceTable::kSlots, 1260, 250) && !t.HeardWithin(9, 1000, 250);
+    for (uint32_t id = 1000; id < 1200; ++id) t.Touch(id, 2000 + id);
+    const bool cheia = t.HeardWithin(1199, 2000 + 1200, 250) && !t.HeardWithin(7, 3200, 250);
+    MCHECK(basico && cheia, "Quem está falando: consulta sem trava, com colisão e tabela cheia");
+}
+
+void TestRenderQueuePolicy() {
+    RenderQueuePolicy q;
+    const bool base = q.TargetMs() == 60;
+    q.OnUnderrun(1000);
+    q.OnUnderrun(1030); // a mesma parada vista de novo
+    const bool um = q.TargetMs() == 80;
+    for (uint32_t t = 2000; t < 12000; t += 1000) q.OnUnderrun(t);
+    const bool teto = q.TargetMs() == 160;
+    q.OnFrame(11000 + 19000);
+    const bool segura = q.TargetMs() == 160;
+    uint32_t t = 11000;
+    for (; t < 11000 + 5 * 20000 + 1000; t += 20) q.OnFrame(t);
+    MCHECK(base && um && teto && segura && q.TargetMs() == 60,
+           "Fila da saída: cresce quando seca, tem teto e volta a 60 ms com o PC calmo");
+}
+
+void TestBacklogRecovery() {
+    // O PC (ou a rede) travou e 12 quadros chegaram juntos: a fila tem que voltar ao alvo em ~0,5 s, não em 3 s
+    JitterDrainPolicy d;
+    size_t fila = 12;
+    uint32_t t = 5000;
+    int tocados = 0;
+    while (fila > 3 && tocados < 500) {
+        if (d.Check(fila, 2, t, 1000) == JitterDrainPolicy::kDropNow) {
+            --fila;
+            d.OnDropped(t);
+        }
+        t += 20; // toca um quadro e chega outro: a fila só cai com descarte
+        ++tocados;
+    }
+    MCHECK(fila == 3 && tocados * 20 <= 600, "Voz atrasada por um engasgo volta ao normal em até 0,6 s");
+    MCHECK(d.Check(3, 2, t + 20, 1000) == JitterDrainPolicy::kNone, "Voz atrasada: chegou no alvo, para de acelerar");
+
+    // Emenda: senoide de 200 Hz com um quadro no meio descartado. O maior degrau tem que ser o da própria senoide
+    const auto onda = [](int quadro, std::vector<float>& v) {
+        for (int i = 0; i < kAudioFrameSamples; ++i) {
+            v[static_cast<size_t>(i)] = 0.5f * std::sin(6.2831853f * 203.0f * static_cast<float>(quadro * kAudioFrameSamples + i) / 48000.0f);
+        }
+    };
+    std::vector<float> a(960), b(960), c(960);
+    onda(0, a);
+    onda(1, b); // descartado
+    onda(2, c);
+    JitterDrainPolicy::BlendDroppedFrame(b.data(), c.data(), 960, 1);
+    const float natural = 0.5f * 6.2831853f * 203.0f / 48000.0f;
+    float degrau = std::fabs(c[0] - a[959]);
+    for (size_t i = 1; i < c.size(); ++i) degrau = std::fmax(degrau, std::fabs(c[i] - c[i - 1]));
+    std::vector<float> d2(960);
+    onda(3, d2);
+    degrau = std::fmax(degrau, std::fabs(d2[0] - c[959]));
+    MCHECK(degrau < natural * 1.3f, "Quadro descartado é emendado sem degrau (sem estalo)");
+}
+
+void TestJitterCushion() {
+    JitterCushion c;
+    const bool solto = !c.OnStarved(1000) && c.Extra() == 0;
+    const bool longe = !c.OnStarved(20000) && c.Extra() == 0; // 19 s depois: outro engasgo solto
+    const bool cresceu = c.OnStarved(21000) && c.Extra() == 1;
+    for (uint32_t t = 22000; t < 62000; t += 1000) c.OnStarved(t);
+    const bool teto = c.Extra() == JitterCushion::kMaxExtra;
+    uint32_t t = 61000;
+    for (; t < 61000 + 80000; t += 20) c.OnPlayed(t);
+    MCHECK(solto && longe && cresceu && teto && c.Extra() == 0,
+           "Colchão da voz: cresce só com engasgo repetido, tem teto e volta ao normal");
+}
+
+void TestDenoiseToggleNoClick() {
+    // Ligar/desligar a supressão no meio de um som contínuo não pode criar degrau na onda
+    VoiceDsp dsp;
+    VoiceDspConfig cfg;
+    cfg.agc_enabled = false;
+    cfg.voice_clarity_eq_enabled = false;
+    cfg.use_push_to_talk = true; // gate sempre aberto: só a troca interessa
+    std::vector<float> f(960);
+    float prev = 0.0f, normal = 0.0f, troca = 0.0f;
+    for (int q = 0; q < 120; ++q) {
+        cfg.noise_suppression_enabled = (q / 20) % 2 == 0;
+        for (int i = 0; i < 960; ++i) {
+            const float t = static_cast<float>(q * 960 + i) / 48000.0f;
+            f[static_cast<size_t>(i)] = 0.25f * std::sin(6.2831853f * 180.0f * t) + 0.1f * std::sin(6.2831853f * 360.0f * t);
+        }
+        float db = 0.0f;
+        bool va = false;
+        dsp.ProcessFrame(f.data(), f.size(), cfg, true, db, va);
+        float deg = std::fabs(f[0] - prev);
+        for (size_t i = 1; i < f.size(); ++i) deg = std::fmax(deg, std::fabs(f[i] - f[i - 1]));
+        prev = f.back();
+        if (q < 10) continue;
+        if (q % 20 < 5) troca = std::fmax(troca, deg); else normal = std::fmax(normal, deg);
+    }
+    std::printf("  (maior degrau: %.4f na troca, %.4f no resto)\n", troca, normal);
+    MCHECK(troca <= normal * 1.25f, "Supressão de ruído: ligar e desligar no meio da fala não estala");
+}
+
+void TestDspGuard() {
+    DspGuard g;
+    uint32_t t = 1000;
+    const auto roda = [&](float custo, uint32_t fila, int ms) {
+        for (int i = 0; i < ms; i += 20, t += 20) g.OnFrame(custo, fila, t);
+        return g.level();
+    };
+    const bool normal = roda(1.0f, 0, 5000) == DspGuard::kFull;
+    g.OnFrame(60.0f, 0, t); // um pico solto (a thread perdeu a CPU uma vez)
+    const bool pico = roda(1.0f, 0, 1000) == DspGuard::kFull;
+    const bool cortou = roda(18.0f, 0, 2000) == DspGuard::kNoDenoise;
+    const bool segurou = roda(1.0f, 0, 5000) == DspGuard::kNoDenoise;
+    const bool voltou = roda(1.0f, 0, 30000) == DspGuard::kFull;
+    // Piora assim que devolve: a próxima volta demora o dobro
+    roda(18.0f, 0, 2000);
+    const bool dobrou = roda(1.0f, 0, 15000) == DspGuard::kNoDenoise;
+    MCHECK(normal && pico && cortou && segurou && voltou && dobrou,
+           "Microfone: corta qualidade só com sobrecarga de verdade e devolve sem ficar indo e voltando");
+}
+
+void TestVideoLoadGuard() {
+    // Simula um PC que leva 'custo' ms por quadro em resolução cheia (o custo cai com a área)
+    VideoLoadGuard g;
+    uint32_t t = 1000;
+    const auto roda = [&](float custo, float atraso, uint32_t seg) {
+        const uint32_t fim = t + seg * 1000u;
+        while (t < fim) {
+            const float iv = 1000.0f / static_cast<float>(g.FpsCap(60));
+            const float area = static_cast<float>(g.ScalePct() * g.ScalePct()) / 10000.0f;
+            g.OnFrame(custo * area, atraso, false, iv);
+            g.Evaluate(t);
+            t += static_cast<uint32_t>(iv);
+        }
+    };
+    roda(4.0f, 0.0f, 10);
+    const bool folgado = g.level() == 0 && g.FpsCap(60) == 60;
+    roda(18.0f, 0.0f, 15);
+    const bool medio = g.ScalePct() == 100 && g.FpsCap(60) <= 40 && g.FpsCap(60) >= 30; // só fps: ainda dá conta
+    roda(60.0f, 0.0f, 15);
+    const bool afogado = g.ScalePct() < 100 && g.FpsCap(60) >= 15;
+    roda(3.0f, 0.0f, 90);
+    const bool voltou = g.level() == 0;
+    VideoLoadGuard c(false);
+    uint32_t tc = 1000;
+    for (int i = 0; i < 600; ++i, tc += 33) {
+        c.OnFrame(80.0f, 0.0f, true, 33.0f);
+        c.Evaluate(tc);
+    }
+    MCHECK(folgado && medio && afogado && voltou, "Tela: PC afogado baixa fps, depois resolução, e volta com folga");
+    MCHECK(c.ScalePct() == 100 && c.FpsCap(30) == 15, "Câmera: só o fps baixa, com piso de 15");
+    MCHECK(VideoLoadGuard().FpsCap(15) == 15 && VideoLoadGuard().FpsCap(120) == 120, "Tela: sem sobrecarga o fps escolhido não muda");
+}
+
+void TestCaptureLag() {
+    CaptureLag l;
+    float escuro = 0.0f, preso = 0.0f;
+    int64_t ts = 1000000;
+    for (int i = 0; i < 300; ++i) {
+        ts += (i < 150) ? 33333 : 66666; // ficou escuro: a webcam dobra o tempo de exposição
+        escuro = std::fmax(escuro, l.OnFrame(ts, ts + 5000 + (i % 3) * 500));
+    }
+    for (int i = 0; i < 30; ++i) {
+        ts += 33333;
+        preso = std::fmax(preso, l.OnFrame(ts, ts + 120000)); // a thread só ganhou a CPU 120 ms depois
+    }
+    CaptureLag z;
+    float sem_hora = 0.0f;
+    for (int i = 0; i < 100; ++i) sem_hora = std::fmax(sem_hora, z.OnFrame(0, 1000000 + i * 33333));
+    MCHECK(escuro < 3.0f && preso > 100.0f && sem_hora == 0.0f, "Câmera: webcam lenta no escuro não é confundida com PC afogado");
+}
+
+void TestKeyframePacer() {
+    KeyframePacer k;
+    int pedidos = 0;
+    k.OnOverflow(1000);
+    for (uint32_t t = 1000; t < 4000; t += 33) pedidos += k.ShouldRequest(t) ? 1 : 0;
+    const bool repete = pedidos >= 4 && pedidos <= 6; // na hora e a cada ~600 ms: pedido perdido não congela
+    k.OnOverflow(4000);
+    pedidos = 0;
+    for (uint32_t t = 4000; t < 5200; t += 33) pedidos += k.ShouldRequest(t) ? 1 : 0;
+    const bool segura = pedidos == 0 && k.ShouldRequest(5210); // transbordou de novo: espera 1,2 s
+    k.OnOverflow(6000);
+    k.OnOverflow(7000);
+    k.OnOverflow(8000);
+    const bool teto = !k.ShouldRequest(8000 + 4700) && k.ShouldRequest(8000 + 4810);
+    k.OnOverflow(40000);
+    MCHECK(repete && segura && teto && k.ShouldRequest(40001),
+           "Quadro-chave: pedido perdido é repetido e PC lento não vira tempestade de pedidos");
+}
+
+void TestSoundResample() {
+    const auto tom = [](uint32_t rate, double hz) {
+        std::vector<float> v(rate / 2);
+        for (size_t i = 0; i < v.size(); ++i) v[i] = 0.5f * static_cast<float>(std::sin(6.283185307179586 * hz * static_cast<double>(i) / rate));
+        return v;
+    };
+    const auto rms = [](const std::vector<float>& v) {
+        double e = 0.0;
+        for (size_t i = 1000; i + 1000 < v.size(); ++i) e += static_cast<double>(v[i]) * v[i];
+        return v.size() > 2000 ? std::sqrt(e / static_cast<double>(v.size() - 2000)) : -1.0;
+    };
+    const auto conv = [&](uint32_t rate, double hz) {
+        const std::vector<float> in = tom(rate, hz);
+        return ResampleTo48k(in.data(), in.size(), rate, 240000);
+    };
+    const double agudo = rms(conv(96000, 33000.0)); // acima do que 48 kHz representa: tem que sumir
+    const double normal = rms(conv(96000, 1000.0));
+    const double cd = rms(conv(44100, 15000.0));
+    const size_t dur = conv(44100, 1000.0).size();
+    std::printf("  importação de som: 33 kHz sobra %.5f, 1 kHz %.3f, 15 kHz de CD %.3f (certo 0.354)\n", agudo, normal, cd);
+    MCHECK(agudo >= 0.0 && agudo < 0.001, "Soundboard: arquivo de 96 kHz não vira chiado");
+    MCHECK(std::fabs(normal - 0.3535) < 0.004 && std::fabs(cd - 0.3535) < 0.004 && dur >= 23990 && dur <= 24000,
+           "Soundboard: volume, agudos de CD e duração continuam iguais");
+}
+
+// Caminho de verdade da tela (conversão na GPU + encoder da máquina): folgado não pode baixar de degrau, e a troca
+// de resolução no meio da transmissão tem que continuar abrindo em quem assiste
+void TestShareGuardReal() {
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0,
+                                 D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
+        std::printf("  [PULADO] sem GPU para testar a tela\n");
+        return;
+    }
+    ID3D10Multithread* mt = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D10Multithread), reinterpret_cast<void**>(&mt))) && mt) {
+        mt->SetMultithreadProtected(TRUE);
+        mt->Release();
+    }
+    const uint32_t W = 1920, H = 1080;
+    std::vector<uint32_t> px(static_cast<size_t>(W) * H, 0xFF22CC44u);
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    D3D11_SUBRESOURCE_DATA sd{px.data(), W * 4, 0};
+    ID3D11Texture2D* src = nullptr;
+    dev->CreateTexture2D(&td, &sd, &src);
+    int maior = 0;
+    int abertos = 0;
+    float pior = 0.0f;
+    GpuVideoProcessor vp;
+    MfVideoEncoder enc;
+    const uint32_t tam[2][2] = {{1920, 1080}, {1440, 810}};
+    for (const auto& t : tam) {
+        enc.Shutdown();
+        if (!src || !vp.Init(dev, ctx, W, H, t[0], t[1]) || !enc.Init(VideoCodec::H264, t[0], t[1], 60, 6000, dev)) break;
+        VideoLoadGuard g;
+        std::vector<EncodedVideoFrame> out;
+        std::vector<uint8_t> nv12;
+        std::vector<DecodedNv12Frame> got;
+        MfVideoDecoder dec;
+        dec.Init(VideoCodec::H264, t[0], t[1]);
+        auto tick = std::chrono::steady_clock::now();
+        for (int i = 0; i < 180; ++i) {
+            std::this_thread::sleep_until(tick);
+            tick += std::chrono::microseconds(16666);
+            const auto t0 = std::chrono::steady_clock::now();
+            ID3D11Texture2D* tex = vp.ProcessBgraToNv12(src);
+            out.clear();
+            bool ok = false;
+            const uint64_t pts = static_cast<uint64_t>(i) * 166666ULL;
+            if (enc.UsesD3D11Input()) {
+                ok = enc.EncodeD3D11Texture(tex, pts, 166666ULL, i == 0, out);
+            } else {
+                uint32_t st = 0;
+                if (vp.ReadbackNv12ToCpu(tex, nv12, st)) ok = enc.EncodeCpuNv12(nv12.data(), st, pts, 166666ULL, i == 0, out);
+            }
+            const float ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (i > 10) pior = std::fmax(pior, ms);
+            g.OnFrame(ms, 0.0f, !ok, 16.67f);
+            g.Evaluate(GetTickCount());
+            maior = std::max(maior, g.level());
+            for (const auto& f : out) dec.Decode(f.data.data(), f.data.size(), pts, got);
+        }
+        if (!got.empty() && got.back().width == t[0] && got.back().height == t[1]) ++abertos;
+    }
+    enc.Shutdown();
+    vp.Shutdown();
+    if (src) src->Release();
+    ctx->Release();
+    dev->Release();
+    std::printf("  tela 1080p60 de verdade: pior quadro %.1f ms, degrau máximo %d, tamanhos abertos %d de 2\n", pior, maior, abertos);
+    MCHECK(maior == 0, "Tela: PC folgado não perde fps nem resolução por causa da proteção");
+    MCHECK(abertos == 2, "Tela: quem assiste abre a imagem depois da troca de resolução");
+}
+
+} // namespace
+
+int RunMidiaTests() {
+    std::printf("\n=== Mídia: áudio e vídeo sem hardware ===\n");
+    g_midia_failures = 0;
+    TestSoftClip();
+    TestVoiceNoteLoudPeaks();
+    TestSoundboardMixSaturation();
+    TestDspResumeAfterMute();
+    TestEncoderReopenCycles(14);
+    TestSoftwareEncoderKeyframes();
+    TestSoundCueBurstDoesNotStack();
+    TestGainRamp();
+    TestSoundboardVoiceStealFades();
+    TestRealtimeThreadScope();
+    TestRealtimeLock();
+    TestRecentVoiceTable();
+    TestRenderQueuePolicy();
+    TestBacklogRecovery();
+    TestJitterCushion();
+    TestDenoiseToggleNoClick();
+    TestDspGuard();
+    TestVideoLoadGuard();
+    TestCaptureLag();
+    TestKeyframePacer();
+    TestSoundResample();
+    TestShareGuardReal();
+    return g_midia_failures;
+}
+
+// --encoder-only <ciclos>: abre e fecha o encoder de hardware sem parar (a queda do NVENC ao fechar era intermitente)
+int RunEncoderReopenStress(int ciclos) {
+    g_midia_failures = 0;
+    TestEncoderReopenCycles(ciclos);
+    return g_midia_failures;
+}

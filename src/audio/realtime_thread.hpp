@@ -1,0 +1,119 @@
+#pragma once
+
+// Prioridade das threads que não podem esperar a vez (som e recepção da rede). Um jogo em prioridade Alta
+// num PC fraco ocupa todos os núcleos e qualquer thread comum passa centenas de ms sem rodar.
+
+#include <windows.h>
+#include <avrt.h>
+
+#include <memory>
+#include <mutex>
+
+namespace velox {
+
+enum class RealtimeLevel {
+    None = 0,     // nada deu certo: prioridade normal
+    TimeCritical, // plano B: prioridade máxima da classe do processo (acima de um jogo em prioridade Alta)
+    Mmcss,        // serviço de multimídia do Windows (reserva CPU para o som mesmo com tudo ocupado)
+};
+
+// true na thread que está dentro de um RealtimeThreadScope
+inline bool& ThisThreadIsRealtime() {
+    static thread_local bool rt = false;
+    return rt;
+}
+
+// Sobe a prioridade da thread atual enquanto existir. Tenta o MMCSS ("Pro Audio" para som, "Games" para rede) e,
+// se o serviço estiver parado, sem vagas ou sem a tarefa no registro (comum em Windows "enxuto"), usa TIME_CRITICAL.
+class RealtimeThreadScope {
+public:
+    enum class Use { Audio, Network };
+
+    explicit RealtimeThreadScope(Use use, bool allow_mmcss = true)
+        : prev_priority_(GetThreadPriority(GetCurrentThread())), was_realtime_(ThisThreadIsRealtime()) {
+        if (allow_mmcss) {
+            const wchar_t* tasks[2] = {L"Pro Audio", L"Games"};
+            if (use == Use::Network) tasks[0] = L"Games";
+            for (const wchar_t* t : tasks) {
+                DWORD idx = 0;
+                mmcss_ = AvSetMmThreadCharacteristicsW(t, &idx);
+                if (mmcss_) break;
+            }
+        }
+        if (mmcss_) {
+            if (use == Use::Audio) AvSetMmThreadPriority(mmcss_, AVRT_PRIORITY_HIGH);
+            level_ = RealtimeLevel::Mmcss;
+        } else if (SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL)) {
+            level_ = RealtimeLevel::TimeCritical;
+        }
+        // Janela minimizada atrás do jogo: o Windows 11 põe o processo em modo econômico (EcoQoS) e a thread
+        // cairia nos núcleos lentos em clock baixo. A voz fica de fora disso.
+        THREAD_POWER_THROTTLING_STATE pt{};
+        pt.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+        pt.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+        pt.StateMask = 0;
+        SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &pt, sizeof(pt));
+        ThisThreadIsRealtime() = level_ != RealtimeLevel::None;
+    }
+
+    ~RealtimeThreadScope() {
+        if (mmcss_) AvRevertMmThreadCharacteristics(mmcss_);
+        if (level_ == RealtimeLevel::TimeCritical) SetThreadPriority(GetCurrentThread(), prev_priority_);
+        ThisThreadIsRealtime() = was_realtime_;
+    }
+
+    RealtimeThreadScope(const RealtimeThreadScope&) = delete;
+    RealtimeThreadScope& operator=(const RealtimeThreadScope&) = delete;
+
+    RealtimeLevel Level() const { return level_; }
+
+private:
+    HANDLE mmcss_ = nullptr;
+    int prev_priority_ = THREAD_PRIORITY_NORMAL;
+    bool was_realtime_ = false;
+    RealtimeLevel level_ = RealtimeLevel::None;
+};
+
+// Trava compartilhada com as threads de som. std::mutex no Windows não herda prioridade: se a interface perder a
+// CPU com a trava na mão, a thread de som (que tem prioridade) espera junto e a voz picota. Quem não é de som sobe
+// para TIME_CRITICAL só enquanto segura a trava (trechos de microssegundos) e volta ao normal ao soltar.
+class RealtimeLock {
+public:
+    explicit RealtimeLock(std::mutex& m) : m_(m) {
+        if (!ThisThreadIsRealtime()) {
+            prev_priority_ = GetThreadPriority(GetCurrentThread());
+            raised_ = prev_priority_ < THREAD_PRIORITY_TIME_CRITICAL &&
+                      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0;
+        }
+        m_.lock();
+    }
+    ~RealtimeLock() {
+        m_.unlock();
+        if (raised_) SetThreadPriority(GetCurrentThread(), prev_priority_);
+    }
+
+    RealtimeLock(const RealtimeLock&) = delete;
+    RealtimeLock& operator=(const RealtimeLock&) = delete;
+
+private:
+    std::mutex& m_;
+    int prev_priority_ = THREAD_PRIORITY_NORMAL;
+    bool raised_ = false;
+};
+
+// Vídeo roda abaixo da prioridade normal para não tirar quadro do jogo. Mas com um jogo em prioridade Alta isso
+// vira zero: a imagem congela para quem assiste. Quando a thread prova que não está recebendo a CPU na hora,
+// sobe para a faixa de tempo real (o gasto dela é de poucos ms por quadro) até alguém chamar Release.
+class StarvationBoost {
+public:
+    void Update(bool starved) {
+        if (starved && !scope_) scope_ = std::make_unique<RealtimeThreadScope>(RealtimeThreadScope::Use::Network);
+    }
+    void Release() { scope_.reset(); }
+    bool Active() const { return scope_ != nullptr; }
+
+private:
+    std::unique_ptr<RealtimeThreadScope> scope_;
+};
+
+} // namespace velox

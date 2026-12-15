@@ -21,6 +21,48 @@
 
 namespace velox {
 
+static thread_local SupabaseCancel* t_cancel = nullptr;
+
+SupabaseCancelScope::SupabaseCancelScope(SupabaseCancel& cancel) : prev_(t_cancel) { t_cancel = &cancel; }
+SupabaseCancelScope::~SupabaseCancelScope() { t_cancel = prev_; }
+
+void SupabaseCancel::Cancel() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    cancelled_ = true;
+    // Fechar o pedido é o jeito do WinHTTP de abortar uma chamada síncrona presa em outra thread
+    for (void* r : requests_) WinHttpCloseHandle(static_cast<HINTERNET>(r));
+    requests_.clear();
+}
+
+void SupabaseCancel::Reset() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    cancelled_ = false;
+}
+
+// Dono do HINTERNET de um pedido; quem tira da lista é quem fecha
+struct SupabaseRequestSlot {
+    explicit SupabaseRequestSlot(HINTERNET r) : req(r), cancel(t_cancel) {
+        if (!cancel) return;
+        std::lock_guard<std::mutex> lk(cancel->mtx_);
+        if (cancel->cancelled_) {
+            WinHttpCloseHandle(req);
+            req = nullptr;
+        } else {
+            cancel->requests_.insert(req);
+        }
+    }
+    ~SupabaseRequestSlot() {
+        if (!req) return;
+        if (cancel) {
+            std::lock_guard<std::mutex> lk(cancel->mtx_);
+            if (cancel->requests_.erase(req) == 0) return; // o Cancel já fechou
+        }
+        WinHttpCloseHandle(req);
+    }
+    HINTERNET req;
+    SupabaseCancel* cancel;
+};
+
 namespace {
 
 std::wstring ToWide(const std::string& s) {
@@ -215,6 +257,11 @@ SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
         res.error = "WinHttpOpenRequest falhou.";
         return res;
     }
+    const SupabaseRequestSlot slot(hReq);
+    if (!slot.req) {
+        res.error = "Pedido à nuvem cancelado.";
+        return res;
+    }
     // Pede a resposta compactada e deixa o WinHTTP abrir: lista de amigos e mensagens encolhem bastante
     DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
     WinHttpSetOption(hReq, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
@@ -224,7 +271,6 @@ SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
                                    static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0);
     if (!sent || !WinHttpReceiveResponse(hReq, nullptr)) {
         DWORD err = GetLastError();
-        WinHttpCloseHandle(hReq);
         res.error = "Falha de conexão com a nuvem (HTTP/WinHTTP " + std::to_string(err) + ").";
         return res;
     }
@@ -262,7 +308,6 @@ SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
         res.body.resize(old_sz + got);
     }
 
-    WinHttpCloseHandle(hReq);
     // Resposta cortada no meio (a rede caiu) é falha: lida como boa, virava "lista de amigos vazia"
     res.ok = complete;
     return res;
@@ -410,6 +455,7 @@ bool SupabaseFetchOwnProfile(const AuthServerConfig& cfg,
         inout_auth.bio = p.value("bio", inout_auth.bio);
         // Dono oficial: campo is_app_owner do perfil, calculado pelo banco (o cliente não consegue alterar)
         inout_auth.is_app_owner = inout_auth.email_verified && p.value("is_app_owner", false);
+        inout_auth.profile_loaded = true;
         return true;
     } catch (...) {
         return false;

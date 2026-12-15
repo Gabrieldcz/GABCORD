@@ -614,6 +614,73 @@ bool ExtractClipboardAttachments(HWND owner, std::vector<std::string>& out_utf8_
     return false;
 }
 
+std::vector<uint8_t> ImageBytesToDib(const uint8_t* bytes, size_t len) {
+    ComPtr<IWICImagingFactory> factory;
+    if (!bytes || len == 0 ||
+        FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.Put()))) || !factory) {
+        return {};
+    }
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICFormatConverter> conv;
+    UINT w = 0, h = 0;
+    if (FAILED(factory->CreateStream(stream.Put())) ||
+        FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(bytes), static_cast<DWORD>(len))) ||
+        FAILED(factory->CreateDecoderFromStream(stream.p, nullptr, WICDecodeMetadataCacheOnDemand, decoder.Put())) ||
+        FAILED(decoder->GetFrame(0, frame.Put())) || FAILED(factory->CreateFormatConverter(conv.Put())) ||
+        FAILED(conv->Initialize(frame.p, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)) ||
+        FAILED(conv->GetSize(&w, &h)) || w == 0 || h == 0 || w > 8192 || h > 8192) {
+        return {};
+    }
+    const size_t stride = static_cast<size_t>(w) * 4u;
+    std::vector<uint8_t> px(stride * h);
+    if (FAILED(conv->CopyPixels(nullptr, static_cast<UINT>(stride), static_cast<UINT>(px.size()), px.data()))) return {};
+
+    std::vector<uint8_t> dib(sizeof(BITMAPINFOHEADER) + px.size());
+    BITMAPINFOHEADER hdr{};
+    hdr.biSize = sizeof(hdr);
+    hdr.biWidth = static_cast<LONG>(w);
+    hdr.biHeight = static_cast<LONG>(h); // positivo: de baixo para cima, o que todo programa lê
+    hdr.biPlanes = 1;
+    hdr.biBitCount = 32;
+    hdr.biCompression = BI_RGB;
+    hdr.biSizeImage = static_cast<DWORD>(px.size());
+    std::memcpy(dib.data(), &hdr, sizeof(hdr));
+    for (UINT y = 0; y < h; ++y) {
+        const uint8_t* src = px.data() + stride * y;
+        uint8_t* dst = dib.data() + sizeof(hdr) + stride * (h - 1 - y);
+        for (UINT x = 0; x < w; ++x, src += 4, dst += 4) {
+            const uint32_t a = src[3];
+            for (int c = 0; c < 3; ++c) dst[c] = static_cast<uint8_t>((src[c] * a + 255u * (255u - a) + 127u) / 255u);
+            dst[3] = 255;
+        }
+    }
+    return dib;
+}
+
+bool CopyImageToClipboard(HWND owner, const std::string& utf8_path, const std::vector<uint8_t>& fallback_bytes) {
+    std::vector<uint8_t> raw, dib;
+    std::string err;
+    if (!utf8_path.empty() && ReadWholeFileWide(Utf8ToWide(utf8_path), 64u * 1024u * 1024u, raw, err)) {
+        dib = ImageBytesToDib(raw.data(), raw.size());
+    }
+    if (dib.empty()) dib = ImageBytesToDib(fallback_bytes.data(), fallback_bytes.size());
+    if (dib.empty() || !OpenClipboard(owner)) return false;
+    EmptyClipboard();
+    bool ok = false;
+    if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, dib.size())) {
+        if (void* p = GlobalLock(mem)) {
+            std::memcpy(p, dib.data(), dib.size());
+            GlobalUnlock(mem);
+            ok = SetClipboardData(CF_DIB, mem) != nullptr;
+        }
+        if (!ok) GlobalFree(mem);
+    }
+    CloseClipboard();
+    return ok;
+}
+
 bool PrepareChatPreviewForUpload(const std::string& utf8_path, std::vector<uint8_t>& out_bytes) {
     out_bytes.clear();
     std::wstring wpath = Utf8ToWide(utf8_path);
@@ -1453,6 +1520,30 @@ void MediaTextureCache::TrimChatPreviews() {
     }
 }
 
+size_t MediaTextureCache::DropIdleChatPreviews(uint32_t idle_ms) {
+    const uint64_t now = GetTickCount64();
+    size_t dropped = 0;
+    for (auto it = entries_.begin(); it != entries_.end(); ) {
+        // A que não abriu (arquivo estragado) fica marcada, senão seria lida do disco de novo a cada quadro
+        if (it->second.ready && it->first.rfind("ch:", 0) == 0 && now - it->second.last_drawn_ms >= idle_ms) {
+            ReleaseEntry(it->second);
+            it = entries_.erase(it);
+            ++dropped;
+        } else {
+            ++it;
+        }
+    }
+    return dropped;
+}
+
+bool MediaTextureCache::ChatPreviewSize(const std::string& hash, uint32_t& out_w, uint32_t& out_h) const {
+    auto it = chat_sizes_.find(hash);
+    if (it == chat_sizes_.end()) return false;
+    out_w = it->second.first;
+    out_h = it->second.second;
+    return true;
+}
+
 void MediaTextureCache::SetMaxEntries(size_t max_entries) {
     max_entries_ = std::clamp<size_t>(max_entries, 4u, 256u);
     EvictIfNeeded();
@@ -1480,9 +1571,14 @@ void MediaTextureCache::ReleaseEntry(Entry& e) {
 }
 
 void MediaTextureCache::EvictIfNeeded() {
+    const uint64_t now = GetTickCount64();
     while (entries_.size() > max_entries_) {
         auto victim = entries_.end();
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            // O que está na tela não sai: com mais imagens visíveis do que o limite, uma expulsava a outra e todas
+            // eram lidas do disco e abertas de novo a cada quadro
+            if (!it->second.ready) continue; // não abriu: não ocupa a placa, e sair daqui só faria tentar de novo
+            if (it->second.last_drawn_ms != 0 && now - it->second.last_drawn_ms < 1000u) continue;
             if (victim == entries_.end() || it->second.last_used_tick < victim->second.last_used_tick) {
                 victim = it;
             }
@@ -1565,6 +1661,7 @@ ID3D11ShaderResourceView* MediaTextureCache::GetSrv(const std::string& hash, boo
 
     const Entry& e = it->second;
     e.last_used_tick = ++lru_clock_;
+    e.last_drawn_ms = GetTickCount64();
     if (out_is_animated) *out_is_animated = e.is_animated && !freeze_animations_;
     if (freeze_animations_ || e.frames.size() == 1 || e.total_duration_ms == 0) {
         return e.frames[0].srv;
@@ -1642,6 +1739,11 @@ bool MediaTextureCache::UploadChatPreview(const std::string& hash, const std::ve
     }
 
     bool ok = entry.ready;
+    if (ok) {
+        if (chat_sizes_.size() > 4000) chat_sizes_.clear();
+        chat_sizes_[hash] = {entry.width, entry.height};
+        entry.last_drawn_ms = GetTickCount64(); // acabou de ser pedida: não é solta antes de aparecer
+    }
     entries_[key] = std::move(entry);
     EvictIfNeeded();
     return ok;
@@ -1658,6 +1760,7 @@ ID3D11ShaderResourceView* MediaTextureCache::GetChatPreviewSrv(const std::string
 
     const Entry& e = it->second;
     e.last_used_tick = ++lru_clock_;
+    e.last_drawn_ms = GetTickCount64();
     if (out_w) *out_w = e.width;
     if (out_h) *out_h = e.height;
     if (freeze_animations_ || e.frames.size() == 1 || e.total_duration_ms == 0) {

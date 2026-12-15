@@ -404,6 +404,8 @@ LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ENDSESSION:
             if (wp == TRUE) {
                 g_force_exit = true;
+                // Depois deste return o Windows pode matar o processo a qualquer momento, sem passar pelo Shutdown
+                if (g_core_ptr) g_core_ptr->SaveAllNow();
                 DestroyWindow(hwnd);
             }
             return 0;

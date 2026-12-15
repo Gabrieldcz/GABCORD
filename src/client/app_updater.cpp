@@ -260,6 +260,12 @@ bool DownloadVerifiedUpdate(const std::string& url, const std::string& expected_
         }
         if (total > 0) progress_pct.store(static_cast<int>(got * 99 / total));
     }
+    // Garante o conteúdo no disco antes de a troca de nome valer: queda de energia logo depois de atualizar deixava
+    // um GABCORD.exe do tamanho certo e cheio de zeros, que não abre nunca mais
+    if (ok && !FlushFileBuffers(fh)) {
+        ok = false;
+        fail_msg = "Falha ao gravar a atualização no disco.";
+    }
     CloseHandle(fh);
     close_all();
     if (ok && total > 0 && got != total) { ok = false; fail_msg = "O download da atualização veio incompleto. Tente de novo."; }
@@ -303,7 +309,7 @@ bool InstallUpdateAndRelaunch(const std::string& new_exe_utf8, std::string& err)
             err = "Não foi possível trocar o GABCORD.exe (erro " + std::to_string(move_err) + "). Feche outras cópias do app e tente de novo.";
             return false;
         }
-    } else if (!MoveWithRetry(neu, cur, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED, &move_err)) {
+    } else if (!MoveWithRetry(neu, cur, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH, &move_err)) {
         MoveWithRetry(old, cur, MOVEFILE_REPLACE_EXISTING);
         err = (move_err == ERROR_DISK_FULL) ? "Disco cheio: não coube a versão nova na pasta do GABCORD."
                                             : "Não foi possível colocar a versão nova no lugar (erro " + std::to_string(move_err) + ").";
