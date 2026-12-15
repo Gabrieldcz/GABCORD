@@ -8,11 +8,11 @@
 #include "audio/sound_effects.hpp"
 #include "audio/soundboard.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -270,7 +270,25 @@ private:
     std::unordered_map<uint32_t, std::unique_ptr<PeerPlaybackState>> peer_streams_;
     RecentVoiceTable recent_voice_; // quem falou agora há pouco (leitura da interface sem trava)
     std::unique_ptr<PeerPlaybackState> remote_stream_audio_;
-    std::deque<std::vector<float>> mic_test_fifo_;
+    // Retorno do teste de microfone: anel fixo de 6 quadros (alocar e soltar memória a cada 20 ms nas duas
+    // threads de som disputava a trava do heap com o resto do app)
+    struct MicTestRing {
+        std::array<std::array<float, static_cast<size_t>(kAudioFrameSamples)>, 6> slots{};
+        size_t head = 0, count = 0;
+        bool empty() const { return count == 0; }
+        void clear() { count = 0; }
+        void Push(const float* frame) {
+            if (count >= slots.size()) return;
+            std::copy_n(frame, slots[0].size(), slots[(head + count) % slots.size()].begin());
+            ++count;
+        }
+        const float* Front() const { return slots[head].data(); }
+        void Pop() {
+            head = (head + 1) % slots.size();
+            --count;
+        }
+    };
+    MicTestRing mic_test_fifo_;
     SoundEffectsMixer sfx_;
 
     // Soundboard: efeito que vai junto da sua voz + cópia que você ouve; anti-spam

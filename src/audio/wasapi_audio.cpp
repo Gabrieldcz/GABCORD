@@ -1369,9 +1369,7 @@ void AudioEngine::CaptureLoop() {
 
                     if (!rec_voice_note && mic_test_.load() && !is_muted) {
                         const RealtimeLock lk(playback_mtx_);
-                        if (mic_test_fifo_.size() < 6) {
-                            mic_test_fifo_.emplace_back(frame, frame + kAudioFrameSamples);
-                        }
+                        mic_test_fifo_.Push(frame);
                     }
 
                     bool should_send = false;
@@ -1963,13 +1961,12 @@ void AudioEngine::RenderLoop() {
                 // 3. Mixa o retorno do teste de microfone local (se o usuário ligou "Testar Microfone" nas configurações)
                 if (!mic_test_fifo_.empty()) {
                     frame_had_audio = true;
-                    const auto& frame = mic_test_fifo_.front();
-                    size_t n = std::min<size_t>(frame.size(), kAudioFrameSamples);
-                    for (size_t i = 0; i < n; ++i) {
+                    const float* frame = mic_test_fifo_.Front();
+                    for (size_t i = 0; i < static_cast<size_t>(kAudioFrameSamples); ++i) {
                         mix_stereo[i * 2] += frame[i];
                         mix_stereo[i * 2 + 1] += frame[i];
                     }
-                    mic_test_fifo_.pop_front();
+                    mic_test_fifo_.Pop();
                 }
             }
 
