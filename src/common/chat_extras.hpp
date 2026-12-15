@@ -120,6 +120,15 @@ MissingMessage ClassifyMissingMessage(uint64_t target_id, uint64_t first_id, boo
 const std::vector<uint32_t>& ChatEmojiCodepoints();
 // Código Unicode -> UTF-8 ("" se inválido)
 std::string Utf8FromCodepoint(uint32_t cp);
+// Nome do emoji do seletor, na mesma ordem de ChatEmojiCodepoints: "fogo" (e "fire", para quem vem do Discord)
+struct ChatEmojiName { const char* name; const char* alias; };
+const std::vector<ChatEmojiName>& ChatEmojiNames();
+// ":fog" logo antes do cursor (pelo menos 2 letras; "12:30" e links não contam). out_at é a posição do ':'
+bool FindEmojiQueryAt(const std::string& text, size_t cursor, size_t& out_at);
+// Índices de ChatEmojiCodepoints, primeiro os que começam com o que foi digitado
+std::vector<size_t> FilterEmojis(const std::string& query, size_t max);
+// Troca :fogo: pelo emoji (menos dentro de código)
+std::string ReplaceEmojiNames(const std::string& text);
 std::string StripEmojiModifiers(const std::string& utf8);
 bool MayHaveEmojiModifiers(const std::string& utf8);
 

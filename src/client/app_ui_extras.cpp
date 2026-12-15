@@ -428,6 +428,13 @@ void AppUI::UpdateComposerSuggestions(const ClientSnapshot& snap, const GuildInf
             composer_sugs_.push_back({"@everyone", "everyone", "avisa todo mundo do canal", true});
         }
         composer_sug_enter_ = query.size() > 1;
+    } else if (guild && FindEmojiQueryAt(text, static_cast<size_t>(std::max(0, composer_.cursor)), at)) {
+        query = text.substr(at, static_cast<size_t>(composer_.cursor) - at);
+        for (const size_t i : FilterEmojis(query.substr(1), 7)) {
+            const std::string e = Utf8FromCodepoint(ChatEmojiCodepoints()[i]);
+            composer_sugs_.push_back({e, e + "  :" + ChatEmojiNames()[i].name + ":", "", true});
+        }
+        composer_sug_enter_ = true;
     } else {
         for (const auto& c : FilterSlashCommands(text)) composer_sugs_.push_back({c.name, c.usage, c.desc, true});
         query = text;
@@ -459,7 +466,13 @@ int AppUI::CompleteSuggestion(std::string& text, int cursor, int index) const {
     if (index < 0 || index >= static_cast<int>(composer_sugs_.size())) return -1;
     const std::string& ins = composer_sugs_[static_cast<size_t>(index)].insert;
     size_t at = 0, end = text.size();
-    if (ins[0] == '@' && !FindMentionQueryAt(text, static_cast<size_t>(std::max(0, cursor)), at, end)) return -1;
+    const size_t cur = std::min(static_cast<size_t>(std::max(0, cursor)), text.size());
+    if (ins[0] == '@') {
+        if (!FindMentionQueryAt(text, cur, at, end)) return -1;
+    } else if (ins[0] != '/') { // emoji
+        if (!FindEmojiQueryAt(text, cur, at)) return -1;
+        end = cur;
+    }
     const bool has_space = end < text.size() && (text[end] == ' ' || text[end] == '\n');
     text = text.substr(0, at) + ins + (has_space ? "" : " ") + text.substr(end);
     return static_cast<int>(at + ins.size() + 1);

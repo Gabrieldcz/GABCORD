@@ -446,6 +446,77 @@ const std::vector<uint32_t>& ChatEmojiCodepoints() {
     return kList;
 }
 
+const std::vector<ChatEmojiName>& ChatEmojiNames() {
+    static const std::vector<ChatEmojiName> kNames = {
+        {"sorriso", "grinning"}, {"risada", "joy"}, {"morrendo_de_rir", "rofl"}, {"suando", "sweat_smile"}, {"feliz", "blush"},
+        {"apaixonado", "heart_eyes"}, {"oculos", "sunglasses"}, {"pensando", "thinking"}, {"neutro", "neutral_face"},
+        {"revirando_os_olhos", "rolling_eyes"}, {"dormindo", "sleeping"}, {"chorando", "sob"}, {"raiva", "rage"},
+        {"mente_explodindo", "exploding_head"}, {"frio", "cold_face"}, {"festa", "partying_face"}, {"grito", "scream"},
+        {"palhaco", "clown"}, {"caveira", "skull"}, {"fantasma", "ghost"}, {"joinha", "thumbsup"}, {"negativo", "thumbsdown"},
+        {"palmas", "clap"}, {"reza", "pray"}, {"forca", "muscle"}, {"olhos", "eyes"}, {"aperto_de_mao", "handshake"},
+        {"paz", "victory"}, {"fogo", "fire"}, {"cem", "100"}, {"coracao", "heart"}, {"coracao_partido", "broken_heart"},
+        {"estrela", "star"}, {"confete", "tada"}, {"trofeu", "trophy"}, {"jogo", "video_game"}, {"fone", "headphones"},
+        {"pizza", "pizza"}, {"cerveja", "beer"}, {"futebol", "soccer"}, {"bomba", "bomb"}, {"arma", "gun"},
+        {"foguete", "rocket"}, {"certo", "white_check_mark"}, {"errado", "x"}, {"aviso", "warning"},
+    };
+    return kNames;
+}
+
+bool FindEmojiQueryAt(const std::string& text, size_t cursor, size_t& out_at) {
+    cursor = std::min(cursor, text.size());
+    size_t at = cursor;
+    while (at > 0 && text[at - 1] != ':') {
+        --at;
+        const unsigned char c = static_cast<unsigned char>(text[at]);
+        if (!std::isalnum(c) && c != '_' && c < 0x80) return false;
+    }
+    if (at == 0 || cursor - at < 2) return false;
+    --at;
+    if (at > 0 && text[at - 1] != ' ' && text[at - 1] != '\n') return false;
+    out_at = at;
+    return true;
+}
+
+std::vector<size_t> FilterEmojis(const std::string& query, size_t max) {
+    const std::string q = FoldSearchText(query);
+    std::vector<size_t> out;
+    const auto& names = ChatEmojiNames();
+    for (int pass = 0; pass < 3; ++pass) {
+        for (size_t i = 0; i < names.size() && out.size() < max; ++i) {
+            const std::string n = names[i].name, a = names[i].alias;
+            const bool hit = pass == 0 ? n.compare(0, q.size(), q) == 0
+                             : pass == 1 ? a.compare(0, q.size(), q) == 0 : n.find(q) != std::string::npos;
+            if (hit && std::find(out.begin(), out.end(), i) == out.end()) out.push_back(i);
+        }
+    }
+    return out;
+}
+
+std::string ReplaceEmojiNames(const std::string& text) {
+    if (text.find(':') == std::string::npos) return text;
+    const auto& names = ChatEmojiNames();
+    std::string out;
+    bool code = false;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '`') code = !code;
+        const size_t e = text[i] == ':' && !code ? text.find(':', i + 1) : std::string::npos;
+        if (e != std::string::npos && e - i > 1 && e - i < 32) {
+            const std::string key = FoldSearchText(text.substr(i + 1, e - i - 1));
+            size_t k = 0;
+            while (k < names.size() && key != names[k].name && key != names[k].alias) ++k;
+            // "12:100:30" é horário ou placar, não o emoji de 100
+            const bool glued = i > 0 && std::isalnum(static_cast<unsigned char>(text[i - 1]));
+            if (k < names.size() && !glued) {
+                out += Utf8FromCodepoint(ChatEmojiCodepoints()[k]);
+                i = e;
+                continue;
+            }
+        }
+        out += text[i];
+    }
+    return out;
+}
+
 std::string Utf8FromCodepoint(uint32_t cp) {
     std::string o;
     if (cp < 0x80) {

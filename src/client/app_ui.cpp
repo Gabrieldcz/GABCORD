@@ -7315,6 +7315,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                     InsertIntoComposer(e, false);
                     composer_popup_inserted_ = true; // dar o foco já fecharia o popover: só um emoji por vez
                 }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip(":%s:", ChatEmojiNames()[ei].name);
                 ImGui::PopID();
             }
         }
@@ -7438,6 +7439,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                           }, "Enviar mensagem", S(11.0f), has_text ? 0 : kColInputBorder, kColBlurpleAct) || submitted) {
         std::string out_txt = buf_chat_input_;
         while (!out_txt.empty() && (out_txt.back() == '\n' || out_txt.back() == '\r' || out_txt.back() == ' ')) out_txt.pop_back();
+        out_txt = ReplaceEmojiNames(out_txt); // :fogo: vira o emoji
         PollSpec poll_spec;
         std::string poll_err;
         if (!out_txt.empty() && ParsePollCommand(out_txt, poll_spec, poll_err) && !poll_err.empty()) {

@@ -323,6 +323,24 @@ void TestChatTextSelection() {
     RCHECK(ChatTextHit(LayoutChatText("", m, um), 5.0f, 5.0f, um) == 0, "Seleção: texto vazio");
 }
 
+void TestEmojiNames() {
+    RCHECK(ChatEmojiNames().size() == ChatEmojiCodepoints().size(), "Emoji por nome: todo emoji do seletor tem nome");
+    const auto nome = [](const char* q) {
+        const auto v = FilterEmojis(q, 7);
+        return v.empty() ? std::string() : std::string(ChatEmojiNames()[v[0]].name);
+    };
+    RCHECK(nome("fog") == "fogo" && nome("fire") == "fogo" && nome("olh") == "olhos" && nome("coração") == "coracao" && nome("zzz").empty(),
+           "Emoji por nome: acha em português, pelo nome do Discord e com acento");
+    size_t at = 99;
+    RCHECK(FindEmojiQueryAt("oi :fo", 6, at) && at == 3, "Emoji por nome: no meio do texto");
+    RCHECK(!FindEmojiQueryAt("às 12:30", 9, at) && !FindEmojiQueryAt("http://a", 8, at) && !FindEmojiQueryAt(":D", 2, at) &&
+               !FindEmojiQueryAt("nota: bom", 9, at), "Emoji por nome: hora, link e carinha não abrem a lista");
+    const std::string fogo = Utf8FromCodepoint(0x1F525);
+    RCHECK(ReplaceEmojiNames("a :fogo::FIRE: b") == "a " + fogo + fogo + " b", "Emoji por nome: :fogo: vira emoji ao enviar");
+    RCHECK(ReplaceEmojiNames("`:fogo:` 12:100:30 a:b:c :nada:") == "`:fogo:` 12:100:30 a:b:c :nada:",
+           "Emoji por nome: código, placar e nome que não existe ficam como estão");
+}
+
 void TestFullDate() {
     std::tm lt{};
     lt.tm_year = 126; lt.tm_mon = 11; lt.tm_mday = 10; lt.tm_hour = 14; lt.tm_min = 5; lt.tm_isdst = -1;
@@ -718,6 +736,7 @@ int RunRecursosTests() {
     TestChatRowsFacts();
     TestChatPreviewCache();
     TestChatTextSelection();
+    TestEmojiNames();
     TestFullDate();
     TestWrapSelection();
     TestChatTextParse();
