@@ -3125,7 +3125,10 @@ void AppUI::Render() {
                          (now_anim_ms < copied_btn_until_ms_) ||
                          (now_anim_ms < copied_code_until_ms_) ||
                          (snap.conn_state == ConnectionState::Connecting) ||
-                         settings_was_open_ ||
+                         // Só o medidor do microfone e a captura de atalho mudam sozinhos (a câmera já entrou acima);
+                         // as outras abas das configurações redesenhavam a janela inteira sem parar
+                         (settings_was_open_ && (settings_section_ == 0 || settings_section_ == 4 || capturing_ptt_key_ ||
+                                                 capturing_mute_key_ || capturing_deafen_key_ || capturing_leave_key_)) ||
                          media_cache_.HasActiveAnimatedEntries();
     any_rail_animating_ = false;
 
