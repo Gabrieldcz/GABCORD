@@ -276,6 +276,7 @@ add_executable(gabcord_tests
     tests/queda.cpp
     tests/carga_tests.cpp
     tests/nucleo_tests.cpp
+    tests/filho_tests.cpp
     tests/rede_tests.cpp
     tests/ui_vitrine.cpp
     src/client/app_ui.cpp

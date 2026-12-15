@@ -6092,6 +6092,8 @@ int RunCargaTests(int ms);  // tests/carga_tests.cpp
 int RunCargaFilho(int ms);
 void InstalaFiltroDeQueda(); // tests/queda.cpp
 int RunNucleoTests();   // tests/nucleo_tests.cpp
+int RunFilhoArgs(int argc, char** argv); // tests/filho_tests.cpp
+int RunFilhoTests();     // tests/filho_tests.cpp
 int RunLoginNoNavegador(); // tests/nucleo_tests.cpp
 int RunUiVitrine(int argc, char** argv); // tests/ui_vitrine.cpp
 int RunRedeArgs(int argc, char** argv);  // tests/rede_tests.cpp (-1 = argumento não é dele)
@@ -6518,6 +6520,11 @@ int main(int argc, char** argv) {
     RemoveLeftoverTestBackups();
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
+    if (const int rc = RunFilhoArgs(argc, argv); rc >= 0) {
+        CoUninitialize();
+        return rc;
+    }
+
     // Interface sem abrir o app: PNG de cada tela, medida de custo por quadro e comparação de duas pastas de PNG
     if (argc >= 2 && std::string(argv[1]).rfind("--ui-", 0) == 0) {
         const int rc = RunUiVitrine(argc, argv);
@@ -6540,7 +6547,7 @@ int main(int argc, char** argv) {
     }
 
     if (argc >= 2 && std::string(argv[1]) == "--nucleo-only") {
-        const int f = RunNucleoTests();
+        const int f = RunNucleoTests() + RunFilhoTests();
         CoUninitialize();
         std::printf("\n%s (%d falha(s))\n", f == 0 ? "NÚCLEO OK" : "NÚCLEO COM FALHAS", f);
         return f == 0 ? 0 : 1;
@@ -6675,6 +6682,7 @@ int main(int argc, char** argv) {
     TestScreenShareCursor();
     g_failures += RunRecursosTests();
     g_failures += RunNucleoTests();
+    g_failures += RunFilhoTests();
     TestRecursosServidor();
     TestAppRevisionFixes();
 
