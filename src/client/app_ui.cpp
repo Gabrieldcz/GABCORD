@@ -3086,7 +3086,9 @@ void AppUI::Render() {
                          (now_anim_ms < copied_btn_until_ms_) ||
                          (now_anim_ms < copied_code_until_ms_) ||
                          (snap.conn_state == ConnectionState::Connecting) ||
-                         settings_was_open_ ||
+                         // Configurações: só o medidor do microfone e a gravação de atalho precisam de quadro direto
+                         (settings_was_open_ && (settings_section_ == 0 || capturing_mute_key_ || capturing_deafen_key_ ||
+                                                 capturing_leave_key_)) ||
                          media_cache_.HasActiveAnimatedEntries();
     any_rail_animating_ = false;
 
