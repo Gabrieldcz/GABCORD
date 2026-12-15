@@ -355,6 +355,19 @@ void TestBacklogRecovery() {
     MCHECK(degrau < natural * 1.3f, "Quadro descartado é emendado sem degrau (sem estalo)");
 }
 
+void TestJitterCushion() {
+    JitterCushion c;
+    const bool solto = !c.OnStarved(1000) && c.Extra() == 0;
+    const bool longe = !c.OnStarved(20000) && c.Extra() == 0; // 19 s depois: outro engasgo solto
+    const bool cresceu = c.OnStarved(21000) && c.Extra() == 1;
+    for (uint32_t t = 22000; t < 62000; t += 1000) c.OnStarved(t);
+    const bool teto = c.Extra() == JitterCushion::kMaxExtra;
+    uint32_t t = 61000;
+    for (; t < 61000 + 80000; t += 20) c.OnPlayed(t);
+    MCHECK(solto && longe && cresceu && teto && c.Extra() == 0,
+           "Colchão da voz: cresce só com engasgo repetido, tem teto e volta ao normal");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -374,6 +387,7 @@ int RunMidiaTests() {
     TestRecentVoiceTable();
     TestRenderQueuePolicy();
     TestBacklogRecovery();
+    TestJitterCushion();
     return g_midia_failures;
 }
 

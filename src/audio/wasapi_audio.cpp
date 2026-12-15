@@ -730,7 +730,10 @@ void AudioEngine::PushRemoteVoicePacket(uint32_t peer_id, uint32_t seq, const ui
             st->next_seq = seq;
         }
 
-        if (new_talkspurt) {
+        // Fila seca e o pacote chega logo depois: não era pausa na fala, era atraso
+        const bool late = st->starved && !new_talkspurt;
+        st->starved = false;
+        if (new_talkspurt || (late && st->cushion.OnStarved(now_ms))) {
             st->prebuffering = true;
             st->prebuf_start_ms = now_ms;
         }
@@ -1866,8 +1869,9 @@ void AudioEngine::RenderLoop() {
                     // Música do bot (estéreo): colchão de ~160 ms em vez de 40 ms. Atraso não importa para
                     // música, e o servidor (VM fraca) às vezes atrasa alguns pacotes: sem folga isso vira picote
                     const bool music_peer = (st->channels == 2);
-                    const size_t peer_prebuf = music_peer ? 8u : target_prebuf;
-                    const uint32_t peer_prebuf_ms = music_peer ? 400u : max_prebuf_ms;
+                    const size_t extra = music_peer ? 0u : st->cushion.Extra();
+                    const size_t peer_prebuf = music_peer ? 8u : target_prebuf + extra;
+                    const uint32_t peer_prebuf_ms = music_peer ? 400u : max_prebuf_ms + static_cast<uint32_t>(extra) * 20u;
                     if (music_peer && !st->prebuffering && st->jitter_buf.empty() && st->consecutive_missing >= 1) {
                         // Esvaziou: em vez de inventar som (PLC soa estranho em música), espera encher de novo
                         st->prebuffering = true;
@@ -1890,6 +1894,13 @@ void AudioEngine::RenderLoop() {
                     // Drena até o alvo do peer: música (alvo 8) espera mais por um trecho baixo antes de forçar
                     const int decoded = DecodeJitterFrame(*st, dec_buf, peer_prebuf, music_peer ? 3000u : 1000u, now_ms);
 
+                    if (!music_peer) {
+                        if (st->last_concealed && st->jitter_buf.empty()) {
+                            st->starved = true;
+                        } else {
+                            st->cushion.OnPlayed(now_ms);
+                        }
+                    }
                     auto& contador = (decoded != kAudioFrameSamples) ? health_.voice_missing
                                      : st->last_concealed            ? health_.voice_concealed
                                                                      : health_.voice_ok;

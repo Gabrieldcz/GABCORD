@@ -173,6 +173,8 @@ private:
         int channels = 1; // 2 = música estéreo do bot / áudio do stream
         JitterRing jitter_buf; // anel fixo: chegar e tocar pacotes não aloca nada
         JitterDrainPolicy drain;
+        JitterCushion cushion;
+        bool starved = false; // a saída pediu um quadro no meio da fala e a fila estava vazia
         uint32_t next_seq = 0;
         bool seq_init = false;
         bool prebuffering = true;

@@ -93,6 +93,43 @@ private:
     size_t count_ = 0;
 };
 
+// Colchão extra por pessoa: cada vez que a voz dela seca no meio da fala (o pacote existia, mas chegou tarde)
+// conta um engasgo. Dois em 10 s = este caminho não dá conta do colchão atual: sobe 20 ms, até mais 100 ms.
+// Cada 15 s de voz lisa devolve 20 ms. Um engasgo solto não muda nada.
+class JitterCushion {
+public:
+    static constexpr uint32_t kMaxExtra = 5;
+
+    uint32_t Extra() const { return extra_; }
+
+    // true = o colchão cresceu agora (quem chama espera encher de novo antes de voltar a tocar)
+    bool OnStarved(uint32_t now_ms) {
+        last_event_ms_ = now_ms;
+        const bool repetido = armed_ && (now_ms - first_ms_) <= 10000u;
+        if (!repetido) {
+            armed_ = true;
+            first_ms_ = now_ms;
+            return false;
+        }
+        armed_ = false;
+        if (extra_ >= kMaxExtra) return false;
+        ++extra_;
+        return true;
+    }
+
+    void OnPlayed(uint32_t now_ms) {
+        if (extra_ == 0 || now_ms - last_event_ms_ < 15000u) return;
+        --extra_;
+        last_event_ms_ = now_ms;
+    }
+
+private:
+    uint32_t extra_ = 0;
+    uint32_t first_ms_ = 0;
+    uint32_t last_event_ms_ = 0;
+    bool armed_ = false;
+};
+
 // Drenagem do jitter buffer: se a fila fica acima do alvo + 2 por ~1 s (rede que atrasou e depois
 // entregou tudo de uma vez), descarta um quadro de 20 ms para a latência voltar ao alvo.
 // Primeiro só descarta quadro de baixa energia (silêncio entre palavras, ninguém percebe);
