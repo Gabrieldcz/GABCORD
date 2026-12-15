@@ -607,6 +607,7 @@ private:
     };
     std::unordered_map<uint64_t, std::vector<TypingEntry>> typing_state_;
     uint32_t last_typing_sent_ms_ = 0;
+    uint64_t last_typing_channel_ = 0;
     std::string pending_flash_title_;
     std::string pending_flash_body_;
     bool has_pending_flash_ = false;

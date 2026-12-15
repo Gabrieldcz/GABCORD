@@ -3431,6 +3431,8 @@ void ClientCore::SendChatMessage(uint64_t guild_id, uint64_t channel_id, const s
         payload["reply_to_id"] = reply_to_id;
     }
     if (!SendControl(payload)) NoteFailedSend(guild_id, channel_id, content, reply_to_id); // client_core_extras.cpp
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    last_typing_channel_ = 0; // a mensagem apaga o "digitando" nos outros; a próxima tecla avisa de novo
 }
 
 void ClientCore::EditChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& new_content) {
@@ -3470,8 +3472,10 @@ void ClientCore::SendTypingIndicator(uint64_t guild_id, uint64_t channel_id) {
     const uint32_t now_ms = NowSteadyMs();
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
-        if (last_typing_sent_ms_ != 0 && (now_ms - last_typing_sent_ms_) < 2800u) return;
+        // O limite vale por canal: trocar de canal (ou mandar a mensagem e voltar a digitar) avisa na hora
+        if (last_typing_channel_ == channel_id && (now_ms - last_typing_sent_ms_) < 2800u) return;
         last_typing_sent_ms_ = now_ms;
+        last_typing_channel_ = channel_id;
     }
     SendControl({
         {"type", "typing_start"},
