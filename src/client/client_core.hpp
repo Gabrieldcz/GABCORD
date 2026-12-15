@@ -623,6 +623,7 @@ private:
     bool update_dismissed_ = false;
     bool update_required_ = false;
     std::atomic<int> update_state_{0};
+    uint32_t update_retry_at_ms_ = 0; // download falhou: hora de tentar de novo sozinho (0 = não tenta). Sob state_mtx_
     std::atomic<int> update_progress_{0};
     std::thread update_thread_;
     UpdateDownloadCancel update_cancel_; // o Shutdown aborta o download na hora (antes esperava o download inteiro no join)

@@ -4878,7 +4878,8 @@ void ClientCore::TcpRecvLoop() {
                 if (reconnect_target_name_.empty()) {
                     reconnect_target_name_ = server_name_.empty() ? std::string(kCompiledDedicatedServerName) : server_name_;
                 }
-                reconnect_attempts_ = 0;
+                // Versão bloqueada: o servidor derruba toda vez, então a espera cresce em vez de bater nele a cada 2 s
+                if (!update_required_) reconnect_attempts_ = 0;
                 next_reconnect_ms_ = NowSteadyMs() + NextReconnectDelayMsLocked();
                 status_message_ = "Reconectando automaticamente em " + reconnect_target_name_ + "...";
                 pending_notifications_.push_back("Conexão oscilou — reconectando automaticamente na call...");
@@ -5603,6 +5604,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
             url.rfind(kOfficialUpdateUrlPrefix, 0) != 0 || !IsSha256Hex(sha)) {
             return;
         }
+        bool start = false;
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
             if (type == "update_required") update_required_ = true;
@@ -5612,10 +5614,15 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
             update_url_ = url;
             update_sha_ = sha;
             update_notes_ = TruncateUtf8(msg.value("notes", std::string{}), 300);
+            // Obrigatória e o download falhou (internet caiu no meio): tenta de novo sozinho, sem esperar um clique.
+            // Falha ao INSTALAR não entra aqui: repetir abriria o pedido de administrador do Windows sem parar.
+            const bool retry = update_required_ && update_state_.load() == 3 && update_retry_at_ms_ != 0 &&
+                               static_cast<int32_t>(NowSteadyMs() - update_retry_at_ms_) >= 0;
+            start = update_state_.load() == 0 || retry;
             BumpStateVersion();
         }
         // Atualiza sozinho assim que o servidor avisa: baixa, confere e reabre na versão nova
-        if (update_state_.load() == 0) StartAppUpdate();
+        if (start) StartAppUpdate();
         return;
     }
 
@@ -7202,6 +7209,7 @@ void ClientCore::StartAppUpdate() {
         sha = update_sha_;
         ver = update_version_;
         update_error_.clear();
+        update_retry_at_ms_ = 0;
         update_state_.store(1);
         update_progress_.store(0);
         BumpStateVersion();
@@ -7225,6 +7233,7 @@ void ClientCore::StartAppUpdate() {
             update_state_.store(2);
         } else {
             update_error_ = err;
+            update_retry_at_ms_ = std::max<uint32_t>(NowSteadyMs() + 60000u, 1u);
             update_state_.store(3);
         }
         BumpStateVersion();

@@ -995,6 +995,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             if (g_swapchain_occluded && g_swap_chain && g_swap_chain->Present(0, DXGI_PRESENT_TEST) != DXGI_STATUS_OCCLUDED) {
                 g_swapchain_occluded = false;
             }
+            // Versão nova baixada com um jogo ou janela maximizada por cima: sem isto ela só entrava quando alguém olhasse o app
+            if (ui.PollReadyUpdate()) continue;
             if (g_swapchain_occluded || covered_checks >= 2) {
                 g_redraw_requested = true; // ao reaparecer, o primeiro quadro sai na hora
                 MsgWaitForMultipleObjects(0, nullptr, FALSE, std::min(ms_until_tick(), 250u), QS_ALLINPUT);
