@@ -1745,14 +1745,19 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
                 dl->AddCircleFilled(ImVec2(av.x + S(13.0f), av.y + S(13.0f)), S(5.5f), rbg);
                 dl->AddCircleFilled(ImVec2(av.x + S(13.0f), av.y + S(13.0f)), S(3.8f), fr->online ? kColGreen : kColTextSubtle);
 
+                // Nome e status cortados antes do botão Remover (status longo passava por cima do botão)
+                const float fr_txt_max_w = std::max(S(60.0f), content_w - S(58.0f) - S(112.0f));
                 if (font_semibold_) ImGui::PushFont(font_semibold_);
+                const std::string fr_name = TruncateToWidth(fr->display_name, fr_txt_max_w);
                 dl->AddText(ImVec2(rp.x + S(58.0f), rp.y + S(9.0f)),
                             fr->is_app_owner ? kColGold : kColTextPrimary,
-                            fr->display_name.c_str());
+                            fr_name.c_str());
                 if (font_semibold_) ImGui::PopFont();
                 if (font_small_) ImGui::PushFont(font_small_);
                 std::string sub = "@" + fr->handle + "  •  " +
                                   (!fr->custom_status.empty() ? fr->custom_status : (fr->online ? "Online" : "Offline"));
+                for (char& c : sub) if (c == '\n' || c == '\r') c = ' ';
+                sub = TruncateToWidth(sub, fr_txt_max_w);
                 dl->AddText(ImVec2(rp.x + S(58.0f), rp.y + S(31.0f)), kColTextMuted, sub.c_str());
                 if (font_small_) ImGui::PopFont();
 
