@@ -3,6 +3,7 @@
 #include "client/client_core.hpp"
 #include "client/frame_pacing.hpp"
 #include "client/theme_icon_gen.hpp"
+#include "client/window_cover.hpp"
 #include "common/app_paths.hpp"
 #include "common/app_version.hpp"
 #include "common/global_keys.hpp"
@@ -690,6 +691,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     DWORD last_render_tick = 0;
     DWORD last_ui_tick = 0;
     bool woke_by_video = false;
+    DWORD last_cover_tick = 0;
+    int covered_checks = 0; // conferências seguidas em que outra janela tapava a nossa inteira
     DWORD d3d_retry_tick = 0; // device perdido e a recriação falhou: tenta de novo a cada ~1 s
 
     while (!done) {
@@ -782,20 +785,34 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             continue;
         }
 
-        // Jogo em tela cheia (ex.: CS2 4:3 esticado) cobriu nossa swapchain -> corta o rascunho da GPU e mantém ~0% de CPU/GPU!
-        if (g_swapchain_occluded) {
-            if (!was_background) {
+        // Tapada por outra janela (jogo em tela cheia, navegador maximizado): nada do que desenhar seria visto.
+        // Confere a cada 250 ms; só conta depois de duas conferências seguidas, para não piscar no Alt+Tab.
+        {
+            const DWORD now_cover = GetTickCount();
+            if (GetForegroundWindow() == hwnd) {
+                covered_checks = 0;
+            } else if (now_cover - last_cover_tick >= 250u) {
+                last_cover_tick = now_cover;
+                covered_checks = velox::IsWindowFullyCovered(hwnd) ? std::min(covered_checks + 1, 1000) : 0;
+            }
+        }
+        if (g_swapchain_occluded || covered_checks >= 2) {
+            // Tapada há pouco volta num instante (as texturas ficam); passados 15 s devolve memória como na bandeja
+            if (!was_background && (g_swapchain_occluded || covered_checks >= 60)) {
                 was_background = true;
                 ui.OnEnterBackground();
                 TrimProcessMemoryForBackground(g_d3d_device);
             }
             core.SetWindowVisible(false);
             core.TickUi();
-            if (g_swap_chain && g_swap_chain->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) {
+            if (g_swapchain_occluded && g_swap_chain && g_swap_chain->Present(0, DXGI_PRESENT_TEST) != DXGI_STATUS_OCCLUDED) {
+                g_swapchain_occluded = false;
+            }
+            if (g_swapchain_occluded || covered_checks >= 2) {
+                g_redraw_requested = true; // ao reaparecer, o primeiro quadro sai na hora
                 MsgWaitForMultipleObjects(0, nullptr, FALSE, in_voice_call ? 45u : 120u, QS_ALLINPUT);
                 continue;
             }
-            g_swapchain_occluded = false;
         }
         if (was_background) g_redraw_requested = true;
         was_background = false;

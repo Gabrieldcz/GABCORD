@@ -2,6 +2,7 @@
 // Rodam na suíte completa e sozinhos com "gabcord_tests.exe --leveza-only".
 
 #include "client/frame_pacing.hpp"
+#include "client/window_cover.hpp"
 
 #include <cstdio>
 #include <functional>
@@ -77,6 +78,44 @@ void TestFramePacing() {
     LCHECK(drag > 8000, "arrastar e rolar seguem na taxa do monitor: %d quadros por minuto", drag);
 }
 
+void TestWindowCover() {
+    const RECT me{100, 100, 900, 700};
+    LCHECK(RectsCoverAll(me, {{0, 0, 1920, 1080}}), "jogo em tela cheia tapa a janela");
+    LCHECK(RectsCoverAll(me, {{0, 0, 500, 1080}, {500, 0, 1920, 1080}}), "duas janelas lado a lado tapam a janela");
+    LCHECK(!RectsCoverAll(me, {{0, 0, 899, 1080}}), "uma coluna de 1 pixel aparecendo já conta como visível");
+    LCHECK(!RectsCoverAll(me, {{200, 200, 300, 300}}) && !RectsCoverAll(me, {}), "janela pequena por cima não tapa");
+
+    // Com janelas de verdade, escondidas fora da tela
+    const wchar_t* cls = L"GabcordTesteTapada";
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = cls;
+    RegisterClassW(&wc);
+    auto janela = [&](int x, int y, int w, int h) {
+        HWND wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, cls, L"", WS_POPUP, x, y, w, h, nullptr, nullptr, wc.hInstance, nullptr);
+        ShowWindow(wnd, SW_SHOWNOACTIVATE);
+        return wnd;
+    };
+    HWND below = janela(-20000, -20000, 400, 300);
+    LCHECK(!IsWindowFullyCovered(below), "janela sozinha não está tapada");
+    HWND top = janela(-20010, -20010, 500, 400);
+    SetWindowPos(top, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(below, top, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    LCHECK(IsWindowFullyCovered(below), "janela maior por cima tapa");
+    LCHECK(!IsWindowFullyCovered(top), "a de cima continua visível");
+    LARGE_INTEGER f, a, b;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&a);
+    for (int i = 0; i < 200; ++i) IsWindowFullyCovered(below);
+    QueryPerformanceCounter(&b);
+    std::printf("  conferir se está tapada: %.0f us\n", static_cast<double>(b.QuadPart - a.QuadPart) * 1e6 / static_cast<double>(f.QuadPart) / 200.0);
+    ShowWindow(top, SW_HIDE);
+    LCHECK(!IsWindowFullyCovered(below), "saiu de cima: volta a ser visível");
+    DestroyWindow(top);
+    DestroyWindow(below);
+}
+
 } // namespace
 } // namespace velox
 
@@ -85,5 +124,6 @@ int RunLevezaTests() {
     std::printf("\n=== Leveza do app: quadros, segundo plano e memória ===\n");
     g_lev_failures = 0;
     TestFramePacing();
+    TestWindowCover();
     return g_lev_failures;
 }
