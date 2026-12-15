@@ -3,9 +3,11 @@
 // O que o feed do chat precisa saber de cada mensagem, calculado uma vez só e guardado entre quadros
 // (antes tudo era refeito a cada quadro, para todas as mensagens do canal). Sem ImGui: dá para testar.
 
+#include "client/chat_text.hpp"
 #include "common/types.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -20,6 +22,7 @@ struct ChatRow {
     bool mentions_self = false;
     std::vector<std::string> links;        // até 3 links clicáveis do texto
     std::vector<std::string> links_masked; // os que aparecem com o spoiler ainda fechado
+    std::shared_ptr<const ChatTextLayout> text; // texto já formatado e quebrado em linhas (só depois de aparecer)
     float height = -1.0f;     // altura no feed, medida quando foi desenhada (-1 = ainda não medida)
     float old_height = -1.0f; // altura antes de a mensagem mudar (para não mexer no que está sendo lido)
     bool height_grouped = false; // a altura vale para a mensagem com (false) ou sem (true) avatar e nome em cima

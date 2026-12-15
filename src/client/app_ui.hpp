@@ -109,9 +109,9 @@ private:
     void RenderCreateChannelModal(const GuildInfo* active_guild);
     void RenderEditChannelModal(const GuildInfo* active_guild);
     void RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* active_guild);
-    void RenderFormattedChatText(const std::string& content, const GuildInfo* active_guild,
-                                 const ClientSnapshot& snap, float max_w,
-                                 const std::string& self_h_low, const std::string& self_u_low);
+    // Desenha o texto da mensagem; devolve o link embaixo do mouse (vazio = nenhum)
+    std::string RenderChatText(ChatRow& row, const ChatMessage& m, float max_w, bool spoilers_open,
+                               const std::string& self_h_low, const std::string& self_u_low);
     void RenderScreenShareModal(const ClientSnapshot& snap);
     void RenderSettingsModal(const ClientSnapshot& snap);
     void RenderMediaCropModal(const ClientSnapshot& snap);
@@ -237,6 +237,7 @@ private:
     ImVec2 hovered_msg_bar_min_{0.0f, 0.0f};
     ImVec2 hovered_msg_bar_max_{0.0f, 0.0f};
     uint64_t ctx_menu_msg_id_ = 0;
+    std::string ctx_menu_link_; // link clicado com o botão direito ("Copiar link")
     bool any_rail_animating_ = false;
     uint32_t copied_code_until_ms_ = 0;
     bool chat_at_bottom_ = true;
