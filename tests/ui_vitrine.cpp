@@ -528,6 +528,11 @@ struct UiVitrine {
         ui.cam_devices_loaded_ = true;
     }
 
+    static const std::vector<uint8_t>& FotoTardia() {
+        static const std::vector<uint8_t> png = FotoInventada(640, 400, 0x663311, 0x2299DD);
+        return png;
+    }
+
     struct Cena {
         const char* nome;
         std::function<void(UiVitrine&)> monta;              // antes do primeiro quadro
@@ -747,6 +752,26 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         if (q != 2) return;
         v.ui.show_chat_search_ = true;
         std::snprintf(v.ui.buf_chat_search_, sizeof(v.ui.buf_chat_search_), "patch");
+    }});
+    // No fim do canal: a foto da última mensagem chega depois e alguém começa a digitar. O fim tem de continuar à vista
+    cs.push_back({"chat-fim-cresce", [](UiVitrine& v) {
+        v.MontaLogado();
+        ChatMessage m = v.core.messages_[kCanalGeral].back();
+        ++m.id;
+        ChatAttachment a;
+        a.file_id = "tarde";
+        a.filename = "chegou-depois.png";
+        a.size_bytes = 512000;
+        a.mime_type = "image/png";
+        a.is_image = true;
+        a.thumb_hash = ComputeMediaHashHex(FotoTardia().data(), FotoTardia().size());
+        m.attachments.push_back(a);
+        v.core.messages_[kCanalGeral].push_back(m);
+    }, [](UiVitrine& v, int q) {
+        if (q == 10) v.GuardaFoto(FotoTardia());
+        if (q != 15) return;
+        v.core.typing_state_[kCanalGeral].push_back({12, "Bia", NowSteadyMs() + 0x0FFFFFFFu});
+        v.core.BumpStateVersion();
     }});
     cs.push_back({"chat-digitando", [](UiVitrine& v) {
         v.MontaLogado();

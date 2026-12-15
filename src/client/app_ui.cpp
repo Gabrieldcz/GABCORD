@@ -6523,6 +6523,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                            "Nenhuma mensagem encontrada para \"%s\".", buf_chat_search_);
     }
 
+    const float feed_content_h = ImGui::GetCursorPosY();
+
     // Rolagem inteligente e controle de não lidas abaixo (roda enquanto o cursor está naturalmente no fim do feed!)
     if (active_text_ch->id != last_scrolled_channel_id_) {
         if (search_filter_low.empty()) ImGui::SetScrollHereY(1.0f);
@@ -6552,7 +6554,15 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             }
         }
         last_chat_msg_count_ = msgs.size();
+    } else if (chat_at_bottom_ && search_filter_low.empty() &&
+               (std::fabs(feed_content_h - last_feed_content_h_) > 0.5f || std::fabs(feed_h - last_feed_h_) > 0.5f) &&
+               ImGui::GetScrollY() >= last_feed_scroll_max_ - S(70.0f)) {
+        // A foto da última mensagem chegou, alguém reagiu ou apareceu o "digitando": continua no fim da conversa
+        ImGui::SetScrollHereY(1.0f);
     }
+    last_feed_content_h_ = feed_content_h;
+    last_feed_h_ = feed_h;
+    last_feed_scroll_max_ = ImGui::GetScrollMaxY();
     last_chat_tail_id_ = msgs.empty() ? 0 : msgs.back().id;
     last_chat_head_id_ = msgs.empty() ? 0 : msgs.front().id;
     last_chat_head_y_ = search_filter_low.empty() ? head_row_y : -1.0f;
