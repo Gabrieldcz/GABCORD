@@ -764,11 +764,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         pace.changed = ui.HasUndrawnChange();
         pace.video = ui.WantsHighFps();
         pace.animating = ui.WantsActiveAnimation();
-        pace.low_power = core.ModoLeveAtivo();
         pace.fluid = ui.WantsFluidMotion() || now_tick - g_last_action_tick < velox::kFluidAfterActionMs;
         pace.game_open = core.GameIsOpen();
         pace.due_in_ms = ui.MsUntilRedrawDue();
         pace.focused = GetForegroundWindow() == hwnd;
+        pace.low_power = core.ModoLeveAtivo(pace.focused); // com o GABCORD na frente, o jogo aberto não baixa os quadros
         pace.since_input_ms = now_tick - g_last_input_tick;
         pace.since_draw_ms = now_tick - last_render_tick;
         return velox::MsUntilNextFrame(pace);
