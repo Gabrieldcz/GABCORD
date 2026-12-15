@@ -333,6 +333,27 @@ void DrawPhoneGlyph(ImDrawList* dl, ImVec2 c, float h, ImU32 col, ImU32 bg) {
     dl->AddCircleFilled(ImVec2(c.x, b.y - bottom * 0.5f), std::max(0.8f, bottom * 0.24f), bg, 8);
 }
 
+// Tab no campo de mensagem: completa o @nome (1ª opção da lista aberta) ou o /comando. Só com o cursor no fim.
+int ComposerTabCompletion(ImGuiInputTextCallbackData* d) {
+    if (d->EventFlag != ImGuiInputTextFlags_CallbackCompletion || d->CursorPos != d->BufTextLen) return 0;
+    const std::string* mention_tok = static_cast<const std::string*>(d->UserData);
+    const std::string txt(d->Buf, static_cast<size_t>(d->BufTextLen));
+    size_t at = 0;
+    if (mention_tok && !mention_tok->empty() && FindTrailingMentionQuery(txt, at)) {
+        const std::string ins = "@" + *mention_tok + " ";
+        d->DeleteChars(static_cast<int>(at), d->BufTextLen - static_cast<int>(at));
+        d->InsertChars(static_cast<int>(at), ins.c_str());
+        return 0;
+    }
+    const auto cmds = FilterSlashCommands(txt);
+    if (!cmds.empty()) {
+        const std::string ins = std::string(cmds[0].name) + " ";
+        d->DeleteChars(0, d->BufTextLen);
+        d->InsertChars(0, ins.c_str());
+    }
+    return 0;
+}
+
 } // namespace
 
 namespace ui {
@@ -7080,7 +7101,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     bool submitted = ImGui::InputTextMultiline("##msg_input", buf_chat_input_, sizeof(buf_chat_input_),
                                                ImVec2(std::max(S(100.0f), w - S(32.0f) - btn_sz * 4.0f - S(28.0f)), input_h),
                                                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CtrlEnterForNewLine |
-                                                   ImGuiInputTextFlags_NoHorizontalScroll);
+                                                   ImGuiInputTextFlags_NoHorizontalScroll | ImGuiInputTextFlags_CallbackCompletion,
+                                               ComposerTabCompletion, &mention_tab_tok_);
     cio.KeyCtrl = saved_ctrl;
     const bool input_edited = ImGui::IsItemEdited();
     const bool input_active = ImGui::IsItemActive();
@@ -7128,6 +7150,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
     // Popover flutuante de autocompletar @menção acima do campo de mensagem
     {
+        mention_tab_tok_.clear();
         std::string cur_txt(buf_chat_input_);
         size_t at_pos = 0;
         // Também depois de Shift+Enter (antes só abria com espaço antes do @)
@@ -7168,6 +7191,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             }
             if (!opts.empty()) {
                 if (opts.size() > 6) opts.resize(6);
+                mention_tab_tok_ = opts[0].insert_tok; // Tab completa com a primeira da lista
                 const float pop_h = static_cast<float>(opts.size()) * S(28.0f) + S(12.0f);
                 const float pop_w = std::min(S(320.0f), std::max(S(210.0f), w - S(48.0f)));
                 ImGui::SetNextWindowPos(ImVec2(input_min.x, input_min.y - pop_h - S(6.0f)), ImGuiCond_Always);
