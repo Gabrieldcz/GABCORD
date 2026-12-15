@@ -93,6 +93,9 @@ std::string ChatPreviewLine(const std::string& text, size_t max_bytes);
 std::string FoldSearchText(const std::string& utf8);
 // Maiúsculas com acento ("Moderação" -> "MODERAÇÃO"); o toupper do C só conhece letra sem acento
 std::string UpperUtf8(const std::string& utf8);
+// O texto colado cabe num campo de buf_size bytes que já tem used bytes? Os \r não contam: o campo joga fora.
+// Quando não cabe o ImGui ignora a colagem inteira, sem avisar
+bool PasteFits(const std::string& pasted, size_t used, size_t buf_size);
 // Até duas iniciais para o círculo de quem não tem foto ("Érica Souza" -> "ÉS"); "G" se o nome não tem letra nenhuma
 std::string NameInitials(const std::string& name);
 

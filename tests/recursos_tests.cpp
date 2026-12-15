@@ -678,8 +678,10 @@ void TestAttachments() {
         if (online) {
             // 15 arquivos soltos de uma vez: o servidor aceita 8 conexões por pessoa
             const std::vector<uint8_t> photo = TestPng(900, 600);
+            std::vector<std::string> fotos; // gravadas antes: o antivírus no meio não é problema do app
+            for (int i = 0; i < 15; ++i) fotos.push_back(write("foto " + std::to_string(i) + ".png", photo));
             const auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < 15; ++i) cli.UploadChatFile(gid, cid, write("foto " + std::to_string(i) + ".png", photo));
+            for (const auto& f : fotos) cli.UploadChatFile(gid, cid, f);
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
             RCHECK(ms < 250, "Anexos: soltar 15 fotos não segura a interface");
             RCHECK(until([&] { return msgs().size() >= 15; }, 20000), "Anexos: 15 fotos de uma vez chegam todas");
@@ -1159,6 +1161,8 @@ static void TestNames() {
     RCHECK(UpperUtf8("Moderação ÷ ñ z") == "MODERAÇÃO ÷ Ñ Z" && UpperUtf8("日本 ok") == "日本 OK", "Nome: maiúsculas com acento");
     RCHECK(NameInitials("Érica Souza") == "ÉS" && NameInitials("índio") == "Í" && NameInitials("joão-pedro silva") == "JP",
            "Nome: inicial com acento não é pulada");
+    RCHECK(PasteFits(std::string(2047, 'a'), 0, 2048) && !PasteFits(std::string(2048, 'a'), 0, 2048) && !PasteFits("abc", 2045, 2048) &&
+               PasteFits("a\r\nb", 2044, 2048), "Colar: sabe quando o texto não cabe no campo");
     RCHECK(NameInitials("") == "G" && NameInitials("\xF0\x9F\x94\xA5 fogo") == "F" && NameInitials("a\xC3") == "A" && NameInitials("\xC3") == "G",
            "Nome: emoji na frente, vazio e UTF-8 quebrado");
 }

@@ -5281,6 +5281,30 @@ void AppUI::BeginEditMessage(const ChatMessage& m) {
 }
 
 // Emoji e formatação entram onde o cursor estava (antes iam sempre para o fim do texto)
+bool AppUI::PasteTooBig(const WrappedInputState& field, const char* buf, size_t buf_size) {
+    if (!field.active || !ImGui::GetIO().KeyCtrl || !ImGui::IsKeyPressed(ImGuiKey_V, false)) return false;
+    const char* clip = ImGui::GetClipboardText();
+    const size_t sel = static_cast<size_t>(std::abs(field.sel_end - field.sel_start)), used = std::strlen(buf);
+    return clip && !PasteFits(clip, used - std::min(used, sel), buf_size);
+}
+
+void AppUI::AttachTextAsFile(const std::string& text) {
+    std::time_t now_t = std::time(nullptr);
+    std::tm tm_loc{};
+    localtime_s(&tm_loc, &now_t);
+    char fname[64];
+    std::snprintf(fname, sizeof(fname), "\\texto_%04d%02d%02d_%02d%02d%02d.txt", tm_loc.tm_year + 1900, tm_loc.tm_mon + 1, tm_loc.tm_mday,
+                  tm_loc.tm_hour, tm_loc.tm_min, tm_loc.tm_sec);
+    const std::string path = GetPastedDirUtf8() + fname;
+    if (!WriteFileAtomicUtf8(path, text)) {
+        ShowToast("O texto não cabe numa mensagem e não consegui criar o arquivo com ele.", ToastKind::Error, 3600);
+        return;
+    }
+    const size_t before = pending_files_.size();
+    HandleDroppedFiles({path});
+    if (pending_files_.size() > before) ShowToast("O texto não cabe numa mensagem: anexei como arquivo.", ToastKind::Info, 3200);
+}
+
 void AppUI::FinishVoiceNote() {
     std::vector<float> pcm_48k;
     uint32_t dur_ms = 0;
@@ -6135,6 +6159,9 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             }
             // Multilinha como o campo de mensagem: Enter salva, Shift+Enter quebra a linha, e o texto comprido
             // quebra sozinho na borda em vez de sumir para a direita
+            if (PasteTooBig(edit_input_, buf_edit_msg_, sizeof(buf_edit_msg_))) {
+                ShowToast("O texto colado não cabe na mensagem.", ToastKind::Error, 2600);
+            }
             const bool save_edit = InputTextWrapped("##edit_msg_in", buf_edit_msg_, sizeof(buf_edit_msg_),
                                                     std::max(S(140.0f), feed_avail_w - S(94.0f)), 10,
                                                     ImGui::GetStyle().FramePadding, edit_input_);
@@ -7460,6 +7487,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             if (ExtractClipboardAttachments(hwnd_, clip_paths) && !clip_paths.empty()) {
                 HandleDroppedFiles(clip_paths);
             }
+        } else if (PasteTooBig(composer_, buf_chat_input_, sizeof(buf_chat_input_))) {
+            AttachTextAsFile(ImGui::GetClipboardText());
         }
     }
 

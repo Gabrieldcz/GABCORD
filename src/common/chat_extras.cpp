@@ -325,6 +325,11 @@ std::string UpperUtf8(const std::string& utf8) {
     return out;
 }
 
+bool PasteFits(const std::string& pasted, size_t used, size_t buf_size) {
+    const size_t n = pasted.size() - static_cast<size_t>(std::count(pasted.begin(), pasted.end(), '\r'));
+    return used + n + 1 <= buf_size;
+}
+
 std::string NameInitials(const std::string& name) {
     std::string out;
     bool take = true;
