@@ -94,6 +94,9 @@ public:
     void Init(ID3D11Device* device);
     void Shutdown();
     void TrimChatPreviews();
+    // Solta da placa de vídeo as fotos do chat que não aparecem na tela há esse tempo (rolou para longe, trocou de
+    // canal). Elas voltam do disco quando aparecerem de novo. Devolve quantas soltou.
+    size_t DropIdleChatPreviews(uint32_t idle_ms);
     void SetMaxEntries(size_t max_entries);
     size_t EntryCount() const { return entries_.size(); }
     size_t MaxEntries() const { return max_entries_; }
@@ -112,6 +115,8 @@ public:
     bool UploadChatPreview(const std::string& hash, const std::vector<uint8_t>& raw_bytes);
     ID3D11ShaderResourceView* GetChatPreviewSrv(const std::string& hash, uint32_t now_ms,
                                                 uint32_t* out_w = nullptr, uint32_t* out_h = nullptr) const;
+    // Tamanho de uma foto que já foi aberta, mesmo depois de solta: o lugar dela no feed não muda enquanto recarrega
+    bool ChatPreviewSize(const std::string& hash, uint32_t& out_w, uint32_t& out_h) const;
 
 private:
     struct GpuFrame {
@@ -127,6 +132,7 @@ private:
         uint32_t height = 0;
         uint32_t total_duration_ms = 0;
         mutable uint64_t last_used_tick = 0;
+        mutable uint64_t last_drawn_ms = 0; // 0 = ainda não foi para a tela
         std::vector<GpuFrame> frames;
     };
 
@@ -139,6 +145,7 @@ private:
     bool freeze_animations_ = false;
     mutable uint64_t lru_clock_ = 0;
     std::unordered_map<std::string, Entry> entries_;
+    std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> chat_sizes_;
 };
 
 } // namespace velox

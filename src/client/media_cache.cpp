@@ -1453,6 +1453,30 @@ void MediaTextureCache::TrimChatPreviews() {
     }
 }
 
+size_t MediaTextureCache::DropIdleChatPreviews(uint32_t idle_ms) {
+    const uint64_t now = GetTickCount64();
+    size_t dropped = 0;
+    for (auto it = entries_.begin(); it != entries_.end(); ) {
+        // A que não abriu (arquivo estragado) fica marcada, senão seria lida do disco de novo a cada quadro
+        if (it->second.ready && it->first.rfind("ch:", 0) == 0 && now - it->second.last_drawn_ms >= idle_ms) {
+            ReleaseEntry(it->second);
+            it = entries_.erase(it);
+            ++dropped;
+        } else {
+            ++it;
+        }
+    }
+    return dropped;
+}
+
+bool MediaTextureCache::ChatPreviewSize(const std::string& hash, uint32_t& out_w, uint32_t& out_h) const {
+    auto it = chat_sizes_.find(hash);
+    if (it == chat_sizes_.end()) return false;
+    out_w = it->second.first;
+    out_h = it->second.second;
+    return true;
+}
+
 void MediaTextureCache::SetMaxEntries(size_t max_entries) {
     max_entries_ = std::clamp<size_t>(max_entries, 4u, 256u);
     EvictIfNeeded();
@@ -1480,9 +1504,14 @@ void MediaTextureCache::ReleaseEntry(Entry& e) {
 }
 
 void MediaTextureCache::EvictIfNeeded() {
+    const uint64_t now = GetTickCount64();
     while (entries_.size() > max_entries_) {
         auto victim = entries_.end();
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            // O que está na tela não sai: com mais imagens visíveis do que o limite, uma expulsava a outra e todas
+            // eram lidas do disco e abertas de novo a cada quadro
+            if (!it->second.ready) continue; // não abriu: não ocupa a placa, e sair daqui só faria tentar de novo
+            if (it->second.last_drawn_ms != 0 && now - it->second.last_drawn_ms < 1000u) continue;
             if (victim == entries_.end() || it->second.last_used_tick < victim->second.last_used_tick) {
                 victim = it;
             }
@@ -1565,6 +1594,7 @@ ID3D11ShaderResourceView* MediaTextureCache::GetSrv(const std::string& hash, boo
 
     const Entry& e = it->second;
     e.last_used_tick = ++lru_clock_;
+    e.last_drawn_ms = GetTickCount64();
     if (out_is_animated) *out_is_animated = e.is_animated && !freeze_animations_;
     if (freeze_animations_ || e.frames.size() == 1 || e.total_duration_ms == 0) {
         return e.frames[0].srv;
@@ -1636,6 +1666,11 @@ bool MediaTextureCache::UploadChatPreview(const std::string& hash, const std::ve
     }
 
     bool ok = entry.ready;
+    if (ok) {
+        if (chat_sizes_.size() > 4000) chat_sizes_.clear();
+        chat_sizes_[hash] = {entry.width, entry.height};
+        entry.last_drawn_ms = GetTickCount64(); // acabou de ser pedida: não é solta antes de aparecer
+    }
     entries_[key] = std::move(entry);
     EvictIfNeeded();
     return ok;
@@ -1652,6 +1687,7 @@ ID3D11ShaderResourceView* MediaTextureCache::GetChatPreviewSrv(const std::string
 
     const Entry& e = it->second;
     e.last_used_tick = ++lru_clock_;
+    e.last_drawn_ms = GetTickCount64();
     if (out_w) *out_w = e.width;
     if (out_h) *out_h = e.height;
     if (freeze_animations_ || e.frames.size() == 1 || e.total_duration_ms == 0) {

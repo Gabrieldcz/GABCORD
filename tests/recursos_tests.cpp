@@ -5,6 +5,7 @@
 #include "client/client_extras_config.hpp"
 #include "client/wrapped_input.hpp"
 #include "client/chat_text.hpp"
+#include "client/media_cache.hpp"
 #include "common/chat_extras.hpp"
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"
@@ -261,6 +262,34 @@ std::string DumpChatText(const std::string& t) {
         o += ">" + t.substr(s.begin, s.end - s.begin);
     }
     return o;
+}
+
+// Fotos do chat na placa de vídeo (aqui num dispositivo por software, sem janela)
+void TestChatPreviewCache() {
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) return;
+    const std::vector<uint8_t> gif = {'G', 'I', 'F', '8', '9', 'a', 2, 0, 2, 0, 0x91, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0,
+                                      0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0, 2, 2, 0x84, 0x51, 0, 0x3B};
+    {
+        MediaTextureCache c;
+        c.Init(dev);
+        c.SetMaxEntries(4);
+        bool ok = true;
+        for (const char* h : {"a", "b", "c", "d", "e", "f"}) {
+            ok = ok && c.UploadChatPreview(h, gif);
+            ok = ok && c.GetChatPreviewSrv(h, 0) != nullptr;
+        }
+        RCHECK(ok && c.EntryCount() == 6 && c.HasChatPreview("a"), "Fotos: as que estão na tela não expulsam umas às outras");
+        c.UploadChatPreview("ruim", {1, 2, 3});
+        RCHECK(c.DropIdleChatPreviews(60000) == 0, "Fotos: a que apareceu há pouco fica");
+        RCHECK(c.DropIdleChatPreviews(0) == 6 && !c.HasChatPreview("a"), "Fotos: fora da tela são soltas");
+        RCHECK(c.HasChatPreview("ruim"), "Fotos: a que não abre não é tentada de novo a cada quadro");
+        uint32_t w = 0, h = 0;
+        RCHECK(c.ChatPreviewSize("a", w, h) && w == 2 && h == 2 && !c.ChatPreviewSize("ruim", w, h), "Fotos: o tamanho continua conhecido");
+    }
+    if (ctx) ctx->Release();
+    dev->Release();
 }
 
 void TestWrapSelection() {
@@ -648,6 +677,7 @@ int RunRecursosTests() {
     TestInsertAtCursor();
     TestChatRowsSearch();
     TestChatRowsFacts();
+    TestChatPreviewCache();
     TestWrapSelection();
     TestChatTextParse();
     TestChatTextLayout();
