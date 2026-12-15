@@ -249,19 +249,22 @@ SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
         LearnCloudClock(res.server_utc);
     }
 
+    bool complete = true;
     for (;;) {
         DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(hReq, &avail) || avail == 0) break;
-        if (res.body.size() + avail > 2u * 1024u * 1024u) break;
+        if (!WinHttpQueryDataAvailable(hReq, &avail)) { complete = false; break; }
+        if (avail == 0) break;
+        if (res.body.size() + avail > 2u * 1024u * 1024u) { complete = false; break; }
         size_t old_sz = res.body.size();
         res.body.resize(old_sz + avail);
         DWORD got = 0;
-        if (!WinHttpReadData(hReq, res.body.data() + old_sz, avail, &got)) break;
+        if (!WinHttpReadData(hReq, res.body.data() + old_sz, avail, &got)) { complete = false; break; }
         res.body.resize(old_sz + got);
     }
 
     WinHttpCloseHandle(hReq);
-    res.ok = true;
+    // Resposta cortada no meio (a rede caiu) é falha: lida como boa, virava "lista de amigos vazia"
+    res.ok = complete;
     return res;
 }
 
