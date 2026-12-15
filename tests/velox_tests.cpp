@@ -6667,6 +6667,39 @@ void TestServerLeveza() {
             a.tcp.SendJsonFrame({{"type", "stop_stream"}});
         }
 
+        // 7. Pedido que não muda nada não regrava o arquivo do servidor; mudança de verdade grava
+        {
+            const std::filesystem::path sp = "velox_test_leve_state.json";
+            const std::string marca = "gravar agora";
+            auto save_with = [&](const std::string& text) {
+                a.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", text}});
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+                while (std::chrono::steady_clock::now() < until) {
+                    std::ifstream f(sp, std::ios::binary);
+                    const std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                    f.close(); // no Windows, arquivo aberto não deixa o servidor trocar por cima
+                    if (all.find(text) != std::string::npos) return true;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                return false;
+            };
+            const bool w1 = save_with(marca);
+            std::error_code ec;
+            const auto t1 = std::filesystem::last_write_time(sp, ec);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            // Reagiu e tirou a reação logo em seguida: pede gravação, mas o conteúdo volta a ser o mesmo
+            nlohmann::json cm;
+            const uint64_t mid = a.WaitFor(chat_with(marca), 2000, &cm) ? cm["message"].value("id", uint64_t{0}) : 0;
+            for (int i = 0; i < 2; ++i) {
+                a.tcp.SendJsonFrame({{"type", "toggle_reaction"}, {"guild_id", gid}, {"channel_id", tcid},
+                                     {"message_id", mid}, {"emoji", "fogo"}});
+            }
+            const bool reacted = a.WaitType("message_updated", 2000) && a.WaitType("message_updated", 2000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+            const auto t2 = std::filesystem::last_write_time(sp, ec);
+            CHECK(w1 && reacted && t1 == t2 && save_with("mudou mesmo"), "Leve: estado igual não é gravado de novo no disco");
+        }
+
         server.Stop();
     }
     cleanup();

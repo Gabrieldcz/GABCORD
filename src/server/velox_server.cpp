@@ -509,8 +509,15 @@ std::string VeloxServer::BuildAccountsJsonLocked() {
     }
 }
 
+bool VeloxServer::AlreadySaved(const SavedFileMark& mark, const std::string& path, const std::string& payload) {
+    if (mark.size == 0 || mark.size != payload.size() || mark.hash != std::hash<std::string>{}(payload)) return false;
+    std::error_code ec;
+    return std::filesystem::file_size(PathFromUtf8(path), ec) == payload.size() && !ec; // apagado por fora: grava
+}
+
 bool VeloxServer::WriteAccountsFileToDisk(const std::string& payload) {
     std::lock_guard<std::mutex> dlk(disk_io_mtx_);
+    if (AlreadySaved(saved_accounts_, accounts_file_, payload)) return true;
     const uint32_t now_ms = NowSteadyMs();
     if (now_ms - last_accounts_backup_ms_ >= kBackupEveryMs) {
         // O arquivo atual foi gravado por nós (é bom): vira a cópia de segurança antes de ser trocado
@@ -519,7 +526,11 @@ bool VeloxServer::WriteAccountsFileToDisk(const std::string& payload) {
         std::filesystem::copy_file(PathFromUtf8(accounts_file_), PathFromUtf8(accounts_file_ + ".bak"),
                                    std::filesystem::copy_options::overwrite_existing, ec);
     }
-    if (WriteFileAtomicUtf8(accounts_file_, payload)) return true;
+    if (WriteFileAtomicUtf8(accounts_file_, payload)) {
+        saved_accounts_ = {payload.size(), std::hash<std::string>{}(payload)};
+        return true;
+    }
+    saved_accounts_ = {};
     Log("[Server] ERRO: não consegui gravar o arquivo de contas (" + accounts_file_ + ").");
     return false;
 }
@@ -1023,6 +1034,7 @@ void VeloxServer::SaveStateNowLocked() {
 
 bool VeloxServer::WriteStateFileToDisk(const std::string& path, const std::string& payload) {
     std::lock_guard<std::mutex> dlk(disk_io_mtx_);
+    if (AlreadySaved(saved_state_, path, payload)) return true;
     const uint32_t now_ms = NowSteadyMs();
     if (now_ms - last_state_backup_ms_ >= kBackupEveryMs) {
         // O arquivo atual foi gravado por nós (é bom): vira a cópia de segurança antes de ser trocado
@@ -1031,7 +1043,9 @@ bool VeloxServer::WriteStateFileToDisk(const std::string& path, const std::strin
         std::filesystem::copy_file(PathFromUtf8(path), PathFromUtf8(path + ".bak"),
                                    std::filesystem::copy_options::overwrite_existing, ec);
     }
-    return WriteFileAtomicUtf8(path, payload);
+    const bool ok = WriteFileAtomicUtf8(path, payload);
+    saved_state_ = ok ? SavedFileMark{payload.size(), std::hash<std::string>{}(payload)} : SavedFileMark{};
+    return ok;
 }
 
 void VeloxServer::MarkStateDirtyLocked() {
@@ -1517,6 +1531,11 @@ bool VeloxServer::Start(uint16_t port, const std::string& state_file, const std:
     }
     if (!auth_config_explicit_) {
         auth_config_.Load();
+    }
+    {
+        std::lock_guard<std::mutex> dlk(disk_io_mtx_);
+        saved_state_ = {};
+        saved_accounts_ = {};
     }
     {
         std::lock_guard<std::mutex> lk(state_mtx_);

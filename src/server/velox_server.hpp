@@ -511,6 +511,10 @@ private:
     bool state_flush_asap_ = false;           // alguém pediu gravação "já" (SaveStateLocked)
     uint32_t state_dirty_since_ms_ = 0;
     uint32_t state_flush_gap_ms_ = 1500;      // espera antes de gravar o chat; cresce quando a gravação fica cara
+    // O que está no disco agora (tamanho e hash): conteúdo igual não é gravado de novo. Protegidos por disk_io_mtx_
+    struct SavedFileMark { size_t size = 0; size_t hash = 0; };
+    SavedFileMark saved_state_, saved_accounts_;
+    static bool AlreadySaved(const SavedFileMark& mark, const std::string& path, const std::string& payload);
     uint32_t last_state_backup_ms_ = 0;       // protegido por disk_io_mtx_
     uint32_t last_accounts_backup_ms_ = 0;    // protegido por disk_io_mtx_
 
