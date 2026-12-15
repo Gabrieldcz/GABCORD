@@ -360,6 +360,8 @@ void ClientCore::StartCloudFriendsLoop() {
         uint32_t next_hb_ms = NowSteadyMs();
         uint32_t hb_errors = 0, poll_errors = 0;
         int poll_jitter = 0;
+        bool forced_refresh = false;
+        uint32_t forced_refresh_ms = 0;
         std::mt19937 rng{std::random_device{}()};
         std::uniform_int_distribution<int> jitter(-20, 20);
         uint32_t last_srv_poll_ms = 0;
@@ -465,6 +467,15 @@ void ClientCore::StartCloudFriendsLoop() {
                 SupabaseFriendsResult fr = SupabaseFetchFriends(cfg_copy, tok, uuid, &friends_cache);
                 poll_errors = fr.ok ? 0 : poll_errors + 1;
                 poll_jitter = jitter(rng);
+                // Token recusado (venceu com o PC dormindo, relógio mudado): renova já, em vez de insistir com o
+                // vencido até a hora marcada. No máximo uma vez a cada 5 min.
+                if (fr.http_status == 401 && (!forced_refresh || (now_ms - forced_refresh_ms) >= 300000u)) {
+                    forced_refresh = true;
+                    forced_refresh_ms = now_ms;
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    if (cloud_access_token_ == tok) cloud_token_refresh_at_ms_ = 1;
+                    cloud_friends_poll_now_.store(true); // refaz a consulta logo depois da renovação
+                }
                 if (fr.ok) {
                     std::lock_guard<std::mutex> lk(state_mtx_);
                     bool new_req = fr.requests.size() > friend_requests_.size();

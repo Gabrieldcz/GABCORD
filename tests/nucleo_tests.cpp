@@ -321,6 +321,15 @@ void TestCloudPollPolicy() {
            "Nuvem: erros seguidos espaçam as consultas até 10 min, com variação");
 }
 
+void TestCloudFriendsExpiredToken() {
+    FakeCloud cloud;
+    cloud.status = 401;
+    AuthServerConfig cfg;
+    const SupabaseFriendsResult r = SupabaseFetchFriends(cfg, "velho", "eu");
+    NCHECK(!r.ok && r.http_status == 401 && cloud.paths.size() == 1,
+           "Nuvem: token vencido é avisado como 401 e não gera outros pedidos");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -340,5 +349,6 @@ int RunNucleoTests() {
     TestCloudFriendsCache();
     TestCloudClockOffset();
     TestCloudPollPolicy();
+    TestCloudFriendsExpiredToken();
     return g_nuc_failures;
 }

@@ -1042,6 +1042,7 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
     std::string q = "/rest/v1/friendships?or=(requester_id.eq." + UrlEnc(self_uuid) +
                     ",addressee_id.eq." + UrlEnc(self_uuid) + ")&select=requester_id,addressee_id,status";
     SbHttpResp hr = SupabaseHttp(cfg, "GET", q, "", access_token);
+    res.http_status = hr.ok ? static_cast<int>(hr.status) : 0;
     if (!hr.ok || hr.status != 200) {
         res.error = hr.ok ? ExtractSupabaseError(hr.body, hr.status) : hr.error;
         return res;

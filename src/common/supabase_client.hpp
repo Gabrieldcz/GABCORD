@@ -40,6 +40,7 @@ struct SupabaseAuthResult {
 
 struct SupabaseFriendsResult {
     bool ok = false;
+    int http_status = 0; // do último pedido; 0 = sem resposta
     std::string error;
     std::vector<FriendEntry> friends;
     std::vector<FriendRequestEntry> requests;
