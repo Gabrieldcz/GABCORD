@@ -134,6 +134,7 @@ private:
 
     void RefreshDevicesAndMonitors();
     void OpenShareModal();
+    void OpenSettings();
     void EnsureValidSelections(const ClientSnapshot& snap);
     void ShowToast(const std::string& msg, ToastKind kind = ToastKind::Info, uint32_t duration_ms = 2600);
     void ShowToast(const std::string& msg, uint32_t duration_ms);

@@ -502,8 +502,6 @@ bool AppUI::Init(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* ctx, Clie
     buf_new_server_name_[0] = '\0';
     input_host_port_ = cfg.host_port;
     draft_stream_ = cfg.stream;
-
-    RefreshDevicesAndMonitors();
     return true;
 }
 
@@ -715,7 +713,7 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
         if (font_small_) ImGui::PushFont(font_small_);
         if (ImGui::Button("Editar##bn_ed", ImVec2(edit_w, edit_h))) {
             settings_section_ = 1;
-            open_settings_modal_ = true;
+            OpenSettings();
             out_close_popout = true;
         }
         if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -921,7 +919,7 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
                 PushPrimaryBtnStyle();
                 if (ImGui::Button("Editar perfil", ImVec2(inner_w, S(34.0f)))) {
                     settings_section_ = 1;
-                    open_settings_modal_ = true;
+                    OpenSettings();
                     out_close_popout = true;
                 }
                 if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -2406,6 +2404,11 @@ void AppUI::RefreshDevicesAndMonitors() {
     cap_devices_ = AudioEngine::EnumerateDevices(true);
     ren_devices_ = AudioEngine::EnumerateDevices(false);
     monitors_ = ScreenCapture::EnumerateMonitors();
+}
+
+void AppUI::OpenSettings() {
+    RefreshDevicesAndMonitors(); // só as Configurações mostram os aparelhos: o app não espera por eles para abrir
+    open_settings_modal_ = true;
 }
 
 void AppUI::OpenShareModal() {
@@ -4606,8 +4609,7 @@ void AppUI::RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h) 
                           [this](ImDrawList* d, ImVec2 c, bool h) {
                               icons::DrawGear(d, c, S(19.5f), h ? kColTextPrimary : kColTextSecondary);
                           }, "Configurações", S(8.0f), kColBorderPane)) {
-        RefreshDevicesAndMonitors();
-        open_settings_modal_ = true;
+        OpenSettings();
     }
 
     ImGui::EndChild();
