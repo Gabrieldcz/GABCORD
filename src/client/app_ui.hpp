@@ -238,6 +238,12 @@ private:
     ImVec2 hovered_msg_bar_min_{0.0f, 0.0f};
     ImVec2 hovered_msg_bar_max_{0.0f, 0.0f};
     uint64_t ctx_menu_msg_id_ = 0;
+    // Trecho de uma mensagem selecionado com o mouse (Ctrl+C copia)
+    uint64_t text_sel_msg_ = 0;
+    size_t text_sel_a_ = 0, text_sel_b_ = 0;
+    bool text_sel_drag_ = false;
+    bool text_sel_blocked_ = false; // neste quadro o clique no feed é de outra coisa (barra de ações, menu aberto)
+    std::string text_sel_;
     std::string ctx_menu_link_; // link clicado com o botão direito ("Copiar link")
     bool any_rail_animating_ = false;
     uint32_t copied_code_until_ms_ = 0;

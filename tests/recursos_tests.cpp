@@ -302,6 +302,27 @@ void TestChatPreviewCache() {
     dev->Release();
 }
 
+void TestChatTextSelection() {
+    const ChatMeasure um = [](uint16_t, const char* b, const char* e) { return static_cast<float>(e - b); };
+    ChatTextMetrics m;
+    m.width = 100.0f;
+    m.font_size = 10.0f;
+    m.line_h = 12.0f;
+    const auto l = LayoutChatText("oi **gente**\nlinha dois ||segredo||", m, um);
+    const size_t a = ChatTextHit(l, 3.2f, 5.0f, um); // início de "gente"
+    const size_t b = ChatTextHit(l, 5.4f, 14.0f, um); // depois de "linha"
+    RCHECK(l.text.compare(a, 5, "gente") == 0 && ChatTextBetween(l, a, b, true) == "gente\nlinha", "Seleção: copia sem os marcadores, entre linhas");
+    RCHECK(ChatTextBetween(l, b, a, true) == "gente\nlinha", "Seleção: de trás para a frente dá no mesmo");
+    const size_t fim = ChatTextHit(l, 999.0f, 999.0f, um);
+    RCHECK(ChatTextBetween(l, 0, fim, false) == "oi gente\nlinha dois " || ChatTextBetween(l, 0, fim, false) == "oi gente\nlinha dois",
+           "Seleção: spoiler fechado não vai junto");
+    RCHECK(ChatTextBetween(l, 0, fim, true) == "oi gente\nlinha dois segredo", "Seleção: spoiler aberto vai");
+    const auto u = LayoutChatText("ção", m, um);
+    const size_t p = ChatTextHit(u, 1.5f, 0.0f, um);
+    RCHECK(p == 2, "Seleção: não para no meio de letra acentuada");
+    RCHECK(ChatTextHit(LayoutChatText("", m, um), 5.0f, 5.0f, um) == 0, "Seleção: texto vazio");
+}
+
 void TestFullDate() {
     std::tm lt{};
     lt.tm_year = 126; lt.tm_mon = 11; lt.tm_mday = 10; lt.tm_hour = 14; lt.tm_min = 5; lt.tm_isdst = -1;
@@ -696,6 +717,7 @@ int RunRecursosTests() {
     TestChatRowsSearch();
     TestChatRowsFacts();
     TestChatPreviewCache();
+    TestChatTextSelection();
     TestFullDate();
     TestWrapSelection();
     TestChatTextParse();

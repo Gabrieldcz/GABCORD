@@ -70,4 +70,9 @@ struct ChatTextMetrics {
 
 ChatTextLayout LayoutChatText(const std::string& content, const ChatTextMetrics& m, const ChatMeasure& measure);
 
+// Seleção com o mouse: posição em `text` mais perto do ponto (relativo ao canto do texto)
+size_t ChatTextHit(const ChatTextLayout& l, float x, float y, const ChatMeasure& measure);
+// O que está entre as posições a e b, como aparece na tela: sem os marcadores de formatação e sem o spoiler fechado
+std::string ChatTextBetween(const ChatTextLayout& l, size_t a, size_t b, bool spoilers_open);
+
 } // namespace velox

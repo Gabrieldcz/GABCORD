@@ -353,4 +353,48 @@ ChatTextLayout LayoutChatText(const std::string& content, const ChatTextMetrics&
     return l;
 }
 
+size_t ChatTextHit(const ChatTextLayout& l, float x, float y, const ChatMeasure& measure) {
+    if (l.runs.empty()) return 0;
+    float line_y = l.runs.front().y;
+    for (const auto& r : l.runs) if (r.y <= y) line_y = r.y; // as linhas vêm de cima para baixo
+    const ChatRun* hit = nullptr;
+    for (const auto& r : l.runs) {
+        if (r.y != line_y) continue;
+        if (!hit || r.x <= x) hit = &r;
+    }
+    const char* t = l.text.data();
+    uint32_t at = hit->begin;
+    float prev = 0.0f;
+    while (at < hit->end) {
+        uint32_t next = at + 1;
+        while (next < hit->end && (static_cast<unsigned char>(t[next]) & 0xC0) == 0x80) ++next;
+        const float w = measure(hit->style, t + hit->begin, t + next);
+        if (x - hit->x < (prev + w) * 0.5f) break; // antes do meio da letra: fica à esquerda dela
+        prev = w;
+        at = next;
+    }
+    return at;
+}
+
+std::string ChatTextBetween(const ChatTextLayout& l, size_t a, size_t b, bool spoilers_open) {
+    if (a > b) std::swap(a, b);
+    std::string out;
+    size_t last = std::string::npos;
+    for (const auto& r : l.runs) {
+        if ((r.style & kChatSpoiler) && !spoilers_open) continue;
+        const size_t s = std::max<size_t>(a, r.begin), e = std::min<size_t>(b, r.end);
+        if (s >= e) continue;
+        if (last != std::string::npos) {
+            // Entre um trecho e outro sobram marcadores (somem) e espaços ou quebras de linha (ficam)
+            const std::string gap = l.text.substr(last, s - last);
+            const size_t lines = static_cast<size_t>(std::count(gap.begin(), gap.end(), '\n'));
+            if (lines > 0) out.append(lines, '\n');
+            else if (gap.find(' ') != std::string::npos) out += ' ';
+        }
+        out.append(l.text, s, e - s);
+        last = e;
+    }
+    return out;
+}
+
 } // namespace velox

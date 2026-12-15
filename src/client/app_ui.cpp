@@ -5136,6 +5136,11 @@ std::string AppUI::RenderChatText(ChatRow& row, const ChatMessage& m, float max_
     ImFont* f_code = font_mono_ ? font_mono_ : f_reg;
     const float code_fs = font_mono_ ? f_code->FontSize : std::round(fs * 0.92f);
     const float width = std::max(S(110.0f), max_w);
+    const auto measure = [&](uint16_t st, const char* tb, const char* te) {
+        const bool code = (st & (kChatCode | kChatCodeBlock)) != 0;
+        ImFont* f = code ? f_code : ((st & (kChatBold | kChatMention)) ? f_bold : f_reg);
+        return f->CalcTextSizeA(code ? code_fs : fs, FLT_MAX, 0.0f, tb, te).x;
+    };
     if (!row.text || row.text->width != width || row.text->font_size != fs) {
         ChatTextMetrics mt;
         mt.width = width;
@@ -5145,11 +5150,7 @@ std::string AppUI::RenderChatText(ChatRow& row, const ChatMessage& m, float max_
         mt.quote_indent = S(14.0f);
         mt.block_pad = S(8.0f);
         row.text = std::make_shared<const ChatTextLayout>(
-            LayoutChatText(m.content, mt, [&](uint16_t st, const char* tb, const char* te) {
-                const bool code = (st & (kChatCode | kChatCodeBlock)) != 0;
-                ImFont* f = code ? f_code : ((st & (kChatBold | kChatMention)) ? f_bold : f_reg);
-                return f->CalcTextSizeA(code ? code_fs : fs, FLT_MAX, 0.0f, tb, te).x;
-            }));
+            LayoutChatText(m.content, mt, measure));
     }
     const std::shared_ptr<const ChatTextLayout> keep = row.text; // o clique num convite pode mexer na lista
     const ChatTextLayout& l = *keep;
@@ -5197,6 +5198,38 @@ std::string AppUI::RenderChatText(ChatRow& row, const ChatMessage& m, float max_
                           ImVec2(o.x + l.runs[j].x + l.runs[j].w + pill_pad(l.runs[j]), o.y + l.runs[i].y + fs + S(2.0f)),
                           spoilers_open ? WithAlpha(kColTextMuted, 46) : kColBorderElev, S(3.0f));
         i = j;
+    }
+
+    // Seleção com o mouse: arrasta em cima do texto e Ctrl+C copia o trecho
+    const ImVec2 mp = ImGui::GetIO().MousePos;
+    const bool on_text = hot_link < 0 && !text_sel_blocked_ && ImGui::IsWindowHovered() && mp.x >= o.x - S(4.0f) && mp.x < o.x + width &&
+                         mp.y >= o.y && mp.y < o.y + l.height;
+    if (on_text && (spoilers_open || !row.has_spoiler)) {
+        for (const ChatRun& r : l.runs) {
+            if (mp.x < o.x + r.x || mp.x > o.x + r.x + r.w || mp.y < o.y + r.y || mp.y > o.y + r.y + fs + S(4.0f)) continue;
+            ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
+            break;
+        }
+        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            text_sel_msg_ = m.id;
+            text_sel_a_ = text_sel_b_ = ChatTextHit(l, mp.x - o.x, mp.y - o.y, measure);
+            text_sel_drag_ = true;
+        }
+    }
+    if (text_sel_msg_ == m.id && m.id != 0) {
+        if (text_sel_drag_) {
+            text_sel_b_ = ChatTextHit(l, mp.x - o.x, mp.y - o.y, measure);
+            text_sel_ = ChatTextBetween(l, text_sel_a_, text_sel_b_, spoilers_open);
+        }
+        const size_t a = std::min(text_sel_a_, text_sel_b_), b = std::max(text_sel_a_, text_sel_b_);
+        const char* t = l.text.data();
+        for (const ChatRun& r : l.runs) {
+            const size_t s = std::max<size_t>(a, r.begin), e = std::min<size_t>(b, r.end);
+            if (s >= e || ((r.style & kChatSpoiler) && !spoilers_open)) continue;
+            const float x0 = measure(r.style, t + r.begin, t + s), x1 = measure(r.style, t + r.begin, t + e);
+            dl->AddRectFilled(ImVec2(o.x + r.x + x0, o.y + r.y - S(1.0f)), ImVec2(o.x + r.x + x1, o.y + r.y + fs + S(4.0f)),
+                              WithAlpha(kColBlurple, 120));
+        }
     }
 
     const ImU32 col_code = IM_COL32(198, 226, 255, 255);
@@ -5681,6 +5714,23 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     const float view_top = ImGui::GetScrollY();
     const float view_bottom = view_top + feed_h;
     const float view_margin = feed_h * 0.5f;
+
+    text_sel_blocked_ = mouse_on_prev_bar || popup_blocking_feed;
+    if (text_sel_msg_ != 0) {
+        const ImGuiIO& tio = ImGui::GetIO();
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) text_sel_drag_ = false;
+        // Com o cursor no campo e nada marcado nele, o Ctrl+C ainda é do trecho marcado na conversa
+        const bool field_free = !tio.WantTextInput || (composer_.active && composer_.sel_start == composer_.sel_end);
+        if (tio.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_C, false) && field_free && !text_sel_.empty()) {
+            ImGui::SetClipboardText(text_sel_.c_str());
+            ShowToast("Trecho copiado!", ToastKind::Success, 1600);
+        }
+        if (!popup_blocking_feed && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) { // clicou em qualquer lugar: desfaz
+            text_sel_msg_ = 0;
+            text_sel_.clear();
+            text_sel_drag_ = false;
+        }
+    }
 
     // Quanto as mensagens acima da parte visível cresceram neste quadro (foto que chegou, edição, reação)
     float grew_above = 0.0f;
@@ -6822,6 +6872,10 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             if (!ctx_menu_link_.empty() && ImGui::MenuItem("Copiar link")) {
                 ImGui::SetClipboardText(ctx_menu_link_.c_str());
                 ShowToast("Link copiado!", ToastKind::Success, 1600);
+            }
+            if (text_sel_msg_ == cm->id && !text_sel_.empty() && ImGui::MenuItem("Copiar seleção", "Ctrl+C")) {
+                ImGui::SetClipboardText(text_sel_.c_str());
+                ShowToast("Trecho copiado!", ToastKind::Success, 1600);
             }
             if (!cm->content.empty() && ImGui::MenuItem("Copiar texto")) {
                 ImGui::SetClipboardText(cm->content.c_str());
