@@ -5044,7 +5044,9 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         const std::string url = msg.value("url", std::string{});
         const std::string sha = msg.value("sha256", std::string{});
         // Só aceita versão mais nova, da release oficial no GitHub, com SHA-256 para conferir o arquivo
-        if (CompareVersions(kGabcordVersion, ver) >= 0 || url.rfind(kOfficialUpdateUrlPrefix, 0) != 0 || !IsSha256Hex(sha)) {
+        // A versão vira o nome do arquivo baixado: só dígitos e pontos, nada de ".." escapando da pasta
+        if (!IsPlainVersionString(ver) || CompareVersions(kGabcordVersion, ver) >= 0 ||
+            url.rfind(kOfficialUpdateUrlPrefix, 0) != 0 || !IsSha256Hex(sha)) {
             return;
         }
         {

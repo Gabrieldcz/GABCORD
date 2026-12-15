@@ -26,6 +26,21 @@ inline int CompareVersions(const std::string& a, const std::string& b) {
     return 0;
 }
 
+// Versão só com dígitos e pontos ("1.9.0"): ela vira parte do nome do arquivo baixado, então não pode
+// trazer barra, ".." nem outros caracteres de caminho
+inline bool IsPlainVersionString(const std::string& v) {
+    if (v.empty() || v.size() > 23 || v[0] < '0' || v[0] > '9' || v.back() == '.') return false;
+    for (size_t i = 0; i < v.size(); ++i) {
+        const char c = v[i];
+        if (c == '.') {
+            if (v[i - 1] == '.') return false;
+        } else if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline bool IsSha256Hex(const std::string& s) {
     if (s.size() != 64) return false;
     for (char c : s) {
