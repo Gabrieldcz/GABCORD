@@ -1,5 +1,5 @@
 #include "video/mf_decoder.hpp"
-#include "audio/realtime_thread.hpp"
+#include "common/realtime_thread.hpp"
 
 #include <strmif.h>
 #include <codecapi.h>

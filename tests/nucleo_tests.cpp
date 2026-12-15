@@ -1,12 +1,16 @@
 // Testes das correções do núcleo do cliente e da rede (versões, protocolo, config, cache).
 // Rodam junto com a suíte toda ou sozinhos com --nucleo-only. Nenhum deles fala com a internet.
 
+#include "rede_teste.hpp"
+
 #include "client/background_writer.hpp"
 #include "client/client_config.hpp"
 #include "client/cloud_poll_policy.hpp"
 #include "client/control_sender.hpp"
 #include "client/link_watchdog.hpp"
 #include "client/media_cache.hpp"
+#include "client/profile_merge.hpp"
+#include "common/app_paths.hpp"
 #include "common/app_version.hpp"
 #include "common/nat_traversal.hpp"
 #include "common/net_socket.hpp"
@@ -19,6 +23,7 @@
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iterator>
 #include <mutex>
@@ -457,6 +462,31 @@ void TestBackgroundWriter() {
     NCHECK(read() == "outra" && w.WritesDone() == first + 1, "Gravação de fundo: volta a gravar quando muda");
     std::filesystem::remove(f, ec);
 
+    // Arquivo preso por outro programa (antivírus, backup): a versão não pode se perder
+    w.Post(f.string(), "antes");
+    w.Stop();
+    HANDLE preso = CreateFileW(f.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    w.Post(f.string(), "durante");
+    Sleep(150);
+    CloseHandle(preso);
+    for (int i = 0; i < 300 && read() != "durante"; ++i) Sleep(10);
+    NCHECK(read() == "durante", "Gravação de fundo: arquivo preso por outro programa é gravado quando solta");
+    preso = CreateFileW(f.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    w.Post(f.string(), "nunca");
+    const uint32_t t0 = NowSteadyMs();
+    w.Stop();
+    const uint32_t parou = NowSteadyMs() - t0;
+    CloseHandle(preso);
+    preso = CreateFileW(f.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    w.Post(f.string(), "avisa");
+    for (int i = 0; i < 1000 && !w.Stuck(); ++i) Sleep(10);
+    const bool avisou = w.Stuck();
+    CloseHandle(preso);
+    for (int i = 0; i < 1000 && w.Stuck(); ++i) Sleep(10);
+    NCHECK(avisou && !w.Stuck() && read() == "avisa", "Gravação de fundo: falha que continua é avisada, e o aviso some quando volta a gravar");
+    NCHECK(parou < 2500, "Gravação de fundo: arquivo que não solta não prende o fechamento do app");
+    std::filesystem::remove(f, ec);
+
     ClientConfig c;
     c.username = "Gabriel";
     const std::string a = c.ToText();
@@ -501,9 +531,417 @@ void TestControlSender() {
            "Envio: a conexão cai no meio e tudo que não saiu é avisado");
 }
 
+// Internet que aceita a conexão e não responde mais nada: o pior caso de quem espera um pedido
+struct NuvemMuda {
+    SOCKET s = INVALID_SOCKET;
+    std::string url;
+    WinsockGuard wsa;
+    NuvemMuda() {
+        s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int len = sizeof(a);
+        bind(s, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+        listen(s, 8); // ninguém chama accept: o Windows completa a conexão e o TLS fica esperando para sempre
+        getsockname(s, reinterpret_cast<sockaddr*>(&a), &len);
+        url = "https://127.0.0.1:" + std::to_string(ntohs(a.sin_port));
+    }
+    ~NuvemMuda() { closesocket(s); }
+};
+
+SupabaseAuthResult ContaDeTeste(const std::string& uuid, const std::string& nome) {
+    SupabaseAuthResult r;
+    r.ok = true;
+    r.user_uuid = uuid;
+    r.display_name = nome;
+    r.handle = nome;
+    r.email = nome + "@exemplo.com";
+    r.access_token = "acesso-" + nome;
+    r.refresh_token = "renova-" + nome;
+    r.email_verified = true;
+    return r;
+}
+
+void TestLogoutWithDeadNetwork() {
+    NuvemMuda muda;
+    {
+        ClientCore c;
+        RedeTeste::NuvemEm(c, muda.url);
+        RedeTeste::Entra(c, ContaDeTeste("a1", "ana")); // a thread de amigos começa e trava no primeiro pedido
+        Sleep(300);
+        uint32_t t0 = NowSteadyMs();
+        c.AuthLogout();
+        uint32_t dt = NowSteadyMs() - t0;
+        std::printf("  sair da conta com a nuvem muda: %u ms\n", dt);
+        NCHECK(dt < 2500, "Nuvem: sair da conta com a internet travada não espera o pedido vencer");
+        c.AuthLogin("ana@exemplo.com", "senha");
+        Sleep(300);
+        t0 = NowSteadyMs();
+        c.Shutdown();
+        dt = NowSteadyMs() - t0;
+        std::printf("  fechar com o login preso: %u ms\n", dt);
+        NCHECK(dt < 2500, "Nuvem: fechar o app com um login preso na rede é rápido");
+    }
+}
+
+void TestShutdownDuringLogin() {
+    SetSupabaseMockForTests([](const std::string&, const std::string& p, const std::string&) {
+        SupabaseMockReply r;
+        if (p.find("/auth/v1/token") != std::string::npos) {
+            Sleep(250); // a resposta chega com o app já fechando
+            r.body = R"({"access_token":"t","refresh_token":"r","expires_in":3600,"user":{"id":"a1","email":"ana@exemplo.com","email_confirmed_at":"2025-01-01"}})";
+        } else {
+            r.body = "[]";
+        }
+        return r;
+    });
+    {
+        ClientCore c;
+        c.AuthLogin("ana@exemplo.com", "senha");
+        Sleep(50);
+        c.AuthLogout();
+        NCHECK(RedeTeste::Uuid(c).empty() && !c.GetSnapshotPtr()->authenticated,
+               "Nuvem: login que termina durante o sair da conta não entra de novo sozinho");
+    }
+    SetSupabaseMockForTests({});
+}
+
+void TestConfigEditOrder() {
+    ClientCore c;
+    c.SetUiThread();
+    std::thread([&] { RedeTeste::Edita(c, [](ClientConfig& k) { k.supabase_refresh_token = "da conta que saiu"; }); }).join();
+    c.AuthLogout(); // a interface limpa o token; a edição de fundo ainda estava na fila
+    RedeTeste::AplicaEdicoes(c);
+    NCHECK(c.ConfigCopy().supabase_refresh_token.empty(),
+           "Config: token renovado logo antes de sair da conta não volta depois da limpeza");
+}
+
+void TestLogoutForgetsFailedSend() {
+    ClientCore c;
+    c.SendChatMessage(1, 2, "texto da Ana"); // sem conexão: vai para a fila de reenvio
+    ClientCore::FailedSend f;
+    const bool had = c.PeekFailedSend(f);
+    c.AuthLogout();
+    NCHECK(had && !c.PeekFailedSend(f), "Conta: mensagem que falhou não fica para a próxima conta reenviar");
+}
+
+void TestShutdownDuringFriendRequest() {
+    std::atomic<int> dentro{0};
+    SetSupabaseMockForTests([&](const std::string&, const std::string& p, const std::string&) {
+        if (p.find("find_profile_by_handle") != std::string::npos) {
+            ++dentro;
+            Sleep(300);
+            --dentro;
+        }
+        return SupabaseMockReply{200, "[]", 0};
+    });
+    {
+        ClientCore c;
+        RedeTeste::Entra(c, ContaDeTeste("b2", "Beto"));
+        c.SendFriendRequest("ana");
+        for (int i = 0; i < 100 && dentro == 0; ++i) Sleep(5);
+        const bool comecou = dentro > 0;
+        c.Shutdown();
+        NCHECK(comecou && dentro == 0, "Amigos: fechar o app espera o pedido de amizade (a thread usava o núcleo já destruído)");
+    }
+    SetSupabaseMockForTests({});
+}
+
+// Um pedido HTTP como o navegador manda; devolve a resposta inteira (vazio = ninguém atendeu)
+std::string PedeLocal(uint16_t porta, const std::string& linha, const std::string& cabecalhos, const std::string& corpo = "",
+                      std::string host = "") {
+    TcpSocket s;
+    if (!s.Connect("127.0.0.1", porta, 500)) return {};
+    if (host.empty()) host = "127.0.0.1:" + std::to_string(porta);
+    std::string q = linha + " HTTP/1.1\r\nHost: " + host + "\r\n" + cabecalhos;
+    if (!corpo.empty()) q += "Content-Length: " + std::to_string(corpo.size()) + "\r\n";
+    q += "\r\n";
+    s.SendAll(q.data(), q.size());
+    Sleep(15); // o corpo em outro pacote, como acontece de verdade
+    if (!corpo.empty()) s.SendAll(corpo.data(), corpo.size());
+    std::string r;
+    char b[4096];
+    for (int n; (n = s.RecvSome(b, sizeof(b), 2000)) > 0;) r.append(b, static_cast<size_t>(n));
+    s.Close();
+    return r;
+}
+
+std::string SegredoDaPagina(const std::string& html) {
+    const std::string marca = "'X-Gabcord-Segredo':'";
+    const size_t a = html.find(marca);
+    return a == std::string::npos ? "" : html.substr(a + marca.size(), html.find('\'', a + marca.size()) - a - marca.size());
+}
+
+std::string PostaToken(uint16_t porta, const std::string& segredo, const std::string& origem = "", const std::string& host = "") {
+    return PedeLocal(porta, "POST /token",
+                     "Origin: " + (origem.empty() ? "http://127.0.0.1:" + std::to_string(porta) : origem) + "\r\n" +
+                         (segredo.empty() ? "" : "X-Gabcord-Segredo: " + segredo + "\r\n"),
+                     "access_token=" + std::string(40, 'a') + "&refresh_token=r", host);
+}
+
+// A porta de retorno do login é fixa: outra suíte rodando ao mesmo tempo recebia as visitas desta
+struct VezDaPortaDeLogin {
+    HANDLE h = CreateMutexW(nullptr, FALSE, L"Local\\gabcord-testes-porta-login");
+    VezDaPortaDeLogin() { WaitForSingleObject(h, 120000); }
+    ~VezDaPortaDeLogin() {
+        ReleaseMutex(h);
+        CloseHandle(h);
+    }
+    VezDaPortaDeLogin(const VezDaPortaDeLogin&) = delete;
+    VezDaPortaDeLogin& operator=(const VezDaPortaDeLogin&) = delete;
+};
+
+void TestEmailConfirmOnlyForPendingEmail() {
+    const VezDaPortaDeLogin vez;
+    SetSupabaseMockForTests([](const std::string&, const std::string& p, const std::string&) {
+        SupabaseMockReply r{200, "[]", 0};
+        // Os dois tokens são válidos: o da Ana (esperado) e o de outra pessoa
+        static std::atomic<int> n{0};
+        if (p.find("/auth/v1/user") != std::string::npos) {
+            const bool ana = n++ > 0;
+            r.body = ana ? R"({"id":"a1","email":"Ana@exemplo.com","email_confirmed_at":"2025-01-01"})"
+                         : R"({"id":"x9","email":"outro@exemplo.com","email_confirmed_at":"2025-01-01"})";
+        }
+        return r;
+    });
+    {
+        WinsockGuard wsa;
+        ClientCore c;
+        SupabaseAuthResult r;
+        r.needs_verification = true;
+        r.ok = true;
+        r.email = "ana@exemplo.com";
+        RedeTeste::Entra(c, r);
+        auto visita = [] {
+            for (int i = 0; i < 100; ++i, Sleep(20)) { // a porta abre logo em seguida, e de novo depois de uma visita recusada
+                const std::string pagina = PedeLocal(kSupabaseOAuthPreferredPort, "GET /callback", "");
+                if (pagina.empty()) continue;
+                return PostaToken(kSupabaseOAuthPreferredPort, SegredoDaPagina(pagina)).rfind("HTTP/1.1 200", 0) == 0;
+            }
+            return false;
+        };
+        const bool abriu = visita();
+        Sleep(300);
+        const bool recusou = RedeTeste::Uuid(c).empty();
+        visita();
+        for (int i = 0; i < 200 && RedeTeste::Uuid(c).empty(); ++i) Sleep(10);
+        NCHECK(abriu && recusou && RedeTeste::Uuid(c) == "a1",
+               "Conta: a confirmação de e-mail só vale para o endereço que está sendo cadastrado");
+    }
+    SetSupabaseMockForTests({});
+}
+
+// Login com Google inteiro, sem internet: "navegador" recebe a porta de retorno e faz as visitas
+struct LoginGoogle {
+    SupabaseAuthResult r;
+    bool desafio_ok = false; // a troca do code usou o verificador que combina com o endereço aberto
+
+    LoginGoogle(const std::function<void(uint16_t porta)>& navegador, int espera_s = 20) {
+        std::string aberto;
+        std::thread visitas;
+        SetSupabaseMockForTests([&](const std::string& m, const std::string& p, const std::string& corpo) {
+            SupabaseMockReply rep{200, "[]", 0};
+            if (m == "ABRIR") {
+                aberto = p;
+                const std::string marca = "127.0.0.1%3A";
+                const int porta = std::atoi(p.c_str() + p.find(marca) + marca.size());
+                visitas = std::thread([&navegador, porta] { navegador(static_cast<uint16_t>(porta)); });
+            } else if (p == "/auth/v1/settings") {
+                rep.body = R"({"external":{"google":true}})";
+            } else if (p.find("grant_type=pkce") != std::string::npos) {
+                const std::string v = nlohmann::json::parse(corpo).value("code_verifier", std::string{});
+                uint8_t h[32]{};
+                Sha256Bytes(reinterpret_cast<const uint8_t*>(v.data()), v.size(), h);
+                desafio_ok = aberto.find("code_challenge=" + Base64UrlNoPad(h, sizeof(h))) != std::string::npos;
+                rep.body = R"({"access_token":"tok-do-code","refresh_token":"r","user":{"id":"a1","email":"ana@exemplo.com"}})";
+            } else if (p == "/auth/v1/user") {
+                rep.body = R"({"id":"a1","email":"ana@exemplo.com"})";
+            }
+            return rep;
+        });
+        WinsockGuard wsa;
+        AuthServerConfig cfg;
+        std::atomic<bool> cancela{false};
+        r = SupabaseSignInWithGoogle(cfg, cancela, espera_s);
+        if (visitas.joinable()) visitas.join();
+        SetSupabaseMockForTests({});
+    }
+};
+
+void TestGoogleLoginOnlyFromOurPage() {
+    const VezDaPortaDeLogin vez;
+    const auto recusa = [](const std::string& resp) { return resp.rfind("HTTP/1.1 403", 0) == 0; };
+    bool barrou = false, segredo_muda = false;
+    std::string segredo1, pagina;
+    LoginGoogle implicito([&](uint16_t porta) {
+        const std::string aqui = "127.0.0.1:" + std::to_string(porta);
+        const std::string outro = "access_token=" + std::string(40, 'z');
+        pagina = PedeLocal(porta, "GET /callback", "Sec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n");
+        segredo1 = SegredoDaPagina(pagina);
+        barrou = recusa(PedeLocal(porta, "GET /token?" + outro, "")) &&                       // a brecha de antes
+                 recusa(PedeLocal(porta, "POST /token", "Origin: https://site.exemplo\r\n", outro)) &&
+                 recusa(PedeLocal(porta, "POST /token?" + outro, "", outro)) &&
+                 recusa(PostaToken(porta, "chute")) &&
+                 recusa(PostaToken(porta, segredo1, "https://site.exemplo")) &&
+                 recusa(PostaToken(porta, segredo1, "null")) &&
+                 recusa(PostaToken(porta, segredo1, "", "site.exemplo:" + std::to_string(porta))) &&
+                 recusa(PedeLocal(porta, "GET /callback", "", "", "site.exemplo")) &&          // não entrega o segredo
+                 recusa(PedeLocal(porta, "GET /callback?error=x", "Sec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: image\r\n"));
+        PostaToken(porta, segredo1);
+    });
+    NCHECK(barrou, "Login Google: outra página não entrega token, não lê o segredo e não cancela o login");
+    NCHECK(implicito.r.ok && implicito.r.user_uuid == "a1" && implicito.r.access_token == std::string(40, 'a') &&
+               implicito.r.refresh_token == "r" && implicito.r.has_google,
+           "Login Google: a volta com #access_token entra pela página do próprio app");
+    NCHECK(pagina.find("X-Frame-Options: DENY") != std::string::npos && pagina.find("Cache-Control: no-store") != std::string::npos,
+           "Login Google: a página de volta não abre dentro de outra nem fica em cache");
+
+    LoginGoogle com_code([&](uint16_t porta) {
+        segredo_muda = SegredoDaPagina(PedeLocal(porta, "GET /callback", "")) != segredo1 && !segredo1.empty();
+        PedeLocal(porta, "GET /callback?code=abc", "Sec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n");
+    });
+    NCHECK(com_code.r.ok && com_code.r.access_token == "tok-do-code" && com_code.desafio_ok && segredo_muda,
+           "Login Google: a volta com ?code (PKCE) continua entrando, e o segredo muda a cada login");
+}
+
+void TestSnapshotSharesUnchangedParts() {
+    ClientCore c;
+    RedeTeste::EncheEstado(c);
+    const auto a = c.GetSnapshotPtr();
+    RedeTeste::Fala(c, 2, true);
+    const auto b = c.GetSnapshotPtr();
+    NCHECK(a != b && b->peers[2].speaking && !a->peers[2].speaking && &a->guilds[0] == &b->guilds[0] &&
+               &a->friends[0] == &b->friends[0],
+           "Retrato do estado: alguém falar não copia de novo servidores, membros e amigos");
+    RedeTeste::MudaCanal(c, "renomeado");
+    const auto d = c.GetSnapshotPtr();
+    NCHECK(d->guilds[0].channels[0].name == "renomeado" && b->guilds[0].channels[0].name != "renomeado" &&
+               &d->friends[0] == &b->friends[0] && c.GetSnapshotPtr() == d,
+           "Retrato do estado: canal renomeado aparece no novo e não mexe no que a interface ainda segura");
+}
+
+void TestProfileMerge() {
+    ClientConfig c;
+    c.username = "Ana";
+    c.accent_color = 0x112233;
+    c.bio = "bio da Ana";
+    c.profile_uuid = "a1";
+    c.cached_cloud_uuid = "a1";
+    c.cached_is_app_owner = true;
+    SupabaseAuthResult r = ContaDeTeste("a1", "Ana nova");
+    ProfileMerge m = MergeCloudProfile(c, r); // perfil não veio
+    NCHECK(!m.other_account && m.username == "Ana" && m.accent_color == 0x112233 && m.bio == "bio da Ana" && m.is_app_owner,
+           "Perfil: login sem o perfil da nuvem não troca o nome e as cores pelos de fábrica");
+    r.profile_loaded = true;
+    r.accent_color = 0x445566;
+    m = MergeCloudProfile(c, r);
+    NCHECK(m.username == "Ana nova" && m.accent_color == 0x445566 && m.bio.empty() && !m.is_app_owner,
+           "Perfil: o que a nuvem mandou vale, inclusive a bio apagada em outro aparelho");
+    c.profile_pending = true;
+    m = MergeCloudProfile(c, r);
+    NCHECK(m.username == "Ana" && m.bio == "bio da Ana" && m.is_app_owner == false,
+           "Perfil: edição que ainda não subiu não é desfeita pela nuvem");
+    c.profile_pending = false;
+    c.profile_uuid.clear();
+    NCHECK(MergeCloudProfile(c, r).bio == "bio da Ana", "Perfil: config de versão antiga não perde a bio que só estava no PC");
+    r = ContaDeTeste("b2", "Beto");
+    m = MergeCloudProfile(c, r);
+    NCHECK(m.other_account && m.previous_owner == "a1" && m.username == "Beto" && m.bio.empty() &&
+               m.accent_color == ClientConfig{}.accent_color,
+           "Perfil: outra conta começa sem nada da anterior");
+}
+
+void TestPendingProfileIsPushed() {
+    std::mutex m;
+    std::string enviado;
+    std::atomic<bool> fora{true};
+    SetSupabaseMockForTests([&](const std::string& metodo, const std::string& p, const std::string& corpo) {
+        SupabaseMockReply r{200, "[]", 0};
+        if (metodo == "PATCH" && p.find("/profiles") != std::string::npos && corpo.find("bio") != std::string::npos) {
+            if (fora) return SupabaseMockReply{0, "", 0};
+            std::lock_guard<std::mutex> lk(m);
+            enviado = corpo;
+        }
+        return r;
+    });
+    {
+        ClientCore c;
+        RedeTeste::Entra(c, ContaDeTeste("a1", "Ana"));
+        c.UpdateProfile("Ana", 1, 2, "", "bio sem internet");
+        Sleep(50);
+        c.AuthLogout(); // tenta subir na saída e a rede não deixa
+        const bool pendente = c.ConfigCopy().profile_pending;
+        fora = false;
+        SupabaseAuthResult r = ContaDeTeste("a1", "Ana");
+        r.profile_loaded = true;
+        r.bio = "bio velha da nuvem";
+        RedeTeste::Entra(c, r);
+        bool subiu = false;
+        for (int i = 0; i < 500 && !subiu; ++i) {
+            Sleep(10);
+            std::lock_guard<std::mutex> lk(m);
+            subiu = enviado.find("bio sem internet") != std::string::npos && !c.ConfigCopy().profile_pending;
+        }
+        NCHECK(pendente && subiu && c.ConfigCopy().bio == "bio sem internet",
+               "Perfil: editado sem internet, sobe no próximo login em vez de ser desfeito");
+    }
+    SetSupabaseMockForTests({});
+}
+
+void TestProfileMediaPerAccount() {
+    std::error_code ec;
+    const auto dir = std::filesystem::temp_directory_path(ec) / ("gabcord_contas_" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::create_directories(dir, ec);
+    const std::string antes = GetAppDataDirUtf8();
+    SetAppDataDirForTests(dir.string());
+    SetSupabaseMockForTests([](const std::string&, const std::string&, const std::string&) { return SupabaseMockReply{200, "[]", 0}; });
+    {
+        ClientCore c;
+        RedeTeste::Entra(c, ContaDeTeste("a1", "Ana"));
+        c.UpdateProfile("Ana", 0x112233, 0x112233, "jogando", "bio da Ana");
+        c.SetLocalAvatar({'G', 'I', 'F', 1, 2, 3});
+        const std::string foto_ana = c.GetSelfAvatarHash();
+        c.AuthLogout();
+        RedeTeste::Entra(c, ContaDeTeste("b2", "Beto"));
+        const ClientConfig b = c.ConfigCopy();
+        NCHECK(b.username == "Beto" && b.bio.empty() && b.custom_status.empty() && c.GetSelfAvatarHash().empty() &&
+                   !std::filesystem::exists(PathFromUtf8(GetAvatarCachePath())),
+               "Conta: a segunda conta não herda nome, bio, status nem foto da primeira");
+        c.AuthLogout();
+        RedeTeste::Entra(c, ContaDeTeste("a1", "Ana"));
+        NCHECK(!foto_ana.empty() && c.GetSelfAvatarHash() == foto_ana, "Conta: voltando para a primeira, a foto dela volta");
+    }
+    SetSupabaseMockForTests({});
+    SetAppDataDirForTests(antes);
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
+int RunLoginNoNavegador() {
+    // O script da página de volta rodando num navegador de verdade (Edge invisível, perfil descartável)
+    const std::filesystem::path edge = L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+    const std::filesystem::path perfil = std::filesystem::temp_directory_path() / "gabcord_teste_edge";
+    LoginGoogle l([&](uint16_t porta) {
+        std::wstring cmd = L"\"" + edge.wstring() + L"\" --headless=new --disable-gpu --no-first-run --virtual-time-budget=8000 --dump-dom "
+                           L"--user-data-dir=\"" + perfil.wstring() + L"\" \"http://127.0.0.1:" + std::to_wstring(porta) +
+                           L"/callback#access_token=" + std::wstring(40, L'a') + L"&refresh_token=r\"";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) return;
+        WaitForSingleObject(pi.hProcess, 25000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }, 30);
+    std::error_code ec;
+    std::filesystem::remove_all(perfil, ec);
+    NCHECK(l.r.ok && l.r.refresh_token == "r", "Login Google: o navegador de verdade entrega a sessão pela página do app");
+    return g_nuc_failures;
+}
+
 int RunNucleoTests() {
     std::printf("\n=== Núcleo do cliente e rede: versões, protocolo, config e cache ===\n");
     g_nuc_failures = 0;
@@ -528,5 +966,16 @@ int RunNucleoTests() {
     TestUdpBatchDrainsQueue();
     TestBackgroundWriter();
     TestControlSender();
+    TestLogoutWithDeadNetwork();
+    TestShutdownDuringLogin();
+    TestConfigEditOrder();
+    TestLogoutForgetsFailedSend();
+    TestShutdownDuringFriendRequest();
+    TestEmailConfirmOnlyForPendingEmail();
+    TestGoogleLoginOnlyFromOurPage();
+    TestSnapshotSharesUnchangedParts();
+    TestProfileMerge();
+    TestProfileMediaPerAccount();
+    TestPendingProfileIsPushed();
     return g_nuc_failures;
 }

@@ -178,6 +178,16 @@ std::string GetBannerCachePath() {
 #endif
 }
 
+std::string GetAccountMediaDirUtf8() {
+#ifdef _WIN32
+    std::filesystem::path dir = EnsureDir(PathFromUtf8(GetAppDataDirUtf8()) / L"media" / L"contas");
+    return WideToUtf8Paths(dir.wstring());
+#else
+    std::filesystem::path dir = EnsureDir(PathFromUtf8(GetAppDataDirUtf8()) / "media" / "contas");
+    return dir.string();
+#endif
+}
+
 std::string GetServerFilesDirUtf8() {
 #ifdef _WIN32
     std::filesystem::path dir = EnsureDir(PathFromUtf8(GetAppDataDirUtf8()) / L"server_files");

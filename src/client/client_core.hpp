@@ -2,9 +2,11 @@
 
 #include "audio/wasapi_audio.hpp"
 #include "client/background_writer.hpp"
+#include "client/cloud_thread.hpp"
 #include "client/app_updater.hpp"
 #include "client/client_config.hpp"
 #include "client/control_sender.hpp"
+#include "client/shared_part.hpp"
 #include "client/client_extras_config.hpp"
 #include "common/chat_extras.hpp"
 #include "common/auth_crypto.hpp"
@@ -150,12 +152,12 @@ struct ClientSnapshot {
     bool has_email_provider = false;
     bool has_google_oauth = false;
     AccountProfile self_account{};
-    std::vector<FriendEntry> friends;
-    std::vector<FriendRequestEntry> friend_requests;
+    SharedPart<FriendEntry> friends;
+    SharedPart<FriendRequestEntry> friend_requests;
     std::unordered_set<std::string> online_saved_codes;
     std::unordered_map<uint64_t, std::vector<std::string>> typing_users;
 
-    std::vector<GuildInfo> guilds;
+    SharedPart<GuildInfo> guilds;
     std::vector<PeerInfo> peers;
 };
 
@@ -380,6 +382,8 @@ public:
     // Muda as preferências extras; save_now = false só marca para salvar depois (FlushExtrasIfDirty)
     void UpdateExtras(const std::function<void(ExtrasConfig&)>& fn, bool save_now = true);
     void FlushExtrasIfDirty();
+    // Grava config e preferências agora, antes de devolver (o Windows vai encerrar o processo)
+    void SaveAllNow();
     int ChannelNotifyMode(uint64_t channel_id) const;
     void SetChannelNotifyMode(uint64_t channel_id, int mode);
     // Canal de texto aberto na tela (0 = nenhum): mensagem dele com a janela em foco não toca som
@@ -428,6 +432,17 @@ public:
     static bool SetStartWithWindows(bool enable, bool minimized);
 
 private:
+    friend struct RedeTeste; // tests/rede_tests.cpp: manda e confere a voz sem microfone nem caixa de som
+    std::function<void(uint32_t sender, uint32_t seq, const uint8_t* data, size_t len)> voice_rx_tap_; // só os testes preenchem
+    // Um quadro de 20 ms do microfone, chamado pela thread de captura
+    void SendVoiceFrame(const uint8_t* opus, size_t len, uint32_t seq, bool speaking);
+    struct VoiceRoute {
+        bool connected = false;
+        uint32_t pid = 0, tok = 0;
+        uint64_t vch = 0;
+        Endpoint ep;
+    };
+    VoiceRoute voice_route_; // só a thread do microfone usa
     friend struct UiVitrine; // tests/ui_vitrine.cpp: monta o estado inventado para desenhar a interface sem servidor
     void InitExtras();
     void ShutdownExtras();
@@ -435,6 +450,7 @@ private:
     std::string NotificationBodyFor(const ChatMessage& cm) const;
     // Roda a cada quadro no TickUi, mas só trabalha de tempos em tempos (jogo aberto, ping, ausente...)
     void TickExtras(uint32_t now_ms);
+    void ForgetAccountLeftovers(); // saiu da conta: nada dela fica para a próxima
     void NoteFailedSend(uint64_t guild_id, uint64_t channel_id, const std::string& content, uint64_t reply_to_id);
     // Mensagens novas do servidor (call_invite, call_ping_result); true = tratou
     bool HandleExtrasMessage(const std::string& type, const nlohmann::json& msg);
@@ -471,8 +487,6 @@ private:
     void RunNatDiscoveryWorker(uint16_t tcp_port, uint16_t udp_port);
     void JoinConnectThread();
     void JoinNatThread();
-    void JoinGoogleThread();
-    void JoinCloudAuthThread();
     void StartEmailConfirmListener();
     void StopEmailConfirmListener();
     void StartCloudFriendsLoop();
@@ -515,6 +529,7 @@ private:
     void StartDownloadStreamWorker(const std::string& req_id, const std::string& token,
                                    const std::string& file_id, uint64_t expected_size, const std::string& expected_sha);
     void ApplySupabaseAuthResult(const SupabaseAuthResult& r, bool silent_refresh = false);
+    void SwapProfileMedia(const std::string& from_uuid, const std::string& to_uuid);
     void RefreshCloudFriendsAsync();
     void RecheckCloudFriendsPace();
     // Último perfil que a nuvem confirmou; salvar sem mudar nada não gera pedido
@@ -560,8 +575,8 @@ private:
     mutable std::recursive_mutex config_mtx_;
     mutable std::mutex config_write_mtx_; // uma gravação do arquivo por vez
     BackgroundFileWriter file_writer_;
-    int call_qos_on_ = -1;                // -1 = ainda não pedido ao Windows; só a thread da interface usa
     uint32_t config_posted_ms_ = 0;       // só a thread da interface usa
+    bool save_stuck_warned_ = false;      // só a thread da interface usa
     std::mutex config_edits_mtx_;
     std::vector<std::function<void(ClientConfig&)>> config_edits_;
     mutable std::atomic<bool> config_dirty_{false};
@@ -663,10 +678,10 @@ private:
 
     std::atomic<bool> google_oauth_active_{false};
     std::atomic<bool> google_oauth_cancel_{false};
-    std::thread google_oauth_thread_;
-    std::thread cloud_auth_thread_;
+    CloudThread google_oauth_thread_;
+    CloudThread cloud_auth_thread_;
     std::atomic<bool> email_confirm_cancel_{false};
-    std::thread email_confirm_thread_;
+    CloudThread email_confirm_thread_;
     std::atomic<bool> cloud_friends_running_{false};
     std::atomic<bool> cloud_friends_poll_now_{false};
     std::atomic<bool> cloud_friends_recheck_{false};   // o ritmo mudou: refaz a conta do próximo prazo
@@ -674,7 +689,11 @@ private:
     std::atomic<uint32_t> cloud_profile_dirty_ms_{0}; // hora da última edição do perfil ainda não gravada na nuvem
     std::mutex cloud_friends_wake_mtx_;            // a thread de amigos dorme até o próximo prazo
     std::condition_variable cloud_friends_wake_cv_;
-    std::thread cloud_friends_thread_;
+    CloudThread cloud_friends_thread_;
+    // Pedido, resposta e remoção de amizade em andamento; só a thread da interface mexe na lista
+    std::vector<std::unique_ptr<CloudThread>> friend_jobs_;
+    void RunFriendJob(std::function<void()> fn);
+    void StopFriendJobs();
     std::atomic<bool> cloud_host_running_{false};
     std::atomic<bool> cloud_host_publish_now_{false};
     std::atomic<bool> host_is_failover_{false};

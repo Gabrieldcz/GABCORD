@@ -3,7 +3,7 @@
 // UDP local. Mede buracos na saída, quadros inventados/perdidos e atraso. O volume geral fica em 0: não sai som.
 
 #include "audio/audio_dsp.hpp"
-#include "audio/realtime_thread.hpp"
+#include "common/realtime_thread.hpp"
 #include "audio/wasapi_audio.hpp"
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"

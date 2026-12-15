@@ -2,7 +2,7 @@
 // Leveza: nenhum thread existe com a câmera desligada; o decodificador só liga com a tela da call à vista
 // e alguém do canal com a câmera ligada; o encoder só roda quando alguém está vendo.
 #include "client/client_core.hpp"
-#include "audio/realtime_thread.hpp"
+#include "common/realtime_thread.hpp"
 #include "common/app_paths.hpp"
 #include "video/video_load_guard.hpp"
 
@@ -288,6 +288,7 @@ void ClientCore::CameraCaptureLoop(int mode, CameraSettings settings) {
                 enc.Shutdown();
                 enc_ready = false;
                 cpu_boost.Release();
+                load_guard.Pause();
             }
             continue;
         }

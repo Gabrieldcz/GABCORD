@@ -119,16 +119,15 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
         sb_panel_open_ = just_closed ? false : !sb_panel_open_;
         sb_panel_closed_ms_ = 0;
         sb_add_mode_ = false;
-        if (sb_panel_open_) {
-            ImGui::OpenPopup("##soundboard_panel");
-            sb_list_requested_guild_ = 0; // pede a lista de novo a cada abertura (é pequena; o áudio só baixa ao tocar)
-        }
+        sb_add_sending_ = false; // se a resposta se perdeu (conexão caiu), o botão de enviar ficava travado para sempre
+        if (sb_panel_open_) sb_list_requested_guild_ = 0; // pede a lista de novo a cada abertura (é pequena; o áudio só baixa ao tocar)
     }
     if (!sb_panel_open_) return;
 
     // Lista do grupo: pede ao servidor quando o painel abre (enquanto aberto, o servidor avisa as mudanças)
     if (sb_list_requested_guild_ != gid) {
         sb_list_requested_guild_ = gid;
+        ImGui::OpenPopup("##soundboard_panel"); // só ao abrir: repetir a cada quadro desfazia o clique fora e o painel não fechava
         core_->RequestSoundboard(gid);
     }
 
@@ -144,7 +143,6 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
     ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(kSbBorder));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(14.0f), S(12.0f)));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, S(12.0f));
-    if (!ImGui::IsPopupOpen("##soundboard_panel")) ImGui::OpenPopup("##soundboard_panel");
     const bool visible = ImGui::BeginPopup("##soundboard_panel", ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove);
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
