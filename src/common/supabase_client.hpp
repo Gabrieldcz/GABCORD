@@ -58,6 +58,10 @@ struct SupabaseMockReply {
 using SupabaseMockFn = std::function<SupabaseMockReply(const std::string& method, const std::string& path,
                                                        const std::string& body)>;
 void SetSupabaseMockForTests(SupabaseMockFn fn);
+// Só para os testes: com false, nenhum pedido nem relay sai para o Supabase de verdade (plano grátis tem cota).
+// Devolve quantas tentativas já foram barradas.
+int AllowRealSupabaseForTests(bool allow);
+bool SupabaseUrlAllowed(const std::string& url); // false também conta a tentativa; 127.0.0.1 sempre pode
 
 // Corta os pedidos à nuvem feitos dentro de um SupabaseCancelScope: o que está parado na rede volta na hora com
 // erro, e os seguintes nem saem, até o Reset. Só no cliente do Windows.

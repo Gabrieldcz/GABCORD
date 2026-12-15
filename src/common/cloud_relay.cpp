@@ -359,7 +359,14 @@ bool SupabaseRelaySession::OpenAndJoinWebSocket(int connect_timeout_ms) {
 
     std::string host, base_path;
     uint16_t port = 443;
-    if (!ParseHttpsHostAndBasePath(cfg_.EffectiveSupabaseUrl(), host, port, base_path)) {
+    std::string url = cfg_.EffectiveSupabaseUrl();
+    const bool local = url.rfind("http://127.0.0.1:", 0) == 0; // servidor de mentira dos testes: sem TLS, nunca sai do PC
+    if (!SupabaseUrlAllowed(url)) {
+        last_error_ = "Supabase de verdade bloqueado nos testes.";
+        return false;
+    }
+    if (local) url.replace(0, 4, "https");
+    if (!ParseHttpsHostAndBasePath(url, host, port, base_path) || (local && host != "127.0.0.1")) {
         last_error_ = "URL do Supabase inválida para relay.";
         return false;
     }
@@ -393,7 +400,7 @@ bool SupabaseRelaySession::OpenAndJoinWebSocket(int connect_timeout_ms) {
     std::wstring wpath = Utf8ToWideRelay(ws_path);
     HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", wpath.c_str(), nullptr,
                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                        WINHTTP_FLAG_SECURE);
+                                        local ? 0 : WINHTTP_FLAG_SECURE);
     if (!hReq) {
         WinHttpCloseHandle(hConn);
         WinHttpCloseHandle(hSess);

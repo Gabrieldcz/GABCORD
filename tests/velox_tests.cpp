@@ -1,3 +1,5 @@
+#include "supabase_local.hpp"
+
 #include "audio/audio_dsp.hpp"
 #include "audio/jitter_buffer.hpp"
 #include "audio/sound_effects.hpp"
@@ -49,6 +51,7 @@ using namespace velox;
 namespace {
 
 int g_failures = 0;
+bool g_supabase_real = false; // --supabase-real
 
 #define CHECK(cond, msg) do { \
     if (!(cond)) { \
@@ -1812,8 +1815,11 @@ void TestEndToEndScreenShareBetweenPeers() {
 }
 
 void TestLiveCloudRelayEndToEnd() {
-    std::printf("\n=== 11. Outbound IPv6, IPv6 STUN & Live Cloud Relay (TLS 443) End-to-End ===\n");
+    std::printf("\n=== 11. Outbound IPv6, IPv6 STUN & Cloud Relay (%s) End-to-End ===\n",
+                g_supabase_real ? "Supabase de verdade, TLS 443" : "Supabase de mentira, local");
     WinsockGuard wsa;
+    SupabaseLocal nuvem;
+    CHECK(g_supabase_real || nuvem.Start(), "Supabase de mentira abre em 127.0.0.1");
 
     // 1. Seleção do IPv6 de saída e ida e volta do endpoint virtual de relay
     const std::string out_v6 = GetPreferredOutboundIPv6();
@@ -1883,6 +1889,10 @@ void TestLiveCloudRelayEndToEnd() {
     }
 
     AuthServerConfig auth_cfg; // URL do Supabase + chave publishable embutidas no GABCORD (não precisa de token de login do usuário!)
+    if (!g_supabase_real) {
+        auth_cfg.supabase_url = nuvem.Url();
+        auth_cfg.supabase_anon_key = "chave-de-teste";
+    }
     const std::string nonce_hex = GenerateRandomHexToken(16);
     uint64_t nlo = 0, nhi = 0;
     uint32_t sid = 0;
@@ -1986,7 +1996,8 @@ void TestLiveCloudRelayEndToEnd() {
     }
 
     // 4. Hello UDP ao vivo + RTT de Ping/Pong pelo Supabase Realtime TLS 443!
-    if (rel_pid != 0 && rel_tok != 0) {
+    const auto ping = [&] {
+        got_pong.store(false);
         UdpControlPacket p{};
         p.type = UdpPacketType::Ping;
         p.peer_id = rel_pid;
@@ -1998,7 +2009,9 @@ void TestLiveCloudRelayEndToEnd() {
         for (int i = 0; i < 60 && !got_pong.load(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-    }
+        return got_pong.load();
+    };
+    if (rel_pid != 0 && rel_tok != 0) ping();
     std::printf("  Measured live Cloud Relay (sa-east-1 TLS 443) Ping/Pong RTT: %u ms\n", relay_rtt_ms.load());
     CHECK(got_pong.load(), "Live UDP Ping/Pong succeeds over Supabase Realtime TLS 443 Cloud Relay");
 
@@ -2102,6 +2115,14 @@ void TestLiveCloudRelayEndToEnd() {
     }
     CHECK(uack_ok && got_sha == want_sha,
           "512 KiB 'VLF1' file upload completes byte-for-byte over live TLS 443 Cloud Relay with exact SHA-256");
+
+    if (!g_supabase_real) {
+        nuvem.DropAll();
+        for (int i = 0; i < 100 && nuvem.Joins() < 4; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        bool voltou = false;
+        for (int i = 0; i < 3 && !voltou; ++i) voltou = ping();
+        CHECK(nuvem.Joins() == 4 && voltou, "Queda da nuvem: os dois lados voltam para a mesma sala sem derrubar a conexão");
+    }
 
     // Limpa a mensagem de teste e o arquivo armazenado no disco
     nlohmann::json cm_evt;
@@ -6481,6 +6502,15 @@ static void RemoveLeftoverTestBackups() {
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     InstalaFiltroDeQueda();
+    // O Supabase de verdade só com --supabase-real (em qualquer posição): a suíte normal não gasta o plano grátis
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) != "--supabase-real") continue;
+        g_supabase_real = true;
+        std::rotate(argv + i, argv + i + 1, argv + argc);
+        --argc;
+        break;
+    }
+    AllowRealSupabaseForTests(g_supabase_real);
     RemoveLeftoverTestBackups();
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
@@ -6649,6 +6679,7 @@ int main(int argc, char** argv) {
     RunHardwarePipelineBench(VideoCodec::HEVC, 3840, 2160, 120, 42000);
 
     CoUninitialize();
+    std::printf("\nPedidos ao Supabase de verdade barrados: %d\n", AllowRealSupabaseForTests(g_supabase_real));
 
     std::printf("\n========================================\n");
     if (g_failures == 0) {

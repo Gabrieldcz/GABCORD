@@ -175,6 +175,8 @@ struct SbHttpResp {
 };
 
 SupabaseMockFn g_http_mock; // só os testes preenchem
+std::atomic<bool> g_real_network{true};
+std::atomic<int> g_real_network_blocked{0};
 
 // Uma sessão e uma conexão só por endereço, abertas uma vez e usadas por todas as threads (o WinHTTP permite).
 // Assim ele guarda a conexão TLS aberta e os pedidos seguintes não repetem o aperto de mão (~4 KB e ~3 idas e voltas).
@@ -216,6 +218,10 @@ SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
     }
     std::string base_url = cfg.EffectiveSupabaseUrl();
     std::string anon_key = cfg.EffectiveSupabaseAnonKey();
+    if (!SupabaseUrlAllowed(base_url)) {
+        res.error = "Supabase de verdade bloqueado nos testes.";
+        return res;
+    }
     if (base_url.empty() || anon_key.empty()) {
         res.error = "Supabase não configurado.";
         return res;
@@ -545,6 +551,17 @@ LoopbackResult WaitLoopbackCallback(SOCKET listener, uint16_t port, std::atomic<
 
 void SetSupabaseMockForTests(SupabaseMockFn fn) {
     g_http_mock = std::move(fn);
+}
+
+int AllowRealSupabaseForTests(bool allow) {
+    g_real_network.store(allow);
+    return g_real_network_blocked.load();
+}
+
+bool SupabaseUrlAllowed(const std::string& url) {
+    if (g_real_network.load(std::memory_order_relaxed) || url.find("://127.0.0.1:") != std::string::npos) return true;
+    g_real_network_blocked.fetch_add(1);
+    return false;
 }
 
 uint64_t UuidToAccountId(const std::string& uuid) {
