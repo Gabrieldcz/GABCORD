@@ -8969,7 +8969,6 @@ void AppUI::RenderEditChannelModal(const GuildInfo* active_guild) {
 }
 
 void AppUI::RenderScreenShareModal(const ClientSnapshot& snap) {
-    (void)snap;
     if (open_share_modal_) {
         ImGui::OpenPopup("Compartilhar tela");
         open_share_modal_ = false;
@@ -9007,7 +9006,10 @@ void AppUI::RenderScreenShareModal(const ClientSnapshot& snap) {
                 ImGui::EndCombo();
             }
         } else {
-            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColRed), "Nenhum monitor detectado via DXGI.");
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColRed), "O Windows não informou nenhuma tela.");
+            ImGui::SameLine(0.0f, S(12.0f));
+            if (ImGui::Button("Procurar de novo")) monitors_ = ScreenCapture::EnumerateMonitors();
         }
 
         // Predefinições de resolução
@@ -9096,9 +9098,16 @@ void AppUI::RenderScreenShareModal(const ClientSnapshot& snap) {
             else if (draft_stream_.preset == ResolutionPreset::QHD_1440p) res_s = "2K (1440p)";
             else if (draft_stream_.preset == ResolutionPreset::UHD_4K) res_s = "4K (2160p)";
             char sum[128];
-            std::snprintf(sum, sizeof(sum), "Perfil atual: %s  •  %u FPS  •  %s  •  %.0f Mbps",
-                          res_s, draft_stream_.fps, VideoCodecLabel(draft_stream_.codec),
-                          static_cast<float>(draft_stream_.bitrate_kbps) / 1000.0f);
+            if (core_->IsRelayConnection()) {
+                // Mostra o que vai sair de verdade: pelo retransmissor a transmissão é limitada ao iniciar
+                std::snprintf(sum, sizeof(sum), "Conexão pela nuvem: sai em %s  •  até %u FPS  •  até %.1f Mbps", res_s,
+                              std::min(draft_stream_.fps, 60u),
+                              static_cast<float>(std::min(draft_stream_.bitrate_kbps, 3800u)) / 1000.0f);
+            } else {
+                std::snprintf(sum, sizeof(sum), "Perfil atual: %s  •  %u FPS  •  %s  •  %.0f Mbps",
+                              res_s, draft_stream_.fps, VideoCodecLabel(draft_stream_.codec),
+                              static_cast<float>(draft_stream_.bitrate_kbps) / 1000.0f);
+            }
             ImVec2 bp = ImGui::GetCursorScreenPos();
             float bh = S(28.0f);
             ImDrawList* bdl = ImGui::GetWindowDrawList();
@@ -9201,7 +9210,11 @@ void AppUI::RenderScreenShareModal(const ClientSnapshot& snap) {
         ImGui::SameLine(0.0f, act_gap);
         PushPrimaryBtnStyle();
         if (font_semibold_) ImGui::PushFont(font_semibold_);
-        if (ImGui::Button("Iniciar transmissão", ImVec2(start_w, S(42.0f)))) {
+        ImGui::BeginDisabled(monitors_.empty() || snap.active_voice_channel_id == 0);
+        const bool start_clicked = ImGui::Button(snap.active_voice_channel_id == 0 ? "Entre em uma call para transmitir"
+                                                                                  : "Iniciar transmissão", ImVec2(start_w, S(42.0f)));
+        ImGui::EndDisabled();
+        if (start_clicked) {
             std::string why;
             if (core_->StartScreenShare(draft_stream_, &why)) {
                 viewing_voice_stage_ = true;
