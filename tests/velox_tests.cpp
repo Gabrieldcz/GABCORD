@@ -6809,6 +6809,33 @@ void TestServerLeveza() {
             CHECK(ok1 && ok2 && with_call > 1.1 && alone < with_call, "Leve: download fica limitado só enquanto há gente na call");
         }
 
+        // 11. Cache de imagens cheio descarta a menos usada, não a mais antiga
+        {
+            auto put = [&](int i) {
+                const std::string raw = "imagem de teste numero " + std::to_string(i);
+                uint64_t hv = 14695981039346656037ULL;
+                for (unsigned char ch : raw) { hv ^= ch; hv *= 1099511628211ULL; }
+                char hash[24];
+                std::snprintf(hash, sizeof(hash), "%016llx", static_cast<unsigned long long>(hv));
+                a.tcp.SendJsonFrame({{"type", "set_profile_media"}, {"kind", "avatar"}, {"hash", hash},
+                                     {"data_b64", SoundClipBase64Encode(reinterpret_cast<const uint8_t*>(raw.data()), raw.size())}});
+                std::this_thread::sleep_for(std::chrono::milliseconds(130)); // 5 fichas cada; o balde repõe 40/s
+                return std::string(hash);
+            };
+            auto has = [&](const std::string& hash) {
+                nlohmann::json r;
+                a.tcp.SendJsonFrame({{"type", "get_peer_media"}, {"hash", hash}});
+                return a.WaitFor([&](const nlohmann::json& m) { return m.value("type", std::string{}) == "peer_media" &&
+                                                                       m.value("hash", std::string{}) == hash; }, 3000, &r) &&
+                       !r.value("data_b64", std::string{}).empty();
+            };
+            const std::string used = put(0), unused = put(1);
+            for (int i = 2; i < 120; ++i) put(i);
+            const bool h1 = has(used);
+            for (int i = 120; i < 135; ++i) put(i);
+            CHECK(h1 && has(used) && !has(unused), "Leve: imagem em uso não é descartada do cache");
+        }
+
         server.Stop();
     }
     cleanup();

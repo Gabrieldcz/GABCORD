@@ -3955,6 +3955,13 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         auto it = media_blobs_.find(hash);
         const std::string& blob = (it != media_blobs_.end()) ? it->second : kNoBlob;
         if (it != media_blobs_.end()) {
+            // Quem foi usada agora vai para o fim da fila de descarte: antes saía a mais antiga, e o avatar de todo
+            // mundo era apagado por miniaturas novas e tinha de ser enviado de novo
+            auto oit = std::find(media_blob_order_.begin(), media_blob_order_.end(), hash);
+            if (oit != media_blob_order_.end() && oit + 1 != media_blob_order_.end()) {
+                media_blob_order_.erase(oit);
+                media_blob_order_.push_back(hash);
+            }
             // Imagem grande custa mais no balde de fichas (1 ficha a cada 256 KB): até 3 MB por pedido em loop
             // ocupavam a CPU e a banda da VM com um cliente só
             session->rate_tokens -= static_cast<double>(blob.size()) / (256.0 * 1024.0);
