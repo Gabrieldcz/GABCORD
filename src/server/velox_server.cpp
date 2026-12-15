@@ -1979,7 +1979,8 @@ void VeloxServer::BroadcastStateSyncLocked() {
     const nlohmann::json peers = SnapshotPeersLocked();
     std::unordered_map<std::string, std::shared_ptr<const std::string>> by_view;
     for (const auto& [id, s] : sessions_) {
-        if (!s->alive.load()) continue;
+        // Conexão sem login não recebe a lista de grupos (nome, canais, membros, convite) nem a de pessoas
+        if (!ReceivesBroadcastsLocked(*s)) continue;
         std::vector<GuildInfo> vis = VisibleGuildsForLocked(*s);
         std::string key;
         key.reserve(vis.size() * 8);
@@ -1995,7 +1996,7 @@ void VeloxServer::BroadcastStateSyncLocked() {
 void VeloxServer::BroadcastPeerUpdateLocked(const PeerInfo& peer) {
     const auto wire = MakeWireFrame(nlohmann::json{{"type", "peer_update"}, {"peer", peer}});
     for (const auto& [id, s] : sessions_) {
-        if (s->alive.load()) SendWireToClient(s, wire);
+        if (ReceivesBroadcastsLocked(*s)) SendWireToClient(s, wire);
     }
 }
 
@@ -2005,7 +2006,8 @@ void VeloxServer::BroadcastToGuildMembersLocked(uint64_t guild_id, const nlohman
     const auto& sg = git->second;
     std::shared_ptr<const std::string> wire; // serializado só se alguém for receber
     for (const auto& [id, s] : sessions_) {
-        if (!s->alive.load() || (exclude_peer_id != 0 && id == exclude_peer_id)) continue;
+        // Sem login não recebe nada do grupo (antes um grupo aberto mandava o chat para qualquer conexão TLS)
+        if (!ReceivesBroadcastsLocked(*s) || (exclude_peer_id != 0 && id == exclude_peer_id)) continue;
         bool to_this = s->info.is_app_owner;
         if (!to_this) {
             if (s->account_id != 0 && IsAccountBannedLocked(sg, s->account_id)) continue;

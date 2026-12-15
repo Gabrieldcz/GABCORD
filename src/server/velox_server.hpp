@@ -295,6 +295,10 @@ private:
     void SendFriendsSyncLocked(const std::shared_ptr<ClientSession>& session);
     void PushFriendsSyncForAccountLocked(uint64_t account_id);
     bool IsAccountOnlineLocked(uint64_t account_id) const;
+    // Sessão viva e com login (ou convidado nos testes): só ela recebe chat, lista de grupos e pessoas
+    bool ReceivesBroadcastsLocked(const ClientSession& s) const {
+        return s.alive.load() && (s.authenticated || allow_guests_for_testing_);
+    }
     bool IsAccountAppOwnerLocked(uint64_t account_id) const;
     bool IsAccountBannedLocked(const StoredGuild& sg, uint64_t account_id) const;
     std::string MakeUniqueHandleLocked(const std::string& base) const;

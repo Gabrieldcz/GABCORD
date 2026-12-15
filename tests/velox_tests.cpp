@@ -6044,6 +6044,77 @@ void TestRecursosServidor() {
     std::remove((st_file + ".accounts.json").c_str());
 }
 
+// ---------------------------------------------------------------------------------------------
+// Revisão 2 do servidor: sessão sem login, limites contra cliente malicioso, moderação e estado (--server-rev2-only)
+// ---------------------------------------------------------------------------------------------
+void TestServerRev2() {
+    std::printf("\n=== Revisão 2 do servidor (sem login, limites, moderação, estado) ===\n");
+    WinsockGuard wsa;
+    const std::string st_file = "velox_test_rev2_state.json";
+    const std::string outbox = "velox_test_rev2_outbox.json";
+    auto cleanup = [&]() {
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(".", ec)) {
+            const std::string n = e.path().filename().string();
+            if (n.rfind(st_file, 0) == 0) std::filesystem::remove_all(e.path(), ec);
+        }
+        std::remove(outbox.c_str());
+    };
+    cleanup();
+
+    AuthServerConfig acfg{};
+    acfg.owner_email = "dono@rev2.test";
+    acfg.dev_local_outbox_path = outbox;
+    {
+        VeloxServer server;
+        server.SetAuthConfig(acfg);
+        CHECK(server.Start(0, st_file, "Rev2Hub"), "Rev2: servidor de teste sobe");
+        AudioTestClient own, b;
+        uint64_t own_aid = 0, b_aid = 0;
+        const bool reg = RegisterAudioTestAccount(own, server.TcpPort(), outbox, "dono@rev2.test", "dono_rev2", "Dono", own_aid) &&
+                         RegisterAudioTestAccount(b, server.TcpPort(), outbox, "bia@rev2.test", "bia_rev2", "Bia", b_aid);
+        CHECK(reg, "Rev2: duas contas registradas");
+        uint64_t gid = 0, tcid = 0, vcid = 0;
+        for (const auto& g : own.welcome.value("guilds", nlohmann::json::array())) {
+            const GuildInfo gi = g.get<GuildInfo>();
+            gid = gi.id;
+            for (const auto& ch : gi.channels) {
+                if (ch.type == ChannelType::Text && tcid == 0) tcid = ch.id;
+                if (ch.type == ChannelType::Voice && vcid == 0) vcid = ch.id;
+            }
+            break;
+        }
+        CHECK(gid != 0 && tcid != 0 && vcid != 0, "Rev2: grupo, canal de texto e de voz encontrados");
+        auto chat_with = [](const std::string& txt) {
+            return [txt](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "chat_message" && m.contains("message") &&
+                       m["message"].value("content", std::string{}) == txt;
+            };
+        };
+
+        // 1. Conexão TLS sem login (calada ou com hello sem sessão) não recebe chat, grupos nem pessoas
+        {
+            AudioTestClient mudo, sem_login;
+            const bool c1 = ConnectTls(mudo.tcp, "127.0.0.1", server.TcpPort(), 2000);
+            const bool c2 = ConnectTls(sem_login.tcp, "127.0.0.1", server.TcpPort(), 2000);
+            sem_login.tcp.SendJsonFrame({{"type", "hello"}, {"username", "Intruso"}, {"app_version", kGabcordVersion}});
+            const bool expirou = sem_login.WaitType("auth_result", 3000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            own.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "segredo"}});
+            CHECK(b.WaitFor(chat_with("segredo"), 3000), "Rev2: membro logado recebe a mensagem");
+            auto leaked = [](const nlohmann::json& m) {
+                const std::string t = m.value("type", std::string{});
+                return t == "chat_message" || t == "state_sync" || t == "peer_update" || t == "welcome";
+            };
+            CHECK(c1 && c2 && expirou && !mudo.WaitFor(leaked, 600) && !sem_login.WaitFor(leaked, 300),
+                  "Rev2: conexão sem login não recebe chat, lista de grupos nem de pessoas");
+        }
+
+        server.Stop();
+    }
+    cleanup();
+}
+
 } // namespace
 
 int RunRecursosTests(); // tests/recursos_tests.cpp
@@ -6521,6 +6592,12 @@ int main(int argc, char** argv) {
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "REVISÃO DO SERVIDOR OK" : "REVISÃO DO SERVIDOR COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
     }
+    if (argc >= 2 && std::string(argv[1]) == "--server-rev2-only") {
+        TestServerRev2();
+        CoUninitialize();
+        std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "REVISÃO 2 DO SERVIDOR OK" : "REVISÃO 2 DO SERVIDOR COM FALHAS", g_failures);
+        return (g_failures == 0) ? 0 : 1;
+    }
     if (argc >= 2 && std::string(argv[1]) == "--v2-only") {
         TestV2OptimizationsRosterAndChatFeatures();
         CoUninitialize();
@@ -6572,6 +6649,7 @@ int main(int argc, char** argv) {
     TestMusicBotServer();
     TestSoundboard();
     TestServerReviewHardening();
+    TestServerRev2();
     TestMobileDualSession();
     TestScreenShareCursor();
     g_failures += RunRecursosTests();
