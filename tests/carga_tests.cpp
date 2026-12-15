@@ -5,6 +5,10 @@
 #include "audio/audio_dsp.hpp"
 #include "audio/realtime_thread.hpp"
 #include "audio/wasapi_audio.hpp"
+#include "common/net_socket.hpp"
+#include "common/protocol.hpp"
+#include "common/secure_channel.hpp"
+#include "video/video_transport.hpp"
 #include "video/video_load_guard.hpp"
 
 #include <winsock2.h>
@@ -211,7 +215,10 @@ int QuadrosDeVideo(int ms, bool protegido) {
         auto tick = std::chrono::steady_clock::now();
         while (vivo.load()) {
             guard.Evaluate(GetTickCount());
-            if (protegido) boost.Update(guard.CpuStarved());
+            if (protegido) {
+                boost.Update(guard.CpuStarved());
+                if (guard.TakeProbe()) boost.Probe();
+            }
             const auto pronto = std::max(std::chrono::steady_clock::now(), tick);
             std::this_thread::sleep_until(tick);
             const auto agora = std::chrono::steady_clock::now();
@@ -234,6 +241,67 @@ int QuadrosDeVideo(int ms, bool protegido) {
     vivo.store(false);
     video.join();
     return n;
+}
+
+// Recepção do app (lote + AES-GCM + remontagem do vídeo) na prioridade de tempo real: quanto de um núcleo ela gasta
+// com 'pps' pacotes de vídeo de 1200 bytes por segundo? Devolve a fatia em %, e quantos pacotes foram tratados.
+double NucleoDaRecepcao(int pps, int ms, int& tratados) {
+    const auto chave = UdpCipher::FromHex("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff");
+    UdpSocket rx, tx;
+    Endpoint to;
+    tratados = 0;
+    if (!chave || !rx.BindIPv4(0, "127.0.0.1") || !tx.BindIPv4(0, "127.0.0.1") ||
+        !ResolveEndpoint("127.0.0.1", rx.BoundPort(), to, AF_INET)) return 0.0;
+    std::atomic<bool> vivo{true};
+    std::atomic<int> n{0};
+    double fatia = 0.0;
+    std::thread recepcao([&] {
+        const RealtimeThreadScope rt(RealtimeThreadScope::Use::Network);
+        constexpr int kLote = 16;
+        std::vector<uint8_t> mem(1600 * kLote);
+        UdpSocket::BatchRecvSlot s[kLote];
+        for (int i = 0; i < kLote; ++i) { s[i].data = mem.data() + i * 1600; s[i].cap = 1600; }
+        VideoReassembler re;
+        uint8_t claro[1600];
+        FILETIME c{}, e{}, k0{}, u0{}, k1{}, u1{};
+        GetThreadTimes(GetCurrentThread(), &c, &e, &k0, &u0);
+        const auto t0 = std::chrono::steady_clock::now();
+        while (vivo.load()) {
+            const int got = rx.RecvBatch(s, kLote, 20);
+            for (int i = 0; i < got; ++i) {
+                const size_t len = chave->Open(kUdpDirServerToClient, s[i].data, s[i].len, claro, sizeof(claro));
+                UdpVideoFragmentHeader h{};
+                if (len == 0 || !DeserializeUdpVideoFragmentHeader(claro, len, h)) continue;
+                AssembledVideoFrame f;
+                bool pli = false;
+                re.PushFragment(h, claro + kUdpVideoFragmentHeaderSize, len - kUdpVideoFragmentHeaderSize, NowSteadyMs(), f, pli);
+                ++n;
+            }
+        }
+        GetThreadTimes(GetCurrentThread(), &c, &e, &k1, &u1);
+        const auto v = [](const FILETIME& f) { return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+        const double cpu_ms = static_cast<double>(v(k1) - v(k0) + v(u1) - v(u0)) / 10000.0;
+        const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        fatia = 100.0 * cpu_ms / total_ms;
+    });
+    // Rajadas como as de um quadro de vídeo: 60 por segundo
+    std::vector<uint8_t> quadro(static_cast<size_t>(pps / 60) * 1100, 0x5A);
+    std::vector<std::vector<uint8_t>> pk;
+    auto tick = std::chrono::steady_clock::now();
+    uint8_t fio[1700];
+    for (uint32_t f = 1; f <= static_cast<uint32_t>(ms * 60 / 1000); ++f) {
+        VideoPacketizer::Packetize(1, 1, f, VideoCodec::H264, f == 1, 1920, 1080, NowSteadyMs(), quadro.data(), quadro.size(), pk);
+        for (const auto& p : pk) {
+            const size_t w = chave->Seal(kUdpDirServerToClient, 1, p.data(), p.size(), fio, sizeof(fio));
+            if (w > 0) tx.SendTo(fio, w, to);
+        }
+        tick += std::chrono::microseconds(16666);
+        std::this_thread::sleep_until(tick);
+    }
+    vivo.store(false);
+    recepcao.join();
+    tratados = n.load();
+    return fatia;
 }
 
 } // namespace
@@ -260,6 +328,12 @@ int RunCargaTests(int ms) {
     g_carga_failures = 0;
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
+    int n20 = 0, n200 = 0;
+    const double f20 = NucleoDaRecepcao(2000, 3000, n20);    // 1080p60 a ~18 Mbps
+    const double f200 = NucleoDaRecepcao(20000, 3000, n200); // dez vezes isso
+    std::printf("  recepção em tempo real: %.1f%% de um núcleo a 18 Mbps (%d pacotes), %.1f%% a 180 Mbps (%d pacotes)\n",
+                f20, n20, f200, n200);
+    CCHECK(n20 > 0 && f20 < 15.0 && f200 < 60.0, "Rajada de vídeo: a thread da rede não toma um núcleo para ela");
     if (AudioEngine::EnumerateDevices(false).empty()) {
         std::printf("  [AVISO] sem aparelho de saída neste PC: teste pulado\n");
         WSACleanup();
