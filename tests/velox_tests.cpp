@@ -5094,6 +5094,10 @@ void TestMusicBotServer() {
         auto p = ParseBotCommand("/play never gonna give you up");
         CHECK(p.cmd == BotCmd::Play && p.arg == "never gonna give you up" && p.error.empty(),
               "Bot: /play <nome> reconhecido com o texto da busca");
+        CHECK(ParseBotCommand("/remover 3").index == 3 && !ParseBotCommand("/remover").error.empty() &&
+                  !ParseBotCommand("/remover abc").error.empty() && !ParseBotCommand("/remover 0").error.empty() &&
+                  ParseBotCommand("/limpar").cmd == BotCmd::Clear && ParseBotCommand("/np").cmd == BotCmd::NowPlaying,
+              "Bot: /remover, /limpar e /tocando reconhecidos");
         CHECK(ParseBotCommand("/PAUSE").cmd == BotCmd::Pause && ParseBotCommand("/continuar").cmd == BotCmd::Resume &&
               ParseBotCommand("/pular").cmd == BotCmd::Skip && ParseBotCommand("/parar").cmd == BotCmd::Stop &&
               ParseBotCommand("/fila").cmd == BotCmd::Queue && ParseBotCommand("/ajuda").cmd == BotCmd::Help &&
@@ -5297,6 +5301,12 @@ void TestMusicBotServer() {
         CHECK(prefetched.size() == 1 && prefetched[0] == "ytsearch1:segunda musica",
               "Bot: só a próxima da fila é resolvida antes da hora (não a fila inteira)");
     }
+    say(a, "/remover 2");
+    CHECK(a.WaitBotChat("Tirei da fila: terceira musica", 3000), "Bot: /remover tira a música certa");
+    say(a, "/remover 9");
+    CHECK(a.WaitBotChat("A fila só tem 2", 3000), "Bot: /remover com número que não existe explica");
+    say(a, "/limpar");
+    CHECK(a.WaitBotChat("Fila limpa (2", 3000) && server.ActiveMusicBotCount() == 1, "Bot: /limpar esvazia a fila e a atual segue");
 
     a.DropBacklog();
     say(a, "/parar");

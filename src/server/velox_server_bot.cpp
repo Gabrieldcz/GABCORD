@@ -347,6 +347,21 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
                 answer = "Pulando: " + (bot->current_title.empty() ? std::string("música atual") : bot->current_title);
             }
             break;
+        case BotCmd::Remove:
+            if (static_cast<size_t>(cmd.index) > bot->queue.size()) {
+                answer = bot->queue.empty() ? std::string("A fila está vazia.")
+                                            : "A fila só tem " + std::to_string(bot->queue.size()) + " música(s). Veja com /fila.";
+            } else {
+                const auto it = bot->queue.begin() + (cmd.index - 1);
+                answer = "Tirei da fila: " + it->label;
+                bot->queue.erase(it);
+            }
+            break;
+        case BotCmd::Clear:
+            answer = bot->queue.empty() ? std::string("A fila já está vazia.")
+                                        : "Fila limpa (" + std::to_string(bot->queue.size()) + " música(s)). A atual continua tocando.";
+            bot->queue.clear();
+            break;
         case BotCmd::Stop:
             bot->stop = true;
             bot->queue.clear();

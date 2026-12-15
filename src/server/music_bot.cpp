@@ -96,11 +96,19 @@ ParsedBotCommand ParseBotCommand(const std::string& content) {
     else if (name == "volume" || name == "vol") out.cmd = BotCmd::Volume;
     else if (name == "fila" || name == "queue") out.cmd = BotCmd::Queue;
     else if (name == "tocando" || name == "np" || name == "agora") out.cmd = BotCmd::NowPlaying;
+    else if (name == "remover" || name == "remove" || name == "tirar") out.cmd = BotCmd::Remove;
+    else if (name == "limpar" || name == "clear") out.cmd = BotCmd::Clear;
     else if (name == "ajuda" || name == "help" || name == "comandos") out.cmd = BotCmd::Help;
     else return ParsedBotCommand{}; // "/qualquercoisa" é só uma mensagem normal
 
     if (out.cmd == BotCmd::Play && out.arg.empty()) {
         out.error = "Use /play <link do YouTube ou nome da música>.";
+    }
+    if (out.cmd == BotCmd::Remove) {
+        const bool digits = !out.arg.empty() && out.arg.size() <= 3 &&
+                            std::all_of(out.arg.begin(), out.arg.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
+        out.index = digits ? std::atoi(out.arg.c_str()) : 0;
+        if (out.index <= 0) out.error = "Use /remover <número da música na /fila> (ex.: /remover 2).";
     }
     if (out.cmd == BotCmd::Volume && !out.arg.empty()) {
         std::string num = out.arg;
@@ -184,7 +192,8 @@ std::string MusicBotHelpText() {
            "/pause - pausa   /continuar - volta a tocar\n"
            "/pular - próxima música   /parar - para tudo e o bot sai\n"
            "/volume <0-200> - volume do bot para todos   /fila - mostra a fila\n"
-           "/tocando - que música é essa e em que ponto está";
+           "/tocando - que música é essa e em que ponto está\n"
+           "/remover <número> - tira uma música da fila   /limpar - esvazia a fila";
 }
 
 std::string FriendlyYtDlpError(const std::string& err) {
