@@ -1399,6 +1399,13 @@ static void TestVoiceNotes() {
     c.Get("8", oito);
     RCHECK(wait([&] { return c.Get("8", oito).state == St::Ready; }) && c.Get("8", oito).duration_ms > 1900 && c.Get("8", oito).duration_ms < 2100,
            "Áudio: formato que só o Windows conhece também toca");
+    {
+        std::vector<float> dez(480000, 0.1f); // 10 segundos gravados
+        std::vector<uint8_t> wav;
+        RCHECK(EncodeVoiceNoteWav24k(dez.data(), dez.size(), wav) && VoiceNoteDurationFromSize("audio_20261215_101010.wav", wav.size()) == 10000 &&
+                   VoiceNoteDurationFromSize("audio_x.wav", 90000000) == 0 && VoiceNoteDurationFromSize("musica.wav", wav.size()) == 0,
+               "Áudio: duração pelo tamanho, antes de baixar");
+    }
     RCHECK(IsChatMusicFilename("Forró do bom.MP3") && IsChatMusicFilename("a.m4a") && !IsChatMusicFilename("a.wav") && !IsChatMusicFilename("mp3"),
            "Áudio: reconhece música pelo nome");
     VoiceNoteCache::Playable p;

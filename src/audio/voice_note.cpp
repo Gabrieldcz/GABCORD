@@ -58,6 +58,12 @@ std::string LowerExtension(const std::string& filename) {
 
 bool IsVoiceAudioFilename(const std::string& filename) { return LowerExtension(filename) == "wav"; }
 
+uint32_t VoiceNoteDurationFromSize(const std::string& filename, uint64_t bytes) {
+    if (filename.rfind("audio_", 0) != 0 || !IsVoiceAudioFilename(filename) || bytes <= 44) return 0;
+    const uint64_t ms = (bytes - 44) / 48; // 24 mil amostras de 2 bytes por segundo
+    return ms <= kVoiceNoteMaxDurationMs + 1000u ? static_cast<uint32_t>(ms) : 0u; // passou de 2 minutos: não é gravação do app
+}
+
 bool IsChatMusicFilename(const std::string& filename) {
     const std::string ext = LowerExtension(filename);
     for (const char* e : {"mp3", "m4a", "aac", "ogg", "opus", "flac", "wma"}) if (ext == e) return true;

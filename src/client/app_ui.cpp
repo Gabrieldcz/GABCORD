@@ -6592,6 +6592,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 std::string vmeta;
                 // Áudio gravado no app não precisa do nome do arquivo; música e o resto, sim
                 std::string vtitle = "Mensagem de áudio";
+                const uint32_t guess_ms = VoiceNoteDurationFromSize(att.filename, att.size_bytes);
                 if (is_music || att.filename.rfind("audio_", 0) != 0) vtitle = TruncateToWidth(att.filename, wave_w - S(150.0f));
                 if (active_dl) {
                     char pb[48];
@@ -6606,7 +6607,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 } else if (vfailed) {
                     vmeta = (is_music ? vtitle : std::string("Áudio em outro formato")) + "  •  Clique para abrir no Windows";
                 } else {
-                    vmeta = vtitle + "  •  " + (local_dl.empty() ? FormatHumanBytes(att.size_bytes) + "  •  Clique para ouvir" : std::string("Abrindo..."));
+                    vmeta = vtitle + "  •  " + (local_dl.empty() ? (guess_ms ? format_mmss(guess_ms) : FormatHumanBytes(att.size_bytes)) + "  •  Clique para ouvir" : std::string("Abrindo..."));
                 }
                 std::string vm_trunc = TruncateToWidth(vmeta, wave_w);
                 dl->AddText(ImVec2(wave_x0, vp0.y + S(42.0f)), is_this_playing ? kColTextPrimary : kColTextMuted, vm_trunc.c_str());

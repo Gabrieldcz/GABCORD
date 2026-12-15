@@ -24,6 +24,8 @@ struct DecodedVoiceNote {
 bool IsVoiceAudioFilename(const std::string& filename);
 // Música e outros áudios que também tocam dentro do chat (.mp3, .m4a, .ogg...), se não passarem do tamanho
 bool IsChatMusicFilename(const std::string& filename);
+// Duração de um áudio gravado no app ("audio_*.wav", sempre 24 kHz mono) só pelo tamanho, antes de baixar. 0 = não dá
+uint32_t VoiceNoteDurationFromSize(const std::string& filename, uint64_t bytes);
 inline constexpr uint64_t kChatMusicMaxBytes = 20ull * 1024 * 1024;
 inline constexpr uint32_t kChatMusicMaxMs = 10u * 60u * 1000u;
 
