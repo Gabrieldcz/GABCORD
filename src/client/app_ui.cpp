@@ -7766,7 +7766,8 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
         }
         ImGui::SameLine(0.0f, S(8.0f));
         ImGui::SetCursorPosY(by);
-        if (show_stream_stats_) PushPrimaryBtnStyle();
+        const bool stats_on = show_stream_stats_; // o clique troca o valor no meio: o estilo fecha com o mesmo que abriu
+        if (stats_on) PushPrimaryBtnStyle();
         if (font_small_) ImGui::PushFont(font_small_);
         if (ImGui::Button("Dados##st_stats", ImVec2(S(62.0f), bsz))) {
             show_stream_stats_ = !show_stream_stats_;
@@ -7776,7 +7777,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             icons::ShowItemTooltip("Estatísticas da transmissão", "Mostrar ou ocultar FPS, resolução e bitrate em tempo real");
         }
-        if (show_stream_stats_) PopPrimaryBtnStyle();
+        if (stats_on) PopPrimaryBtnStyle();
 
         if (!snap.local_preview) {
             ImGui::SameLine(0.0f, S(8.0f));
