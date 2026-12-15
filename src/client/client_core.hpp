@@ -294,6 +294,8 @@ public:
     void StopScreenShare();
     void WatchStream(uint32_t streamer_id); // 0 = parar de assistir
     void SetWindowVisible(bool visible);
+    // A interface avisa se a aba Amigos está na tela (decide o ritmo das consultas à nuvem)
+    void SetFriendsViewOpen(bool open);
     uint32_t RemoteStreamViewers() const { return remote_stream_viewers_.load(std::memory_order_relaxed); }
 
     // Câmera na call (webcam ou qualquer câmera). Só liga dentro de um canal de voz; pode ficar junto com a tela.
@@ -496,6 +498,7 @@ private:
                                    const std::string& file_id, uint64_t expected_size, const std::string& expected_sha);
     void ApplySupabaseAuthResult(const SupabaseAuthResult& r, bool silent_refresh = false);
     void RefreshCloudFriendsAsync();
+    void RecheckCloudFriendsPace();
 
     bool SendControl(const nlohmann::json& j);
     void HandleSoundboardMessage(const std::string& type, const nlohmann::json& msg);
@@ -632,6 +635,8 @@ private:
     std::thread email_confirm_thread_;
     std::atomic<bool> cloud_friends_running_{false};
     std::atomic<bool> cloud_friends_poll_now_{false};
+    std::atomic<bool> cloud_friends_recheck_{false};   // o ritmo mudou: refaz a conta do próximo prazo
+    std::atomic<bool> friends_view_open_{false};
     std::mutex cloud_friends_wake_mtx_;            // a thread de amigos dorme até o próximo prazo
     std::condition_variable cloud_friends_wake_cv_;
     std::thread cloud_friends_thread_;

@@ -3040,6 +3040,7 @@ void AppUI::Render() {
     wants_high_fps_ = (cur_stream_key != 0 || telem.active);
 
     // Câmeras da call: a grade fica no palco da call (fora da tela cheia do stream). Fora dele nada é recebido nem decodificado.
+    core_->SetFriendsViewOpen(viewing_friends_);
     const bool cam_grid_visible = viewing_voice_stage_ && !viewing_friends_ && snap.active_voice_channel_id != 0 &&
                                   !(stream_theatre_mode_ && (snap.watching_streamer_id != 0 || snap.local_preview));
     core_->SetCameraGridVisible(cam_grid_visible);

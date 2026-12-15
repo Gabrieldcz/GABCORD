@@ -410,8 +410,9 @@ void ClientCore::StartCloudFriendsLoop() {
             }
 
             bool poll_now = cloud_friends_poll_now_.exchange(false);
-            // Janela visível: amigos a cada 20 s. Escondida/na bandeja: a cada 40 s
-            const uint32_t poll_interval_ms = window_visible_.load(std::memory_order_relaxed) ? 20000u : 40000u;
+            cloud_friends_recheck_.store(false);
+            const uint32_t poll_interval_ms = FriendsPollIntervalMs(window_visible_.load(std::memory_order_relaxed),
+                                                                    friends_view_open_.load(std::memory_order_relaxed));
             AuthServerConfig cfg_copy;
             std::string tok, uuid;
             bool invisible = false;
@@ -485,7 +486,7 @@ void ClientCore::StartCloudFriendsLoop() {
             uint32_t wait_ms = 60000u;
             {
                 const uint32_t now2 = NowSteadyMs();
-                const uint32_t iv = window_visible_.load(std::memory_order_relaxed) ? 20000u : 40000u;
+                const uint32_t iv = poll_interval_ms;
                 const uint32_t since = now2 - last_poll_ms;
                 // Sem token ainda não há o que consultar: quem marca o próximo acordar é a renovação
                 if (can_poll) wait_ms = std::min(wait_ms, since >= iv ? 250u : (iv - since));
@@ -507,11 +508,24 @@ void ClientCore::StartCloudFriendsLoop() {
             {
                 std::unique_lock<std::mutex> wk(cloud_friends_wake_mtx_);
                 cloud_friends_wake_cv_.wait_for(wk, std::chrono::milliseconds(wait_ms), [&] {
-                    return !cloud_friends_running_.load() || cloud_friends_poll_now_.load();
+                    return !cloud_friends_running_.load() || cloud_friends_poll_now_.load() || cloud_friends_recheck_.load();
                 });
             }
         }
     });
+}
+
+void ClientCore::RecheckCloudFriendsPace() {
+    {
+        std::lock_guard<std::mutex> wk(cloud_friends_wake_mtx_);
+        cloud_friends_recheck_.store(true);
+    }
+    cloud_friends_wake_cv_.notify_all();
+}
+
+void ClientCore::SetFriendsViewOpen(bool open) {
+    const bool prev = friends_view_open_.exchange(open, std::memory_order_relaxed);
+    if (open && !prev) RecheckCloudFriendsPace();
 }
 
 void ClientCore::RefreshCloudFriendsAsync() {
@@ -4307,6 +4321,7 @@ void ClientCore::WatchStream(uint32_t streamer_id) {
 void ClientCore::SetWindowVisible(bool visible) {
     const bool prev = window_visible_.exchange(visible, std::memory_order_relaxed);
     if (!visible) SetCameraGridVisible(false); // janela escondida: não recebe nem decodifica câmeras
+    if (visible && !prev) RecheckCloudFriendsPace();
     if (!prev && visible && streaming_active_.load() && local_preview_enabled_.load()) {
         force_keyframe_.store(true);
         WakeStreamThread();

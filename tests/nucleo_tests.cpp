@@ -313,6 +313,9 @@ void TestCloudPollPolicy() {
     // Pior caso: o sinal sai no prazo, demora 12 s (tempo limite), falha, e o próximo ainda chega a tempo
     NCHECK(PresenceHeartbeatDelayMs(true) + PresenceHeartbeatDelayMs(false) + 12000u < kFriendOnlineWindowMs,
            "Nuvem: uma falha do sinal de presença não faz o usuário aparecer offline");
+    NCHECK(FriendsPollIntervalMs(true, true) == 20000u && FriendsPollIntervalMs(true, false) == 60000u &&
+               FriendsPollIntervalMs(false, true) == 180000u,
+           "Nuvem: amigos a cada 20 s com a aba aberta, 1 min com ela fechada e 3 min na bandeja");
 }
 
 } // namespace

@@ -13,4 +13,11 @@ inline uint32_t PresenceHeartbeatDelayMs(bool last_ok) {
     return last_ok ? 70000u : 15000u;
 }
 
+// Lista de amigos e pedidos. Só a aba Amigos aberta mostra quem está online; com ela fechada basta saber de
+// pedido novo, e na bandeja menos ainda. Ao abrir a janela ou a aba, o que estiver vencido é buscado na hora.
+inline uint32_t FriendsPollIntervalMs(bool window_visible, bool friends_open) {
+    if (!window_visible) return 180000u;
+    return friends_open ? 20000u : 60000u;
+}
+
 } // namespace velox
