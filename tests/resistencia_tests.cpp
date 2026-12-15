@@ -196,7 +196,7 @@ int RunResistenciaTests(int ciclos, bool camera) {
             std::vector<uint8_t> nv12;
             int64_t ts = 0;
             bool ok = false;
-            for (int k = 0; k < 40 && !ok; ++k) ok = cam.ReadFrame(nv12, ts, 100) == CameraCapture::ReadResult::Frame;
+            for (int k = 0; k < 80 && !ok; ++k) ok = cam.ReadFrameOrReopen(nv12, ts, 100) == CameraCapture::ReadResult::Frame;
             cam.Close();
             return ok;
         });

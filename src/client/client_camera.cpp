@@ -247,7 +247,7 @@ void ClientCore::CameraCaptureLoop(int mode, CameraSettings settings) {
         }
 
         int64_t ts_100ns = 0;
-        const auto r = cam.ReadFrame(nv12, ts_100ns, 250);
+        const auto r = cam.ReadFrameOrReopen(nv12, ts_100ns, 250);
         if (r == CameraCapture::ReadResult::Error) {
             err = cam.LastError();
             break;

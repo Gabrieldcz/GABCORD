@@ -51,6 +51,10 @@ public:
     // Espera o próximo quadro por até timeout_ms. out_nv12 sai compacto (stride = Width()).
     ReadResult ReadFrame(std::vector<uint8_t>& out_nv12, int64_t& out_ts_100ns, uint32_t timeout_ms);
 
+    // Como ReadFrame, mas um erro não desiste na hora: reabre por até 6 s. Logo depois de fechar, ou quando outro
+    // programa acabou de largar a câmera, o driver abre e recusa o primeiro quadro; cabo USB com mau contato idem.
+    ReadResult ReadFrameOrReopen(std::vector<uint8_t>& out_nv12, int64_t& out_ts_100ns, uint32_t timeout_ms);
+
     uint32_t Width() const { return width_; }
     uint32_t Height() const { return height_; }
     uint32_t Fps() const { return fps_; }
@@ -75,6 +79,11 @@ private:
     std::string device_name_;
     std::string input_format_;
     std::string last_error_;
+
+    std::string open_id_; // pedido do último Open, para reabrir igual
+    uint32_t open_w_ = 0, open_h_ = 0, open_fps_ = 0;
+    uint32_t failing_since_ms_ = 0;
+    std::string failing_name_; // câmera que falhou: só ela pode ser reaberta
 };
 
 } // namespace velox

@@ -224,6 +224,10 @@ std::vector<CameraDeviceInfo> CameraCapture::EnumerateDevices() {
 bool CameraCapture::Open(const std::string& device_id, uint32_t want_w, uint32_t want_h, uint32_t want_fps) {
     Close();
     last_error_.clear();
+    open_id_ = device_id;
+    open_w_ = want_w;
+    open_h_ = want_h;
+    open_fps_ = want_fps;
     if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
         last_error_ = "MFStartup falhou.";
         return false;
@@ -424,6 +428,32 @@ bool CameraCapture::RequestNextSample() {
     return true;
 }
 
+CameraCapture::ReadResult CameraCapture::ReadFrameOrReopen(std::vector<uint8_t>& out_nv12, int64_t& out_ts_100ns,
+                                                           uint32_t timeout_ms) {
+    const ReadResult r = ReadFrame(out_nv12, out_ts_100ns, timeout_ms);
+    if (r != ReadResult::Error) {
+        if (r == ReadResult::Frame) failing_since_ms_ = 0;
+        return r;
+    }
+    const uint32_t now_ms = static_cast<uint32_t>(GetTickCount64()) | 1u;
+    if (failing_since_ms_ == 0) failing_since_ms_ = now_ms;
+    if (now_ms - failing_since_ms_ >= 6000u) return ReadResult::Error;
+    const uint32_t since = failing_since_ms_;
+    const std::string why = last_error_;
+    if (reader_) failing_name_ = device_name_;
+    Close();
+    Sleep(400);
+    if (!Open(std::string(open_id_), open_w_, open_h_, open_fps_)) {
+        last_error_ = why; // a causa é a primeira, não a da tentativa
+    } else if (device_name_ != failing_name_) {
+        // A escolhida sumiu e o Open pegou outra: nunca liga sozinho uma câmera que a pessoa não escolheu
+        Close();
+        last_error_ = why;
+    }
+    failing_since_ms_ = since;
+    return ReadResult::NoFrame;
+}
+
 CameraCapture::ReadResult CameraCapture::ReadFrame(std::vector<uint8_t>& out_nv12, int64_t& out_ts_100ns,
                                                    uint32_t timeout_ms) {
     if (!reader_ || !callback_) return ReadResult::Error;
@@ -439,7 +469,10 @@ CameraCapture::ReadResult CameraCapture::ReadFrame(std::vector<uint8_t>& out_nv1
     if (FAILED(hr) || (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM))) {
         if (sample) sample->Release();
         char b[128];
-        std::snprintf(b, sizeof(b), "A câmera parou de mandar vídeo (desconectada?) hr=0x%08lX.", static_cast<unsigned long>(hr));
+        const bool in_use = hr == static_cast<HRESULT>(0xC00D3704L) || hr == static_cast<HRESULT>(0xC00D3EA3L);
+        std::snprintf(b, sizeof(b), in_use ? "A câmera está em uso por outro programa (hr=0x%08lX)."
+                                           : "A câmera parou de mandar vídeo (desconectada?) hr=0x%08lX.",
+                      static_cast<unsigned long>(hr));
         last_error_ = b;
         return ReadResult::Error;
     }
