@@ -8920,6 +8920,7 @@ void AppUI::RenderCreateChannelModal(const GuildInfo* active_guild) {
             if (font_small_) ImGui::PopFont();
 
             ImGui::SetNextItemWidth(-1);
+            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
             bool enter = ImGui::InputTextWithHint("##ch_name", new_channel_type_ == 1 ? "Ex: Call Geral" : "Ex: geral-clips",
                                                   buf_channel_name_, sizeof(buf_channel_name_),
                                                   ImGuiInputTextFlags_EnterReturnsTrue);
@@ -8933,10 +8934,14 @@ void AppUI::RenderCreateChannelModal(const GuildInfo* active_guild) {
             }
             ImGui::Dummy(ImVec2(0, S(8.0f)));
             const float bw = (avail_w - S(10.0f)) * 0.5f;
+            // Sem nome (ou só com espaços) não cria: antes nascia um canal "chat" ou "Call" sem querer
+            const bool has_name = std::strspn(buf_channel_name_, " \t") < std::strlen(buf_channel_name_);
             PushPrimaryBtnStyle();
-            if (ImGui::Button("Criar canal", ImVec2(bw, S(36.0f))) || enter) {
-                core_->CreateChannel(active_guild->id,
-                                     buf_channel_name_[0] ? buf_channel_name_ : (new_channel_type_ == 1 ? "Call" : "chat"),
+            ImGui::BeginDisabled(!has_name);
+            const bool create_clicked = ImGui::Button("Criar canal", ImVec2(bw, S(36.0f)));
+            ImGui::EndDisabled();
+            if (has_name && (create_clicked || enter)) {
+                core_->CreateChannel(active_guild->id, buf_channel_name_,
                                      new_channel_type_ == 1 ? ChannelType::Voice : ChannelType::Text);
                 ImGui::CloseCurrentPopup();
             }
@@ -8971,6 +8976,7 @@ void AppUI::RenderEditChannelModal(const GuildInfo* active_guild) {
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "NOME DO CANAL");
             if (font_small_) ImGui::PopFont();
             ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
             bool enter_n = ImGui::InputTextWithHint("##ed_ch_name", "Nome do canal",
                                                     buf_edit_ch_name_, sizeof(buf_edit_ch_name_),
                                                     ImGuiInputTextFlags_EnterReturnsTrue);
@@ -8995,8 +9001,12 @@ void AppUI::RenderEditChannelModal(const GuildInfo* active_guild) {
             }
             ImGui::Dummy(ImVec2(0, S(8.0f)));
             const float bw = (avail_w - S(10.0f)) * 0.5f;
+            const bool has_name = std::strspn(buf_edit_ch_name_, " \t") < std::strlen(buf_edit_ch_name_);
             PushPrimaryBtnStyle();
-            if ((ImGui::Button("Salvar alterações", ImVec2(bw, S(36.0f))) || enter_n || enter_t) && buf_edit_ch_name_[0] != '\0') {
+            ImGui::BeginDisabled(!has_name);
+            const bool save_clicked = ImGui::Button("Salvar alterações", ImVec2(bw, S(36.0f)));
+            ImGui::EndDisabled();
+            if ((save_clicked || enter_n || enter_t) && has_name) {
                 core_->UpdateChannel(active_guild->id, edit_channel_id_, buf_edit_ch_name_, buf_edit_ch_topic_);
                 ShowToast("Canal atualizado!", ToastKind::Success, 2200);
                 ImGui::CloseCurrentPopup();
