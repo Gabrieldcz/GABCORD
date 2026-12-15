@@ -5512,7 +5512,13 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                                    mouse_p.y <= hovered_msg_bar_max_.y + S(4.0f);
 
     // Card de boas-vindas do canal — aparece SÓ quando o canal ainda não tem nenhuma mensagem!
-    if (msgs.empty() && search_filter_low.empty()) {
+    if (msgs.empty() && msg_snap->loading && search_filter_low.empty()) {
+        // Ainda não dá para saber se o canal está vazio: o cartão piscava antes de as mensagens chegarem
+        const char* wait = "Carregando mensagens...";
+        const ImVec2 wsz = ImGui::CalcTextSize(wait);
+        ImGui::SetCursorPos(ImVec2(std::round((feed_w - wsz.x) * 0.5f), std::round(std::max(S(18.0f), feed_h * 0.5f - wsz.y))));
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "%s", wait);
+    } else if (msgs.empty() && search_filter_low.empty()) {
         const float hero_w = std::max(S(240.0f), feed_avail_w - S(36.0f));
         ImGui::SetCursorPos(ImVec2(S(18.0f), S(18.0f)));
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColCardBg));
