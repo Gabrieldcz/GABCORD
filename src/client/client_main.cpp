@@ -939,7 +939,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             pace.changed = ui.HasUndrawnChange();
             pace.video = ui.WantsHighFps();
             pace.animating = ui.WantsActiveAnimation();
-            pace.low_power = core.Config().low_power_mode;
+            pace.low_power = core.ModoLeveAtivo();
             pace.due_in_ms = ui.MsUntilRedrawDue();
             pace.focused = GetForegroundWindow() == hwnd;
             pace.since_input_ms = now_tick - g_last_input_tick;
