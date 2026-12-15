@@ -68,11 +68,13 @@ struct RoleInfo {
     uint32_t permissions = 0;
     bool hoist = false;        // Mostra separado na lista de membros
     bool is_default = false;   // cargo @everyone (não pode ser apagado)
+    bool operator==(const RoleInfo&) const = default;
 };
 
 struct MemberRoleEntry {
     uint64_t account_id = 0;
     std::vector<uint64_t> role_ids;
+    bool operator==(const MemberRoleEntry&) const = default;
 };
 
 struct BannedMemberInfo {
@@ -80,6 +82,7 @@ struct BannedMemberInfo {
     std::string handle;
     std::string display_name;
     std::string reason;
+    bool operator==(const BannedMemberInfo&) const = default;
 };
 
 struct AccountProfile {
@@ -203,6 +206,7 @@ struct ChannelInfo {
     std::string name;
     ChannelType type = ChannelType::Text;
     std::string topic;
+    bool operator==(const ChannelInfo&) const = default;
 };
 
 struct GuildMemberRecord {
@@ -217,6 +221,7 @@ struct GuildMemberRecord {
     std::string banner_hash;
     bool is_app_owner = false;
     int64_t last_seen_ms = 0;
+    bool operator==(const GuildMemberRecord&) const = default;
 };
 
 struct GuildInfo {
@@ -231,6 +236,7 @@ struct GuildInfo {
     std::vector<MemberRoleEntry> member_roles;
     std::vector<BannedMemberInfo> bans;
     std::vector<GuildMemberRecord> members; // Lista persistente de todos os membros conhecidos (online + offline)
+    bool operator==(const GuildInfo&) const = default;
 };
 
 struct PeerInfo {

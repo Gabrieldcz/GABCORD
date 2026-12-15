@@ -6669,6 +6669,7 @@ std::shared_ptr<const ClientSnapshot> ClientCore::GetSnapshotPtr() const {
     const bool cur_cap_missing = audio_.IsCaptureDeviceMissing();
     const bool cur_ren_missing = audio_.IsRenderDeviceMissing();
 
+    std::shared_ptr<const ClientSnapshot> prev;
     {
         std::lock_guard<std::mutex> clk(snap_cache_mtx_);
         // rtt/jitter/perda ficam fora da chave: mudam a cada ping e refariam o snapshot inteiro (a interface lê ao vivo)
@@ -6684,6 +6685,7 @@ std::shared_ptr<const ClientSnapshot> ClientCore::GetSnapshotPtr() const {
             cached_snap_->speaking_while_muted == cur_muted_spk) {
             return cached_snap_;
         }
+        prev = cached_snap_;
     }
 
     auto s = std::make_shared<ClientSnapshot>();
@@ -6748,15 +6750,15 @@ std::shared_ptr<const ClientSnapshot> ClientCore::GetSnapshotPtr() const {
         s->has_email_provider = auth_config_.HasEmailProvider();
         s->has_google_oauth = auth_config_.HasGoogleOAuth();
         s->self_account = self_account_;
-        s->friends = friends_;
-        s->friend_requests = friend_requests_;
+        s->friends.Set(friends_, prev ? &prev->friends : nullptr);
+        s->friend_requests.Set(friend_requests_, prev ? &prev->friend_requests : nullptr);
         s->online_saved_codes = online_saved_codes_;
         for (const auto& [cid, list] : typing_state_) {
             auto& dst = s->typing_users[cid];
             dst.reserve(list.size());
             for (const auto& e : list) dst.push_back(e.username);
         }
-        s->guilds = guilds_;
+        s->guilds.Set(guilds_, prev ? &prev->guilds : nullptr);
         s->peers = peers_;
     }
 

@@ -6,6 +6,7 @@
 #include "client/app_updater.hpp"
 #include "client/client_config.hpp"
 #include "client/control_sender.hpp"
+#include "client/shared_part.hpp"
 #include "client/client_extras_config.hpp"
 #include "common/chat_extras.hpp"
 #include "common/auth_crypto.hpp"
@@ -151,12 +152,12 @@ struct ClientSnapshot {
     bool has_email_provider = false;
     bool has_google_oauth = false;
     AccountProfile self_account{};
-    std::vector<FriendEntry> friends;
-    std::vector<FriendRequestEntry> friend_requests;
+    SharedPart<FriendEntry> friends;
+    SharedPart<FriendRequestEntry> friend_requests;
     std::unordered_set<std::string> online_saved_codes;
     std::unordered_map<uint64_t, std::vector<std::string>> typing_users;
 
-    std::vector<GuildInfo> guilds;
+    SharedPart<GuildInfo> guilds;
     std::vector<PeerInfo> peers;
 };
 

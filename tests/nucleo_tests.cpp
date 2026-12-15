@@ -693,6 +693,22 @@ void TestEmailConfirmOnlyForPendingEmail() {
     SetSupabaseMockForTests({});
 }
 
+void TestSnapshotSharesUnchangedParts() {
+    ClientCore c;
+    RedeTeste::EncheEstado(c);
+    const auto a = c.GetSnapshotPtr();
+    RedeTeste::Fala(c, 2, true);
+    const auto b = c.GetSnapshotPtr();
+    NCHECK(a != b && b->peers[2].speaking && !a->peers[2].speaking && &a->guilds[0] == &b->guilds[0] &&
+               &a->friends[0] == &b->friends[0],
+           "Retrato do estado: alguém falar não copia de novo servidores, membros e amigos");
+    RedeTeste::MudaCanal(c, "renomeado");
+    const auto d = c.GetSnapshotPtr();
+    NCHECK(d->guilds[0].channels[0].name == "renomeado" && b->guilds[0].channels[0].name != "renomeado" &&
+               &d->friends[0] == &b->friends[0] && c.GetSnapshotPtr() == d,
+           "Retrato do estado: canal renomeado aparece no novo e não mexe no que a interface ainda segura");
+}
+
 void TestProfileMerge() {
     ClientConfig c;
     c.username = "Ana";
@@ -822,6 +838,7 @@ int RunNucleoTests() {
     TestLogoutForgetsFailedSend();
     TestShutdownDuringFriendRequest();
     TestEmailConfirmOnlyForPendingEmail();
+    TestSnapshotSharesUnchangedParts();
     TestProfileMerge();
     TestProfileMediaPerAccount();
     TestPendingProfileIsPushed();
