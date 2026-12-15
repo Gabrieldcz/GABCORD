@@ -699,6 +699,7 @@ struct UiVitrine {
             v->ui.Init(nullptr, a.dev, a.ctx, &v->core);
             v->AparelhosInventados();
             v->ui.media_cache_.SetSynchronous(true); // a imagem sai igual toda vez
+            v->ui.voice_notes_.SetSynchronous(true);
             QueryPerformanceCounter(&t0);
             v->ui.ApplyThemeAndFonts(escala);
             ImGui_ImplDX11_CreateDeviceObjects();
@@ -871,6 +872,43 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
                       tr("print (13).png", "", true, 0, 1800000);
                       tr("print (14).png", "", true, 0, 1800000);
                       v.core.has_file_transfers_.store(true);
+                  }});
+    cs.push_back({"chat-audio", [](UiVitrine& v) { // ouvindo, por baixar e num formato que o app não abre
+                      v.MontaLogado();
+                      std::vector<float> pcm(48000 * 14);
+                      for (size_t i = 0; i < pcm.size(); ++i) {
+                          const float t = static_cast<float>(i) / 48000.0f;
+                          pcm[i] = 0.4f * std::fabs(std::sin(t * 2.1f) * std::sin(t * 0.7f)) * std::sin(t * 1400.0f);
+                      }
+                      std::vector<uint8_t> wav;
+                      EncodeVoiceNoteWav24k(pcm.data(), pcm.size(), wav);
+                      const auto msg = [&v](uint64_t id, const char* arq, const std::vector<uint8_t>* dados) {
+                          auto& ms = v.core.messages_[kCanalGeral];
+                          ChatMessage m = ms.back();
+                          m.id = ms.back().id + 1;
+                          m.author_account_id = v.core.peers_[id].account_id;
+                          m.author_name = v.core.peers_[id].username;
+                          m.content.clear();
+                          m.attachments.clear();
+                          ChatAttachment a;
+                          a.file_id = arq;
+                          a.filename = arq;
+                          a.size_bytes = 672044;
+                          m.attachments = {a};
+                          if (dados) {
+                              const std::string p = GetAppDataDirUtf8() + "\\" + arq;
+                              std::ofstream(PathFromUtf8(p), std::ios::binary).write(reinterpret_cast<const char*>(dados->data()), static_cast<std::streamsize>(dados->size()));
+                              v.core.downloaded_files_[arq] = p;
+                              v.core.has_downloaded_files_.store(true);
+                          }
+                          ms.push_back(m);
+                      };
+                      const std::vector<uint8_t> ruim(200, 7);
+                      msg(1, "audio_ok.wav", &wav);
+                      msg(3, "audio_nuvem.wav", nullptr);
+                      msg(4, "audio_ruim.wav", &ruim);
+                      v.core.cached_channel_msgs_.clear();
+                      v.core.BumpStateVersion();
                   }});
     cs.push_back({"chat-anexos", [](UiVitrine& v) {
                       v.MontaLogado();

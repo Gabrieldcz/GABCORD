@@ -3,6 +3,7 @@
 #include "audio/voice_note.hpp"
 #include "client/chat_rows.hpp"
 #include "client/friend_list.hpp"
+#include "client/voice_note_cache.hpp"
 #include "client/client_core.hpp"
 #include "client/media_cache.hpp"
 #include "client/wrapped_input.hpp"
@@ -306,15 +307,8 @@ private:
     float crop_pan_y_ = 0.0f;
     bool crop_dragging_ = false;
 
-    // Cache de mensagens de voz do chat e autoplay pendente (PCM mono 48 kHz decodificado + 32 barras de forma de onda por file_id)
-    struct CachedVoiceNote {
-        bool ready = false;
-        bool failed = false;
-        std::string local_path;
-        DecodedVoiceNote decoded;
-    };
-    std::unordered_map<std::string, CachedVoiceNote> voice_note_cache_;
-    std::string pending_autoplay_voice_file_id_;
+    VoiceNoteCache voice_notes_;
+    std::string pending_autoplay_voice_file_id_; // toca assim que terminar de baixar
     uint64_t voice_rec_guild_id_ = 0;
     uint64_t voice_rec_channel_id_ = 0;
 

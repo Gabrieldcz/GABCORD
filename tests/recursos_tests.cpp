@@ -3,6 +3,7 @@
 
 #include "client/chat_rows.hpp"
 #include "client/friend_list.hpp"
+#include "client/voice_note_cache.hpp"
 #include "client/client_core.hpp"
 #include "client/client_extras_config.hpp"
 #include "client/wrapped_input.hpp"
@@ -1206,11 +1207,56 @@ static void TestFriendList() {
     RCHECK(order() == "Ana- ", "Amigos: procura pelo @usuário");
 }
 
+static void TestVoiceNotes() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "gabcord_teste_voz";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    std::vector<float> pcm(48000 * 3);
+    for (size_t i = 0; i < pcm.size(); ++i) pcm[i] = i < 72000 ? 0.0f : 0.5f * std::sin(static_cast<float>(i) * 0.05f);
+    std::vector<uint8_t> wav;
+    RCHECK(EncodeVoiceNoteWav24k(pcm.data(), pcm.size(), wav), "Áudio: grava 3 segundos");
+    const auto save = [&](const char* name, const std::vector<uint8_t>& b) {
+        std::ofstream(dir / name, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+        return (dir / name).string();
+    };
+    const std::string bom = save("bom.wav", wav), ruim = save("ruim.wav", {'R', 'I', 'F', 'F', 1, 2, 3});
+    const auto wait = [](auto&& cond) {
+        for (int i = 0; i < 400; ++i) {
+            if (cond()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return false;
+    };
+    using St = VoiceNoteCache::State;
+    VoiceNoteCache c;
+    RCHECK(c.Get("a", bom).state == St::Loading, "Áudio: a primeira vez não espera o arquivo abrir");
+    RCHECK(wait([&] { return c.Get("a", bom).state == St::Ready; }), "Áudio: fica pronto em segundo plano");
+    const auto info = c.Get("a", bom);
+    RCHECK(info.duration_ms >= 2950 && info.duration_ms <= 3050 && info.bars[4] < 0.2f && info.bars[28] > 0.8f, "Áudio: duração e ondinhas certas");
+    c.Get("r", ruim);
+    c.Get("x", (dir / "sumiu.wav").string());
+    RCHECK(wait([&] { return c.Get("r", ruim).state == St::Failed && c.Get("x", (dir / "sumiu.wav").string()).state == St::Failed; }),
+           "Áudio: arquivo quebrado ou sumido não fica carregando para sempre");
+    VoiceNoteCache::Playable p;
+    c.RequestPlay("r", ruim, 0.0f);
+    c.RequestPlay("a", bom, 0.5f);
+    RCHECK(wait([&] { return c.TakePlayable(p); }) && p.ok && p.id == "a" && p.start == 0.5f && p.audio.pcm_48k_mono.size() >= 142000,
+           "Áudio: clicou em dois, toca o último");
+    RCHECK(!c.TakePlayable(p) && !c.WaitingPlay("a"), "Áudio: toca uma vez só");
+    c.RequestPlay("r", ruim, 0.0f);
+    RCHECK(wait([&] { return c.TakePlayable(p); }) && !p.ok, "Áudio: o que não abre avisa em vez de ficar mudo");
+    c.RequestPlay("a", bom, 0.0f); // fechar com pedido na fila não trava nem cai
+    fs::remove_all(dir, ec);
+}
+
 int RunRecursosTests() {
     std::printf("\n=== Recursos extras: menções, enquete, spoiler, jogo, CS2, notificações e preferências ===\n");
     g_rec_failures = 0;
     TestNames();
     TestFriendList();
+    TestVoiceNotes();
     TestMentions();
     TestPollParser();
     TestSpoilers();

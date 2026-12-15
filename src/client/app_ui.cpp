@@ -3051,6 +3051,12 @@ void AppUI::Render() {
         }
     }
 
+    if (VoiceNoteCache::Playable vn; voice_notes_.TakePlayable(vn)) {
+        if (!vn.ok || !core_->Audio().PlayVoiceNote(vn.id, std::move(vn.audio.pcm_48k_mono), vn.audio.duration_ms, vn.start)) {
+            ShowToast("Não consegui tocar este áudio.", ToastKind::Error, 2600);
+        }
+    }
+
     // Um de cada vez, com tempo de ler: dois avisos juntos (vários arquivos que falharam) e só o último aparecia.
     // Enquanto houver aviso na tela o app desenha sem parar, então a fila anda sozinha
     const uint32_t now_note = NowSteadyMs();
@@ -3170,7 +3176,7 @@ void AppUI::Render() {
                          (settings_was_open_ && (settings_section_ == 0 || settings_section_ == 4 || capturing_ptt_key_ ||
                                                  capturing_mute_key_ || capturing_deafen_key_ || capturing_leave_key_)) ||
                          media_cache_.HasActiveAnimatedEntries() ||
-                         media_cache_.Busy(); // foto abrindo: aparece assim que ficar pronta
+                         media_cache_.Busy() || voice_notes_.Busy(); // foto abrindo: aparece assim que ficar pronta
     any_rail_animating_ = false;
 
     const GuildInfo* active_guild = nullptr;
@@ -6328,27 +6334,24 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                     return b;
                 };
 
-                // Decodifica sob demanda a mensagem de voz .wav local para o cache em memória (limitado a 12 clipes decodificados)
-                CachedVoiceNote* vcache = nullptr;
-                if (!local_dl.empty()) {
-                    auto vit = voice_note_cache_.find(att.file_id);
-                    if (vit == voice_note_cache_.end() || vit->second.local_path != local_dl) {
-                        if (voice_note_cache_.size() >= 12u) {
-                            voice_note_cache_.clear();
-                        }
-                        CachedVoiceNote entry;
-                        entry.local_path = local_dl;
-                        entry.ready = LoadVoiceNoteWavFile(local_dl, entry.decoded);
-                        entry.failed = !entry.ready;
-                        vcache = &(voice_note_cache_[att.file_id] = std::move(entry));
-                    } else {
-                        vcache = &vit->second;
+                VoiceNoteCache::Info vinfo;
+                if (!local_dl.empty()) vinfo = voice_notes_.Get(att.file_id, local_dl);
+                const bool vready = !local_dl.empty() && vinfo.state == VoiceNoteCache::State::Ready;
+                const bool vfailed = !local_dl.empty() && vinfo.state == VoiceNoteCache::State::Failed;
+                // Ouvir a partir de frac: baixa antes se precisar. WAV que o app não sabe abrir vai para o tocador do Windows
+                const auto listen = [&](float frac) {
+                    if (local_dl.empty()) {
+                        pending_autoplay_voice_file_id_ = att.file_id;
+                        core_->DownloadChatFile(att);
+                    } else if (vfailed) {
+                        OpenFileWithShell(local_dl, false);
+                    } else if (!voice_notes_.WaitingPlay(att.file_id)) {
+                        voice_notes_.RequestPlay(att.file_id, local_dl, frac);
                     }
-                    if (pending_autoplay_voice_file_id_ == att.file_id && vcache && vcache->ready) {
-                        core_->Audio().PlayVoiceNote(att.file_id, vcache->decoded.pcm_48k_mono,
-                                                     vcache->decoded.duration_ms, 0.0f);
-                        pending_autoplay_voice_file_id_.clear();
-                    }
+                };
+                if (pending_autoplay_voice_file_id_ == att.file_id && !local_dl.empty()) {
+                    pending_autoplay_voice_file_id_.clear();
+                    if (!vfailed) listen(0.0f);
                 }
 
                 const auto vp_state = core_->Audio().GetVoiceNotePlaybackState();
@@ -6386,12 +6389,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                         if (pending_autoplay_voice_file_id_ == att.file_id) pending_autoplay_voice_file_id_.clear();
                     } else if (is_this_active) {
                         core_->Audio().TogglePauseVoiceNote();
-                    } else if (vcache && vcache->ready) {
-                        core_->Audio().PlayVoiceNote(att.file_id, vcache->decoded.pcm_48k_mono,
-                                                     vcache->decoded.duration_ms, 0.0f);
                     } else {
-                        pending_autoplay_voice_file_id_ = att.file_id;
-                        core_->DownloadChatFile(att);
+                        listen(0.0f);
                     }
                 }
 
@@ -6410,12 +6409,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                     float frac = std::clamp((ImGui::GetIO().MousePos.x - wave_x0) / std::max(1.0f, wave_w), 0.0f, 0.995f);
                     if (is_this_active) {
                         core_->Audio().SeekVoiceNote(frac);
-                    } else if (vcache && vcache->ready) {
-                        core_->Audio().PlayVoiceNote(att.file_id, vcache->decoded.pcm_48k_mono,
-                                                     vcache->decoded.duration_ms, frac);
-                    } else if (!active_dl) {
-                        pending_autoplay_voice_file_id_ = att.file_id;
-                        core_->DownloadChatFile(att);
+                    } else if (!active_dl && (!vfailed || ImGui::IsItemClicked())) {
+                        listen(frac);
                     }
                 }
                 if (BeginMenuPopup("##vn_ctx", 0)) {
@@ -6445,7 +6440,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 const float bar_w = std::max(S(2.4f), bar_slot * 0.58f);
                 const float bar_cy = wave_y0 + wave_h * 0.5f;
                 for (int bi = 0; bi < 32; ++bi) {
-                    const float amp = (vcache && vcache->ready) ? vcache->decoded.waveform_bars[static_cast<size_t>(bi)] : kDefaultWave[bi];
+                    const float amp = vready ? vinfo.bars[static_cast<size_t>(bi)] : kDefaultWave[bi];
                     const float bh = std::max(S(4.0f), amp * wave_h);
                     const float bx0 = wave_x0 + static_cast<float>(bi) * bar_slot + (bar_slot - bar_w) * 0.5f;
                     const float bfrac = (static_cast<float>(bi) + 0.5f) / 32.0f;
@@ -6469,12 +6464,14 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                     char pb[48];
                     std::snprintf(pb, sizeof(pb), "Carregando áudio... %.0f%%", dl_prog * 100.0f);
                     vmeta = pb;
-                } else if (vcache && vcache->ready) {
+                } else if (vready) {
                     if (is_this_active) {
-                        vmeta = format_mmss(vp_state.position_ms) + " / " + format_mmss(vcache->decoded.duration_ms);
+                        vmeta = format_mmss(vp_state.position_ms) + " / " + format_mmss(vinfo.duration_ms);
                     } else {
-                        vmeta = "Mensagem de áudio  •  " + format_mmss(vcache->decoded.duration_ms);
+                        vmeta = "Mensagem de áudio  •  " + format_mmss(vinfo.duration_ms);
                     }
+                } else if (vfailed) {
+                    vmeta = "Áudio em outro formato  •  Clique para abrir no Windows";
                 } else {
                     vmeta = "Mensagem de áudio  •  " + FormatHumanBytes(att.size_bytes) + "  •  Clique para ouvir";
                 }
