@@ -6897,6 +6897,23 @@ void TestServerLeveza() {
                   "Leve: só token vencido ou malformado é recusado sem consultar o Supabase");
         }
 
+        // 14. Enxurrada de "falando/parou" de um cliente não vira enxurrada para os outros
+        {
+            AudioTestClient f;
+            CHECK(ConnectAudioTestClient(f, server.TcpPort(), "Flood"), "Leve: cliente da enxurrada conecta");
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            b.WaitType("nada", 200);
+            b.DropBacklog();
+            for (int i = 0; i < 4000; ++i) f.tcp.SendJsonFrame({{"type", "voice_state"}, {"speaking", i % 2 == 0}});
+            int got = 0;
+            while (b.WaitFor([&](const nlohmann::json& m) { return m.value("type", std::string{}) == "peer_update" &&
+                                                                   m["peer"].value("id", 0u) == f.pid; }, 600)) ++got;
+            std::printf("    4000 trocas de \"falando\" viraram %d avisos\n", got);
+            CHECK(got > 100 && got < 1800, "Leve: enxurrada de voice_state é contida");
+            a.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "segue normal"}});
+            CHECK(b.WaitFor(chat_with("segue normal"), 2000), "Leve: os outros seguem usando durante a enxurrada");
+        }
+
         server.Stop();
     }
     cleanup();

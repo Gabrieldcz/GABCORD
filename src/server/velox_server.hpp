@@ -168,6 +168,8 @@ private:
         double rate_tokens = 400.0;  // balde de fichas (kRateBucketMax)
         uint32_t rate_last_ms = 0;
         uint32_t rate_warn_ms = 0;
+        double call_tokens = 240.0;  // balde separado das mensagens da call (kCallBucketMax)
+        uint32_t call_tokens_ms = 0;
         std::atomic<bool> update_blocked{false}; // versão antiga com atualização obrigatória: recebe o aviso e cai
         std::thread reader_thread;
         // Fila de saída com thread própria: um cliente com internet lenta só atrasa a si mesmo, nunca os outros

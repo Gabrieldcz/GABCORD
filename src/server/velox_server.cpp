@@ -56,6 +56,16 @@ double ControlMessageCost(const std::string& type) {
     return 0.0;
 }
 
+// Cada um destes vira aviso para todo mundo (ou quadro-chave no streamer) e eram de graça: alternar "falando" em loop
+// fazia a VM mandar milhares de avisos por segundo. Balde próprio: baixar histórico e imagens nunca atrapalha a call
+bool IsCallControlMessage(const std::string& type) {
+    return type == "voice_state" || type == "set_presence" || type == "join_voice" || type == "leave_voice" ||
+           type == "start_stream" || type == "stop_stream" || type == "watch_stream" || type == "request_keyframe" ||
+           type == "stream_codec_fallback" || type == "camera_state" || type == "camera_view";
+}
+constexpr double kCallBucketMax = 240.0;
+constexpr double kCallBucketPerSec = 40.0;
+
 constexpr uint64_t kMaxUploadBytes = 100ULL * 1024ULL * 1024ULL;     // anexo: até 100 MB por arquivo
 constexpr uint64_t kUploadDiskReserve = 1024ULL * 1024ULL * 1024ULL; // sempre sobra 1 GB livre no disco
 constexpr uint32_t kPliMinGapMs = 120; // pedidos de quadro-chave ao mesmo streamer dentro deste tempo viram um só
@@ -3709,6 +3719,15 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             return;
         }
         session->rate_tokens -= cost;
+    }
+
+    if (IsCallControlMessage(type)) {
+        const uint32_t now_ms = NowSteadyMs();
+        session->call_tokens = std::min(kCallBucketMax, session->call_tokens + (now_ms - session->call_tokens_ms) *
+                                                                                   (kCallBucketPerSec / 1000.0));
+        session->call_tokens_ms = now_ms;
+        if (session->call_tokens < 1.0) return;
+        session->call_tokens -= 1.0;
     }
 
     // Heartbeat leve de aplicação via TCP, sem lock (evita quedas de TCP ocioso por NAT/roteador durante calls longas)
