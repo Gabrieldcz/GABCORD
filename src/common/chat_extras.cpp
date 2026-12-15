@@ -279,6 +279,16 @@ std::string EllipsizeUtf8(const std::string& s, size_t max_bytes) {
     return CutUtf8(s, max_bytes - 3) + "...";
 }
 
+size_t InsertTextAtCursor(std::string& text, size_t cursor, const std::string& ins, size_t max_bytes, bool pad_space) {
+    size_t at = std::min(cursor, text.size());
+    while (at > 0 && at < text.size() && (static_cast<unsigned char>(text[at]) & 0xC0) == 0x80) --at;
+    const bool pad = pad_space && at > 0 && text[at - 1] != ' ' && text[at - 1] != '\n';
+    if (ins.empty() || text.size() + ins.size() + (pad ? 1u : 0u) > max_bytes) return at;
+    const std::string piece = pad ? " " + ins : ins;
+    text.insert(at, piece);
+    return at + piece.size();
+}
+
 std::string ChatPreviewLine(const std::string& text, size_t max_bytes) {
     std::string t = OneLine(MaskSpoilers(text));
     return EllipsizeUtf8(TrimSpaces(t), max_bytes);

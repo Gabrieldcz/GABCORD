@@ -334,9 +334,8 @@ void DrawPhoneGlyph(ImDrawList* dl, ImVec2 c, float h, ImU32 col, ImU32 bg) {
 }
 
 // Tab no campo de mensagem: completa o @nome (1ª opção da lista aberta) ou o /comando. Só com o cursor no fim.
-int ComposerTabCompletion(ImGuiInputTextCallbackData* d) {
-    if (d->EventFlag != ImGuiInputTextFlags_CallbackCompletion || d->CursorPos != d->BufTextLen) return 0;
-    const std::string* mention_tok = static_cast<const std::string*>(d->UserData);
+int ComposerTabCompletion(ImGuiInputTextCallbackData* d, const std::string* mention_tok) {
+    if (d->CursorPos != d->BufTextLen) return 0;
     const std::string txt(d->Buf, static_cast<size_t>(d->BufTextLen));
     size_t at = 0;
     if (mention_tok && !mention_tok->empty() && FindTrailingMentionQuery(txt, at)) {
@@ -5137,6 +5136,28 @@ void AppUI::RenderCenterArea(const ClientSnapshot& snap, const GuildInfo* active
     }
 }
 
+int AppUI::ComposerInputCallback(ImGuiInputTextCallbackData* d) {
+    ComposerInput* ci = static_cast<ComposerInput*>(d->UserData);
+    if (d->EventFlag == ImGuiInputTextFlags_CallbackCompletion) return ComposerTabCompletion(d, &ci->tab_tok);
+    if (d->EventFlag == ImGuiInputTextFlags_CallbackAlways) {
+        if (ci->set_cursor >= 0) {
+            d->CursorPos = d->SelectionStart = d->SelectionEnd = std::min(ci->set_cursor, d->BufTextLen);
+            ci->set_cursor = -1;
+        }
+        ci->cursor = d->CursorPos;
+    }
+    return 0;
+}
+
+// Emoji e formatação entram onde o cursor estava (antes iam sempre para o fim do texto)
+void AppUI::InsertIntoComposer(const std::string& piece, bool pad_space) {
+    std::string txt = buf_chat_input_;
+    const size_t at = InsertTextAtCursor(txt, static_cast<size_t>(std::max(0, composer_.cursor)), piece,
+                                         sizeof(buf_chat_input_) - 1, pad_space);
+    std::snprintf(buf_chat_input_, sizeof(buf_chat_input_), "%s", txt.c_str());
+    composer_.cursor = composer_.set_cursor = static_cast<int>(at);
+}
+
 void AppUI::RenderFormattedChatText(const std::string& content_in, const GuildInfo*,
                                     const ClientSnapshot&, float max_w,
                                     const std::string& self_h_low, const std::string& self_u_low) {
@@ -5352,6 +5373,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         auto dit = chat_drafts_.find(active_text_ch->id);
         std::snprintf(buf_chat_input_, sizeof(buf_chat_input_), "%s", dit != chat_drafts_.end() ? dit->second.c_str() : "");
         if (dit != chat_drafts_.end()) chat_drafts_.erase(dit);
+        composer_.cursor = static_cast<int>(std::strlen(buf_chat_input_));
+        composer_.set_cursor = -1;
     }
 
     auto msg_snap = core_->GetChannelMessagesPtr(active_text_ch->id);
@@ -7160,14 +7183,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(12.0f), S(10.0f)));
     if (ImGui::BeginPopup("##ComposerFmtPopup", ImGuiWindowFlags_NoMove)) {
         auto append_snippet = [&](const char* snip) {
-            size_t cur = std::strlen(buf_chat_input_);
-            if (cur + std::strlen(snip) + 2 < sizeof(buf_chat_input_)) {
-                if (cur > 0 && buf_chat_input_[cur - 1] != ' ') {
-                    buf_chat_input_[cur++] = ' ';
-                    buf_chat_input_[cur] = '\0';
-                }
-                std::strncat(buf_chat_input_, snip, sizeof(buf_chat_input_) - cur - 1);
-            }
+            InsertIntoComposer(snip, true);
             focus_chat_input_ = true;
         };
         if (font_small_) ImGui::PushFont(font_small_);
@@ -7191,15 +7207,17 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 const std::string e = Utf8FromCodepoint(emo[ei]);
                 ImGui::PushID(static_cast<int>(ei) + 8800);
                 if (ImGui::Selectable(e.c_str(), false, ImGuiSelectableFlags_DontClosePopups, ImVec2(S(24.0f), S(24.0f)))) {
-                    const size_t cur = std::strlen(buf_chat_input_);
-                    if (cur + e.size() + 1 < sizeof(buf_chat_input_)) std::strncat(buf_chat_input_, e.c_str(), e.size());
-                    focus_chat_input_ = true;
+                    InsertIntoComposer(e, false);
+                    composer_popup_inserted_ = true; // dar o foco já fecharia o popover: só um emoji por vez
                 }
                 ImGui::PopID();
             }
         }
         if (ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
+    } else if (composer_popup_inserted_) {
+        composer_popup_inserted_ = false;
+        focus_chat_input_ = true;
     }
     ImGui::PopStyleVar();
 
@@ -7233,8 +7251,9 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     bool submitted = ImGui::InputTextMultiline("##msg_input", buf_chat_input_, sizeof(buf_chat_input_),
                                                ImVec2(std::max(S(100.0f), w - S(32.0f) - btn_sz * 4.0f - S(28.0f)), input_h),
                                                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CtrlEnterForNewLine |
-                                                   ImGuiInputTextFlags_NoHorizontalScroll | ImGuiInputTextFlags_CallbackCompletion,
-                                               ComposerTabCompletion, &mention_tab_tok_);
+                                                   ImGuiInputTextFlags_NoHorizontalScroll | ImGuiInputTextFlags_CallbackCompletion |
+                                                   ImGuiInputTextFlags_CallbackAlways,
+                                               ComposerInputCallback, &composer_);
     cio.KeyCtrl = saved_ctrl;
     const bool input_edited = ImGui::IsItemEdited();
     const bool input_active = ImGui::IsItemActive();
@@ -7284,7 +7303,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
     // Popover flutuante de autocompletar @menção acima do campo de mensagem
     {
-        mention_tab_tok_.clear();
+        composer_.tab_tok.clear();
         std::string cur_txt(buf_chat_input_);
         size_t at_pos = 0;
         // Também depois de Shift+Enter (antes só abria com espaço antes do @)
@@ -7325,7 +7344,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             }
             if (!opts.empty()) {
                 if (opts.size() > 6) opts.resize(6);
-                mention_tab_tok_ = opts[0].insert_tok; // Tab completa com a primeira da lista
+                composer_.tab_tok = opts[0].insert_tok; // Tab completa com a primeira da lista
                 const float pop_h = static_cast<float>(opts.size()) * S(28.0f) + S(12.0f);
                 const float pop_w = std::min(S(320.0f), std::max(S(210.0f), w - S(48.0f)));
                 ImGui::SetNextWindowPos(ImVec2(input_min.x, input_min.y - pop_h - S(6.0f)), ImGuiCond_Always);
@@ -7396,6 +7415,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         } else if (!out_txt.empty()) {
             core_->SendChatMessage(active_guild->id, active_text_ch->id, out_txt, replying_to_msg_id_);
             buf_chat_input_[0] = '\0';
+            composer_.cursor = 0;
             replying_to_msg_id_ = 0;
             focus_chat_input_ = true;
             new_msgs_after_id_ = 0;

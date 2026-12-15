@@ -123,6 +123,24 @@ void TestEllipsize() {
            "Prévia de resposta: esconde spoiler e vira uma linha só");
 }
 
+void TestInsertAtCursor() {
+    std::string t = "oi mundo";
+    size_t c = InsertTextAtCursor(t, 2, "\xF0\x9F\x98\x80", 2000, false);
+    RCHECK(t == "oi\xF0\x9F\x98\x80 mundo" && c == 6, "Cursor: emoji entra no meio do texto e o cursor fica depois dele");
+    t = "veja";
+    c = InsertTextAtCursor(t, 99, "`x`", 2000, true);
+    RCHECK(t == "veja `x`" && c == t.size(), "Cursor: trecho no fim ganha espaço antes e cursor fora do texto vai para o fim");
+    t = "a\nb";
+    c = InsertTextAtCursor(t, 2, "> ", 2000, true);
+    RCHECK(t == "a\n> b" && c == 4, "Cursor: no começo da linha não põe espaço (a citação precisa começar a linha)");
+    t = "\xC3\xA1";
+    c = InsertTextAtCursor(t, 1, "x", 2000, false);
+    RCHECK(t == "x\xC3\xA1" && c == 1, "Cursor: nunca parte um acento no meio");
+    t = "1234";
+    c = InsertTextAtCursor(t, 4, "56", 5, false);
+    RCHECK(t == "1234" && c == 4, "Cursor: o que passaria do limite não entra");
+}
+
 void TestChatLinks() {
     auto l = ExtractChatLinks("veja http://a.com/x e https://b.com/y.");
     RCHECK(l.size() == 2 && l[0] == "http://a.com/x" && l[1] == "https://b.com/y",
@@ -312,6 +330,7 @@ int RunRecursosTests() {
     TestTypingText();
     TestPollQuickCheck();
     TestMentionToken();
+    TestInsertAtCursor();
     TestChatLinks();
     TestEmojiAndActivity();
     TestGameDetection();

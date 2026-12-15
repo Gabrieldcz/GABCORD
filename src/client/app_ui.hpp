@@ -349,7 +349,16 @@ private:
     int new_channel_type_ = 0;
 
     char buf_chat_input_[2048]{};
-    std::string mention_tab_tok_; // 1ª opção da lista de @menção aberta (Tab completa com ela)
+    // Conversa com o campo de mensagem por dentro do ImGui (o campo ativo guarda texto e cursor próprios)
+    struct ComposerInput {
+        std::string tab_tok;  // 1ª opção da lista de @menção aberta (Tab completa com ela)
+        int cursor = 0;       // onde o cursor estava da última vez que o campo esteve ativo (bytes)
+        int set_cursor = -1;  // posição pedida para quando o campo voltar a ficar ativo (-1 = nenhuma)
+    };
+    ComposerInput composer_;
+    bool composer_popup_inserted_ = false; // entrou emoji pelo popover: ao fechar, o foco volta para o campo
+    static int ComposerInputCallback(ImGuiInputTextCallbackData* d);
+    void InsertIntoComposer(const std::string& piece, bool pad_space);
     std::unordered_map<uint64_t, std::string> chat_drafts_; // texto meio digitado de cada canal
     bool focus_chat_input_ = false;
     uint64_t last_scrolled_channel_id_ = 0;
