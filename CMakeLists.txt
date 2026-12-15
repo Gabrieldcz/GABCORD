@@ -271,6 +271,7 @@ add_executable(gabcord_tests
     tests/recursos_tests.cpp
     tests/midia_tests.cpp
     tests/queda.cpp
+    tests/carga_tests.cpp
     tests/nucleo_tests.cpp
     src/client/client_config.cpp
     src/client/media_cache.cpp
