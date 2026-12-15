@@ -1388,7 +1388,7 @@ static void TestVoiceNotes() {
     };
     const std::string bom = save("bom.wav", wav), ruim = save("ruim.wav", {'R', 'I', 'F', 'F', 1, 2, 3});
     const auto wait = [](auto&& cond) {
-        for (int i = 0; i < 400; ++i) {
+        for (int i = 0; i < 4000; ++i) { // o Windows abre o leitor dele na primeira vez: com o PC ocupado passa de 2 s
             if (cond()) return true;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
