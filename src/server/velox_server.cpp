@@ -4773,11 +4773,18 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
 
     if (type == "voice_state") {
         const bool prev_deaf = session->info.deafened;
+        const bool prev_muted = session->info.muted;
+        const bool prev_speaking = session->info.speaking;
         session->info.muted = msg.value("muted", session->info.muted);
         session->info.deafened = msg.value("deafened", session->info.deafened);
         session->info.speaking = session->info.server_muted ? false : msg.value("speaking", session->info.speaking);
         if (session->info.deafened != prev_deaf) {
             SyncSfuRoutesLocked();
+        }
+        // Estado repetido (o app reenvia o mesmo ao reconectar/trocar de tela): não manda peer_update para todos
+        if (session->info.deafened == prev_deaf && session->info.muted == prev_muted &&
+            session->info.speaking == prev_speaking) {
+            return;
         }
         BroadcastPeerUpdateLocked(session->info);
         return;

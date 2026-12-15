@@ -6167,6 +6167,25 @@ void TestServerRev2() {
             CHECK(answers == 12, "Rev2: cada login errado recebe a resposta \"senha inválida\"");
         }
 
+        auto peer_upd_of = [](uint32_t pid) {
+            return [pid](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "peer_update" && m.contains("peer") && m["peer"].value("id", 0u) == pid;
+            };
+        };
+
+        // 4. voice_state repetido não vira peer_update para todo mundo; mudança de verdade vira
+        {
+            own.DropBacklog();
+            for (int i = 0; i < 6; ++i) {
+                b.tcp.SendJsonFrame({{"type", "voice_state"}, {"muted", true}, {"deafened", false}, {"speaking", false}});
+            }
+            int ups = 0;
+            while (own.WaitFor(peer_upd_of(b.pid), 500)) ++ups;
+            b.tcp.SendJsonFrame({{"type", "voice_state"}, {"muted", false}, {"deafened", false}, {"speaking", false}});
+            const bool changed = own.WaitFor(peer_upd_of(b.pid), 2000);
+            CHECK(ups == 1 && changed, "Rev2: voice_state repetido não é retransmitido; mudança é");
+        }
+
         server.Stop();
     }
     cleanup();
