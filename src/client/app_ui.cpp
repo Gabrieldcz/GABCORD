@@ -7310,9 +7310,13 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                 ImGui::EndPopup();
             }
         } else if (!telem.stream_error.empty()) {
-            ImVec2 ts = ImGui::CalcTextSize(telem.stream_error.c_str());
-            ImGui::SetCursorPos(ImVec2(std::max(S(16.0f), (avail.x - ts.x) * 0.5f), (avail.y - ts.y) * 0.5f));
+            // Erro comprido (ex.: falha do decodificador com detalhe) quebra linha dentro do quadro em vez de vazar
+            const float wrap_w = std::max(S(120.0f), avail.x - S(32.0f));
+            ImVec2 ts = ImGui::CalcTextSize(telem.stream_error.c_str(), nullptr, false, wrap_w);
+            ImGui::SetCursorPos(ImVec2(std::max(S(16.0f), (avail.x - ts.x) * 0.5f), std::max(0.0f, (avail.y - ts.y) * 0.5f)));
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap_w);
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColRed), "%s", telem.stream_error.c_str());
+            ImGui::PopTextWrapPos();
         } else {
             const char* wait_s = snap.local_preview ? "Iniciando captura de tela..." : "Carregando transmissão...";
             const char* sub_s = "Aguardando primeiro quadro de vídeo";
