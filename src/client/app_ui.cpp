@@ -9325,7 +9325,8 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
     ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(kColBorderPane));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, S(10.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
-    ImGui::BeginChild("##CfgNav", ImVec2(nav_w, body_h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
+    ImGui::BeginChild("##CfgNav", ImVec2(nav_w, body_h), ImGuiChildFlags_Borders,
+                      cfg_nav_scrolls_ ? 0 : (ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse));
     {
         ImDrawList* ndl = ImGui::GetWindowDrawList();
         ImGui::Dummy(ImVec2(0, S(10.0f)));
@@ -9370,8 +9371,13 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         // Ações destrutivas embaixo, separadas por uma linha fina
         const bool in_srv = (snap.conn_state == ConnectionState::Connected || snap.host_running);
         const bool show_leave_srv = in_srv && !kSingleOfficialServerMode;
-        const float sep_y = body_h - S(show_leave_srv ? 104.0f : 58.0f);
+        // Janela baixa ou zoom alto: ficam depois da lista (que rola) em vez de "Sair da conta" cair por cima das abas
+        const float danger_h = S(show_leave_srv ? 104.0f : 58.0f);
+        const float nav_bottom = std::max(body_h, ImGui::GetCursorPosY() + S(4.0f) + danger_h);
+        cfg_nav_scrolls_ = nav_bottom > body_h + 1.0f;
+        const float sep_y = nav_bottom - danger_h;
         ImVec2 wp = ImGui::GetWindowPos();
+        wp.y -= ImGui::GetScrollY();
         ndl->AddLine(ImVec2(wp.x + S(12.0f), wp.y + sep_y), ImVec2(wp.x + nav_w - S(12.0f), wp.y + sep_y), kColBorderPane, 1.0f);
 
         auto draw_danger_nav = [&](const char* id, const char* label, float y_pos) -> bool {
@@ -9392,7 +9398,7 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         if (in_srv && !kSingleOfficialServerMode) {
             const bool own_local_host = (snap.host_running && !snap.host_is_failover);
             if (draw_danger_nav("##cfg_leave_srv", own_local_host ? "Encerrar servidor" : "Sair do servidor",
-                                body_h - S(94.0f))) {
+                                nav_bottom - S(94.0f))) {
                 const std::string srv_name = snap.server_name.empty() ? std::string("servidor") : snap.server_name;
                 if (own_local_host) {
                     RequestConfirm("Encerrar servidor", "Encerrar o servidor \"" + srv_name + "\" que está rodando neste PC? Todo mundo nele cai.",
@@ -9405,7 +9411,7 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
                 ImGui::CloseCurrentPopup();
             }
         }
-        if (draw_danger_nav("##cfg_logout", "Sair da conta", body_h - S(48.0f))) {
+        if (draw_danger_nav("##cfg_logout", "Sair da conta", nav_bottom - S(48.0f))) {
             const std::string who = (snap.self_account.email.empty() || core_->IsStreamerMode())
                                         ? core_->Config().username : snap.self_account.email;
             RequestConfirm("Sair da conta", "Sair da conta " + who + " neste PC? Você vai precisar entrar de novo com e-mail e senha.",
