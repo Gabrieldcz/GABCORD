@@ -7724,8 +7724,6 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             WithAlpha(kColStageBg, 0), WithAlpha(kColStageBg, 0));
     }
 
-    const float card_w = showing_video ? S(210.0f) : S(276.0f);
-    const float card_h = showing_video ? S(112.0f) : S(196.0f);
     const float gap = S(18.0f);
     const float avail_w = ImGui::GetContentRegionAvail().x;
 
@@ -7738,7 +7736,24 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
     // Câmera ampliada: ocupa o lugar da grade até clicar de novo
     if (camera_focus_active_ && RenderCameraFocus(snap)) vpeers.clear();
 
-    int cols = std::max(1, static_cast<int>((avail_w - S(36.0f)) / (card_w + gap)));
+    // Os cartões encolhem para a call cheia caber sem rolar (com 7 pessoas a última linha ficava escondida atrás dos
+    // controles) e crescem quando alguém está de câmera e sobra espaço
+    float tile_k = 1.0f;
+    if (!showing_video && !vpeers.empty()) {
+        const int n = static_cast<int>(vpeers.size());
+        bool any_cam = snap.local_camera_on;
+        for (const PeerInfo* p : vpeers) any_cam = any_cam || p->camera_on;
+        for (tile_k = any_cam ? 2.0f : 1.0f; tile_k > 0.6f; tile_k -= 0.05f) {
+            const float cw = S(276.0f) * tile_k, ch = S(196.0f) * tile_k;
+            const int c = std::clamp(static_cast<int>((avail_w - S(36.0f) + gap) / (cw + gap)), 1, n);
+            const int rows = (n + c - 1) / c;
+            if (cw <= avail_w - S(36.0f) && rows * ch + (rows - 1) * gap + S(32.0f) <= cards_h) break;
+        }
+    }
+    const float card_w = showing_video ? S(210.0f) : std::round(S(276.0f) * tile_k);
+    const float card_h = showing_video ? S(112.0f) : std::round(S(196.0f) * tile_k);
+
+    int cols = std::max(1, static_cast<int>((avail_w - S(36.0f) + gap) / (card_w + gap)));
     int used_cols = std::min(cols, static_cast<int>(vpeers.size()));
     float row_w = used_cols > 0 ? (used_cols * card_w + (used_cols - 1) * gap) : 0.0f;
     float start_x = std::max(S(20.0f), std::round((avail_w - row_w) * 0.5f));
@@ -7746,7 +7761,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
     // a segunda linha saía cortada embaixo da barra de controles
     const int grid_rows = used_cols > 0 ? (static_cast<int>(vpeers.size()) + used_cols - 1) / used_cols : 0;
     const float grid_h = grid_rows > 0 ? (grid_rows * card_h + (grid_rows - 1) * gap) : card_h;
-    float start_y = showing_video ? S(10.0f) : std::max(S(28.0f), std::round((cards_h - grid_h) * 0.42f));
+    float start_y = showing_video ? S(10.0f) : std::max(S(16.0f), std::round((cards_h - grid_h) * 0.42f));
 
     ImGui::SetCursorPos(ImVec2(start_x, start_y));
     int col = 0;
@@ -7845,8 +7860,8 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             if (cam_srv) icons::ShowItemTooltip("Ampliar câmera", "Clique de novo na câmera ampliada para voltar à grade");
         }
 
-        float r = showing_video ? S(24.0f) : S(42.0f);
-        ImVec2 center(std::round(wp.x + card_w * 0.5f), std::round(wp.y + (showing_video ? S(39.0f) : S(78.0f))));
+        float r = showing_video ? S(24.0f) : S(42.0f) * tile_k;
+        ImVec2 center(std::round(wp.x + card_w * 0.5f), std::round(wp.y + (showing_video ? S(39.0f) : S(78.0f) * tile_k)));
         if (speaking && !cam_srv) { // com a câmera ligada o disco tapava o rosto: a borda verde do card já mostra quem fala
             const float pulse = modo_leve_ui_ ? 0.4f
                 : 0.5f + 0.5f * std::sin(static_cast<float>(now_ms_stage % 100000u) * 0.0085f + static_cast<float>(peer->id));
