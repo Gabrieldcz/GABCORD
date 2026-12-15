@@ -6867,6 +6867,16 @@ void TestServerLeveza() {
             };
             const bool p1 = profile_seen("oi"), p2 = profile_seen("oi"), p3 = profile_seen("tchau");
             CHECK(p1 && !p2 && p3, "Leve: reenviar o mesmo perfil não avisa todo mundo");
+            auto voice_seen = [&](const nlohmann::json& req) {
+                b.DropBacklog();
+                a.tcp.SendJsonFrame(req);
+                return b.WaitFor([&](const nlohmann::json& m) { return m.value("type", std::string{}) == "peer_update" &&
+                                                                       m["peer"].value("id", 0u) == a.pid; }, 500);
+            };
+            const nlohmann::json join = {{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}};
+            const bool j1 = voice_seen(join), j2 = voice_seen(join), s0 = voice_seen({{"type", "stop_stream"}});
+            const bool l1 = voice_seen({{"type", "leave_voice"}}), l2 = voice_seen({{"type", "leave_voice"}});
+            CHECK(j1 && !j2 && !s0 && l1 && !l2, "Leve: entrar/sair da call repetido não avisa todo mundo");
         }
 
         server.Stop();

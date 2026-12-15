@@ -5049,6 +5049,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
 
         // Um aparelho por vez na voz: o outro (PC ou celular) da mesma conta sai da call, sem eco
         KickOtherVoiceSessionsLocked(session);
+        if (session->info.voice_guild_id == gid && session->info.voice_channel_id == cid) return; // já está nela
         session->info.voice_guild_id = gid;
         session->info.voice_channel_id = cid;
         SyncSfuRoutesLocked();
@@ -5057,8 +5058,10 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     }
 
     if (type == "leave_voice") {
+        // Fora de call (o app manda ao fechar e ao trocar de grupo): não há o que avisar
+        const bool was_in = session->info.voice_channel_id != 0 || session->info.streaming;
         LeaveVoiceLocked(*session);
-        BroadcastPeerUpdateLocked(session->info);
+        if (was_in) BroadcastPeerUpdateLocked(session->info);
         return;
     }
 
@@ -5127,6 +5130,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     }
 
     if (type == "stop_stream") {
+        if (!session->info.streaming) return;
         session->info.streaming = false;
         uint32_t sid = session->peer_id;
         for (auto& [id, s] : sessions_) {
