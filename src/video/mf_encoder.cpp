@@ -525,6 +525,7 @@ bool MfVideoEncoder::SubmitSample(IMFSample* sample, bool force_keyframe,
 }
 
 bool MfVideoEncoder::DrainAvailableOutputs(std::vector<EncodedVideoFrame>& out_frames) {
+    int stream_changes = 0;
     while (true) {
         MFT_OUTPUT_DATA_BUFFER odb{};
         odb.dwStreamID = 0;
@@ -547,10 +548,17 @@ bool MfVideoEncoder::DrainAvailableOutputs(std::vector<EncodedVideoFrame>& out_f
             break;
         }
         if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            // Renegocia o tipo de saída; se o MFT recusar (ou pedir troca sem parar), desiste desta drenagem
+            // em vez de girar para sempre dentro do encode, travando a thread da transmissão
             IMFMediaType* nt = nullptr;
+            bool renegotiated = false;
             if (SUCCEEDED(mft_->GetOutputAvailableType(0, 0, &nt)) && nt) {
-                mft_->SetOutputType(0, nt, 0);
+                renegotiated = SUCCEEDED(mft_->SetOutputType(0, nt, 0));
                 nt->Release();
+            }
+            if (!renegotiated || ++stream_changes > 3) {
+                last_error_ = "Encoder pediu troca de formato de saída e não aceitou o novo tipo.";
+                break;
             }
             continue;
         }
