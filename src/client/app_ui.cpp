@@ -1096,12 +1096,21 @@ void AppUI::RenderUserProfilePopout(const ClientSnapshot& snap, const GuildInfo*
         bool is_self = profile_popout_is_self_;
         if (is_self) {
             live_peer = BuildSelfPeerInfo(snap);
-        } else if (profile_popout_peer_id_ != 0) {
-            for (const auto& p : snap.peers) {
-                if (p.id == profile_popout_peer_id_) {
-                    live_peer = p;
-                    break;
-                }
+        } else {
+            const PeerInfo* now = nullptr;
+            for (const auto& p : snap.peers) if (profile_popout_peer_id_ != 0 && p.id == profile_popout_peer_id_) now = &p;
+            // Trocou de sessão (reconectou, saiu do PC para o celular) ou entrou com o cartão aberto
+            if (!now) now = FindLivePeer(snap.peers, live_peer.account_id);
+            if (now) {
+                live_peer = *now;
+                profile_popout_fallback_ = *now;
+                profile_popout_peer_id_ = now->id;
+            } else if (profile_popout_peer_id_ != 0) {
+                // Saiu: o cartão continuava dizendo "Em canal de voz" e mexendo no volume de ninguém
+                live_peer.online = live_peer.streaming = live_peer.camera_on = false;
+                live_peer.id = 0;
+                live_peer.voice_channel_id = 0;
+                live_peer.activity.clear();
             }
         }
 
@@ -1722,16 +1731,8 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
             }
         }
     } else {
-        std::vector<const FriendEntry*> list;
-        for (const auto& f : snap.friends) {
-            if (friends_tab_ == 0 && !f.online) continue;
-            list.push_back(&f);
-        }
-        // Online primeiro e depois por nome (sem diferenciar maiúsculas): antes vinha na ordem do servidor
-        std::stable_sort(list.begin(), list.end(), [](const FriendEntry* a, const FriendEntry* b) {
-            if (a->online != b->online) return a->online;
-            return FoldSearchText(a->display_name) < FoldSearchText(b->display_name);
-        });
+        friend_list_.Sync(snap.friends);
+        const std::vector<FriendRow> list = friend_list_.Rows(snap.peers, friends_tab_ == 0, {});
         if (list.empty()) {
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColCardBg));
             ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(kColBorderPane));
@@ -1761,26 +1762,15 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
             ImGui::Dummy(ImVec2(0, S(6.0f)));
 
             const float row_h = S(60.0f);
-            for (const FriendEntry* fr : list) {
+            for (const FriendRow& row : list) {
+                const FriendEntry* fr = row.entry;
                 PushId64(fr->account_id);
                 ImGui::SetCursorPosX(S(24.0f));
                 ImVec2 rp = ImGui::GetCursorScreenPos();
                 const float card_h = row_h - S(4.0f);
                 const float click_w = content_w - S(106.0f);
                 if (ImGui::InvisibleButton("##fr_row", ImVec2(click_w, card_h))) {
-                    PeerInfo fp{};
-                    fp.account_id = fr->account_id;
-                    fp.handle = fr->handle;
-                    fp.username = fr->display_name;
-                    fp.accent_color = fr->accent_color;
-                    fp.banner_color = fr->banner_color;
-                    fp.custom_status = fr->custom_status;
-                    fp.bio = fr->bio;
-                    fp.avatar_hash = fr->avatar_hash;
-                    fp.banner_hash = fr->banner_hash;
-                    fp.online = fr->online;
-                    fp.is_app_owner = fr->is_app_owner;
-                    OpenProfilePopout(fp, false, ImVec2(rp.x + S(260.0f), rp.y), false);
+                    OpenProfilePopout(FriendAsPeer(row), false, ImVec2(rp.x + S(260.0f), rp.y), false);
                 }
                 bool hov = ImGui::IsItemHovered();
                 if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -1792,7 +1782,15 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
                 ImVec2 av(rp.x + S(28.0f), rp.y + card_h * 0.5f);
                 DrawUserAvatar(dl, av, S(18.0f), fr->accent_color, fr->display_name, fr->avatar_hash, font_semibold_, now_ms);
                 dl->AddCircleFilled(ImVec2(av.x + S(13.0f), av.y + S(13.0f)), S(5.5f), rbg);
-                dl->AddCircleFilled(ImVec2(av.x + S(13.0f), av.y + S(13.0f)), S(3.8f), fr->online ? kColGreen : kColTextSubtle);
+                ImU32 pcol = row.online ? kColGreen : kColTextSubtle;
+                if (row.online && row.live) {
+                    if (row.live->streaming) pcol = kColLiveRed;
+                    else if (row.live->presence == PresenceStatus::Idle) pcol = kColAmber;
+                    else if (row.live->presence == PresenceStatus::Dnd) pcol = kColRed;
+                }
+                const ImVec2 dot(av.x + S(13.0f), av.y + S(13.0f));
+                if (row.online && row.live && PeerOnMobile(*row.live)) DrawPhoneGlyph(dl, dot, S(10.0f), pcol, rbg);
+                else dl->AddCircleFilled(dot, S(3.8f), pcol);
 
                 // Nome e status cortados antes do botão Remover (status longo passava por cima do botão)
                 const float fr_txt_max_w = std::max(S(60.0f), content_w - S(58.0f) - S(112.0f));
@@ -1803,8 +1801,7 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
                             fr_name.c_str());
                 if (font_semibold_) ImGui::PopFont();
                 if (font_small_) ImGui::PushFont(font_small_);
-                std::string sub = "@" + fr->handle + "  •  " +
-                                  (!fr->custom_status.empty() ? fr->custom_status : (fr->online ? "Online" : "Offline"));
+                std::string sub = "@" + fr->handle + "  •  " + FriendStatusText(row);
                 for (char& c : sub) if (c == '\n' || c == '\r') c = ' ';
                 sub = TruncateToWidth(sub, fr_txt_max_w);
                 dl->AddText(ImVec2(rp.x + S(58.0f), rp.y + S(31.0f)), kColTextMuted, sub.c_str());

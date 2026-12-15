@@ -235,6 +235,7 @@ add_executable(GABCORD WIN32
     src/client/client_core_extras.cpp
     src/client/client_extras_config.cpp
     src/client/chat_rows.cpp
+    src/client/friend_list.cpp
     src/client/chat_text.cpp
     src/client/wrapped_input.cpp
     src/client/app_updater.cpp
@@ -290,6 +291,7 @@ add_executable(gabcord_tests
     src/client/client_core_extras.cpp
     src/client/client_extras_config.cpp
     src/client/chat_rows.cpp
+    src/client/friend_list.cpp
     src/client/chat_text.cpp
     src/client/wrapped_input.cpp
     src/client/app_updater.cpp

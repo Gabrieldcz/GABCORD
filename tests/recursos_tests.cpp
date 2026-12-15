@@ -2,6 +2,7 @@
 // e as mensagens novas do servidor). Rodam junto com a suíte toda ou sozinhos com --recursos-only.
 
 #include "client/chat_rows.hpp"
+#include "client/friend_list.hpp"
 #include "client/client_core.hpp"
 #include "client/client_extras_config.hpp"
 #include "client/wrapped_input.hpp"
@@ -1161,10 +1162,46 @@ static void TestNames() {
            "Nome: emoji na frente, vazio e UTF-8 quebrado");
 }
 
+static void TestFriendList() {
+    std::vector<FriendEntry> fr(4);
+    const char* nomes[] = {"Zeca", "érica", "Bruno", "Ana"};
+    for (size_t i = 0; i < fr.size(); ++i) {
+        fr[i].account_id = 10 + i;
+        fr[i].display_name = nomes[i];
+        fr[i].handle = "conta" + std::to_string(i);
+    }
+    fr[1].online = fr[2].online = true;
+    SharedPart<FriendEntry> part;
+    part.Set(fr, nullptr);
+    std::vector<PeerInfo> peers(4);
+    peers[0].id = 1; peers[0].account_id = 10; peers[0].platform = "android";
+    peers[1].id = 2; peers[1].account_id = 10; peers[1].activity = "Jogando CS2";   // o mesmo, no PC
+    peers[2].id = 3; peers[2].account_id = 12; peers[2].presence = PresenceStatus::Invisible;
+    peers[3].id = 4; // sem conta
+    FriendList fl;
+    fl.Sync(part);
+    auto rows = fl.Rows(peers, false, {});
+    const auto order = [&] { std::string s; for (const auto& r : rows) s += r.entry->display_name + (r.online ? "+ " : "- "); return s; };
+    RCHECK(order() == "érica+ Zeca+ Ana- Bruno- ", "Amigos: online primeiro, por nome sem ligar para acento; quem está no servidor conta como online");
+    RCHECK(rows[1].live && rows[1].live->id == 2 && FriendStatusText(rows[1]) == "Jogando CS2" && FriendAsPeer(rows[1]).id == 2,
+           "Amigos: mostra o que a pessoa está fazendo, pela sessão do PC");
+    RCHECK(FriendStatusText(rows[0]) == "Online" && FriendStatusText(rows[3]) == "Offline" && !FriendAsPeer(rows[3]).online,
+           "Amigos: invisível aparece offline");
+    peers[0].voice_channel_id = 5;
+    RCHECK(FindLivePeer(peers, 10)->id == 1 && !FindLivePeer(peers, 0) && !FindLivePeer(peers, 999), "Amigos: vale a sessão que está na call");
+    rows = fl.Rows(peers, true, {});
+    RCHECK(order() == "érica+ Zeca+ ", "Amigos: aba Online só com quem está online");
+    rows = fl.Rows(peers, false, FoldSearchText("ÉR"));
+    RCHECK(order() == "érica+ ", "Amigos: procura pelo nome");
+    rows = fl.Rows(peers, false, "conta3");
+    RCHECK(order() == "Ana- ", "Amigos: procura pelo @usuário");
+}
+
 int RunRecursosTests() {
     std::printf("\n=== Recursos extras: menções, enquete, spoiler, jogo, CS2, notificações e preferências ===\n");
     g_rec_failures = 0;
     TestNames();
+    TestFriendList();
     TestMentions();
     TestPollParser();
     TestSpoilers();
