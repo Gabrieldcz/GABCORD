@@ -393,6 +393,7 @@ public:
     bool IsMatchModeActive() const;
     // Modo leve valendo agora: ligado nas configurações ou, se a pessoa deixou, com um jogo aberto
     bool ModoLeveAtivo() const;
+    bool GameIsOpen() const { return !game_name_cache_empty_.load(std::memory_order_relaxed); }
     bool IsStreamerMode() const;
     // Jogo aberto agora ("" = nenhum) e o texto de atividade mandado para os outros
     std::string CurrentGameName() const;
