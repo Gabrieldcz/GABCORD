@@ -1005,6 +1005,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         g_redraw_requested = g_mouse_moved = false;
         last_render_tick = last_ui_tick = GetTickCount(); // o Render já chama o TickUi
         ImGui_ImplDX11_NewFrame();
+        // O atlas das letras já está na placa de vídeo: a cópia em RGBA (2 a 4 MB) não fica também na RAM. Se a
+        // placa reiniciar, ela é refeita a partir da versão de 1 byte por ponto, que continua guardada.
+        if (io.Fonts->TexPixelsRGBA32) {
+            IM_FREE(io.Fonts->TexPixelsRGBA32);
+            io.Fonts->TexPixelsRGBA32 = nullptr;
+        }
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
 
