@@ -118,6 +118,10 @@ bool GpuVideoProcessor::Init(ID3D11Device* device, ID3D11DeviceContext* ctx,
     out_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
     video_ctx_->VideoProcessorSetOutputColorSpace(vp_, &out_cs);
 
+    // Desliga o "realce automático" do driver (redução de ruído, nitidez, ajuste de cor/contraste da NVIDIA,
+    // Intel e AMD), que vem ligado por padrão em alguns drivers: gasta GPU a cada quadro e borra texto da tela
+    video_ctx_->VideoProcessorSetStreamAutoProcessingMode(vp_, 0, FALSE);
+
     RECT src_rect = { 0, 0, static_cast<LONG>(src_w_), static_cast<LONG>(src_h_) };
     RECT dst_rect = { 0, 0, static_cast<LONG>(dst_w_), static_cast<LONG>(dst_h_) };
     video_ctx_->VideoProcessorSetStreamSourceRect(vp_, 0, TRUE, &src_rect);
