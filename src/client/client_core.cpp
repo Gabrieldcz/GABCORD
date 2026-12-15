@@ -1320,11 +1320,20 @@ static void SavePeerMediaToDisk(const std::string& hash, const std::vector<uint8
     }
 }
 
+bool ClientCore::CanLoadMedia(const std::string& hash) const {
+    if (hash.empty()) return false;
+    std::lock_guard<std::mutex> lk(media_mtx_);
+    if ((hash == self_avatar_hash_ && !self_avatar_bytes_.empty()) || (hash == self_banner_hash_ && !self_banner_bytes_.empty())) return true;
+    auto it = media_bytes_.find(hash);
+    if (it != media_bytes_.end()) return !it->second.empty();
+    return media_on_disk_.count(hash) != 0 || media_requested_.count(hash) == 0; // já pedida pela rede: espera chegar
+}
+
 bool ClientCore::TryGetMediaBytes(const std::string& hash, std::vector<uint8_t>& out_bytes) {
     out_bytes.clear();
     if (hash.empty()) return false;
 
-    bool should_fetch = false;
+    bool had_on_disk = false;
     {
         std::lock_guard<std::mutex> lk(media_mtx_);
         if (hash == self_avatar_hash_ && !self_avatar_bytes_.empty()) { out_bytes = self_avatar_bytes_; return true; }
@@ -1335,34 +1344,31 @@ bool ClientCore::TryGetMediaBytes(const std::string& hash, std::vector<uint8_t>&
             out_bytes = it->second;
             return true;
         }
-        if (media_on_disk_.count(hash)) {
-            // Já tinha ido para a GPU e foi solta da RAM: relê do disco (sem guardar de novo)
-            const std::filesystem::path f = PeerMediaCacheFile(hash);
-            std::vector<uint8_t> disk;
-            const auto u8 = f.u8string();
-            if (!f.empty() && ReadBinaryFile(std::string(u8.begin(), u8.end()), kMaxProfileGifBytes, disk) &&
-                !disk.empty() && ComputeMediaHashHex(disk.data(), disk.size()) == hash) {
-                out_bytes = std::move(disk);
-                return true;
-            }
-            media_on_disk_.erase(hash); // arquivo sumiu (limpeza do cache): busca pela rede
-            media_requested_.erase(hash);
+        had_on_disk = media_on_disk_.count(hash) != 0;
+        // Primeira vez que esta imagem é pedida: tenta o cache do disco antes de pedir pela rede
+        if (!had_on_disk && !media_requested_.insert(hash).second) return false;
+    }
+
+    // Lê o disco sem segurar a trava: num HD lento a interface e a rede ficavam esperando por ela
+    std::vector<uint8_t> disk;
+    const std::filesystem::path f = PeerMediaCacheFile(hash);
+    const auto u8 = f.u8string();
+    const bool ok = !f.empty() && ReadBinaryFile(std::string(u8.begin(), u8.end()), kMaxProfileGifBytes, disk) && !disk.empty() &&
+                    ComputeMediaHashHex(disk.data(), disk.size()) == hash;
+    bool should_fetch = false;
+    {
+        std::lock_guard<std::mutex> lk(media_mtx_);
+        if (ok) {
+            media_on_disk_.insert(hash); // já está no disco: não precisa de outra cópia na RAM
+            out_bytes = std::move(disk);
+            return true;
         }
-        if (media_requested_.insert(hash).second) {
-            // Primeira vez que esta imagem é pedida: tenta o cache do disco antes de pedir pela rede
-            std::vector<uint8_t> disk;
-            const std::filesystem::path f = PeerMediaCacheFile(hash);
-            if (!f.empty()) {
-                const auto u8 = f.u8string();
-                if (ReadBinaryFile(std::string(u8.begin(), u8.end()), kMaxProfileGifBytes, disk) && !disk.empty() &&
-                    ComputeMediaHashHex(disk.data(), disk.size()) == hash) {
-                    out_bytes = disk;
-                    media_bytes_[hash] = std::move(disk);
-                    return true;
-                }
-            }
-            if (net_running_.load()) should_fetch = true;
-            else media_requested_.erase(hash);
+        media_on_disk_.erase(hash); // arquivo sumiu (limpeza do cache): busca pela rede
+        if (net_running_.load()) {
+            media_requested_.insert(hash);
+            should_fetch = true;
+        } else {
+            media_requested_.erase(hash);
         }
     }
     if (should_fetch) {
@@ -5211,8 +5217,11 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
             if (decoded.size() <= kMaxProfileGifBytes && ComputeMediaHashHex(decoded.data(), decoded.size()) == hash) {
                 SavePeerMediaToDisk(hash, decoded);
             }
-            std::lock_guard<std::mutex> lk(media_mtx_);
-            media_bytes_[hash] = std::move(decoded);
+            {
+                std::lock_guard<std::mutex> lk(media_mtx_);
+                media_bytes_[hash] = std::move(decoded);
+            }
+            BumpStateVersion(); // acorda a janela: parada, ela só mostrava a foto no próximo quadro ocioso
         }
         return;
     }

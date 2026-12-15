@@ -193,6 +193,8 @@ public:
     bool SetLocalBanner(const std::vector<uint8_t>& bytes);
     std::string GetSelfAvatarHash() const;
     std::string GetSelfBannerHash() const;
+    // Dá para abrir esta imagem agora (RAM ou disco)? Falso enquanto ela ainda vem pela rede. Não lê o disco.
+    bool CanLoadMedia(const std::string& hash) const;
     bool TryGetMediaBytes(const std::string& hash, std::vector<uint8_t>& out_bytes);
     // Depois que a imagem já foi para a placa de vídeo, solta a cópia da RAM se ela estiver salva no disco
     void ReleaseMediaBytes(const std::string& hash);
