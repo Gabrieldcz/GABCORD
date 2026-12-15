@@ -9589,7 +9589,9 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         if (ImGui::BeginCombo("##in_dev", cur_in.c_str())) {
             if (ImGui::Selectable("Padrão", acfg.capture_device_id.empty())) { acfg.capture_device_id.clear(); changed = true; }
             for (const auto& d : cap_devices_) {
+                ImGui::PushID(d.id.c_str()); // dois aparelhos com o mesmo nome: sem isto o segundo não dava para escolher
                 if (ImGui::Selectable(d.name.c_str(), d.id == acfg.capture_device_id)) { acfg.capture_device_id = d.id; changed = true; }
+                ImGui::PopID();
             }
             ImGui::EndCombo();
         }
@@ -9607,7 +9609,9 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         if (ImGui::BeginCombo("##out_dev", cur_out.c_str())) {
             if (ImGui::Selectable("Padrão", acfg.render_device_id.empty())) { acfg.render_device_id.clear(); changed = true; }
             for (const auto& d : ren_devices_) {
+                ImGui::PushID(d.id.c_str());
                 if (ImGui::Selectable(d.name.c_str(), d.id == acfg.render_device_id)) { acfg.render_device_id = d.id; changed = true; }
+                ImGui::PopID();
             }
             ImGui::EndCombo();
         }

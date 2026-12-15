@@ -627,6 +627,47 @@ int UiVitrine::TestaInteracao(Alvo& a) {
             UCHECK(mudos.empty(), ("Dica em todo botão de ícone (" + nome + "):" + mudos).c_str());
         }
     }
+    // Dois aparelhos com o mesmo nome (dois headsets iguais): dá para escolher o segundo
+    {
+        Sessao s(a, Cena{"aparelhos", logado, nullptr});
+        s.Clica("##dock_cfg");
+        s.Quadros(4);
+        s.Ui().cap_devices_ = {{"id-1", "Headset USB", false}, {"id-2", "Headset USB", false}};
+        s.Core().config_.audio.capture_device_id.clear();
+        s.Clica("##in_dev");
+        s.Quadros(3);
+        UCHECK(s.Clica("Headset USB") && s.Core().config_.audio.capture_device_id == "id-2", "Voz: com dois microfones de mesmo nome, o segundo também é escolhido");
+    }
+
+    // Clica em tudo, em todas as cenas, menos no que mexe com o PC de verdade (arquivos, câmera, microfone, atualização)
+    for (const auto& c : Cenas()) {
+        if (std::strncmp(c.nome, "login", 5) == 0 || std::strcmp(c.nome, "conectando") == 0) continue;
+        Sessao s(a, c);
+        s.Quadros(10);
+        std::set<std::string> feitos;
+        for (int n = 0; n < 60; ++n) {
+            const ItemVisto* alvo = nullptr;
+            const std::string cima = Sessao::PopupDeCima();
+            for (const ItemVisto& it : g_itens) {
+                if (!it.NaTela() || !it.Ativo() || it.nome.empty() || it.nome == it.janela || feitos.count(it.nome)) continue;
+                if (!cima.empty() && it.janela.rfind(cima, 0) != 0) continue;
+                bool perigoso = false;
+                for (const char* x : {"att_dl", "att_info", "attach_file", "rec_voice", "_cam", "cam_", "Alterar", "Testar", "Procurar", "Iniciar",
+                                      "Criar / at", "Atualizar agora", "Adicionar som", "official", "Windows", "Debug##", "GabcordRoot"}) {
+                    if (it.nome.find(x) != std::string::npos) perigoso = true;
+                }
+                if (perigoso) continue;
+                alvo = &it;
+                break;
+            }
+            if (!alvo) break;
+            feitos.insert(alvo->nome);
+            s.ClicaEm(Sessao::Centro(*alvo));
+            if (Sessao::PopupDeCima() != cima) s.Tecla(ImGuiKey_Escape);
+        }
+    }
+    UCHECK(g_erros_imgui.empty(), "Clicar em tudo em todas as cenas: nenhum erro de uso do ImGui");
+
     // Todas as cenas com o mouse passando por cima de tudo: nada pode reclamar dentro do ImGui
     for (const auto& c : Cenas()) {
         Sessao s(a, c, 1.0f, std::strncmp(c.nome, "login", 5) != 0);
