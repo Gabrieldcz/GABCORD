@@ -938,7 +938,8 @@ bool PrepareProfileMediaForUploadCropped(const std::string& utf8_path, bool is_b
             ComPtr<IWICBitmapFrameDecode> frame;
             if (FAILED(decoder->GetFrame(i, frame.Put())) || !frame) break;
             UINT fw = 0, fh = 0;
-            if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0) continue;
+            // Quadro gigante (até 65535x65535 no GIF) faria o buffer passar de 16 GiB e derrubar o app
+            if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0 || fw > 4096 || fh > 4096) continue;
 
             uint32_t left = 0, top = 0, delay_cs = 10, disposal = 0;
             {
@@ -1166,7 +1167,8 @@ bool DecodeMediaBytes(const uint8_t* bytes, size_t len, bool is_banner, DecodedM
         if (FAILED(decoder->GetFrame(i, frame.Put())) || !frame) break;
 
         UINT fw = 0, fh = 0;
-        if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0) continue;
+        // Quadro gigante (até 65535x65535 no GIF) faria o buffer passar de 16 GiB e derrubar o app
+        if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0 || fw > 4096 || fh > 4096) continue;
 
         uint32_t left = 0, top = 0, delay_cs = 10, disposal = 0;
         {
@@ -1344,7 +1346,8 @@ bool DecodeChatPreviewBytes(const uint8_t* bytes, size_t len, DecodedMedia& out)
         ComPtr<IWICBitmapFrameDecode> frame;
         if (FAILED(decoder->GetFrame(i, frame.Put())) || !frame) break;
         UINT fw = 0, fh = 0;
-        if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0) continue;
+        // Quadro gigante (até 65535x65535 no GIF) faria o buffer passar de 16 GiB e derrubar o app
+        if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0 || fw > 4096 || fh > 4096) continue;
 
         uint32_t left = 0, top = 0, delay_cs = 10, disposal = 0;
         {
