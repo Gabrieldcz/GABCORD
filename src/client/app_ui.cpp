@@ -2374,6 +2374,15 @@ void AppUI::RefreshDevicesAndMonitors() {
     monitors_ = ScreenCapture::EnumerateMonitors();
 }
 
+void AppUI::OpenShareModal() {
+    // Só os monitores: listar os dispositivos de áudio (duas vezes, como era) travava a janela por um instante à toa
+    monitors_ = ScreenCapture::EnumerateMonitors();
+    draft_stream_ = core_->Config().stream;
+    show_share_advanced_ = false;
+    modal_ignore_outside_until_ms_ = NowSteadyMs() + 200;
+    open_share_modal_ = true;
+}
+
 std::string AppUI::TruncateToWidth(const std::string& text, float max_px) {
     if (max_px <= 16.0f || text.empty()) return {};
     if (ImGui::CalcTextSize(text.c_str()).x <= max_px) return text;
@@ -4354,12 +4363,7 @@ void AppUI::RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h) 
             if (live) {
                 core_->StopScreenShare();
             } else {
-                RefreshDevicesAndMonitors();
-                draft_stream_ = core_->Config().stream;
-                draft_stream_.local_preview = true;
-                show_share_advanced_ = false;
-                modal_ignore_outside_until_ms_ = NowSteadyMs() + 200;
-                open_share_modal_ = true;
+                OpenShareModal();
             }
         }
 
@@ -7685,12 +7689,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                 if (live) {
                     core_->StopScreenShare();
                 } else {
-                    RefreshDevicesAndMonitors();
-                    draft_stream_ = core_->Config().stream;
-                    draft_stream_.local_preview = true;
-                    show_share_advanced_ = false;
-                    modal_ignore_outside_until_ms_ = NowSteadyMs() + 200;
-                    open_share_modal_ = true;
+                    OpenShareModal();
                 }
             }
             ImGui::SetCursorPos(ImVec2(cx0 + (csz + cgap) * 4.0f, cy));
@@ -8063,12 +8062,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             if (live) {
                 core_->StopScreenShare();
             } else {
-                RefreshDevicesAndMonitors();
-                draft_stream_ = core_->Config().stream;
-                draft_stream_.local_preview = true;
-                show_share_advanced_ = false;
-                modal_ignore_outside_until_ms_ = NowSteadyMs() + 200;
-                open_share_modal_ = true;
+                OpenShareModal();
             }
         }
 
@@ -8977,7 +8971,6 @@ void AppUI::RenderEditChannelModal(const GuildInfo* active_guild) {
 void AppUI::RenderScreenShareModal(const ClientSnapshot& snap) {
     (void)snap;
     if (open_share_modal_) {
-        RefreshDevicesAndMonitors();
         ImGui::OpenPopup("Compartilhar tela");
         open_share_modal_ = false;
     }
