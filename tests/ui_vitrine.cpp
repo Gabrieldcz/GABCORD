@@ -742,6 +742,15 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         if (q == 2) v.ui.stream_theatre_mode_ = true;
         if (q > 0 && q < 4) v.QuadroDeTela();
     }});
+    cs.push_back({"call-tela-estreita", [](UiVitrine& v) {
+        v.MontaLogado();
+        v.EntraNaCall(false);
+        v.AssisteTela();
+    }, [](UiVitrine& v, int q) {
+        v.ui.viewing_voice_stage_ = true;
+        if (q == 2) v.ui.sb_panel_open_ = true;
+        if (q > 0 && q < 4) v.QuadroDeTela();
+    }, 1010.0f, 620.0f});
     cs.push_back({"soundboard", em_call, [](UiVitrine& v, int q) {
         v.ui.viewing_voice_stage_ = true;
         if (q == 2) v.ui.sb_panel_open_ = true;

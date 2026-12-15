@@ -7530,6 +7530,13 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
         const float bsz = S(40.0f);
         const float by = std::round((bar_h - bsz) * 0.5f);
 
+        // Controles do centro: 5 da call + soundboard. Sem largura para tudo, saem o slider de volume (o mudo fica)
+        // e o texto comprido do botão vermelho, em vez de sumirem mudo, câmera e desligar
+        const float csz = S(42.0f);
+        const float cgap = S(10.0f);
+        const float center_w = csz * 6.0f + cgap * 5.0f;
+        const bool narrow_bar = cw < (snap.local_preview ? S(132.0f) : S(314.0f)) + center_w + S(162.0f) + S(44.0f);
+
         // Esquerda: tela cheia + pílula de estatísticas + mute e volume opcionais do stream remoto
         ImGui::SetCursorPos(ImVec2(S(14.0f), by));
         if (icons::IconButton("##fs_btn", ImVec2(bsz, bsz), kColCardBg, kColHoverRow,
@@ -7575,25 +7582,24 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                 core_->ApplyAudioConfig();
                 core_->SaveConfig();
             }
-            ImGui::SameLine(0.0f, S(8.0f));
-            ImGui::SetCursorPosY(std::round((bar_h - ImGui::GetFrameHeight()) * 0.5f));
-            ImGui::SetNextItemWidth(S(126.0f));
-            float stream_pct = core_->Config().audio.stream_output_volume * 100.0f;
-            if (ImGui::SliderFloat("##svol", &stream_pct, 0.0f, 150.0f, "Som %.0f%%")) {
-                core_->Config().audio.stream_output_volume = stream_pct / 100.0f;
-                stream_audio_muted_ = (stream_pct <= 0.5f);
-                if (stream_pct > 1.0f) saved_stream_vol_ = stream_pct / 100.0f;
-                core_->ApplyAudioConfig();
+            if (!narrow_bar) {
+                ImGui::SameLine(0.0f, S(8.0f));
+                ImGui::SetCursorPosY(std::round((bar_h - ImGui::GetFrameHeight()) * 0.5f));
+                ImGui::SetNextItemWidth(S(126.0f));
+                float stream_pct = core_->Config().audio.stream_output_volume * 100.0f;
+                if (ImGui::SliderFloat("##svol", &stream_pct, 0.0f, 150.0f, "Som %.0f%%")) {
+                    core_->Config().audio.stream_output_volume = stream_pct / 100.0f;
+                    stream_audio_muted_ = (stream_pct <= 0.5f);
+                    if (stream_pct > 1.0f) saved_stream_vol_ = stream_pct / 100.0f;
+                    core_->ApplyAudioConfig();
+                }
+                if (ImGui::IsItemDeactivatedAfterEdit()) core_->SaveConfig(); // grava ao soltar, não a cada pixel arrastado
             }
-            if (ImGui::IsItemDeactivatedAfterEdit()) core_->SaveConfig(); // grava ao soltar, não a cada pixel arrastado
         }
 
         // Centro: controles circulares de call estilo Discord (quando a largura permite sem sobreposição)
-        const float stop_w = S(162.0f);
-        const float left_reserve = snap.local_preview ? S(132.0f) : S(314.0f);
-        const float csz = S(42.0f);
-        const float cgap = S(10.0f);
-        const float center_w = csz * 5.0f + cgap * 4.0f;
+        const float stop_w = narrow_bar ? S(92.0f) : S(162.0f);
+        const float left_reserve = snap.local_preview ? S(132.0f) : (narrow_bar ? S(180.0f) : S(314.0f));
         if (cw >= left_reserve + center_w + stop_w + S(44.0f)) {
             const float cx0 = std::max(left_reserve + S(12.0f), std::round((cw - center_w) * 0.5f));
             const float cy = std::round((bar_h - csz) * 0.5f);
@@ -7658,13 +7664,16 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                 viewing_voice_stage_ = false;
                 stream_theatre_mode_ = false;
             }
+            RenderSoundboardButton(ImVec2(cwp.x + cx0 + (csz + cgap) * 5.0f, cwp.y + cy), csz, snap);
         }
 
         // Direita: botão claro de parar / sair do stream
         ImGui::SetCursorPos(ImVec2(cw - stop_w - S(14.0f), by));
         PushDangerBtnStyle();
         if (font_semibold_) ImGui::PushFont(font_semibold_);
-        if (ImGui::Button(snap.local_preview ? "Encerrar live" : "Parar de assistir", ImVec2(stop_w, bsz))) {
+        const char* stop_lbl = snap.local_preview ? (narrow_bar ? "Encerrar" : "Encerrar live")
+                                                  : (narrow_bar ? "Sair" : "Parar de assistir");
+        if (ImGui::Button(stop_lbl, ImVec2(stop_w, bsz))) {
             if (snap.local_preview) core_->StopScreenShare();
             else core_->WatchStream(0);
             stream_theatre_mode_ = false;
