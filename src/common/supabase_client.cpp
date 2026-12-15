@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <map>
+#include <mutex>
 #include <unordered_map>
 
 namespace velox {
@@ -111,6 +113,28 @@ struct SbHttpResp {
     std::string error;
 };
 
+// Uma sessão e uma conexão só por endereço, abertas uma vez e usadas por todas as threads (o WinHTTP permite).
+// Assim ele guarda a conexão TLS aberta e os pedidos seguintes não repetem o aperto de mão (~4 KB e ~3 idas e voltas).
+HINTERNET SharedSupabaseConnection(const std::wstring& host, uint16_t port, std::string& out_error) {
+    static std::mutex mtx;
+    static HINTERNET sess = nullptr;
+    static auto& conns = *new std::map<std::pair<std::wstring, uint16_t>, HINTERNET>; // vive até o fim do processo
+    std::lock_guard<std::mutex> lk(mtx);
+    if (!sess) {
+        sess = WinHttpOpen(L"GABCORD/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                           WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!sess) {
+            out_error = "WinHttpOpen falhou.";
+            return nullptr;
+        }
+        WinHttpSetTimeouts(sess, 8000, 8000, 12000, 12000);
+    }
+    HINTERNET& conn = conns[{host, port}];
+    if (!conn) conn = WinHttpConnect(sess, host.c_str(), port, 0);
+    if (!conn) out_error = "Não foi possível conectar ao Supabase.";
+    return conn;
+}
+
 SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
                         const std::string& method,
                         const std::string& path_and_query,
@@ -151,27 +175,13 @@ SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
     }
     std::wstring whdrs = ToWide(hdrs);
 
-    HINTERNET hSess = WinHttpOpen(L"GABCORD/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSess) {
-        res.error = "WinHttpOpen falhou.";
-        return res;
-    }
-    WinHttpSetTimeouts(hSess, 8000, 8000, 12000, 12000);
-
-    HINTERNET hConn = WinHttpConnect(hSess, whost.c_str(), port, 0);
-    if (!hConn) {
-        WinHttpCloseHandle(hSess);
-        res.error = "Não foi possível conectar ao Supabase.";
-        return res;
-    }
+    HINTERNET hConn = SharedSupabaseConnection(whost, port, res.error);
+    if (!hConn) return res;
 
     HINTERNET hReq = WinHttpOpenRequest(hConn, wmethod.c_str(), wpath.c_str(), nullptr,
                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                         WINHTTP_FLAG_SECURE);
     if (!hReq) {
-        WinHttpCloseHandle(hConn);
-        WinHttpCloseHandle(hSess);
         res.error = "WinHttpOpenRequest falhou.";
         return res;
     }
@@ -182,8 +192,6 @@ SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
     if (!sent || !WinHttpReceiveResponse(hReq, nullptr)) {
         DWORD err = GetLastError();
         WinHttpCloseHandle(hReq);
-        WinHttpCloseHandle(hConn);
-        WinHttpCloseHandle(hSess);
         res.error = "Falha de conexão com a nuvem (HTTP/WinHTTP " + std::to_string(err) + ").";
         return res;
     }
@@ -219,8 +227,6 @@ SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
     }
 
     WinHttpCloseHandle(hReq);
-    WinHttpCloseHandle(hConn);
-    WinHttpCloseHandle(hSess);
     res.ok = true;
     return res;
 }
