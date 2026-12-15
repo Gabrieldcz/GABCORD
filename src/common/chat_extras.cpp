@@ -294,6 +294,11 @@ std::string ChatPreviewLine(const std::string& text, size_t max_bytes) {
     return EllipsizeUtf8(TrimSpaces(t), max_bytes);
 }
 
+MissingMessage ClassifyMissingMessage(uint64_t target_id, uint64_t first_id, bool has_more_older) {
+    if (first_id != 0 && target_id > first_id) return MissingMessage::Deleted;
+    return has_more_older ? MissingMessage::LoadOlder : MissingMessage::TooOld;
+}
+
 // ---------------------------------------------------------------------------
 // Emojis
 // ---------------------------------------------------------------------------

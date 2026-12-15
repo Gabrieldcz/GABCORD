@@ -82,6 +82,17 @@ std::string ChatPreviewLine(const std::string& text, size_t max_bytes);
 size_t InsertTextAtCursor(std::string& text, size_t cursor, const std::string& ins, size_t max_bytes, bool pad_space);
 
 // ---------------------------------------------------------------------------
+// "Ir até a mensagem" quando ela não está entre as carregadas
+// ---------------------------------------------------------------------------
+enum class MissingMessage : int {
+    LoadOlder = 0, // é mais antiga que a primeira da memória e o servidor ainda tem páginas
+    Deleted = 1,   // cairia no meio das carregadas, mas não está lá: foi apagada
+    TooOld = 2     // mais antiga que tudo o que dá para carregar
+};
+// first_id = id da primeira mensagem carregada (0 = nenhuma)
+MissingMessage ClassifyMissingMessage(uint64_t target_id, uint64_t first_id, bool has_more_older);
+
+// ---------------------------------------------------------------------------
 // Emojis: tira seletor de variação, união de largura zero e tons de pele (a fonte não junta esses)
 // ---------------------------------------------------------------------------
 // Emojis do seletor do chat (os glifos destes entram na fonte; o resto do Segoe UI Emoji não é carregado)

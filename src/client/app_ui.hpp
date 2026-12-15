@@ -409,6 +409,8 @@ private:
     int start_with_windows_state_ = -1; // -1 = ainda não leu do registro
     // Chat: pular até a mensagem, spoilers revelados, linha "Novas mensagens"
     uint64_t jump_to_msg_id_ = 0;
+    uint32_t jump_load_ms_ = 0;       // "Ir até" buscando páginas antigas: hora da última página (0 = não está buscando)
+    uint64_t jump_load_head_id_ = 0;  // primeira mensagem carregada na última página pedida
     uint64_t flash_msg_id_ = 0;
     uint32_t flash_msg_until_ms_ = 0;
     std::unordered_set<uint64_t> revealed_spoilers_;

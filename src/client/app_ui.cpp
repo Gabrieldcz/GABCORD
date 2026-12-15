@@ -5372,6 +5372,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         replying_to_msg_id_ = 0;
         hovered_msg_id_ = 0;
         ctx_menu_msg_id_ = 0;
+        if (jump_load_ms_ != 0) { jump_load_ms_ = 0; jump_to_msg_id_ = 0; }
         if (show_chat_search_) {
             show_chat_search_ = false;
             buf_chat_search_[0] = '\0';
@@ -6597,10 +6598,33 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             chat_at_bottom_ = false;
             flash_msg_id_ = jump_to_msg_id_;
             flash_msg_until_ms_ = now_ms_chat + 1800;
+            jump_to_msg_id_ = 0;
+            jump_load_ms_ = 0;
         } else if (search_filter_low.empty()) {
-            ShowToast("Essa mensagem é antiga e não está carregada aqui.", ToastKind::Info);
+            // Não está na memória: busca as páginas antigas até chegar nela (antes só avisava que não dava)
+            const uint64_t first_id = msgs.empty() ? 0 : msgs.front().id;
+            const MissingMessage miss = ClassifyMissingMessage(jump_to_msg_id_, first_id, msg_snap->has_more_older);
+            bool give_up = false;
+            if (miss == MissingMessage::Deleted) {
+                ShowToast("Essa mensagem foi apagada.", ToastKind::Info);
+                give_up = true;
+            } else if (miss == MissingMessage::TooOld) {
+                ShowToast("Essa mensagem é antiga demais para abrir aqui.", ToastKind::Info);
+                give_up = true;
+            } else {
+                if (jump_load_ms_ == 0) ShowToast("Buscando a mensagem no histórico...", ToastKind::Info);
+                if (jump_load_ms_ == 0 || first_id != jump_load_head_id_) {
+                    jump_load_ms_ = std::max(1u, now_ms_chat); // chegou página nova: zera a espera
+                    jump_load_head_id_ = first_id;
+                }
+                core_->RequestOlderHistory(active_text_ch->guild_id, active_text_ch->id); // uma página por vez
+                if (now_ms_chat - jump_load_ms_ > 10000u) {
+                    ShowToast("Não deu para carregar o histórico agora. Tente de novo.", ToastKind::Error);
+                    give_up = true;
+                }
+            }
+            if (give_up) { jump_to_msg_id_ = 0; jump_load_ms_ = 0; }
         }
-        if (jump_target_y >= 0.0f || search_filter_low.empty()) jump_to_msg_id_ = 0;
         if (!search_filter_low.empty()) { buf_chat_search_[0] = '\0'; show_chat_search_ = false; }
     }
 

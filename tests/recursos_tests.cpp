@@ -123,6 +123,12 @@ void TestEllipsize() {
            "Prévia de resposta: esconde spoiler e vira uma linha só");
 }
 
+void TestMissingMessage() {
+    RCHECK(ClassifyMissingMessage(5, 100, true) == MissingMessage::LoadOlder, "Ir até: mensagem antiga com mais páginas no servidor manda carregar");
+    RCHECK(ClassifyMissingMessage(150, 100, true) == MissingMessage::Deleted, "Ir até: buraco no meio das carregadas é mensagem apagada (não pagina à toa)");
+    RCHECK(ClassifyMissingMessage(5, 100, false) == MissingMessage::TooOld, "Ir até: sem mais páginas avisa que é antiga demais");
+}
+
 void TestInsertAtCursor() {
     std::string t = "oi mundo";
     size_t c = InsertTextAtCursor(t, 2, "\xF0\x9F\x98\x80", 2000, false);
@@ -331,6 +337,7 @@ int RunRecursosTests() {
     TestPollQuickCheck();
     TestMentionToken();
     TestInsertAtCursor();
+    TestMissingMessage();
     TestChatLinks();
     TestEmojiAndActivity();
     TestGameDetection();
