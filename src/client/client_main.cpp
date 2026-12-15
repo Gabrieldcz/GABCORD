@@ -63,6 +63,7 @@ UINT g_resize_w = 0;
 UINT g_resize_h = 0;
 UINT g_pending_dpi = 0;
 DWORD g_last_input_tick = 0;
+INT g_gpu_priority = 0;
 HANDLE g_frame_ready = nullptr; // o monitor já pegou o quadro anterior: dá para desenhar o próximo sem esperar no Present
 bool g_mouse_moved = false;     // o mouse andou por cima sem botão apertado (pede quadro, mas sem pressa)
 bool g_redraw_requested = true; // clique, tecla, roda, mouse ou evento da janela ainda não desenhado
@@ -293,6 +294,17 @@ bool CreateDeviceD3D(HWND hwnd) {
     return g_main_rtv != nullptr;
 }
 
+// Prioridade das nossas tarefas na placa de vídeo em relação às dos outros programas (-7 a 7)
+void SetGpuPriority(INT prio) {
+    if (!g_d3d_device || prio == g_gpu_priority) return;
+    g_gpu_priority = prio;
+    IDXGIDevice* dx = nullptr;
+    if (SUCCEEDED(g_d3d_device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dx))) && dx) {
+        dx->SetGPUThreadPriority(prio);
+        dx->Release();
+    }
+}
+
 void TrimDxgiDriverMemory(ID3D11Device* dev) {
     if (!dev) return;
     IDXGIDevice3* dxgi3 = nullptr;
@@ -312,6 +324,7 @@ void CleanupDeviceD3D() {
     if (g_swap_chain) { g_swap_chain->Release(); g_swap_chain = nullptr; }
     if (g_d3d_ctx) { g_d3d_ctx->Release(); g_d3d_ctx = nullptr; }
     if (g_d3d_device) { g_d3d_device->Release(); g_d3d_device = nullptr; }
+    g_gpu_priority = 0; // o próximo device nasce com a normal
 }
 
 LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -986,6 +999,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         g_d3d_ctx->ClearRenderTargetView(g_main_rtv, clear_col);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 
+        // Com um jogo em foco a nossa janela espera a vez dela na placa; assistindo transmissão, não (o vídeo travaria)
+        SetGpuPriority(GetForegroundWindow() == hwnd || ui.WantsHighFps() ? 0 : -5);
         woke_by_video = false;
         const HRESULT phr = now_without_vsync ? g_swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING)
                                               : g_swap_chain->Present(1, 0);
