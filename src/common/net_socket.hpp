@@ -126,6 +126,10 @@ private:
     std::string rbuf_; // texto puro já decifrado e ainda não consumido (PeekMagic sobre TLS)
 };
 
+// Fila de recebimento UDP do cliente. Uma transmissão de 12 Mbps enche 2 MB em pouco mais de 1 s: com um jogo
+// segurando a CPU o Windows descartava voz e vídeo. Com 8 MB cabem uns 5 s; a memória só é usada se encher
+constexpr int kClientUdpBufferBytes = 8 * 1024 * 1024;
+
 class UdpSocket {
 public:
     UdpSocket() = default;

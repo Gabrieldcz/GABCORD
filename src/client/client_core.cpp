@@ -1874,7 +1874,7 @@ bool ClientCore::TryNatPunchConnect(uint64_t gen,
     }
 
     UdpSocket u;
-    if (!u.Bind(0, "", 2 * 1024 * 1024)) return false;
+    if (!u.Bind(0, "", kClientUdpBufferBytes)) return false;
     const uint16_t local_udp_port = u.BoundPort();
 
     // 1. Descobre os NOSSOS endpoints externos STUN exatos IPv4 + IPv6 usando ESTE mesmo UdpSocket, para as 4-tuplas de NAT/firewall baterem!
@@ -2242,7 +2242,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
             for (const auto& [h, p] : candidates) {
                 if (h == winner_host) { winner_port = p; break; }
             }
-            if (!udp_sock.Bind(0, "", 2 * 1024 * 1024)) {
+            if (!udp_sock.Bind(0, "", kClientUdpBufferBytes)) {
                 sock.Close();
                 std::lock_guard<std::mutex> lk(state_mtx_);
                 conn_state_ = ConnectionState::Disconnected;
@@ -2268,7 +2268,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
             for (const auto& [h, p] : candidates) {
                 if (h == winner_host) { winner_port = p; break; }
             }
-            if (!udp_sock.Bind(0, "", 2 * 1024 * 1024)) {
+            if (!udp_sock.Bind(0, "", kClientUdpBufferBytes)) {
                 sock.Close();
                 ok = false;
             }
@@ -2279,7 +2279,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
 
             auto claim_direct = [&](TcpSocket&& s, const std::string& h) {
                 UdpSocket u;
-                if (!u.Bind(0, "", 2 * 1024 * 1024)) { s.Close(); return; }
+                if (!u.Bind(0, "", kClientUdpBufferBytes)) { s.Close(); return; }
                 std::lock_guard<std::mutex> rlk(race_mtx);
                 if (race_won.exchange(true)) { s.Close(); u.Close(); return; }
                 sock = std::move(s);
@@ -2458,7 +2458,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
                         StartCloudHostRendezvousLoop();
 
                         if (sock.Connect("127.0.0.1", local_server_.TcpPort(), 3000) &&
-                            udp_sock.Bind(0, "", 2 * 1024 * 1024)) {
+                            udp_sock.Bind(0, "", kClientUdpBufferBytes)) {
                             winner_host = "127.0.0.1";
                             winner_port = local_server_.TcpPort();
                             via_rudp = false;
