@@ -323,6 +323,41 @@ std::vector<std::string> ExtractChatLinks(const std::string& text, size_t max_li
 }
 
 // ---------------------------------------------------------------------------
+// Formatar a seleção
+// ---------------------------------------------------------------------------
+
+void WrapSelection(std::string& text, size_t& a, size_t& b, const std::string& open, const std::string& close) {
+    if (a > b) std::swap(a, b);
+    b = std::min(b, text.size());
+    a = std::min(a, b);
+    while (b > a && text[b - 1] == ' ') --b; // "**oi **" não vira negrito no Discord nem fica bonito aqui
+    while (a < b && text[a] == ' ') ++a;
+    const bool has = a >= open.size() && text.compare(a - open.size(), open.size(), open) == 0 &&
+                     text.compare(b, close.size(), close) == 0;
+    // "*" dentro de "**negrito**" é do negrito: só conta como itálico se sobrar um (***assim***)
+    const auto stars = [&](size_t from, int step) {
+        size_t n = 0;
+        for (size_t i = from; i < text.size() && text[i] == '*'; i = static_cast<size_t>(static_cast<std::ptrdiff_t>(i) + step)) {
+            ++n;
+            if (i == 0 && step < 0) break;
+        }
+        return n;
+    };
+    const bool mine = open != "*" || (a > 0 && stars(a - 1, -1) % 2 == 1 && stars(b, 1) % 2 == 1);
+    if (has && mine) {
+        text.erase(b, close.size());
+        text.erase(a - open.size(), open.size());
+        a -= open.size();
+        b -= open.size();
+        return;
+    }
+    text.insert(b, close);
+    text.insert(a, open);
+    a += open.size();
+    b += open.size();
+}
+
+// ---------------------------------------------------------------------------
 // Prévias curtas
 // ---------------------------------------------------------------------------
 

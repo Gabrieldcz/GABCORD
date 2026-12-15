@@ -468,7 +468,7 @@ void AppUI::AcceptSuggestion(int index) {
     const int at = CompleteSuggestion(text, composer_.cursor, index);
     if (at >= 0 && text.size() < sizeof(buf_chat_input_)) {
         SetComposerText(text);
-        composer_.cursor = composer_.set_cursor = at;
+        composer_.cursor = composer_.sel_start = composer_.sel_end = composer_.set_cursor = at;
     }
     composer_sugs_.clear();
     composer_.list_count = 0;

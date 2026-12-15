@@ -790,6 +790,10 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
     cs.push_back({"chat-tres-linhas", logado, escreve("primeira linha\nsegunda linha\nterceira linha")});
     cs.push_back({"chat-mencao", logado, escreve("fala aí @n")});
     cs.push_back({"chat-comandos", logado, escreve("/p")});
+    cs.push_back({"chat-formatar", logado, [](UiVitrine&, int q) {
+        Mouse(442.0f, 742.0f);
+        if (q == 4 || q == 5) ImGui::GetIO().AddMouseButtonEvent(0, q == 4);
+    }});
     // Seta para baixo duas vezes e Enter: o nome escolhido entra no texto e nada é enviado
     cs.push_back({"chat-mencao-teclado", logado, [](UiVitrine& v, int q) {
         if (q == 3) {

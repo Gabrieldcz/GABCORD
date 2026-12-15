@@ -1,5 +1,7 @@
 #include "client/wrapped_input.hpp"
 
+#include "common/chat_extras.hpp"
+
 #include <imgui_internal.h>
 
 #include <algorithm>
@@ -64,10 +66,33 @@ void Select(ImGuiInputTextCallbackData* d, size_t from, size_t to) {
     d->SelectionEnd = d->CursorPos = static_cast<int>(to);
 }
 
+// Atalhos de formatação: devolve true se mudou o texto
+bool FormatKeys(ImGuiInputTextCallbackData* d) {
+    const ImGuiIO& io = ImGui::GetIO();
+    if (!io.KeyCtrl || io.KeyAlt) return false;
+    const char* mark = nullptr;
+    if (!io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_B, false)) mark = "**";
+    else if (!io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_I, false)) mark = "*";
+    else if (!io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_E, false)) mark = "`";
+    else if (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_X, false)) mark = "~~";
+    if (!mark) return false;
+    std::string text(d->Buf, static_cast<size_t>(d->BufTextLen));
+    size_t a = static_cast<size_t>(std::min(d->SelectionStart, d->SelectionEnd));
+    size_t b = static_cast<size_t>(std::max(d->SelectionStart, d->SelectionEnd));
+    if (a == b) a = b = static_cast<size_t>(d->CursorPos);
+    WrapSelection(text, a, b, mark, mark);
+    if (text.size() + 1 > static_cast<size_t>(d->BufSize)) return false;
+    d->DeleteChars(0, d->BufTextLen);
+    d->InsertChars(0, text.c_str());
+    Select(d, a, b);
+    return true;
+}
+
 // Depois que o ImGui tratou as teclas: troca o que ele fez pela versão com quebra de linha
 void FixCursor(ImGuiInputTextCallbackData* d, WrappedInputState& st) {
     const ImGuiIO& io = ImGui::GetIO();
-    const bool text_changed = st.laid_text.size() != static_cast<size_t>(d->BufTextLen) ||
+    const bool formatted = st.format_keys && FormatKeys(d);
+    const bool text_changed = formatted || st.laid_text.size() != static_cast<size_t>(d->BufTextLen) ||
                               std::memcmp(st.laid_text.data(), d->Buf, st.laid_text.size()) != 0;
     if (text_changed) {
         Layout(st, d->Buf, st.laid_w);
@@ -77,9 +102,10 @@ void FixCursor(ImGuiInputTextCallbackData* d, WrappedInputState& st) {
 
     if (st.set_cursor >= 0) {
         const size_t at = std::min(static_cast<size_t>(st.set_cursor), st.laid_text.size());
-        st.set_cursor = -1;
+        const size_t from = st.set_sel_from >= 0 ? std::min(static_cast<size_t>(st.set_sel_from), at) : at;
+        st.set_cursor = st.set_sel_from = -1;
         st.dragging = false;
-        Select(d, at, at);
+        Select(d, from, at);
     } else if (io.MouseClicked[0] && ImGui::IsMouseHoveringRect(st.frame_min, st.frame_max, false)) {
         const size_t at = HitTest(st, io.MousePos);
         st.dragging = false;

@@ -95,6 +95,9 @@ std::string FoldSearchText(const std::string& utf8);
 // Posição no meio de um caractere UTF-8 recua para o começo dele. Se passar de max_bytes, não muda nada.
 // pad_space: põe um espaço antes se o trecho fosse colar na palavra da esquerda.
 size_t InsertTextAtCursor(std::string& text, size_t cursor, const std::string& ins, size_t max_bytes, bool pad_space);
+// Põe a seleção [a, b) entre os marcadores (negrito, itálico...) e continua selecionando o mesmo texto. Se já estava
+// entre eles, tira. Sem seleção, deixa o cursor no meio dos dois.
+void WrapSelection(std::string& text, size_t& a, size_t& b, const std::string& open, const std::string& close);
 
 // ---------------------------------------------------------------------------
 // "Ir até a mensagem" quando ela não está entre as carregadas

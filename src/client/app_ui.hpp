@@ -372,6 +372,7 @@ private:
     WrappedInputState edit_input_;  // campo de editar mensagem
     bool composer_popup_inserted_ = false; // entrou emoji pelo popover: ao fechar, o foco volta para o campo
     void InsertIntoComposer(const std::string& piece, bool pad_space);
+    void FormatComposer(const char* open, const char* close); // seleção do campo entre os marcadores
     void SetComposerText(const std::string& text);      // troca o texto todo e deixa o cursor no fim
     void BeginEditMessage(const ChatMessage& m);        // abre a edição com o cursor no fim do texto
     ChatRows chat_rows_; // o que já foi calculado de cada mensagem do canal aberto

@@ -34,9 +34,11 @@ struct WrappedInputState {
     // O que quem usa o campo pode ler ou pedir
     int cursor = 0;             // onde o cursor está (bytes); vale também com o campo sem foco
     int set_cursor = -1;        // posição pedida para quando o campo tiver o foco (-1 = nenhuma)
+    int set_sel_from = -1;      // com set_cursor: seleciona daqui até ele
     bool active = false;        // o campo estava com o foco neste quadro
     bool escaped = false;       // Esc neste quadro (o texto continua no campo)
     std::function<void(ImGuiInputTextCallbackData*)> on_tab;
+    bool format_keys = false;   // Ctrl+B, Ctrl+I, Ctrl+E e Ctrl+Shift+X formatam a seleção, como no Discord
     // Lista aberta por cima do campo (@menção, /comando): as setas e o Enter são dela
     int list_count = 0;
     int list_sel = 0;

@@ -263,6 +263,26 @@ std::string DumpChatText(const std::string& t) {
     return o;
 }
 
+void TestWrapSelection() {
+    std::string t = "oi gente";
+    size_t a = 3, b = 8;
+    WrapSelection(t, a, b, "**", "**");
+    RCHECK(t == "oi **gente**" && a == 5 && b == 10, "Formatar: põe em negrito e mantém a seleção");
+    WrapSelection(t, a, b, "*", "*");
+    RCHECK(t == "oi ***gente***" && a == 6, "Formatar: itálico por cima do negrito");
+    WrapSelection(t, a, b, "*", "*");
+    RCHECK(t == "oi **gente**" && a == 5, "Formatar: repetir tira só o itálico");
+    WrapSelection(t, a, b, "**", "**");
+    RCHECK(t == "oi gente" && a == 3 && b == 8, "Formatar: repetir tira o negrito");
+    a = 0; b = 3;
+    WrapSelection(t, a, b, "~~", "~~");
+    RCHECK(t == "~~oi~~ gente", "Formatar: espaço na ponta da seleção fica de fora");
+    t = "x";
+    a = b = 1;
+    WrapSelection(t, a, b, "`", "`");
+    RCHECK(t == "x``" && a == 2 && b == 2, "Formatar: sem seleção o cursor fica no meio");
+}
+
 void TestChatTextParse() {
     const auto is = [](const char* in, const char* want, const char* what) {
         const std::string got = DumpChatText(in);
@@ -416,6 +436,12 @@ void TestWrappedInput() {
     quadro();
     digita("Z");
     RCHECK(std::string(buf) == "Z\n frase comprida que quebra", "Campo: digitar troca a seleção");
+    st.format_keys = true;
+    tecla(ImGuiKey_A, ImGuiMod_Ctrl);
+    tecla(ImGuiKey_B, ImGuiMod_Ctrl);
+    RCHECK(std::string(buf) == "**Z\n frase comprida que quebra**" && st.sel_start == 2, "Campo: Ctrl+B põe a seleção em negrito");
+    tecla(ImGuiKey_B, ImGuiMod_Ctrl);
+    RCHECK(std::string(buf) == "Z\n frase comprida que quebra", "Campo: Ctrl+B de novo tira");
     st.list_count = 3;
     const int antes = st.cursor;
     tecla(ImGuiKey_DownArrow);
@@ -622,6 +648,7 @@ int RunRecursosTests() {
     TestInsertAtCursor();
     TestChatRowsSearch();
     TestChatRowsFacts();
+    TestWrapSelection();
     TestChatTextParse();
     TestChatTextLayout();
     TestWrapText();

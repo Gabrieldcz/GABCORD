@@ -5086,13 +5086,27 @@ void AppUI::RenderCenterArea(const ClientSnapshot& snap, const GuildInfo* active
 
 void AppUI::SetComposerText(const std::string& text) {
     std::snprintf(buf_chat_input_, sizeof(buf_chat_input_), "%s", text.c_str());
-    composer_.cursor = composer_.set_cursor = static_cast<int>(std::strlen(buf_chat_input_));
+    composer_.cursor = composer_.sel_start = composer_.sel_end = composer_.set_cursor = static_cast<int>(std::strlen(buf_chat_input_));
+}
+
+void AppUI::FormatComposer(const char* open, const char* close) {
+    std::string txt = buf_chat_input_;
+    size_t a = static_cast<size_t>(std::max(0, std::min(composer_.sel_start, composer_.sel_end)));
+    size_t b = static_cast<size_t>(std::max(0, std::max(composer_.sel_start, composer_.sel_end)));
+    if (a == b) a = b = static_cast<size_t>(std::max(0, composer_.cursor));
+    WrapSelection(txt, a, b, open, close);
+    if (txt.size() < sizeof(buf_chat_input_)) {
+        std::snprintf(buf_chat_input_, sizeof(buf_chat_input_), "%s", txt.c_str());
+        composer_.set_sel_from = static_cast<int>(a);
+        composer_.cursor = composer_.sel_start = composer_.sel_end = composer_.set_cursor = static_cast<int>(b);
+    }
+    focus_chat_input_ = true;
 }
 
 void AppUI::BeginEditMessage(const ChatMessage& m) {
     editing_msg_id_ = m.id;
     std::snprintf(buf_edit_msg_, sizeof(buf_edit_msg_), "%s", m.content.c_str());
-    edit_input_.cursor = edit_input_.set_cursor = static_cast<int>(std::strlen(buf_edit_msg_));
+    edit_input_.cursor = edit_input_.sel_start = edit_input_.sel_end = edit_input_.set_cursor = static_cast<int>(std::strlen(buf_edit_msg_));
     focus_edit_input_ = true;
 }
 
@@ -5102,7 +5116,7 @@ void AppUI::InsertIntoComposer(const std::string& piece, bool pad_space) {
     const size_t at = InsertTextAtCursor(txt, static_cast<size_t>(std::max(0, composer_.cursor)), piece,
                                          sizeof(buf_chat_input_) - 1, pad_space);
     std::snprintf(buf_chat_input_, sizeof(buf_chat_input_), "%s", txt.c_str());
-    composer_.cursor = composer_.set_cursor = static_cast<int>(at);
+    composer_.cursor = composer_.sel_start = composer_.sel_end = composer_.set_cursor = static_cast<int>(at);
 }
 
 std::string AppUI::RenderChatText(ChatRow& row, const ChatMessage& m, float max_w, bool spoilers_open,
@@ -5262,7 +5276,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         auto dit = chat_drafts_.find(active_text_ch->id);
         std::snprintf(buf_chat_input_, sizeof(buf_chat_input_), "%s", dit != chat_drafts_.end() ? dit->second.c_str() : "");
         if (dit != chat_drafts_.end()) chat_drafts_.erase(dit);
-        composer_.cursor = static_cast<int>(std::strlen(buf_chat_input_));
+        composer_.cursor = composer_.sel_start = composer_.sel_end = static_cast<int>(std::strlen(buf_chat_input_));
         composer_.set_cursor = -1;
     }
 
@@ -7094,24 +7108,38 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                           }, "Formatação de texto", S(11.0f), kColInputBorder, kColActiveRow)) {
         ImGui::OpenPopup("##ComposerFmtPopup");
     }
-    ImGui::SetNextWindowPos(ImVec2(fmt_btn_scr.x, std::max(ImGui::GetMainViewport()->WorkPos.y + S(12.0f), fmt_btn_scr.y - S(164.0f))),
-                            ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(ImVec2(fmt_btn_scr.x, fmt_btn_scr.y - S(8.0f)), ImGuiCond_Appearing, ImVec2(0.0f, 1.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(12.0f), S(10.0f)));
     if (ImGui::BeginPopup("##ComposerFmtPopup", ImGuiWindowFlags_NoMove)) {
-        auto append_snippet = [&](const char* snip) {
-            InsertIntoComposer(snip, true);
-            focus_chat_input_ = true;
-        };
         if (font_small_) ImGui::PushFont(font_small_);
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "FORMATAÇÃO RÁPIDA");
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "FORMATAR");
         if (font_small_) ImGui::PopFont();
         ImGui::Separator();
-        if (ImGui::MenuItem("Negrito          **texto**")) append_snippet("**negrito**");
-        if (ImGui::MenuItem("Código inline    `código`"))  append_snippet("`código`");
-        if (ImGui::MenuItem("Citação          > frase"))   append_snippet("> ");
-        if (ImGui::MenuItem("Mencionar        @usuário"))  append_snippet("@");
-        if (ImGui::MenuItem("Spoiler          ||texto||")) append_snippet("||spoiler||");
-        if (ImGui::MenuItem("Enquete          /enquete"))  append_snippet("/enquete Pergunta? | opção 1 | opção 2");
+        // Formata o que está selecionado no campo; sem seleção, o cursor fica entre os marcadores
+        if (ImGui::MenuItem("Negrito", "Ctrl+B")) FormatComposer("**", "**");
+        if (ImGui::MenuItem("Itálico", "Ctrl+I")) FormatComposer("*", "*");
+        if (ImGui::MenuItem("Riscado", "Ctrl+Shift+X")) FormatComposer("~~", "~~");
+        if (ImGui::MenuItem("Código", "Ctrl+E")) FormatComposer("`", "`");
+        if (ImGui::MenuItem("Bloco de código", "```")) FormatComposer("```\n", "\n```");
+        if (ImGui::MenuItem("Spoiler", "||texto||")) FormatComposer("||", "||");
+        if (ImGui::MenuItem("Citação", "> frase")) {
+            // A citação vale para a linha toda: entra no começo dela, não onde o cursor está
+            const std::string txt = buf_chat_input_;
+            const size_t cur = std::min(static_cast<size_t>(std::max(0, composer_.cursor)), txt.size());
+            const size_t nl = cur == 0 ? std::string::npos : txt.rfind('\n', cur - 1);
+            composer_.cursor = static_cast<int>(nl == std::string::npos ? 0 : nl + 1);
+            InsertIntoComposer("> ", false);
+            composer_.cursor = composer_.sel_start = composer_.sel_end = composer_.set_cursor = static_cast<int>(std::min(cur + 2, std::strlen(buf_chat_input_)));
+            focus_chat_input_ = true;
+        }
+        if (ImGui::MenuItem("Mencionar", "@nome")) {
+            InsertIntoComposer("@", true);
+            focus_chat_input_ = true;
+        }
+        if (ImGui::MenuItem("Enquete", "/enquete")) {
+            SetComposerText("/enquete Pergunta? | opção 1 | opção 2");
+            focus_chat_input_ = true;
+        }
         ImGui::Dummy(ImVec2(0, S(4.0f)));
         if (font_small_) ImGui::PushFont(font_small_);
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "EMOJIS");
@@ -7147,9 +7175,10 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         focus_chat_input_ = false;
     }
     std::string hint = (w >= S(500.0f))
-                           ? ("Conversar em #" + active_text_ch->name + " · **negrito**, `código` ou Ctrl+V")
+                           ? ("Conversar em #" + active_text_ch->name + " · Ctrl+V cola imagem ou arquivo")
                            : ("Conversar em #" + active_text_ch->name);
     // Enter envia; Shift+Enter quebra a linha. Texto comprido quebra sozinho na borda e o campo cresce
+    composer_.format_keys = edit_input_.format_keys = true;
     if (!composer_.on_tab) {
         composer_.on_tab = [this](ImGuiInputTextCallbackData* d) { // Tab completa com a opção marcada da lista
             std::string txt(d->Buf, static_cast<size_t>(d->BufTextLen));
@@ -7262,7 +7291,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         } else if (!out_txt.empty()) {
             core_->SendChatMessage(active_guild->id, active_text_ch->id, out_txt, replying_to_msg_id_);
             buf_chat_input_[0] = '\0';
-            composer_.cursor = 0;
+            composer_.cursor = composer_.sel_start = composer_.sel_end = 0;
             replying_to_msg_id_ = 0;
             focus_chat_input_ = true;
             new_msgs_after_id_ = 0;
