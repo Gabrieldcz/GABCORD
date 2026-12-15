@@ -384,6 +384,7 @@ private:
     WrappedInputState composer_;    // campo de mensagem
     WrappedInputState edit_input_;  // campo de editar mensagem
     bool composer_popup_inserted_ = false; // entrou emoji pelo popover: ao fechar, o foco volta para o campo
+    void FinishVoiceNote(); // encerra a gravação e manda para o canal onde ela começou
     void InsertIntoComposer(const std::string& piece, bool pad_space);
     void FormatComposer(const char* open, const char* close); // seleção do campo entre os marcadores
     void SetComposerText(const std::string& text);      // troca o texto todo e deixa o cursor no fim

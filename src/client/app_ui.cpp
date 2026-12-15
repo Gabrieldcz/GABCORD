@@ -3067,6 +3067,11 @@ void AppUI::Render() {
 
     std::shared_ptr<const ClientSnapshot> snap_ptr = core_->GetSnapshotPtr();
     const ClientSnapshot& snap = *snap_ptr;
+    if (core_->Audio().IsVoiceNoteRecording()) {
+        if (!snap.authenticated) core_->Audio().CancelVoiceNoteRecording(); // saiu da conta: o microfone continuava aberto
+        else if (core_->Audio().GetVoiceNoteRecordingMs() >= kVoiceNoteMaxDurationMs - 250u) FinishVoiceNote(); // em qualquer tela
+    }
+
     VideoTelemetry telem = core_->GetVideoTelemetry();
     EnsureValidSelections(snap);
     UpdateViewedChannel();
@@ -5276,6 +5281,40 @@ void AppUI::BeginEditMessage(const ChatMessage& m) {
 }
 
 // Emoji e formatação entram onde o cursor estava (antes iam sempre para o fim do texto)
+void AppUI::FinishVoiceNote() {
+    std::vector<float> pcm_48k;
+    uint32_t dur_ms = 0;
+    if (!core_->Audio().StopVoiceNoteRecording(pcm_48k, dur_ms)) {
+        ShowToast("Áudio muito curto para enviar.", ToastKind::Info, 2200);
+        return;
+    }
+    std::vector<uint8_t> wav_bytes;
+    if (!EncodeVoiceNoteWav24k(pcm_48k.data(), pcm_48k.size(), wav_bytes) || wav_bytes.empty()) {
+        ShowToast("Falha ao codificar áudio.", ToastKind::Error, 2600);
+        return;
+    }
+    std::time_t now_t = std::time(nullptr);
+    std::tm tm_loc{};
+    localtime_s(&tm_loc, &now_t);
+    char fname[64];
+    std::snprintf(fname, sizeof(fname), "audio_%04d%02d%02d_%02d%02d%02d.wav",
+                  tm_loc.tm_year + 1900, tm_loc.tm_mon + 1, tm_loc.tm_mday,
+                  tm_loc.tm_hour, tm_loc.tm_min, tm_loc.tm_sec);
+    std::string out_path = GetDownloadsDirUtf8() + "\\" + fname;
+    if (!WriteFileAtomicUtf8(out_path, wav_bytes.data(), wav_bytes.size())) {
+        ShowToast("Não foi possível salvar arquivo de áudio.", ToastKind::Error, 2800);
+        return;
+    }
+    const uint64_t target_gid = voice_rec_guild_id_;
+    const uint64_t target_cid = voice_rec_channel_id_;
+    std::string tid = core_->UploadChatFile(target_gid, target_cid, out_path, "");
+    if (!tid.empty()) {
+        ShowToast("Enviando mensagem de áudio...", ToastKind::Success, 2000);
+    } else {
+        ShowToast("Falha ao enviar mensagem de áudio.", ToastKind::Error, 2800);
+    }
+}
+
 void AppUI::InsertIntoComposer(const std::string& piece, bool pad_space) {
     std::string txt = buf_chat_input_;
     const size_t at = InsertTextAtCursor(txt, static_cast<size_t>(std::max(0, composer_.cursor)), piece,
@@ -7323,118 +7362,92 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
     const bool is_recording_voice = core_->Audio().IsVoiceNoteRecording();
     if (is_recording_voice) {
-        auto finish_and_send_voice = [&]() {
-            std::vector<float> pcm_48k;
-            uint32_t dur_ms = 0;
-            if (!core_->Audio().StopVoiceNoteRecording(pcm_48k, dur_ms)) {
-                ShowToast("Áudio muito curto para enviar.", ToastKind::Info, 2200);
-                return;
-            }
-            std::vector<uint8_t> wav_bytes;
-            if (!EncodeVoiceNoteWav24k(pcm_48k.data(), pcm_48k.size(), wav_bytes) || wav_bytes.empty()) {
-                ShowToast("Falha ao codificar áudio.", ToastKind::Error, 2600);
-                return;
-            }
-            std::time_t now_t = std::time(nullptr);
-            std::tm tm_loc{};
-            localtime_s(&tm_loc, &now_t);
-            char fname[64];
-            std::snprintf(fname, sizeof(fname), "audio_%04d%02d%02d_%02d%02d%02d.wav",
-                          tm_loc.tm_year + 1900, tm_loc.tm_mon + 1, tm_loc.tm_mday,
-                          tm_loc.tm_hour, tm_loc.tm_min, tm_loc.tm_sec);
-            std::string out_path = GetDownloadsDirUtf8() + "\\" + fname;
-            if (!WriteFileAtomicUtf8(out_path, wav_bytes.data(), wav_bytes.size())) {
-                ShowToast("Não foi possível salvar arquivo de áudio.", ToastKind::Error, 2800);
-                return;
-            }
-            const uint64_t target_gid = voice_rec_guild_id_ ? voice_rec_guild_id_ : active_guild->id;
-            const uint64_t target_cid = voice_rec_channel_id_ ? voice_rec_channel_id_ : active_text_ch->id;
-            std::string tid = core_->UploadChatFile(target_gid, target_cid, out_path, "");
-            if (!tid.empty()) {
-                ShowToast("Enviando mensagem de áudio...", ToastKind::Success, 2000);
-            } else {
-                ShowToast("Falha ao enviar mensagem de áudio.", ToastKind::Error, 2800);
-            }
-        };
 
         const uint32_t rec_ms = core_->Audio().GetVoiceNoteRecordingMs();
-        if (rec_ms >= kVoiceNoteMaxDurationMs - 250u) {
-            finish_and_send_voice();
-        } else {
-            // Esquerda: botão de cancelar gravação
-            ImGui::SetCursorPos(ImVec2(S(16.0f), cy));
-            if (icons::IconButton("##rec_cancel", ImVec2(btn_sz, btn_sz),
-                                  IM_COL32(218, 55, 60, 46), kColLiveRed,
-                                  [this](ImDrawList* d, ImVec2 c, bool h) {
-                                      icons::DrawTrash(d, c, S(19.0f), h ? IM_COL32(255, 255, 255, 255) : kColRed);
-                                  }, "Cancelar gravação (ESC)", S(11.0f), IM_COL32(239, 71, 76, 130)) ||
-                ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-                core_->Audio().CancelVoiceNoteRecording();
-                ShowToast("Gravação cancelada.", ToastKind::Info, 1600);
-            }
-
-            // Centro: pílula com forma de onda animada ao vivo e cronômetro
-            const float send_btn_w = S(128.0f);
-            const float pill_w = std::max(S(140.0f), w - S(32.0f) - btn_sz - send_btn_w - S(18.0f));
-            ImGui::SameLine(0.0f, S(9.0f));
-            ImGui::SetCursorPosY(cy);
-            ImVec2 rp0 = ImGui::GetCursorScreenPos();
-            ImVec2 rp1(rp0.x + pill_w, rp0.y + btn_sz);
-            ImDrawList* rdl = ImGui::GetWindowDrawList();
-            const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(NowSteadyMs() % 100000u) * 0.008f);
-            rdl->AddRectFilled(rp0, rp1, kColCardBg, S(11.0f));
-            rdl->AddRect(rp0, rp1, IM_COL32(239, 71, 76, static_cast<int>(125 + pulse * 105)), S(11.0f), 0, 1.4f);
-
-            // Bolinha vermelha pulsante de REC
-            const float rcy = rp0.y + btn_sz * 0.5f;
-            rdl->AddCircleFilled(ImVec2(rp0.x + S(18.0f), rcy), S(5.5f),
-                                 IM_COL32(239, 71, 76, static_cast<int>(140 + pulse * 115)), 16);
-
-            // Cronômetro ao vivo MM:SS
-            uint32_t rec_sec = rec_ms / 1000u;
-            char tbuf[32];
-            std::snprintf(tbuf, sizeof(tbuf), "%u:%02u", rec_sec / 60u, rec_sec % 60u);
-            if (font_semibold_) ImGui::PushFont(font_semibold_);
-            ImVec2 tsz = ImGui::CalcTextSize(tbuf);
-            rdl->AddText(ImVec2(rp0.x + S(32.0f), std::round(rcy - tsz.y * 0.5f)), kColTextPrimary, tbuf);
-            if (font_semibold_) ImGui::PopFont();
-
-            // 24 barras de nível de áudio ao vivo em tempo real
-            const auto bars = core_->Audio().GetVoiceNoteLiveBars();
-            const float bx_start = rp0.x + S(82.0f);
-            const float right_label_reserve = (pill_w >= S(360.0f)) ? S(116.0f) : S(14.0f);
-            const float bars_w = std::max(S(64.0f), pill_w - S(82.0f) - right_label_reserve);
-            const float slot_w = bars_w / static_cast<float>(bars.size());
-            const float bw = std::max(S(2.4f), slot_w * 0.56f);
-            const float max_bh = btn_sz - S(16.0f);
-            for (size_t bi = 0; bi < bars.size(); ++bi) {
-                const float bh = std::max(S(4.0f), bars[bi] * max_bh);
-                const float bx = bx_start + static_cast<float>(bi) * slot_w + (slot_w - bw) * 0.5f;
-                rdl->AddRectFilled(ImVec2(bx, rcy - bh * 0.5f), ImVec2(bx + bw, rcy + bh * 0.5f),
-                                   kColBlurpleHov, bw * 0.5f);
-            }
-            if (pill_w >= S(360.0f)) {
-                if (font_small_) ImGui::PushFont(font_small_);
-                const char* hint_rec = "Gravando...";
-                ImVec2 hsz = ImGui::CalcTextSize(hint_rec);
-                rdl->AddText(ImVec2(rp1.x - hsz.x - S(14.0f), std::round(rcy - hsz.y * 0.5f)), kColTextMuted, hint_rec);
-                if (font_small_) ImGui::PopFont();
-            }
-            ImGui::Dummy(ImVec2(pill_w, btn_sz));
-
-            // Direita: botão de enviar mensagem de voz
-            ImGui::SameLine(0.0f, S(9.0f));
-            ImGui::SetCursorPosY(cy);
-            PushSuccessBtnStyle();
-            if (font_semibold_) ImGui::PushFont(font_semibold_);
-            if (ImGui::Button("Enviar áudio##rec_send", ImVec2(send_btn_w, btn_sz)) ||
-                ImGui::IsKeyPressed(ImGuiKey_Enter, false)) {
-                finish_and_send_voice();
-            }
-            if (font_semibold_) ImGui::PopFont();
-            if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            PopSuccessBtnStyle();
+        // Com janela ou menu aberto, Enter e Esc são dele: Esc fechava a busca rápida e jogava fora a gravação
+        const bool keys_free = !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+        // Esquerda: botão de cancelar gravação
+        ImGui::SetCursorPos(ImVec2(S(16.0f), cy));
+        if (icons::IconButton("##rec_cancel", ImVec2(btn_sz, btn_sz),
+                              IM_COL32(218, 55, 60, 46), kColLiveRed,
+                              [this](ImDrawList* d, ImVec2 c, bool h) {
+                                  icons::DrawTrash(d, c, S(19.0f), h ? IM_COL32(255, 255, 255, 255) : kColRed);
+                              }, "Cancelar gravação (ESC)", S(11.0f), IM_COL32(239, 71, 76, 130)) ||
+            (keys_free && ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
+            core_->Audio().CancelVoiceNoteRecording();
+            ShowToast("Gravação cancelada.", ToastKind::Info, 1600);
         }
+
+        // Centro: pílula com forma de onda animada ao vivo e cronômetro
+        const float send_btn_w = S(128.0f);
+        const float pill_w = std::max(S(140.0f), w - S(32.0f) - btn_sz - send_btn_w - S(18.0f));
+        ImGui::SameLine(0.0f, S(9.0f));
+        ImGui::SetCursorPosY(cy);
+        ImVec2 rp0 = ImGui::GetCursorScreenPos();
+        ImVec2 rp1(rp0.x + pill_w, rp0.y + btn_sz);
+        ImDrawList* rdl = ImGui::GetWindowDrawList();
+        const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(NowSteadyMs() % 100000u) * 0.008f);
+        rdl->AddRectFilled(rp0, rp1, kColCardBg, S(11.0f));
+        rdl->AddRect(rp0, rp1, IM_COL32(239, 71, 76, static_cast<int>(125 + pulse * 105)), S(11.0f), 0, 1.4f);
+
+        // Bolinha vermelha pulsante de REC
+        const float rcy = rp0.y + btn_sz * 0.5f;
+        rdl->AddCircleFilled(ImVec2(rp0.x + S(18.0f), rcy), S(5.5f),
+                             IM_COL32(239, 71, 76, static_cast<int>(140 + pulse * 115)), 16);
+
+        // Cronômetro ao vivo MM:SS
+        uint32_t rec_sec = rec_ms / 1000u;
+        char tbuf[32];
+        std::snprintf(tbuf, sizeof(tbuf), "%u:%02u", rec_sec / 60u, rec_sec % 60u);
+        if (font_semibold_) ImGui::PushFont(font_semibold_);
+        ImVec2 tsz = ImGui::CalcTextSize(tbuf);
+        rdl->AddText(ImVec2(rp0.x + S(32.0f), std::round(rcy - tsz.y * 0.5f)), kColTextPrimary, tbuf);
+        if (font_semibold_) ImGui::PopFont();
+
+        // 24 barras de nível de áudio ao vivo em tempo real
+        const auto bars = core_->Audio().GetVoiceNoteLiveBars();
+        const float bx_start = rp0.x + S(82.0f);
+        const float right_label_reserve = (pill_w >= S(360.0f)) ? S(116.0f) : S(14.0f);
+        const float bars_w = std::max(S(64.0f), pill_w - S(82.0f) - right_label_reserve);
+        const float slot_w = bars_w / static_cast<float>(bars.size());
+        const float bw = std::max(S(2.4f), slot_w * 0.56f);
+        const float max_bh = btn_sz - S(16.0f);
+        for (size_t bi = 0; bi < bars.size(); ++bi) {
+            const float bh = std::max(S(4.0f), bars[bi] * max_bh);
+            const float bx = bx_start + static_cast<float>(bi) * slot_w + (slot_w - bw) * 0.5f;
+            rdl->AddRectFilled(ImVec2(bx, rcy - bh * 0.5f), ImVec2(bx + bw, rcy + bh * 0.5f),
+                               kColBlurpleHov, bw * 0.5f);
+        }
+        if (pill_w >= S(360.0f)) {
+            if (font_small_) ImGui::PushFont(font_small_);
+            // Trocou de canal gravando: o áudio vai para onde começou, e isso precisa estar escrito
+            std::string hint_rec = "Gravando...";
+            if (voice_rec_channel_id_ != active_text_ch->id) {
+                hint_rec = "Para outro canal";
+                for (const auto& g : snap.guilds) {
+                    if (g.id != voice_rec_guild_id_) continue;
+                    for (const auto& ch : g.channels) if (ch.id == voice_rec_channel_id_) hint_rec = "Para #" + ch.name;
+                }
+                hint_rec = TruncateToWidth(hint_rec, right_label_reserve - S(16.0f));
+            }
+            ImVec2 hsz = ImGui::CalcTextSize(hint_rec.c_str());
+            rdl->AddText(ImVec2(rp1.x - hsz.x - S(14.0f), std::round(rcy - hsz.y * 0.5f)), kColTextMuted, hint_rec.c_str());
+            if (font_small_) ImGui::PopFont();
+        }
+        ImGui::Dummy(ImVec2(pill_w, btn_sz));
+
+        // Direita: botão de enviar mensagem de voz
+        ImGui::SameLine(0.0f, S(9.0f));
+        ImGui::SetCursorPosY(cy);
+        PushSuccessBtnStyle();
+        if (font_semibold_) ImGui::PushFont(font_semibold_);
+        if (ImGui::Button("Enviar áudio##rec_send", ImVec2(send_btn_w, btn_sz)) ||
+            (keys_free && ImGui::IsKeyPressed(ImGuiKey_Enter, false))) {
+            FinishVoiceNote();
+        }
+        if (font_semibold_) ImGui::PopFont();
+        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        PopSuccessBtnStyle();
         ImGui::EndChild();
         return;
     }
