@@ -1615,7 +1615,10 @@ int AudioEngine::DecodeJitterFrame(PeerPlaybackState& st, float* out, size_t tar
 
     // Fila acima do alvo + 2 por ~1 s: descarta um quadro (de preferência silêncio) para a latência voltar ao alvo.
     // Só quando o quadro seguinte já chegou, para nunca trocar um quadro real por PLC.
+    st.drain.far_above = (target >= 8) ? 24u : 6u;
     const auto action = st.drain.Check(st.jitter_buf.size(), target, now_ms, force_drop_ms);
+    bool blend = false;
+    static thread_local std::array<float, static_cast<size_t>(kAudioFrameSamples) * 2> dropped;
     if (action != JitterDrainPolicy::kNone && pkt && st.jitter_buf.Contains(st.next_seq + 1)) {
         const int d = st.decoder.Decode(pkt, static_cast<int>(len), out, kAudioFrameSamples, false);
         st.jitter_buf.Erase(st.next_seq);
@@ -1626,6 +1629,10 @@ int AudioEngine::DecodeJitterFrame(PeerPlaybackState& st, float* out, size_t tar
             return d; // não era silêncio: toca normalmente e tenta de novo no próximo quadro
         }
         st.drain.OnDropped(now_ms);
+        if (d == kAudioFrameSamples) {
+            std::copy_n(out, frame_values, dropped.begin());
+            blend = true;
+        }
         pkt = st.jitter_buf.Find(st.next_seq, len);
     }
 
@@ -1637,6 +1644,9 @@ int AudioEngine::DecodeJitterFrame(PeerPlaybackState& st, float* out, size_t tar
             // Pacote corrompido ou com duração diferente de 20 ms: em vez de um buraco de silêncio
             // (estalo), o PLC do Opus inventa a continuação do som
             decoded = st.decoder.Decode(nullptr, 0, out, kAudioFrameSamples, false);
+        }
+        if (blend && decoded == kAudioFrameSamples) {
+            JitterDrainPolicy::BlendDroppedFrame(dropped.data(), out, static_cast<size_t>(kAudioFrameSamples), st.channels);
         }
         st.jitter_buf.Erase(st.next_seq);
         st.next_seq++;

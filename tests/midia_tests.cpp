@@ -8,6 +8,7 @@
 #include "audio/realtime_thread.hpp"
 #include "audio/recent_voice_table.hpp"
 #include "audio/render_queue.hpp"
+#include "audio/jitter_buffer.hpp"
 #include "video/mf_decoder.hpp"
 #include "video/mf_encoder.hpp"
 
@@ -317,6 +318,43 @@ void TestRenderQueuePolicy() {
            "Fila da saída: cresce quando seca, tem teto e volta a 60 ms com o PC calmo");
 }
 
+void TestBacklogRecovery() {
+    // O PC (ou a rede) travou e 12 quadros chegaram juntos: a fila tem que voltar ao alvo em ~0,5 s, não em 3 s
+    JitterDrainPolicy d;
+    size_t fila = 12;
+    uint32_t t = 5000;
+    int tocados = 0;
+    while (fila > 3 && tocados < 500) {
+        if (d.Check(fila, 2, t, 1000) == JitterDrainPolicy::kDropNow) {
+            --fila;
+            d.OnDropped(t);
+        }
+        t += 20; // toca um quadro e chega outro: a fila só cai com descarte
+        ++tocados;
+    }
+    MCHECK(fila == 3 && tocados * 20 <= 600, "Voz atrasada por um engasgo volta ao normal em até 0,6 s");
+    MCHECK(d.Check(3, 2, t + 20, 1000) == JitterDrainPolicy::kNone, "Voz atrasada: chegou no alvo, para de acelerar");
+
+    // Emenda: senoide de 200 Hz com um quadro no meio descartado. O maior degrau tem que ser o da própria senoide
+    const auto onda = [](int quadro, std::vector<float>& v) {
+        for (int i = 0; i < kAudioFrameSamples; ++i) {
+            v[static_cast<size_t>(i)] = 0.5f * std::sin(6.2831853f * 203.0f * static_cast<float>(quadro * kAudioFrameSamples + i) / 48000.0f);
+        }
+    };
+    std::vector<float> a(960), b(960), c(960);
+    onda(0, a);
+    onda(1, b); // descartado
+    onda(2, c);
+    JitterDrainPolicy::BlendDroppedFrame(b.data(), c.data(), 960, 1);
+    const float natural = 0.5f * 6.2831853f * 203.0f / 48000.0f;
+    float degrau = std::fabs(c[0] - a[959]);
+    for (size_t i = 1; i < c.size(); ++i) degrau = std::fmax(degrau, std::fabs(c[i] - c[i - 1]));
+    std::vector<float> d2(960);
+    onda(3, d2);
+    degrau = std::fmax(degrau, std::fabs(d2[0] - c[959]));
+    MCHECK(degrau < natural * 1.3f, "Quadro descartado é emendado sem degrau (sem estalo)");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -335,6 +373,7 @@ int RunMidiaTests() {
     TestRealtimeLock();
     TestRecentVoiceTable();
     TestRenderQueuePolicy();
+    TestBacklogRecovery();
     return g_midia_failures;
 }
 
