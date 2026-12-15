@@ -6670,7 +6670,8 @@ std::shared_ptr<const ClientSnapshot> ClientCore::GetSnapshotPtr() const {
 
     auto s = std::make_shared<ClientSnapshot>();
     {
-        std::lock_guard<std::mutex> lk(state_mtx_);
+        // Se o jogo tirar a CPU da interface no meio desta cópia, a rede e o controle da call param junto
+        RealtimeLock lk(state_mtx_);
         s->conn_state = conn_state_;
         s->server_name = server_name_;
         s->status_message = status_message_;
@@ -6782,11 +6783,13 @@ std::shared_ptr<const ChannelMessageSnapshot> ClientCore::GetChannelMessagesPtr(
         s->loading = true;
         return s;
     }();
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    auto cit = cached_channel_msgs_.find(channel_id);
-    if (cit != cached_channel_msgs_.end() && cit->second) {
-        return cit->second;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auto cit = cached_channel_msgs_.find(channel_id);
+        if (cit != cached_channel_msgs_.end() && cit->second) return cit->second;
     }
+    // Mensagem nova: copiar um canal cheio (2000 mensagens) leva uns 0,6 ms com a trava na mão
+    RealtimeLock lk(state_mtx_);
     if (!messages_.count(channel_id)) return kLoadingSnap; // a resposta cria a entrada, mesmo com o canal vazio
     auto it = messages_.find(channel_id);
     if (it == messages_.end() || it->second.empty()) {
