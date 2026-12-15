@@ -1923,6 +1923,17 @@ bool VeloxServer::SendWireToClient(const std::shared_ptr<ClientSession>& session
     return true;
 }
 
+// Manda em pedaços de 16 KB (um registro TLS). O SendAll tem prazo total de 5 s por chamada: um quadro de 3 MB ou um
+// pedaço de 256 KB de arquivo derrubava quem tem internet lenta, mesmo recebendo sem parar
+static bool SendInPieces(TcpSocket& sock, const void* data, size_t len) {
+    constexpr size_t kPiece = 16u * 1024u;
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t off = 0; off < len; off += kPiece) {
+        if (!sock.SendAll(p + off, std::min(kPiece, len - off))) return false;
+    }
+    return true;
+}
+
 void VeloxServer::SessionWriterLoop(std::shared_ptr<ClientSession> session) {
     for (;;) {
         std::shared_ptr<const std::string> frame;
@@ -1938,7 +1949,7 @@ void VeloxServer::SessionWriterLoop(std::shared_ptr<ClientSession> session) {
         bool ok;
         {
             std::lock_guard<std::mutex> slk(session->send_mtx);
-            ok = session->tcp.SendAll(frame->data(), frame->size());
+            ok = SendInPieces(session->tcp, frame->data(), frame->size());
         }
         {
             std::lock_guard<std::mutex> lk(session->out_mtx);
@@ -2716,13 +2727,13 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
             DWORD want = static_cast<DWORD>(std::min<uint64_t>(remaining, buf.size()));
             DWORD got = 0;
             if (!ReadFile(hf, buf.data(), want, &got, nullptr) || got == 0) break;
-            if (!sock.SendAll(buf.data(), static_cast<size_t>(got))) break;
+            if (!SendInPieces(sock, buf.data(), static_cast<size_t>(got))) break;
             remaining -= static_cast<uint64_t>(got);
 #else
             size_t want = static_cast<size_t>(std::min<uint64_t>(remaining, buf.size()));
             ssize_t got = ::read(fd, buf.data(), want);
             if (got <= 0) break;
-            if (!sock.SendAll(buf.data(), static_cast<size_t>(got))) break;
+            if (!SendInPieces(sock, buf.data(), static_cast<size_t>(got))) break;
             remaining -= static_cast<uint64_t>(got);
 #endif
         }

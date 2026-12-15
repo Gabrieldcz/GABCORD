@@ -6551,6 +6551,47 @@ void TestServerLeveza() {
             CHECK(syncs >= 1 && syncs <= 4 && last_full, "Leve: rajada de mudanças vira poucos state_sync e o último está completo");
         }
 
+        // 4. Internet lenta (~180 KB/s) recebendo uma imagem grande: não cai no meio e não atrasa os outros
+        {
+            AudioTestClient lento;
+            CHECK(ConnectAudioTestClient(lento, server.TcpPort(), "Lento"), "Leve: cliente lento conecta");
+            std::string raw(1300u * 1024u, '\0');
+            uint32_t x = 777;
+            for (auto& ch : raw) { x = x * 1664525u + 1013904223u; ch = static_cast<char>(x >> 24); }
+            const std::string b64 = SoundClipBase64Encode(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+            uint64_t hv = 14695981039346656037ULL;
+            for (unsigned char ch : raw) { hv ^= ch; hv *= 1099511628211ULL; }
+            char hash[24];
+            std::snprintf(hash, sizeof(hash), "%016llx", static_cast<unsigned long long>(hv));
+            a.tcp.SendJsonFrame({{"type", "set_profile_media"}, {"kind", "avatar"}, {"hash", hash}, {"data_b64", b64}});
+            CHECK(lento.WaitFor([&](const nlohmann::json& m) {
+                      return m.value("type", std::string{}) == "peer_update" && m["peer"].value("avatar_hash", std::string{}) == hash;
+                  }, 4000), "Leve: imagem de perfil aceita");
+            lento.tcp.SendJsonFrame({{"type", "get_peer_media"}, {"hash", hash}});
+            b.DropBacklog();
+            const auto t0 = std::chrono::steady_clock::now();
+            uint32_t hdr[2]{};
+            bool ok = lento.tcp.RecvExact(hdr, sizeof(hdr), 5000);
+            std::string body(ok ? hdr[1] : 0, '\0');
+            size_t got = 0;
+            bool others_ok = false;
+            while (ok && got < body.size()) {
+                const size_t want = std::min<size_t>(18u * 1024u, body.size() - got);
+                ok = lento.tcp.RecvExact(body.data() + got, want, 5000);
+                got += want;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                if (!others_ok && got > 300u * 1024u) {
+                    a.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "rapido"}});
+                    others_ok = b.WaitFor(chat_with("rapido"), 500);
+                }
+            }
+            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("    imagem de %zu KB recebida devagar em %.1f s\n", body.size() / 1024u, secs);
+            CHECK(ok && secs > 5.5 && body.find(b64) != std::string::npos,
+                  "Leve: cliente lento recebe a imagem inteira sem cair (mais de 5 s num quadro só)");
+            CHECK(others_ok, "Leve: cliente lento não atrasa o chat dos outros");
+        }
+
         server.Stop();
     }
     cleanup();
