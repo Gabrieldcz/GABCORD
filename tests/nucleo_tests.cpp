@@ -7,11 +7,13 @@
 #include "common/nat_traversal.hpp"
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"
+#include "common/supabase_client.hpp"
 
 #include <nlohmann/json.hpp>
 
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -197,6 +199,64 @@ void TestBase64RoundTrip() {
            "Base64 do link: nome comprido com acento volta igual");
 }
 
+// Finge ser o Supabase: guarda os caminhos pedidos e responde a tabela de amigos
+struct FakeCloud {
+    std::vector<std::string> paths; // "GET /rest/v1/..."
+    std::string friendships = R"([{"requester_id":"eu","addressee_id":"ana","status":"accepted"},
+                                  {"requester_id":"bia","addressee_id":"eu","status":"pending"}])";
+    std::string last_seen;
+    std::string online_ids = "[]";
+    unsigned status = 200;
+    std::time_t server_utc = 0;
+
+    FakeCloud() {
+        SetSupabaseMockForTests([this](const std::string& m, const std::string& p, const std::string&) {
+            paths.push_back(m + " " + p);
+            SupabaseMockReply r;
+            r.status = status;
+            r.server_utc = server_utc;
+            if (p.find("/friendships") != std::string::npos) {
+                r.body = friendships;
+            } else if (p.find("last_seen_at=gte") != std::string::npos) {
+                r.body = online_ids;
+            } else {
+                r.body = R"([{"id":"ana","handle":"ana","display_name":"Ana","accent_color":1,"banner_color":2,)"
+                         R"("custom_status":"oi","bio":"b","avatar_hash":"","banner_hash":"","is_app_owner":false,)"
+                         R"("last_seen_at":")" + last_seen + R"("},)"
+                         R"({"id":"bia","handle":"bia","display_name":"Bia","last_seen_at":""}])";
+            }
+            return r;
+        });
+    }
+    ~FakeCloud() { SetSupabaseMockForTests({}); }
+    size_t Count(const char* piece) const {
+        size_t n = 0;
+        for (const auto& p : paths) if (p.find(piece) != std::string::npos) ++n;
+        return n;
+    }
+};
+
+std::string IsoUtcText(std::time_t t) {
+    std::tm g{};
+    gmtime_s(&g, &t);
+    char b[40];
+    std::strftime(b, sizeof(b), "%Y-%m-%dT%H:%M:%S+00:00", &g);
+    return b;
+}
+
+void TestCloudFriendsColumns() {
+    FakeCloud cloud;
+    cloud.last_seen = IsoUtcText(std::time(nullptr) - 10);
+    AuthServerConfig cfg;
+    const SupabaseFriendsResult r = SupabaseFetchFriends(cfg, "tok", "eu");
+    NCHECK(r.ok && r.friends.size() == 1 && r.friends[0].display_name == "Ana" && r.friends[0].online &&
+               r.friends[0].custom_status == "oi" && r.requests.size() == 1 && r.requests[0].incoming &&
+               r.requests[0].display_name == "Bia",
+           "Nuvem: amigos e pedidos montados com as colunas pedidas");
+    NCHECK(cloud.paths.size() == 2 && cloud.Count("select=*") == 0,
+           "Nuvem: a lista de amigos não pede a tabela inteira (select=*)");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -212,5 +272,6 @@ int RunNucleoTests() {
     TestConfigLoadBrokenKeepsCopy();
     TestInvitePortRange();
     TestBase64RoundTrip();
+    TestCloudFriendsColumns();
     return g_nuc_failures;
 }

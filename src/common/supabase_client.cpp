@@ -113,6 +113,8 @@ struct SbHttpResp {
     std::string error;
 };
 
+SupabaseMockFn g_http_mock; // só os testes preenchem
+
 // Uma sessão e uma conexão só por endereço, abertas uma vez e usadas por todas as threads (o WinHTTP permite).
 // Assim ele guarda a conexão TLS aberta e os pedidos seguintes não repetem o aperto de mão (~4 KB e ~3 idas e voltas).
 HINTERNET SharedSupabaseConnection(const std::wstring& host, uint16_t port, std::string& out_error) {
@@ -142,6 +144,14 @@ SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
                         const std::string& bearer_token = "",
                         const std::string& extra_hdr = "") {
     SbHttpResp res{};
+    if (g_http_mock) {
+        SupabaseMockReply r = g_http_mock(method, path_and_query, body);
+        res.ok = r.status != 0;
+        res.status = r.status;
+        res.body = std::move(r.body);
+        res.server_utc = r.server_utc;
+        return res;
+    }
     std::string base_url = cfg.EffectiveSupabaseUrl();
     std::string anon_key = cfg.EffectiveSupabaseAnonKey();
     if (base_url.empty() || anon_key.empty()) {
@@ -306,6 +316,10 @@ void ParseQueryString(const std::string& qs, std::unordered_map<std::string, std
 
 } // namespace
 
+void SetSupabaseMockForTests(SupabaseMockFn fn) {
+    g_http_mock = std::move(fn);
+}
+
 uint64_t UuidToAccountId(const std::string& uuid) {
     if (uuid.empty()) return 0;
     uint64_t h = 14695981039346656037ULL;
@@ -356,7 +370,8 @@ bool SupabaseFetchOwnProfile(const AuthServerConfig& cfg,
                              SupabaseAuthResult& inout_auth) {
     if (access_token.empty() || inout_auth.user_uuid.empty()) return false;
     SbHttpResp hr = SupabaseHttp(cfg, "GET",
-                                 "/rest/v1/profiles?id=eq." + UrlEnc(inout_auth.user_uuid) + "&select=*",
+                                 "/rest/v1/profiles?id=eq." + UrlEnc(inout_auth.user_uuid) +
+                                     "&select=handle,display_name,accent_color,banner_color,custom_status,bio,is_app_owner",
                                  "", access_token);
     if (!hr.ok || hr.status != 200) return false;
     try {
@@ -1002,7 +1017,7 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
     if (access_token.empty() || self_uuid.empty()) return res;
 
     std::string q = "/rest/v1/friendships?or=(requester_id.eq." + UrlEnc(self_uuid) +
-                    ",addressee_id.eq." + UrlEnc(self_uuid) + ")&select=*";
+                    ",addressee_id.eq." + UrlEnc(self_uuid) + ")&select=requester_id,addressee_id,status";
     SbHttpResp hr = SupabaseHttp(cfg, "GET", q, "", access_token);
     if (!hr.ok || hr.status != 200) {
         res.error = hr.ok ? ExtractSupabaseError(hr.body, hr.status) : hr.error;
@@ -1033,7 +1048,9 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
         }
 
         SbHttpResp phr = SupabaseHttp(cfg, "GET",
-                                      "/rest/v1/profiles?id=in.(" + UrlEnc(in_list) + ")&select=*",
+                                      "/rest/v1/profiles?id=in.(" + UrlEnc(in_list) +
+                                          ")&select=id,handle,display_name,accent_color,banner_color,custom_status,"
+                                          "bio,avatar_hash,banner_hash,is_app_owner,last_seen_at",
                                       "", access_token);
         if (!phr.ok || phr.status != 200) {
             res.error = phr.ok ? ExtractSupabaseError(phr.body, phr.status) : phr.error;

@@ -5,6 +5,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <ctime>
+#include <functional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -41,6 +43,16 @@ struct SupabaseFriendsResult {
     std::vector<FriendEntry> friends;
     std::vector<FriendRequestEntry> requests;
 };
+
+// Só para os testes: troca a rede por uma função que recebe (método, caminho, corpo). Função vazia volta ao normal.
+struct SupabaseMockReply {
+    unsigned status = 200;
+    std::string body;
+    std::time_t server_utc = 0;
+};
+using SupabaseMockFn = std::function<SupabaseMockReply(const std::string& method, const std::string& path,
+                                                       const std::string& body)>;
+void SetSupabaseMockForTests(SupabaseMockFn fn);
 
 // ID numérico de 64 bits, determinístico e diferente de zero, derivado de uma string UUID do Supabase
 uint64_t UuidToAccountId(const std::string& uuid);
