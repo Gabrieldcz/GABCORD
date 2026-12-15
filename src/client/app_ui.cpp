@@ -2923,6 +2923,7 @@ void AppUI::Render() {
     if (std::fabs(core_->Config().ui_scale - applied_ui_scale_) > 0.005f) {
         pending_font_rebuild_ = true;
     }
+    if (hwnd_ && GetForegroundWindow() != hwnd_) media_cache_.SetFreezeAnimations(true); // GIF para com a pessoa em outra janela
     media_cache_.DropIdleChatPreviews(20000);
     icons::BeginFrameTooltips(dpi_scale_, WithAlpha(kColRailBg, 248), kColBorderElev, kColCardBg, kColSidebarBg);
     const uint32_t topo_ver = core_->Audio().DeviceTopologyVersion();
