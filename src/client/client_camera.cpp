@@ -356,7 +356,7 @@ void ClientCore::CameraCaptureLoop(int mode, CameraSettings settings) {
                            static_cast<float>(guard_interval_us) / 1000.0f);
         if (!enc_ok) {
             if (force_kf) camera_force_kf_.store(true);
-            continue;
+            if (encoded.empty()) continue; // os quadros anteriores que o encoder devolveu ainda precisam ir
         }
 
         uint32_t pid = 0, tok = 0;
