@@ -188,6 +188,7 @@ private:
     char sb_add_name_[64] = {};
     int sb_add_emoji_ = 0;
     std::string sb_add_error_;
+    bool sb_add_sending_ = false; // envio do som em andamento (trava o botão contra envio duplicado)
 
     uint64_t selected_guild_id_ = 0;
     uint64_t selected_text_channel_id_ = 0;

@@ -87,6 +87,7 @@ void AppUI::PollSoundboardNotices() {
     bool is_err = false;
     while (core_->ConsumeSoundboardNotice(msg, is_err)) {
         ShowToast(msg, is_err ? ToastKind::Error : ToastKind::Success);
+        sb_add_sending_ = false;
         if (!is_err) {
             sb_add_mode_ = false;
             sb_add_file_.clear();
@@ -221,7 +222,9 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
             ImGui::PopStyleColor();
             ImGui::PopID();
         }
-        if (!sb_add_error_.empty()) {
+        if (sb_add_sending_) {
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbTextMuted), "Enviando...");
+        } else if (!sb_add_error_.empty()) {
             ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + panel_w - S(28.0f));
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbRed), "%s", sb_add_error_.c_str());
             ImGui::PopTextWrapPos();
@@ -230,17 +233,20 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
         const float bw = (panel_w - S(28.0f) - S(8.0f)) * 0.5f;
         if (ImGui::Button("Voltar", ImVec2(bw, 0))) {
             sb_add_mode_ = false;
+            sb_add_sending_ = false;
             sb_add_error_.clear();
         }
         ImGui::SameLine(0, S(8.0f));
-        ImGui::BeginDisabled(sb_add_file_.empty() || sb_add_name_[0] == '\0');
+        // Travado enquanto o envio anterior não volta: o clique duplo mandava o mesmo som duas vezes
+        ImGui::BeginDisabled(sb_add_file_.empty() || sb_add_name_[0] == '\0' || sb_add_sending_);
         ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(kSbTileHov));
         if (ImGui::Button("Enviar para o grupo", ImVec2(bw, 0))) {
             std::string err;
             if (core_->AddSoundboardSound(gid, sb_add_file_, sb_add_name_,
                                           kSoundboardEmojiPalette[std::clamp(sb_add_emoji_, 0, static_cast<int>(kSoundboardEmojiCount) - 1)],
                                           err)) {
-                sb_add_error_ = "Enviando...";
+                sb_add_error_.clear();
+                sb_add_sending_ = true;
             } else {
                 sb_add_error_ = err;
             }
