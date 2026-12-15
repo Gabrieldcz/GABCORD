@@ -6042,13 +6042,15 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             ImGui::SetCursorScreenPos(ImVec2(row_start.x + S(68.0f), row_start.y));
             if (font_semibold_) ImGui::PushFont(font_semibold_);
             ImVec2 npos = ImGui::GetCursorScreenPos();
-            ImVec2 nsz = ImGui::CalcTextSize(author_peer.username.c_str());
+            // No chat estreito ao lado da call o nome comprido encurta para a hora (e o "Fixada") caberem
+            const std::string shown_name = TruncateToWidth(author_peer.username, std::max(S(60.0f), feed_avail_w - S(m.pinned ? 184.0f : 120.0f)));
+            ImVec2 nsz = ImGui::CalcTextSize(shown_name.c_str());
             if (ImGui::InvisibleButton("##chat_name", ImVec2(std::max(nsz.x, S(16.0f)) + S(2.0f), std::max(nsz.y, S(14.0f))))) {
                 OpenProfilePopout(author_peer, author_is_self, ImVec2(npos.x + nsz.x + S(12.0f), npos.y), false);
             }
             bool nhov = ImGui::IsItemHovered();
             if (nhov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            dl->AddText(npos, RgbToImU32(name_rgb), author_peer.username.c_str());
+            dl->AddText(npos, RgbToImU32(name_rgb), shown_name.c_str());
             if (nhov) {
                 dl->AddLine(ImVec2(npos.x, npos.y + nsz.y - 1.0f), ImVec2(npos.x + nsz.x, npos.y + nsz.y - 1.0f),
                             RgbToImU32(name_rgb), 1.0f);
