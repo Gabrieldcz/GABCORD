@@ -397,7 +397,10 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
     };
 
     ImGui::Dummy(ImVec2(0, S(2.0f)));
+    // Sem fundo próprio: a lista herdava o fundo quase preto do palco e virava um retângulo escuro dentro do painel
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
     ImGui::BeginChild("##sb_scroll", ImVec2(0, std::min(S(330.0f), tile_h * 7.0f + S(120.0f))), false);
+    ImGui::PopStyleColor();
     if (font_small_) ImGui::PushFont(font_small_);
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbTextMuted), "PADRÃO");
     if (font_small_) ImGui::PopFont();
