@@ -348,21 +348,37 @@ void TestEmojiNames() {
            "Emoji por nome: código, placar e nome que não existe ficam como estão");
 }
 
-// PNG de uma cor só, do tamanho pedido
-std::vector<uint8_t> TestPng(uint32_t w, uint32_t h) {
+// Imagem de uma cor só, do tamanho pedido. JPEG: metade de cima branca, a de baixo preta, com o "girar" do celular
+std::vector<uint8_t> TestPng(uint32_t w, uint32_t h, uint16_t jpeg_orientation = 0) {
     std::vector<uint8_t> out;
     IWICImagingFactory* f = nullptr;
     IStream* st = nullptr;
     IWICBitmapEncoder* enc = nullptr;
     IWICBitmapFrameEncode* fr = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) &&
-        SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &st)) && SUCCEEDED(f->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) &&
+        SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &st)) && SUCCEEDED(f->CreateEncoder(jpeg_orientation ? GUID_ContainerFormatJpeg : GUID_ContainerFormatPng, nullptr, &enc)) &&
         SUCCEEDED(enc->Initialize(st, WICBitmapEncoderNoCache)) && SUCCEEDED(enc->CreateNewFrame(&fr, nullptr)) &&
         SUCCEEDED(fr->Initialize(nullptr)) && SUCCEEDED(fr->SetSize(w, h))) {
-        WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
-        fr->SetPixelFormat(&fmt);
-        std::vector<uint8_t> px(static_cast<size_t>(w) * h * 4, 200);
-        fr->WritePixels(h, w * 4, static_cast<UINT>(px.size()), px.data());
+        if (jpeg_orientation) {
+            WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
+            fr->SetPixelFormat(&fmt);
+            IWICMetadataQueryWriter* meta = nullptr;
+            if (SUCCEEDED(fr->GetMetadataQueryWriter(&meta))) {
+                PROPVARIANT pv{};
+                pv.vt = VT_UI2;
+                pv.uiVal = jpeg_orientation;
+                meta->SetMetadataByName(L"/app1/ifd/{ushort=274}", &pv);
+                meta->Release();
+            }
+            std::vector<uint8_t> px(static_cast<size_t>(w) * h * 3, 0);
+            std::fill(px.begin(), px.begin() + static_cast<ptrdiff_t>(px.size() / 2), uint8_t{255});
+            fr->WritePixels(h, w * 3, static_cast<UINT>(px.size()), px.data());
+        } else {
+            WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+            fr->SetPixelFormat(&fmt);
+            std::vector<uint8_t> px(static_cast<size_t>(w) * h * 4, 200);
+            fr->WritePixels(h, w * 4, static_cast<UINT>(px.size()), px.data());
+        }
         fr->Commit();
         enc->Commit();
         HGLOBAL mem = nullptr;
@@ -378,6 +394,46 @@ std::vector<uint8_t> TestPng(uint32_t w, uint32_t h) {
     if (st) st->Release();
     if (f) f->Release();
     return out;
+}
+
+// Foto de celular: gravada deitada com a anotação de girar
+void TestPhotoOrientation() {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const std::filesystem::path p = std::filesystem::temp_directory_path() / ("gabcord-foto-" + std::to_string(GetCurrentProcessId()) + ".jpg");
+    const auto us = p.u8string();
+    const std::string path(us.begin(), us.end());
+    struct Case { uint16_t orientation; bool portrait; int white_x, white_y; }; // canto branco depois de girar (0 a 1)
+    bool preview_ok = true, crop_ok = true, dib_ok = true;
+    for (const Case& c : {Case{1, false, 0, 0}, Case{3, false, 0, 1}, Case{6, true, 1, 0}, Case{8, true, 0, 0}}) {
+        const std::vector<uint8_t> jpg = TestPng(1600, 800, c.orientation);
+        std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(jpg.data()), static_cast<std::streamsize>(jpg.size()));
+        const auto right = [&](const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h) {
+            if ((h > w) != c.portrait || rgba.size() < static_cast<size_t>(w) * h * 4) return false;
+            const auto px = [&](int cx, int cy) { // perto do canto pedido
+                const uint32_t x = cx ? w - 1 - w / 8 : w / 8, y = cy ? h - 1 - h / 8 : h / 8;
+                return rgba[(static_cast<size_t>(y) * w + x) * 4];
+            };
+            const int bx = c.portrait ? 1 - c.white_x : c.white_x, by = c.portrait ? c.white_y : 1 - c.white_y;
+            return px(c.white_x, c.white_y) > 240 && px(bx, by) < 15;
+        };
+        std::vector<uint8_t> up;
+        DecodedMedia dec;
+        preview_ok = preview_ok && PrepareChatPreviewForUpload(path, up) && DecodeChatPreviewBytes(up.data(), up.size(), dec) &&
+                     std::max(dec.width, dec.height) == 640 && right(dec.frames[0].rgba, dec.frames[0].width, dec.frames[0].height);
+        CropSourceImage crop;
+        std::string err;
+        crop_ok = crop_ok && LoadImageForCropPreview(path, crop, err) && right(crop.preview_rgba, crop.preview_width, crop.preview_height);
+        const std::vector<uint8_t> dib = ImageBytesToDib(jpg.data(), jpg.size());
+        BITMAPINFOHEADER hd{};
+        if (dib.size() > sizeof(hd)) std::memcpy(&hd, dib.data(), sizeof(hd));
+        dib_ok = dib_ok && (hd.biHeight > hd.biWidth) == c.portrait;
+    }
+    RCHECK(preview_ok, "Foto de celular: a miniatura do chat sai em pé");
+    RCHECK(crop_ok, "Foto de celular: a foto de perfil abre em pé");
+    RCHECK(dib_ok, "Foto de celular: copiada em pé");
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+    if (SUCCEEDED(com)) CoUninitialize();
 }
 
 void TestPreviewWorker() {
@@ -1072,6 +1128,7 @@ int RunRecursosTests() {
     TestChatPreviewCache();
     TestChatTextSelection();
     TestEmojiNames();
+    TestPhotoOrientation();
     TestPreviewWorker();
     TestClipboard();
     TestAttachments();

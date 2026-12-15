@@ -230,6 +230,70 @@ void ApplyCircularAlphaMask(std::vector<uint8_t>& rgba, uint32_t w, uint32_t h) 
     }
 }
 
+// Foto de celular é gravada deitada, com uma anotação (EXIF) dizendo para girar. Sem ler isso ela aparecia de lado
+void OrientPixels(std::vector<uint8_t>& px, uint32_t& w, uint32_t& h, uint32_t orientation) {
+    if (orientation < 2 || orientation > 8) return;
+    const bool swap = orientation >= 5;
+    const uint32_t nw = swap ? h : w, nh = swap ? w : h;
+    std::vector<uint8_t> out(px.size());
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            uint32_t nx = x, ny = y;
+            switch (orientation) {
+                case 2: nx = w - 1 - x; break;
+                case 3: nx = w - 1 - x; ny = h - 1 - y; break;
+                case 4: ny = h - 1 - y; break;
+                case 5: nx = y; ny = x; break;
+                case 6: nx = h - 1 - y; ny = x; break;
+                case 7: nx = h - 1 - y; ny = w - 1 - x; break;
+                default: nx = y; ny = w - 1 - x; break;
+            }
+            std::memcpy(out.data() + (static_cast<size_t>(ny) * nw + nx) * 4u, px.data() + (static_cast<size_t>(y) * w + x) * 4u, 4);
+        }
+    }
+    px.swap(out);
+    w = nw;
+    h = nh;
+}
+
+// Pixels RGBA da foto já em pé, com o lado maior em até max_side. Reduz lendo por faixas: abrir uma foto de
+// 48 megapixels inteira pedia 190 MB de uma vez
+bool LoadUprightRgba(IWICImagingFactory* factory, IWICBitmapFrameDecode* frame, uint32_t max_side,
+                     uint32_t& w, uint32_t& h, std::vector<uint8_t>& px) {
+    UINT sw = 0, sh = 0;
+    if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0 || sw > 32768 || sh > 32768) return false;
+    uint32_t orientation = 1;
+    {
+        ComPtr<IWICMetadataQueryReader> meta;
+        if (SUCCEEDED(frame->GetMetadataQueryReader(meta.Put())) && meta) ReadMetadataUInt(meta.p, L"/app1/ifd/{ushort=274}", orientation);
+    }
+    w = sw;
+    h = sh;
+    if (sw > max_side || sh > max_side) {
+        const double sc = static_cast<double>(max_side) / std::max(sw, sh);
+        w = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(sw * sc)), 1u, max_side);
+        h = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(sh * sc)), 1u, max_side);
+    }
+    ComPtr<IWICFormatConverter> pre, conv;
+    ComPtr<IWICBitmapScaler> scaler;
+    if (FAILED(factory->CreateFormatConverter(conv.Put()))) return false;
+    IWICBitmapSource* src = frame;
+    if (w != sw || h != sh) {
+        // Reduz com o alfa multiplicado: senão a borda do desenho transparente escurece
+        if (FAILED(factory->CreateFormatConverter(pre.Put())) || FAILED(factory->CreateBitmapScaler(scaler.Put())) ||
+            FAILED(pre->Initialize(frame, GUID_WICPixelFormat32bppPRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)) ||
+            FAILED(scaler->Initialize(pre.p, w, h, WICBitmapInterpolationModeFant))) {
+            return false;
+        }
+        src = scaler.p;
+    }
+    if (FAILED(conv->Initialize(src, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) return false;
+    px.resize(static_cast<size_t>(w) * h * 4u);
+    if (FAILED(conv->CopyPixels(nullptr, w * 4u, static_cast<UINT>(px.size()), px.data()))) return false;
+    OrientPixels(px, w, h, orientation);
+    return true;
+}
+
 bool EncodeRgbaToPngBytes(IWICImagingFactory* factory, const uint8_t* rgba, uint32_t w, uint32_t h,
                           std::vector<uint8_t>& out_png) {
     if (!factory || !rgba || w == 0 || h == 0) return false;
@@ -656,19 +720,15 @@ std::vector<uint8_t> ImageBytesToDib(const uint8_t* bytes, size_t len) {
     ComPtr<IWICStream> stream;
     ComPtr<IWICBitmapDecoder> decoder;
     ComPtr<IWICBitmapFrameDecode> frame;
-    ComPtr<IWICFormatConverter> conv;
-    UINT w = 0, h = 0;
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> px;
     if (FAILED(factory->CreateStream(stream.Put())) ||
         FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(bytes), static_cast<DWORD>(len))) ||
         FAILED(factory->CreateDecoderFromStream(stream.p, nullptr, WICDecodeMetadataCacheOnDemand, decoder.Put())) ||
-        FAILED(decoder->GetFrame(0, frame.Put())) || FAILED(factory->CreateFormatConverter(conv.Put())) ||
-        FAILED(conv->Initialize(frame.p, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)) ||
-        FAILED(conv->GetSize(&w, &h)) || w == 0 || h == 0 || w > 8192 || h > 8192) {
+        FAILED(decoder->GetFrame(0, frame.Put())) || !LoadUprightRgba(factory.p, frame.p, 8192u, w, h, px)) {
         return {};
     }
     const size_t stride = static_cast<size_t>(w) * 4u;
-    std::vector<uint8_t> px(stride * h);
-    if (FAILED(conv->CopyPixels(nullptr, static_cast<UINT>(stride), static_cast<UINT>(px.size()), px.data()))) return {};
 
     std::vector<uint8_t> dib(sizeof(BITMAPINFOHEADER) + px.size());
     BITMAPINFOHEADER hdr{};
@@ -685,7 +745,7 @@ std::vector<uint8_t> ImageBytesToDib(const uint8_t* bytes, size_t len) {
         uint8_t* dst = dib.data() + sizeof(hdr) + stride * (h - 1 - y);
         for (UINT x = 0; x < w; ++x, src += 4, dst += 4) {
             const uint32_t a = src[3];
-            for (int c = 0; c < 3; ++c) dst[c] = static_cast<uint8_t>((src[c] * a + 255u * (255u - a) + 127u) / 255u);
+            for (int c = 0; c < 3; ++c) dst[c] = static_cast<uint8_t>((src[2 - c] * a + 255u * (255u - a) + 127u) / 255u);
             dst[3] = 255;
         }
     }
@@ -749,31 +809,9 @@ bool PrepareChatPreviewForUpload(const std::string& utf8_path, std::vector<uint8
     ComPtr<IWICBitmapFrameDecode> frame;
     if (FAILED(decoder->GetFrame(0, frame.Put())) || !frame) return false;
 
-    UINT sw = 0, sh = 0;
-    if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0 || sw > 16384 || sh > 16384) return false;
-
-    ComPtr<IWICFormatConverter> conv;
-    if (FAILED(factory->CreateFormatConverter(conv.Put())) || !conv) return false;
-    if (FAILED(conv->Initialize(frame.p, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
-                                nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-        return false;
-    }
-    std::vector<uint8_t> src_rgba(static_cast<size_t>(sw) * sh * 4u);
-    if (FAILED(conv->CopyPixels(nullptr, sw * 4u, static_cast<UINT>(src_rgba.size()), src_rgba.data()))) {
-        return false;
-    }
-
-    constexpr uint32_t kMaxPreviewDim = 640u;
-    uint32_t tw = sw, th = sh;
-    if (tw > kMaxPreviewDim || th > kMaxPreviewDim) {
-        double scale = std::min(static_cast<double>(kMaxPreviewDim) / static_cast<double>(tw),
-                                static_cast<double>(kMaxPreviewDim) / static_cast<double>(th));
-        tw = std::max<uint32_t>(1u, static_cast<uint32_t>(std::round(tw * scale)));
-        th = std::max<uint32_t>(1u, static_cast<uint32_t>(std::round(th * scale)));
-    }
-    std::vector<uint8_t> resized;
-    CoverCropResizeRgba(src_rgba.data(), sw, sh, tw, th, resized);
-    return EncodeRgbaToPngBytes(factory.p, resized.data(), tw, th, out_bytes);
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> px;
+    return LoadUprightRgba(factory.p, frame.p, 640u, w, h, px) && EncodeRgbaToPngBytes(factory.p, px.data(), w, h, out_bytes);
 }
 
 bool PrepareProfileMediaForUpload(const std::string& utf8_path, bool is_banner,
@@ -837,26 +875,10 @@ bool PrepareProfileMediaForUpload(const std::string& utf8_path, bool is_banner,
         return false;
     }
 
-    UINT sw = 0, sh = 0;
-    if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0 || sw > 16384 || sh > 16384) {
-        out_error = "Dimensões de imagem inválidas.";
-        return false;
-    }
-
-    ComPtr<IWICFormatConverter> conv;
-    if (FAILED(factory->CreateFormatConverter(conv.Put())) || !conv) {
-        out_error = "Falha ao converter imagem.";
-        return false;
-    }
-    if (FAILED(conv->Initialize(frame.p, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
-                                nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-        out_error = "Falha ao converter pixels da imagem.";
-        return false;
-    }
-
-    std::vector<uint8_t> src_rgba(static_cast<size_t>(sw) * sh * 4);
-    if (FAILED(conv->CopyPixels(nullptr, sw * 4, static_cast<UINT>(src_rgba.size()), src_rgba.data()))) {
-        out_error = "Falha ao ler pixels da imagem.";
+    uint32_t sw = 0, sh = 0;
+    std::vector<uint8_t> src_rgba;
+    if (!LoadUprightRgba(factory.p, frame.p, 4096u, sw, sh, src_rgba)) {
+        out_error = "Não deu para ler esta imagem.";
         return false;
     }
 
@@ -918,26 +940,10 @@ bool LoadImageForCropPreview(const std::string& utf8_path, CropSourceImage& out,
         return false;
     }
 
-    UINT sw = 0, sh = 0;
-    if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0 || sw > 16384 || sh > 16384) {
-        out_error = "Dimensões de imagem inválidas.";
-        return false;
-    }
-
-    ComPtr<IWICFormatConverter> conv;
-    if (FAILED(factory->CreateFormatConverter(conv.Put())) || !conv) {
-        out_error = "Falha ao converter imagem.";
-        return false;
-    }
-    if (FAILED(conv->Initialize(frame.p, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
-                                nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-        out_error = "Falha ao converter pixels da imagem.";
-        return false;
-    }
-
-    std::vector<uint8_t> src_rgba(static_cast<size_t>(sw) * sh * 4u);
-    if (FAILED(conv->CopyPixels(nullptr, sw * 4u, static_cast<UINT>(src_rgba.size()), src_rgba.data()))) {
-        out_error = "Falha ao ler pixels da imagem.";
+    uint32_t sw = 0, sh = 0;
+    std::vector<uint8_t> src_rgba;
+    if (!LoadUprightRgba(factory.p, frame.p, 4096u, sw, sh, src_rgba)) {
+        out_error = "Não deu para ler esta imagem.";
         return false;
     }
 
@@ -1135,24 +1141,10 @@ bool PrepareProfileMediaForUploadCropped(const std::string& utf8_path, bool is_b
         out_error = "Imagem corrompida.";
         return false;
     }
-    UINT sw = 0, sh = 0;
-    if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0 || sw > 16384 || sh > 16384) {
-        out_error = "Dimensões de imagem inválidas.";
-        return false;
-    }
-    ComPtr<IWICFormatConverter> conv;
-    if (FAILED(factory->CreateFormatConverter(conv.Put())) || !conv) {
-        out_error = "Falha ao converter imagem.";
-        return false;
-    }
-    if (FAILED(conv->Initialize(frame.p, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
-                                nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-        out_error = "Falha ao converter pixels da imagem.";
-        return false;
-    }
-    std::vector<uint8_t> src_rgba(static_cast<size_t>(sw) * sh * 4u);
-    if (FAILED(conv->CopyPixels(nullptr, sw * 4u, static_cast<UINT>(src_rgba.size()), src_rgba.data()))) {
-        out_error = "Falha ao ler pixels da imagem.";
+    uint32_t sw = 0, sh = 0;
+    std::vector<uint8_t> src_rgba;
+    if (!LoadUprightRgba(factory.p, frame.p, 4096u, sw, sh, src_rgba)) {
+        out_error = "Não deu para ler esta imagem.";
         return false;
     }
 
