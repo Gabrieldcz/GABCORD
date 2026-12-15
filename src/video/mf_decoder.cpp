@@ -332,19 +332,46 @@ bool MfVideoDecoder::DecodeInto(const uint8_t* annexb_data, size_t len, uint64_t
     buf->Release();
     sample->SetSampleTime(static_cast<LONGLONG>(pts_100ns));
 
-    HRESULT hr = mft_->ProcessInput(0, sample, 0);
-    if (hr == MF_E_NOTACCEPTING) {
-        // Esvazia primeiro e depois tenta de novo
-        std::vector<DecodedNv12Frame> dummy;
-        MFT_OUTPUT_DATA_BUFFER odb{};
-        DWORD status = 0;
-        if (SUCCEEDED(mft_->ProcessOutput(0, 1, &odb, &status))) {
+    // Esvazia todos os quadros decodificados já prontos
+    auto drain_outputs = [&]() {
+        while (true) {
+            MFT_OUTPUT_DATA_BUFFER odb{};
+            odb.dwStreamID = 0;
+            IMFSample* alloc_sample = nullptr;
+
+            if (!output_provides_samples_) {
+                // Decodificador de CPU: a mesma amostra de saída serve para todos os quadros (antes ~3 MB novos por quadro)
+                MFT_OUTPUT_STREAM_INFO osi{};
+                mft_->GetOutputStreamInfo(0, &osi);
+                DWORD need_bytes = std::max<DWORD>(osi.cbSize, coded_w_ * coded_h_ * 3 / 2 + 4096);
+                alloc_sample = GetSoftwareOutputSample(need_bytes);
+                odb.pSample = alloc_sample;
+            }
+
+            DWORD status = 0;
+            const HRESULT ohr = mft_->ProcessOutput(0, 1, &odb, &status);
+            if (odb.pEvents) odb.pEvents->Release();
+
+            if (ohr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                if (!ConfigureOutputType()) break;
+                continue;
+            }
+            if (ohr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(ohr)) {
+                break;
+            }
+
             if (odb.pSample) {
                 if (ExtractNv12Sample(odb.pSample, next_slot())) ++out_count;
-                odb.pSample->Release();
+                if (odb.pSample != alloc_sample) odb.pSample->Release(); // a amostra reaproveitada continua nossa
             }
-            if (odb.pEvents) odb.pEvents->Release();
         }
+    };
+
+    HRESULT hr = mft_->ProcessInput(0, sample, 0);
+    if (hr == MF_E_NOTACCEPTING) {
+        // Esvazia primeiro e depois tenta de novo. Antes o esvaziamento ia sem amostra de saída, o que o
+        // decodificador de CPU recusa: o quadro novo era perdido e a imagem quebrava até o próximo quadro-chave.
+        drain_outputs();
         hr = mft_->ProcessInput(0, sample, 0);
     }
     sample->Release();
@@ -352,39 +379,7 @@ bool MfVideoDecoder::DecodeInto(const uint8_t* annexb_data, size_t len, uint64_t
         return false;
     }
 
-    // Esvazia todos os quadros decodificados já prontos
-    while (true) {
-        MFT_OUTPUT_DATA_BUFFER odb{};
-        odb.dwStreamID = 0;
-        IMFSample* alloc_sample = nullptr;
-
-        if (!output_provides_samples_) {
-            // Decodificador de CPU: a mesma amostra de saída serve para todos os quadros (antes ~3 MB novos por quadro)
-            MFT_OUTPUT_STREAM_INFO osi{};
-            mft_->GetOutputStreamInfo(0, &osi);
-            DWORD need_bytes = std::max<DWORD>(osi.cbSize, coded_w_ * coded_h_ * 3 / 2 + 4096);
-            alloc_sample = GetSoftwareOutputSample(need_bytes);
-            odb.pSample = alloc_sample;
-        }
-
-        DWORD status = 0;
-        hr = mft_->ProcessOutput(0, 1, &odb, &status);
-        if (odb.pEvents) odb.pEvents->Release();
-
-        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-            if (!ConfigureOutputType()) break;
-            continue;
-        }
-        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(hr)) {
-            break;
-        }
-
-        if (odb.pSample) {
-            if (ExtractNv12Sample(odb.pSample, next_slot())) ++out_count;
-            if (odb.pSample != alloc_sample) odb.pSample->Release(); // a amostra reaproveitada continua nossa
-        }
-    }
-
+    drain_outputs();
     return true;
 }
 
