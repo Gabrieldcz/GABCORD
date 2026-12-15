@@ -201,8 +201,11 @@ const uint32_t kAccentSwatches[8] = {
     0x5865F2, 0x23A55A, 0x0EA5E9, 0x9333EA, 0xE11D48, 0xEA580C, 0xCA8A04, 0x0D9488
 };
 
+// Modo leve: sem as sombras (três retângulos grandes com transparência por janela, cartão e barra)
+bool g_sem_sombras = false;
+
 void DrawSoftShadow(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding, float scale = 1.0f) {
-    if (!dl) return;
+    if (!dl || g_sem_sombras) return;
     const float offsets[3] = { 3.0f * scale, 7.0f * scale, 13.0f * scale };
     const int alphas[3]    = { 58, 34, 16 };
     for (int i = 2; i >= 0; --i) {
@@ -2964,6 +2967,7 @@ void AppUI::Render() {
     // Sincroniza o congelamento de GIF em modo econômico e atualiza sozinho as listas de dispositivos de áudio no hot-plug USB/Bluetooth
     modo_leve_ui_ = core_->ModoLeveAtivo();
     media_cache_.SetFreezeAnimations(modo_leve_ui_);
+    g_sem_sombras = modo_leve_ui_;
     if (core_->Config().ui_theme != applied_theme_) {
         ApplyThemeColors(core_->Config().ui_theme);
     }
