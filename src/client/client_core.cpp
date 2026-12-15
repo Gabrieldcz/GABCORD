@@ -3165,6 +3165,9 @@ void ClientCore::AuthCancelGoogleLogin() {
 void ClientCore::AuthLogout() {
     AuthCancelGoogleLogin();
     StopEmailConfirmListener();
+    // Espera o login em andamento: terminando depois daqui, ele entrava de novo na conta que acabou de sair
+    google_oauth_thread_.Join();
+    cloud_auth_thread_.Join();
     StopCloudFriendsLoop();
     LeaveVoiceChannel();
     if (net_running_.load()) {

@@ -557,6 +557,28 @@ void TestLogoutWithDeadNetwork() {
     }
 }
 
+void TestShutdownDuringLogin() {
+    SetSupabaseMockForTests([](const std::string&, const std::string& p, const std::string&) {
+        SupabaseMockReply r;
+        if (p.find("/auth/v1/token") != std::string::npos) {
+            Sleep(250); // a resposta chega com o app já fechando
+            r.body = R"({"access_token":"t","refresh_token":"r","expires_in":3600,"user":{"id":"a1","email":"ana@exemplo.com","email_confirmed_at":"2025-01-01"}})";
+        } else {
+            r.body = "[]";
+        }
+        return r;
+    });
+    {
+        ClientCore c;
+        c.AuthLogin("ana@exemplo.com", "senha");
+        Sleep(50);
+        c.AuthLogout();
+        NCHECK(RedeTeste::Uuid(c).empty() && !c.GetSnapshotPtr()->authenticated,
+               "Nuvem: login que termina durante o sair da conta não entra de novo sozinho");
+    }
+    SetSupabaseMockForTests({});
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -585,5 +607,6 @@ int RunNucleoTests() {
     TestBackgroundWriter();
     TestControlSender();
     TestLogoutWithDeadNetwork();
+    TestShutdownDuringLogin();
     return g_nuc_failures;
 }
