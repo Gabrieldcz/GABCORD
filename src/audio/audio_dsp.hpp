@@ -141,6 +141,7 @@ public:
     bool InitEncoder(int channels, int bitrate_bps, bool music_mode);
     bool InitDecoder(int channels);
     void SetBitrate(int bitrate_bps);
+    void SetComplexity(int complexity); // 0..10: mais baixo = menos CPU
     void SetExpectedPacketLoss(int loss_pct);
     int ExpectedPacketLoss() const { return expected_loss_pct_; }
 
@@ -155,6 +156,7 @@ private:
     OpusDecoder* dec_ = nullptr;
     int channels_ = 1;
     int expected_loss_pct_ = 0;
+    int complexity_ = 5;
 };
 
 } // namespace velox

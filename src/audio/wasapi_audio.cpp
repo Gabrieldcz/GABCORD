@@ -1051,6 +1051,8 @@ AudioEngine::Health AudioEngine::GetHealth() const {
     h.voice_missing = health_.voice_missing.load(std::memory_order_relaxed);
     h.voice_backlog_max = health_.voice_backlog_max.load(std::memory_order_relaxed);
     h.capture_frames = health_.capture_frames.load(std::memory_order_relaxed);
+    h.capture_cost_us = capture_cost_us_.load(std::memory_order_relaxed);
+    h.capture_guard = capture_guard_.load(std::memory_order_relaxed);
     h.capture_glitches = health_.capture_glitches.load(std::memory_order_relaxed);
     return h;
 }
@@ -1078,6 +1080,9 @@ void AudioEngine::CaptureLoop() {
     AudioEngineSettings cfg;
     PacketCallback cb;
     uint32_t cfg_version = 0;
+    DspGuard guard; // corta qualidade do microfone quando o PC não dá conta de tratar 20 ms em bem menos que 20 ms
+    int guard_level = DspGuard::kFull;
+    VoiceDspConfig dsp_cfg;
 
     while (running_.load()) {
         // Standby com zero CPU: fora de call de voz, sem teste de microfone e sem gravar mensagem de voz, libera a captura WASAPI por completo!
@@ -1203,6 +1208,7 @@ void AudioEngine::CaptureLoop() {
         CaptureConvertState conv_state{};
         int trailing_silence = 0;
         int muted_speech_frames = 0;
+        uint32_t burst_frames = 0; // quadros tratados sem a fila do aparelho esvaziar (= atraso acumulado)
         bool was_muted = false;
         bool first_packet = true; // o primeiro pacote depois do Start sempre vem marcado como descontínuo
         bool dev_failed = false; // o aparelho deu erro (desconectado, driver travou): reabre com uma pausa curta
@@ -1216,6 +1222,7 @@ void AudioEngine::CaptureLoop() {
             }
 
             if (pkt_len == 0) {
+                burst_frames = 0;
                 if (use_event && cap_event) {
                     WaitForSingleObject(cap_event, 35);
                 } else {
@@ -1251,6 +1258,7 @@ void AudioEngine::CaptureLoop() {
 
                 size_t rd = 0; // quadros saem do começo sem mover a fila a cada 20 ms; compacta uma vez no fim
                 while (pcm_accum.size() - rd >= static_cast<size_t>(kAudioFrameSamples)) {
+                    const auto cost_t0 = std::chrono::steady_clock::now();
                     float* frame = pcm_accum.data() + rd;
                     const uint32_t sv = settings_version_.load(std::memory_order_acquire);
                     if (sv != cfg_version) {
@@ -1324,7 +1332,9 @@ void AudioEngine::CaptureLoop() {
                         muted_speech_frames = 0;
                         speaking_while_muted_.store(false);
                         if (was_muted) dsp->ResumeAfterMute();
-                        dsp->ProcessFrame(frame, kAudioFrameSamples, cfg.dsp,
+                        dsp_cfg = cfg.dsp;
+                        if (guard_level >= DspGuard::kNoDenoise) dsp_cfg.noise_suppression_enabled = false;
+                        dsp->ProcessFrame(frame, kAudioFrameSamples, dsp_cfg,
                                           ptt_down, level_db, voice_active);
                     }
 
@@ -1385,6 +1395,15 @@ void AudioEngine::CaptureLoop() {
 
                     health_.capture_frames.fetch_add(1, std::memory_order_relaxed);
                     rd += static_cast<size_t>(kAudioFrameSamples);
+                    if (!is_muted) {
+                        const float cost_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - cost_t0).count();
+                        guard_level = guard.OnFrame(cost_ms, ++burst_frames * 20u, NowSteadyMs());
+                        encoder->SetComplexity(guard_level >= DspGuard::kLightCodec ? 1 : 5);
+                        const uint32_t us = static_cast<uint32_t>(cost_ms * 1000.0f);
+                        const uint32_t avg = capture_cost_us_.load(std::memory_order_relaxed);
+                        capture_cost_us_.store(avg - avg / 16u + us / 16u, std::memory_order_relaxed);
+                        capture_guard_.store(static_cast<uint32_t>(guard_level), std::memory_order_relaxed);
+                    }
                 }
                 if (rd > 0) pcm_accum.erase(pcm_accum.begin(), pcm_accum.begin() + static_cast<ptrdiff_t>(rd));
 

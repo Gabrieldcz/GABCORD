@@ -9,6 +9,7 @@
 #include "audio/recent_voice_table.hpp"
 #include "audio/render_queue.hpp"
 #include "audio/jitter_buffer.hpp"
+#include "audio/dsp_guard.hpp"
 #include "video/mf_decoder.hpp"
 #include "video/mf_encoder.hpp"
 
@@ -396,6 +397,26 @@ void TestDenoiseToggleNoClick() {
     MCHECK(troca <= normal * 1.25f, "Supressão de ruído: ligar e desligar no meio da fala não estala");
 }
 
+void TestDspGuard() {
+    DspGuard g;
+    uint32_t t = 1000;
+    const auto roda = [&](float custo, uint32_t fila, int ms) {
+        for (int i = 0; i < ms; i += 20, t += 20) g.OnFrame(custo, fila, t);
+        return g.level();
+    };
+    const bool normal = roda(1.0f, 0, 5000) == DspGuard::kFull;
+    g.OnFrame(60.0f, 0, t); // um pico solto (a thread perdeu a CPU uma vez)
+    const bool pico = roda(1.0f, 0, 1000) == DspGuard::kFull;
+    const bool cortou = roda(18.0f, 0, 2000) == DspGuard::kNoDenoise;
+    const bool segurou = roda(1.0f, 0, 5000) == DspGuard::kNoDenoise;
+    const bool voltou = roda(1.0f, 0, 30000) == DspGuard::kFull;
+    // Piora assim que devolve: a próxima volta demora o dobro
+    roda(18.0f, 0, 2000);
+    const bool dobrou = roda(1.0f, 0, 15000) == DspGuard::kNoDenoise;
+    MCHECK(normal && pico && cortou && segurou && voltou && dobrou,
+           "Microfone: corta qualidade só com sobrecarga de verdade e devolve sem ficar indo e voltando");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -417,6 +438,7 @@ int RunMidiaTests() {
     TestBacklogRecovery();
     TestJitterCushion();
     TestDenoiseToggleNoClick();
+    TestDspGuard();
     return g_midia_failures;
 }
 

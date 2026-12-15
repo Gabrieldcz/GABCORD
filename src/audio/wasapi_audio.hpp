@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/audio_dsp.hpp"
+#include "audio/dsp_guard.hpp"
 #include "audio/jitter_buffer.hpp"
 #include "audio/recent_voice_table.hpp"
 #include "audio/render_queue.hpp"
@@ -157,6 +158,8 @@ public:
         uint32_t voice_missing = 0;     // quadros em que a pessoa falava e não saiu nada
         uint32_t voice_backlog_max = 0; // maior fila de pacotes de uma pessoa (atraso = 20 ms cada)
         uint32_t capture_frames = 0;    // quadros do microfone processados
+        uint32_t capture_cost_us = 0;   // tempo médio para tratar e codificar um quadro do microfone
+        uint32_t capture_guard = 0;     // 0 = qualidade total, 1 = Opus leve, 2 = sem supressão de ruído (PC afogado)
         uint32_t capture_glitches = 0;  // trechos do microfone perdidos porque a captura não acordou a tempo
     };
     Health GetHealth() const;
@@ -232,6 +235,8 @@ private:
         std::atomic<uint32_t> render_frames{0}, render_underruns{0}, render_max_gap_ms{0}, voice_ok{0}, voice_concealed{0},
             voice_missing{0}, voice_backlog_max{0}, capture_frames{0}, capture_glitches{0};
     };
+    std::atomic<uint32_t> capture_cost_us_{0};
+    std::atomic<uint32_t> capture_guard_{0};
     HealthCounters health_;
     std::atomic<uint32_t> render_queue_ms_{RenderQueuePolicy::kBaseMs};
 

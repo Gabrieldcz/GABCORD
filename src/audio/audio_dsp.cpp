@@ -374,7 +374,8 @@ bool OpusCodec::InitEncoder(int channels, int bitrate_bps, bool music_mode) {
     opus_encoder_ctl(enc_, OPUS_SET_BITRATE(std::clamp(bitrate_bps, 24000, 256000)));
     opus_encoder_ctl(enc_, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_FULLBAND));
     // Complexidade 5 (voz) / 6 (música) reduz ~35-40% da CPU do encode Opus mantendo a fidelidade fullband nítida de 48kHz
-    opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(music_mode ? 6 : 5));
+    complexity_ = music_mode ? 6 : 5;
+    opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(complexity_));
     opus_encoder_ctl(enc_, OPUS_SET_INBAND_FEC(1));
     expected_loss_pct_ = music_mode ? 5 : 6;
     opus_encoder_ctl(enc_, OPUS_SET_PACKET_LOSS_PERC(expected_loss_pct_));
@@ -397,6 +398,14 @@ bool OpusCodec::InitDecoder(int channels) {
 void OpusCodec::SetBitrate(int bitrate_bps) {
     if (enc_) {
         opus_encoder_ctl(enc_, OPUS_SET_BITRATE(std::clamp(bitrate_bps, 24000, 256000)));
+    }
+}
+
+void OpusCodec::SetComplexity(int complexity) {
+    const int c = std::clamp(complexity, 0, 10);
+    if (enc_ && c != complexity_) {
+        complexity_ = c;
+        opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(c));
     }
 }
 

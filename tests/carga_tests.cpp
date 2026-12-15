@@ -189,10 +189,11 @@ AudioEngine::Health RodaCenario(const char* nome, int ms, bool com_jogo) {
 
     const uint32_t esperados = static_cast<uint32_t>(kPessoas * ms / 20); // o que as pessoas falaram de fato
     std::printf("  %-22s voz: %u de verdade, %u inventados, %u sem som (tocou %.1f%% do que foi falado) | fila máx %u ms | saída: %u quadros, "
-                "%u buracos, maior espera %u ms, fila %u ms | microfone: %u quadros, %u cortes\n",
+                "%u buracos, maior espera %u ms, fila %u ms | microfone: %u quadros, %u cortes, %.1f ms por quadro, proteção %u\n",
                 nome, h.voice_ok, h.voice_concealed, h.voice_missing,
                 100.0 * h.voice_ok / std::max(1u, esperados), h.voice_backlog_max * 20u,
-                h.render_frames, h.render_underruns, h.render_max_gap_ms, h.render_queue_ms, h.capture_frames, h.capture_glitches);
+                h.render_frames, h.render_underruns, h.render_max_gap_ms, h.render_queue_ms, h.capture_frames, h.capture_glitches,
+                h.capture_cost_us / 1000.0, h.capture_guard);
     return h;
 }
 
