@@ -49,6 +49,9 @@ public:
     VoiceDsp& operator=(const VoiceDsp&) = delete;
 
     void Reset();
+    // Ao sair do mudo: esquece os 10 ms de pre-roll, o gate e o estado dos filtros de antes do mudo (senão o pedaço da fala
+    // de quando você mutou sai no primeiro quadro). Mantém o RNNoise, o AGC e o piso de ruído já adaptados.
+    void ResumeAfterMute();
 
     // Processa in-place um quadro mono de 48kHz (960 amostras = 20ms).
     // Devolve o nível RMS pós-denoise em dBFS e se o gate de voz está aberto.

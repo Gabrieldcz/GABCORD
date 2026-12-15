@@ -5,6 +5,7 @@
 #include "audio/soundboard.hpp"
 #include "audio/voice_note.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <memory>
@@ -82,6 +83,30 @@ void TestSoundboardMixSaturation() {
     MCHECK(!mixer.HasActive(), "Soundboard na voz: efeito de um quadro termina e libera o mixer");
 }
 
+void TestDspResumeAfterMute() {
+    // Fala alta abre o gate; depois do mudo, o primeiro quadro (de silêncio) não pode trazer a fala de antes
+    VoiceDsp dsp;
+    VoiceDspConfig cfg{};
+    cfg.noise_suppression_enabled = false;
+    cfg.vad_threshold_db = -40.0f;
+    std::vector<float> frame(static_cast<size_t>(kAudioFrameSamples));
+    float db = 0.0f;
+    bool active = false;
+    for (int f = 0; f < 10; ++f) {
+        for (size_t i = 0; i < frame.size(); ++i) {
+            frame[i] = 0.3f * static_cast<float>(std::sin(2.0 * 3.14159265358979 * 300.0 * static_cast<double>(f * kAudioFrameSamples + static_cast<int>(i)) / kAudioSampleRate));
+        }
+        dsp.ProcessFrame(frame.data(), frame.size(), cfg, false, db, active);
+    }
+    const bool was_open = active;
+    dsp.ResumeAfterMute();
+    std::fill(frame.begin(), frame.end(), 0.0f);
+    dsp.ProcessFrame(frame.data(), frame.size(), cfg, false, db, active);
+    float peak = 0.0f;
+    for (float v : frame) peak = std::fmax(peak, std::fabs(v));
+    MCHECK(was_open && peak < 1e-4f && !active, "VoiceDsp: ao sair do mudo não vaza o pre-roll de antes do mudo");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -90,5 +115,6 @@ int RunMidiaTests() {
     TestSoftClip();
     TestVoiceNoteLoudPeaks();
     TestSoundboardMixSaturation();
+    TestDspResumeAfterMute();
     return g_midia_failures;
 }

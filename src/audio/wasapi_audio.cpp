@@ -1173,6 +1173,7 @@ void AudioEngine::CaptureLoop() {
         CaptureConvertState conv_state{};
         int trailing_silence = 0;
         int muted_speech_frames = 0;
+        bool was_muted = false;
 
         while (running_.load() && !restart_capture_.load() &&
                (call_active_.load() || mic_test_.load() || voice_note_recording_.load(std::memory_order_acquire))) {
@@ -1279,9 +1280,12 @@ void AudioEngine::CaptureLoop() {
                     } else {
                         muted_speech_frames = 0;
                         speaking_while_muted_.store(false);
+                        if (was_muted) dsp->ResumeAfterMute();
                         dsp->ProcessFrame(frame, kAudioFrameSamples, cfg.dsp,
                                           ptt_down, level_db, voice_active);
                     }
+
+                    was_muted = is_muted;
 
                     // Soundboard: entra DEPOIS do supressor de ruído/gate (para não ser cortado) e só fora da gravação de nota de voz
                     const bool sb_active = !rec_voice_note && call_active_.load() &&

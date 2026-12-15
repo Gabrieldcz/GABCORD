@@ -106,6 +106,20 @@ void VoiceDsp::Reset() {
     limiter_gain_ = 1.0f;
 }
 
+void VoiceDsp::ResumeAfterMute() {
+    // O estado dos filtros também é de antes do mudo: sem zerar, ele "toca" o rabo da fala antiga
+    hpf_.Reset();
+    eq_mud_.Reset();
+    eq_presence_.Reset();
+    eq_deess_.Reset();
+    preroll_.fill(0.0f);
+    gate_gain_ = 0.0f;
+    hold_remaining_ms_ = 0.0f;
+    gate_open_ = false;
+    comp_env_ = 0.0f;
+    limiter_gain_ = 1.0f;
+}
+
 void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& cfg,
                             bool ptt_pressed, float& out_level_db, bool& out_voice_active) {
     if (!samples || count == 0) {
