@@ -70,6 +70,8 @@ bool ExtractClipboardAttachments(HWND owner, std::vector<std::string>& out_utf8_
 // Parte transparente vira branco: quase nenhum programa entende transparência nesse formato. Vazio se não abrir.
 std::vector<uint8_t> ImageBytesToDib(const uint8_t* bytes, size_t len);
 // Põe na área de transferência a imagem do arquivo; sem arquivo (ou se ele não abrir), a dos bytes dados
+bool CopyTextToClipboard(HWND owner, const std::string& utf8);
+bool ClipboardHasAttachment(); // há print ou arquivo para colar como anexo? (texto que também vem como figura é texto)
 bool CopyImageToClipboard(HWND owner, const std::string& utf8_path, const std::vector<uint8_t>& fallback_bytes);
 
 // Carrega uma imagem ou GIF animado do disco e prepara bytes compactos prontos para a rede:

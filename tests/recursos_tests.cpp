@@ -6,6 +6,7 @@
 #include "client/wrapped_input.hpp"
 #include "client/chat_text.hpp"
 #include "client/media_cache.hpp"
+#include "common/app_paths.hpp"
 #include "common/chat_extras.hpp"
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"
@@ -18,7 +19,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
 #include <thread>
@@ -433,6 +436,103 @@ void TestPreviewWorker() {
     if (SUCCEEDED(com)) CoUninitialize();
 }
 
+// Uma "estação" do Windows só para o teste, com a própria área de transferência: copiar e colar de verdade, pelas
+// mesmas chamadas do app, sem encostar no que a pessoa tiver copiado
+struct PrivateClipboard {
+    HWINSTA old = GetProcessWindowStation();
+    HWINSTA mine = CreateWindowStationW(nullptr, 0, WINSTA_ALL_ACCESS, nullptr);
+    bool ok = mine && SetProcessWindowStation(mine) != FALSE;
+    ~PrivateClipboard() {
+        if (ok) SetProcessWindowStation(old);
+        if (mine) CloseWindowStation(mine);
+    }
+};
+
+void PutClipboard(UINT fmt, const void* data, size_t n) {
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, n);
+    std::memcpy(GlobalLock(mem), data, n);
+    GlobalUnlock(mem);
+    if (!SetClipboardData(fmt, mem)) GlobalFree(mem);
+}
+
+void TestClipboard() {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const DWORD owner_seq = GetClipboardSequenceNumber();
+    {
+        PrivateClipboard priv;
+        if (!priv.ok) {
+            std::printf("  (copiar e colar: o Windows não deixou abrir uma área separada; teste pulado)\n");
+        } else {
+            // Copiar foto: o que os outros programas leem (bitmap) tem o tamanho e a cor da foto
+            const std::vector<uint8_t> png = TestPng(37, 21);
+            RCHECK(CopyImageToClipboard(nullptr, "", png), "Copiar foto: foi para a área de transferência");
+            uint8_t blue = 0;
+            LONG w = 0, h = 0;
+            if (OpenClipboard(nullptr)) {
+                if (HANDLE d = GetClipboardData(CF_DIB)) {
+                    const auto* hd = static_cast<const BITMAPINFOHEADER*>(GlobalLock(d));
+                    w = hd->biWidth;
+                    h = hd->biHeight;
+                    blue = reinterpret_cast<const uint8_t*>(hd)[hd->biSize];
+                    GlobalUnlock(d);
+                }
+                CloseClipboard();
+            }
+            RCHECK(w == 37 && h == 21 && blue == 212, "Copiar foto: lida de volta igual"); // 200 com alfa 200 sobre branco
+            std::vector<std::string> paths;
+            RCHECK(ExtractClipboardAttachments(nullptr, paths) && paths.size() == 1, "Colar foto: vira um arquivo para enviar");
+            if (!paths.empty()) {
+                std::ifstream f(PathFromUtf8(paths[0]), std::ios::binary);
+                const std::vector<uint8_t> back((std::istreambuf_iterator<char>(f)), {});
+                f.close();
+                DecodedMedia dec;
+                RCHECK(DecodeChatPreviewBytes(back.data(), back.size(), dec) && dec.width == 37 && dec.height == 21 &&
+                           dec.frames[0].rgba[0] == 212 && dec.frames[0].rgba[3] == 255,
+                       "Colar foto: o arquivo é a mesma foto");
+                std::error_code ec;
+                std::filesystem::remove(PathFromUtf8(paths[0]), ec);
+            }
+
+            // Outro programa (gerenciador de área de transferência) segurando por um instante não derruba a cópia
+            std::thread holder([] {
+                if (OpenClipboard(nullptr)) {
+                    Sleep(60);
+                    CloseClipboard();
+                }
+            });
+            Sleep(20);
+            const bool copied = CopyTextToClipboard(nullptr, "ação 🎮 \"ok\"");
+            holder.join();
+            std::string text;
+            if (OpenClipboard(nullptr)) {
+                if (HANDLE d = GetClipboardData(CF_UNICODETEXT)) {
+                    const std::wstring ws = static_cast<const wchar_t*>(GlobalLock(d));
+                    text.resize(ws.size() * 4);
+                    text.resize(static_cast<size_t>(WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), text.data(),
+                                                                        static_cast<int>(text.size()), nullptr, nullptr)));
+                    GlobalUnlock(d);
+                }
+                CloseClipboard();
+            }
+            RCHECK(copied && text == "ação 🎮 \"ok\"", "Copiar texto: espera o outro programa soltar e sai com acento e emoji");
+
+            // Célula do Excel e trecho do Word vêm como texto E como figura: no chat é texto
+            const std::vector<uint8_t> dib = ImageBytesToDib(png.data(), png.size());
+            if (OpenClipboard(nullptr)) {
+                EmptyClipboard();
+                PutClipboard(CF_UNICODETEXT, L"42", sizeof(L"42"));
+                PutClipboard(CF_DIB, dib.data(), dib.size());
+                CloseClipboard();
+            }
+            RCHECK(!ClipboardHasAttachment(), "Colar: texto copiado do Excel não vira foto");
+            CopyImageToClipboard(nullptr, "", png);
+            RCHECK(ClipboardHasAttachment(), "Colar: print continua virando foto");
+        }
+    }
+    RCHECK(GetClipboardSequenceNumber() == owner_seq, "Copiar e colar: a área de transferência da pessoa não foi tocada");
+    if (SUCCEEDED(com)) CoUninitialize();
+}
+
 void TestImageToDib() {
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     // GIF 2x2 de uma cor (a 1ª da paleta, vermelho)
@@ -844,6 +944,7 @@ int RunRecursosTests() {
     TestChatTextSelection();
     TestEmojiNames();
     TestPreviewWorker();
+    TestClipboard();
     TestImageToDib();
     TestFullDate();
     TestWrapSelection();

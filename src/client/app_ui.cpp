@@ -7369,7 +7369,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     // Trata o Ctrl+V colando prints (CF_DIB) ou arquivos (CF_HDROP) no chat
     if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_V, false) &&
         !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
-        if (IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(CF_HDROP)) {
+        if (ClipboardHasAttachment()) {
             std::vector<std::string> clip_paths;
             if (ExtractClipboardAttachments(hwnd_, clip_paths) && !clip_paths.empty()) {
                 HandleDroppedFiles(clip_paths);

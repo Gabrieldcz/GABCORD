@@ -1,6 +1,7 @@
 #include "client/app_ui.hpp"
 #include "client/app_updater.hpp"
 #include "client/client_core.hpp"
+#include "client/media_cache.hpp"
 #include "client/theme_icon_gen.hpp"
 #include "common/app_paths.hpp"
 #include "common/app_version.hpp"
@@ -599,6 +600,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 
     ImGui_ImplWin32_Init(hwnd);
+    // O copiar do ImGui desiste na hora se outro programa estiver com a área de transferência aberta
+    ImGui::GetPlatformIO().Platform_SetClipboardTextFn = [](ImGuiContext*, const char* text) {
+        velox::CopyTextToClipboard(static_cast<HWND>(ImGui::GetMainViewport()->PlatformHandleRaw), text ? text : "");
+    };
     ImGui_ImplDX11_Init(g_d3d_device, g_d3d_ctx);
 
     velox::ClientCore core;

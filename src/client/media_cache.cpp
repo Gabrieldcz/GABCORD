@@ -530,9 +530,42 @@ bool SaveFileAsDialog(HWND owner, const std::string& default_filename, std::stri
     return !out_utf8_path.empty();
 }
 
+// O histórico do Windows e os gerenciadores de área de transferência seguram ela por um instante a cada cópia
+static bool OpenClipboardRetry(HWND owner) {
+    for (int i = 0; i < 15; ++i) {
+        if (OpenClipboard(owner)) return true;
+        Sleep(10);
+    }
+    return false;
+}
+
+bool CopyTextToClipboard(HWND owner, const std::string& utf8) {
+    const std::wstring ws = Utf8ToWide(utf8);
+    const size_t bytes = (ws.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!mem) return false;
+    if (void* p = GlobalLock(mem)) {
+        std::memcpy(p, ws.c_str(), bytes);
+        GlobalUnlock(mem);
+        if (OpenClipboardRetry(owner)) {
+            EmptyClipboard();
+            const bool ok = SetClipboardData(CF_UNICODETEXT, mem) != nullptr;
+            CloseClipboard();
+            if (ok) return true;
+        }
+    }
+    GlobalFree(mem);
+    return false;
+}
+
+bool ClipboardHasAttachment() {
+    if (IsClipboardFormatAvailable(CF_HDROP)) return true;
+    return IsClipboardFormatAvailable(CF_DIB) && !IsClipboardFormatAvailable(CF_UNICODETEXT);
+}
+
 bool ExtractClipboardAttachments(HWND owner, std::vector<std::string>& out_utf8_paths) {
     out_utf8_paths.clear();
-    if (!OpenClipboard(owner)) return false;
+    if (!OpenClipboardRetry(owner)) return false;
 
     // 1. Verifica arquivos copiados (CF_HDROP)
     if (HANDLE hdrop = GetClipboardData(CF_HDROP)) {
@@ -666,7 +699,7 @@ bool CopyImageToClipboard(HWND owner, const std::string& utf8_path, const std::v
         dib = ImageBytesToDib(raw.data(), raw.size());
     }
     if (dib.empty()) dib = ImageBytesToDib(fallback_bytes.data(), fallback_bytes.size());
-    if (dib.empty() || !OpenClipboard(owner)) return false;
+    if (dib.empty() || !OpenClipboardRetry(owner)) return false;
     EmptyClipboard();
     bool ok = false;
     if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, dib.size())) {
