@@ -13,6 +13,7 @@
 #include "d3d11.h"
 #include "d3d10.h"
 #include "audio/echo_canceller.hpp"
+#include "audio/capture_converter.hpp"
 #include "video/mf_decoder.hpp"
 #include "video/video_processor.hpp"
 #include "video/keyframe_pacer.hpp"
@@ -856,6 +857,70 @@ void TestEchoCanceller() {
     MCHECK(igual == fala && inteiro && !parado && lido[0] == 0.0f, "Eco: sem som na saída o microfone passa intacto");
 }
 
+void TestCaptureConverter() {
+    const auto formato = [](int taxa, int canais, DWORD mascara) {
+        WAVEFORMATEXTENSIBLE f{};
+        f.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+        f.Format.nChannels = static_cast<WORD>(canais);
+        f.Format.nSamplesPerSec = static_cast<DWORD>(taxa);
+        f.Format.wBitsPerSample = 32;
+        f.Format.nBlockAlign = static_cast<WORD>(canais * 4);
+        f.Format.nAvgBytesPerSec = static_cast<DWORD>(taxa * canais * 4);
+        f.Format.cbSize = 22;
+        f.dwChannelMask = mascara;
+        f.SubFormat.Data1 = WAVE_FORMAT_IEEE_FLOAT;
+        return f;
+    };
+    const auto nivel = [](const std::vector<float>& v, size_t de, size_t passo) { // RMS * raiz(2) = amplitude do seno
+        double e = 0.0;
+        size_t n = 0;
+        for (size_t i = v.size() / 4 / passo * passo + de; i < v.size() * 3 / 4; i += passo, ++n) e += v[i] * static_cast<double>(v[i]);
+        return std::sqrt(2.0 * e / static_cast<double>(std::max<size_t>(1, n)));
+    };
+    const auto tom = [&](int taxa, double hz) {
+        const WAVEFORMATEXTENSIBLE f = formato(taxa, 1, 0x4);
+        CaptureConverter c;
+        std::vector<float> in(static_cast<size_t>(taxa)), out;
+        for (size_t i = 0; i < in.size(); ++i) in[i] = static_cast<float>(0.5 * std::sin(6.283185307179586 * hz * static_cast<double>(i) / taxa));
+        const size_t pacote = static_cast<size_t>(taxa / 100);
+        for (size_t i = 0; i + pacote <= in.size(); i += pacote) {
+            c.Convert(reinterpret_cast<const uint8_t*>(&in[i]), static_cast<uint32_t>(pacote), &f.Format, 1, out);
+        }
+        return nivel(out, 0, 1) / 0.5;
+    };
+    bool passa = true, filtra = true;
+    for (const int taxa : {44100, 88200, 96000, 192000}) {
+        for (const double hz : {300.0, 6000.0, 16000.0}) passa = passa && std::fabs(tom(taxa, hz) - 1.0) < 0.02;
+    }
+    for (const int taxa : {88200, 96000, 192000}) filtra = filtra && tom(taxa, 30000.0) < 0.001;
+    MCHECK(passa && filtra, "Microfone e tela a 44,1/96/192 kHz: agudos inteiros e nenhum apito do que passa de 24 kHz");
+
+    // 5.1 com a voz só no canal do centro e os passos só atrás à esquerda
+    const WAVEFORMATEXTENSIBLE f51 = formato(48000, 6, 0x3F);
+    std::vector<float> in(48000 * 6, 0.0f), out;
+    for (size_t i = 0; i < 48000; ++i) {
+        in[i * 6 + 2] = 0.4f * static_cast<float>(std::sin(static_cast<double>(i) * 0.10));
+        in[i * 6 + 4] = 0.4f * static_cast<float>(std::sin(static_cast<double>(i) * 0.03));
+    }
+    CaptureConverter c51;
+    c51.Convert(reinterpret_cast<const uint8_t*>(in.data()), 48000, &f51.Format, 2, out);
+    const double esq = nivel(out, 0, 2), dir = nivel(out, 1, 2);
+    MCHECK(std::fabs(dir - 0.283) < 0.01 && std::fabs(esq - 0.4) < 0.01, "Transmissão de tela com saída 5.1: centro e fundo entram no som");
+
+    // Pacotes marcados como silêncio a 44,1 kHz contam o tempo certo e a volta do som não estala
+    const WAVEFORMATEXTENSIBLE f44 = formato(44100, 1, 0x4);
+    CaptureConverter c44;
+    std::vector<float> seno(441), tudo;
+    for (int k = 0; k < 300; ++k) {
+        for (size_t i = 0; i < 441; ++i) seno[i] = 0.5f * static_cast<float>(std::sin(6.283185307179586 * 100.0 * static_cast<double>(i) / 44100.0));
+        const bool mudo = (k / 10) % 2 == 1;
+        c44.Convert(mudo ? nullptr : reinterpret_cast<const uint8_t*>(seno.data()), 441, &f44.Format, 1, tudo);
+    }
+    float salto = 0.0f;
+    for (size_t i = 1; i < tudo.size(); ++i) salto = std::fmax(salto, std::fabs(tudo[i] - tudo[i - 1]));
+    MCHECK(tudo.size() > 143900 && tudo.size() <= 144000 && salto < 0.02f, "Silêncio marcado pelo aparelho não atrasa nem estala a 44,1 kHz");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -889,6 +954,7 @@ int RunMidiaTests() {
     TestSteadyHum();
     TestQuietFrames();
     TestEchoCanceller();
+    TestCaptureConverter();
     return g_midia_failures;
 }
 

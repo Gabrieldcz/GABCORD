@@ -1,4 +1,5 @@
 #include "audio/wasapi_audio.hpp"
+#include "audio/capture_converter.hpp"
 #include "audio/realtime_thread.hpp"
 #include "audio/voice_note.hpp"
 #include "common/app_paths.hpp"
@@ -290,131 +291,6 @@ bool OpenEndpointDevice(IMMDeviceEnumerator* enumerator, EDataFlow flow, const s
         return true;
     }
     return SUCCEEDED(enumerator->GetDefaultAudioEndpoint(flow, eConsole, out_dev)) && *out_dev;
-}
-
-struct CaptureConvertState {
-    double phase = 0.0; // posição de leitura relativa ao começo do próximo pacote (-1 = última amostra do anterior)
-    float ch0_rms = 0.01f;
-    float ch1_rms = 0.01f;
-    float last[2] = {0.0f, 0.0f}; // última amostra do pacote anterior: a interpolação emenda sem degrau
-    bool has_last = false;
-    std::vector<float> tmp; // Buffer de rascunho reaproveitado -> zero alocação no heap a cada callback de 10ms do WASAPI!
-    void Reset() {
-        phase = 0.0;
-        ch0_rms = 0.01f;
-        ch1_rms = 0.01f;
-        has_last = false;
-    }
-};
-
-// Converte um buffer em qualquer formato de mixagem do WASAPI para as amostras float de destino.
-// Mantém a fase de reamostragem contínua entre pacotes e detecta interfaces USB de um canal só
-// (ex.: Focusrite/Behringer que anunciam 2 canais com o R mudo) para o microfone não perder -6 dB!
-void ConvertCapturedAudio(const uint8_t* src, UINT32 num_frames, const WAVEFORMATEX* fmt,
-                          int target_channels, std::vector<float>& dst,
-                          CaptureConvertState* state = nullptr) {
-    if (!src || num_frames == 0 || !fmt) return;
-    int src_ch = fmt->nChannels;
-    if (src_ch <= 0) return;
-
-    bool is_float = (fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
-    if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->cbSize >= 22) {
-        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt);
-        is_float = (std::memcmp(&ext->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, sizeof(GUID)) == 0);
-    }
-
-    auto read_sample = [&](UINT32 i, int c) -> float {
-        if (is_float && fmt->wBitsPerSample == 32) {
-            const auto* fp = reinterpret_cast<const float*>(src + (i * src_ch + c) * 4);
-            return std::isfinite(*fp) ? *fp : 0.0f;
-        } else if (fmt->wBitsPerSample == 16) {
-            const auto* sp = reinterpret_cast<const int16_t*>(src + (i * src_ch + c) * 2);
-            return static_cast<float>(*sp) / 32768.0f;
-        } else if (fmt->wBitsPerSample == 24) {
-            const uint8_t* bp = src + (i * src_ch + c) * 3;
-            int32_t v = (bp[0]) | (bp[1] << 8) | (static_cast<int8_t>(bp[2]) << 16);
-            return static_cast<float>(v) / 8388608.0f;
-        } else if (fmt->wBitsPerSample == 32) {
-            const auto* ip = reinterpret_cast<const int32_t*>(src + (i * src_ch + c) * 4);
-            return static_cast<float>(*ip) / 2147483648.0f;
-        }
-        return 0.0f;
-    };
-
-    // Detecta de forma limpa interfaces de microfone USB estéreo com um canal morto
-    int mono_pick = -1; // -1 = média de todos os canais, 0 = só L, 1 = só R
-    if (target_channels == 1 && src_ch == 2 && state) {
-        double s0 = 0.0, s1 = 0.0;
-        for (UINT32 i = 0; i < num_frames; ++i) {
-            float l = read_sample(i, 0);
-            float r = read_sample(i, 1);
-            s0 += static_cast<double>(l) * l;
-            s1 += static_cast<double>(r) * r;
-        }
-        float r0 = static_cast<float>(std::sqrt(s0 / static_cast<double>(num_frames)));
-        float r1 = static_cast<float>(std::sqrt(s1 / static_cast<double>(num_frames)));
-        state->ch0_rms = 0.92f * state->ch0_rms + 0.08f * r0;
-        state->ch1_rms = 0.92f * state->ch1_rms + 0.08f * r1;
-        if (state->ch0_rms > 0.002f && state->ch1_rms < state->ch0_rms * 0.05f) mono_pick = 0;
-        else if (state->ch1_rms > 0.002f && state->ch0_rms < state->ch1_rms * 0.05f) mono_pick = 1;
-    }
-
-    std::vector<float> local_tmp;
-    std::vector<float>& tmp = state ? state->tmp : local_tmp;
-    tmp.resize(static_cast<size_t>(num_frames) * static_cast<size_t>(target_channels));
-
-    for (UINT32 i = 0; i < num_frames; ++i) {
-        if (target_channels == 1) {
-            if (mono_pick == 0) {
-                tmp[i] = read_sample(i, 0);
-            } else if (mono_pick == 1) {
-                tmp[i] = read_sample(i, 1);
-            } else {
-                float sum = 0.0f;
-                for (int c = 0; c < src_ch; ++c) sum += read_sample(i, c);
-                tmp[i] = sum / static_cast<float>(src_ch);
-            }
-        } else {
-            float l = read_sample(i, 0);
-            float r = (src_ch >= 2) ? read_sample(i, 1) : l;
-            tmp[i * 2] = l;
-            tmp[i * 2 + 1] = r;
-        }
-    }
-
-    if (fmt->nSamplesPerSec == static_cast<DWORD>(kAudioSampleRate)) {
-        dst.insert(dst.end(), tmp.begin(), tmp.end());
-    } else {
-        // Interpolação linear contínua entre pacotes: a posição -1 é a última amostra do pacote anterior,
-        // então o trecho entre dois pacotes é interpolado de verdade (antes repetia a última amostra = degrau/estalo)
-        const double step = static_cast<double>(fmt->nSamplesPerSec) / static_cast<double>(kAudioSampleRate);
-        const bool has_last = state && state->has_last;
-        double pos = state ? state->phase : 0.0;
-        if (!has_last && pos < 0.0) pos = 0.0;
-        const double end = static_cast<double>(num_frames - 1);
-        while (pos < end) {
-            const double fl = std::floor(pos);
-            const long long i0 = static_cast<long long>(fl);
-            const float frac = static_cast<float>(pos - fl);
-            for (int c = 0; c < target_channels; ++c) {
-                const float a = (i0 < 0) ? state->last[c] : tmp[static_cast<size_t>(i0) * target_channels + c];
-                const float b = tmp[static_cast<size_t>(i0 + 1) * target_channels + c];
-                dst.push_back(a + (b - a) * frac);
-            }
-            pos += step;
-        }
-        if (state) {
-            state->phase = pos - static_cast<double>(num_frames); // fica em [-1, 0): continua no próximo pacote
-            if (state->phase < -1.0) state->phase = -1.0;
-            for (int c = 0; c < target_channels && c < 2; ++c) {
-                state->last[c] = tmp[static_cast<size_t>(num_frames - 1) * target_channels + c];
-            }
-            state->has_last = true;
-        } else if (num_frames > 0) {
-            // Sem estado: fecha o pacote com a última amostra (comportamento antigo)
-            for (int c = 0; c < target_channels; ++c) dst.push_back(tmp[static_cast<size_t>(num_frames - 1) * target_channels + c]);
-        }
-    }
 }
 
 // IMMNotificationClient COM para hot-plug instantâneo e sem cortes de dispositivos de áudio USB / Bluetooth
@@ -1208,7 +1084,7 @@ void AudioEngine::CaptureLoop() {
 
         pcm_accum.clear();
         dsp->Reset();
-        CaptureConvertState conv_state{};
+        CaptureConverter converter;
         int trailing_silence = 0;
         int muted_speech_frames = 0;
         QuietFrameSaver quiet_saver;
@@ -1261,13 +1137,7 @@ void AudioEngine::CaptureLoop() {
                 }
                 first_packet = false;
 
-                if ((buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
-                    size_t target_frames = static_cast<size_t>(
-                        static_cast<uint64_t>(frames) * kAudioSampleRate / std::max<DWORD>(1, actual_fmt->nSamplesPerSec));
-                    pcm_accum.insert(pcm_accum.end(), target_frames, 0.0f);
-                } else {
-                    ConvertCapturedAudio(data, frames, actual_fmt, 1, pcm_accum, &conv_state);
-                }
+                converter.Convert((buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : data, frames, actual_fmt, 1, pcm_accum);
                 cap_client->ReleaseBuffer(frames);
 
                 size_t rd = 0; // quadros saem do começo sem mover a fila a cada 20 ms; compacta uma vez no fim
@@ -1468,7 +1338,7 @@ void AudioEngine::LoopbackLoop() {
     std::vector<float> pcm_accum;
     pcm_accum.reserve(kAudioFrameSamples * 2 * 4);
     std::vector<uint8_t> opus_out(1200);
-    CaptureConvertState conv_state;
+    CaptureConverter converter;
     PacketCallback cb; // definido antes de a thread nascer; copiar a cada quadro alocava memória e perdia o estado dele
     {
         const RealtimeLock lk(loopback_cb_mtx_);
@@ -1477,7 +1347,7 @@ void AudioEngine::LoopbackLoop() {
 
     while (loopback_running_.load()) {
         restart_loopback_.store(false);
-        conv_state.Reset();
+        converter.Reset();
         std::string render_id;
         {
             const RealtimeLock lk(settings_mtx_);
@@ -1595,13 +1465,7 @@ void AudioEngine::LoopbackLoop() {
                     break;
                 }
 
-                if ((buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
-                    size_t target_frames = static_cast<size_t>(
-                        static_cast<uint64_t>(frames) * kAudioSampleRate / std::max<DWORD>(1, mix_fmt->nSamplesPerSec));
-                    pcm_accum.insert(pcm_accum.end(), target_frames * 2, 0.0f);
-                } else {
-                    ConvertCapturedAudio(data, frames, mix_fmt, 2, pcm_accum, &conv_state);
-                }
+                converter.Convert((buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : data, frames, mix_fmt, 2, pcm_accum);
                 cap_client->ReleaseBuffer(frames);
 
                 const size_t stereo_frame_floats = static_cast<size_t>(kAudioFrameSamples) * 2;
