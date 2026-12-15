@@ -369,15 +369,16 @@ void MfVideoEncoder::Shutdown() {
         dxgi_mgr_->Release();
         dxgi_mgr_ = nullptr;
     }
-    if (mf_started_) {
-        MFShutdown();
-        mf_started_ = false;
-    }
+    // Antes do MFShutdown: a amostra é do Media Foundation e não pode sobreviver a ele
     if (out_sample_) {
         out_sample_->Release();
         out_sample_ = nullptr;
     }
     out_sample_bytes_ = 0;
+    if (mf_started_) {
+        MFShutdown();
+        mf_started_ = false;
+    }
     is_async_ = false;
     is_hardware_ = false;
     uses_d3d11_input_ = false;
