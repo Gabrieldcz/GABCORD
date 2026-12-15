@@ -333,9 +333,20 @@ void ClientCore::StartEmailConfirmListener() {
     if (!cfg_copy.HasSupabaseConfigured()) return;
     email_confirm_cancel_.store(false);
     email_confirm_thread_.Start([this, cfg_copy]() {
-        SupabaseAuthResult r = SupabaseWaitEmailConfirmCallback(cfg_copy, email_confirm_cancel_, 600);
-        if (r.ok && !email_confirm_cancel_.load()) {
-            ApplySupabaseAuthResult(r, false);
+        std::string esperado;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            esperado = auth_pending_email_;
+        }
+        const uint32_t t0 = NowSteadyMs();
+        while (!email_confirm_cancel_.load() && NowSteadyMs() - t0 < 600000u) {
+            SupabaseAuthResult r = SupabaseWaitEmailConfirmCallback(cfg_copy, email_confirm_cancel_, 600);
+            if (!r.ok) return;
+            // A porta local aceita visita de qualquer página aberta no navegador: só vale a confirmação do e-mail que
+            // está sendo cadastrado aqui (senão um site colocava o app na conta de outra pessoa)
+            if (!esperado.empty() && NormalizeEmail(r.email) != NormalizeEmail(esperado)) continue;
+            if (!email_confirm_cancel_.load()) ApplySupabaseAuthResult(r, false);
+            return;
         }
     });
 }

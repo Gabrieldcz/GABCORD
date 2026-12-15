@@ -640,6 +640,52 @@ void TestShutdownDuringFriendRequest() {
     SetSupabaseMockForTests({});
 }
 
+void TestEmailConfirmOnlyForPendingEmail() {
+    SetSupabaseMockForTests([](const std::string&, const std::string& p, const std::string&) {
+        SupabaseMockReply r{200, "[]", 0};
+        // Os dois tokens são válidos: o da Ana (esperado) e o de outra pessoa
+        static std::atomic<int> n{0};
+        if (p.find("/auth/v1/user") != std::string::npos) {
+            const bool ana = n++ > 0;
+            r.body = ana ? R"({"id":"a1","email":"Ana@exemplo.com","email_confirmed_at":"2025-01-01"})"
+                         : R"({"id":"x9","email":"outro@exemplo.com","email_confirmed_at":"2025-01-01"})";
+        }
+        return r;
+    });
+    {
+        WinsockGuard wsa;
+        ClientCore c;
+        SupabaseAuthResult r;
+        r.needs_verification = true;
+        r.ok = true;
+        r.email = "ana@exemplo.com";
+        RedeTeste::Entra(c, r);
+        auto visita = [] {
+            for (int i = 0; i < 100; ++i) { // a porta abre logo em seguida, e de novo depois de uma visita recusada
+                TcpSocket s;
+                if (s.Connect("127.0.0.1", kSupabaseOAuthPreferredPort, 500)) {
+                    const std::string q = "GET /token?access_token=" + std::string(40, 'a') + "&refresh_token=r HTTP/1.1\r\n\r\n";
+                    s.SendAll(q.data(), q.size());
+                    char b[64];
+                    s.RecvSome(b, sizeof(b), 1000);
+                    s.Close();
+                    return true;
+                }
+                Sleep(20);
+            }
+            return false;
+        };
+        const bool abriu = visita();
+        Sleep(300);
+        const bool recusou = RedeTeste::Uuid(c).empty();
+        visita();
+        for (int i = 0; i < 200 && RedeTeste::Uuid(c).empty(); ++i) Sleep(10);
+        NCHECK(abriu && recusou && RedeTeste::Uuid(c) == "a1",
+               "Conta: a confirmação de e-mail só vale para o endereço que está sendo cadastrado");
+    }
+    SetSupabaseMockForTests({});
+}
+
 void TestProfileMerge() {
     ClientConfig c;
     c.username = "Ana";
@@ -768,6 +814,7 @@ int RunNucleoTests() {
     TestConfigEditOrder();
     TestLogoutForgetsFailedSend();
     TestShutdownDuringFriendRequest();
+    TestEmailConfirmOnlyForPendingEmail();
     TestProfileMerge();
     TestProfileMediaPerAccount();
     TestPendingProfileIsPushed();
