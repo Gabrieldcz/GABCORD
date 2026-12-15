@@ -55,6 +55,8 @@ void AppUI::RenderConfirmModal(int host) {
     const float bw = (ImGui::GetContentRegionAvail().x - S(10.0f)) * 0.5f;
     bool do_it = false;
     if (ImGui::Button("Cancelar##cf_no", ImVec2(bw, S(36.0f)))) should_close = true;
+    // Quem chegou no "Cancelar" pelo Tab e aperta Enter quer cancelar
+    const bool on_cancel = ImGui::IsItemFocused() && ImGui::GetIO().NavVisible;
     if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     ImGui::SameLine(0, S(10.0f));
     ui::PushDangerBtn();
@@ -62,7 +64,7 @@ void AppUI::RenderConfirmModal(int host) {
     if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     ui::PopDangerBtn();
     // Enter confirma (o foco começa no modal, então não dispara por engano vindo do chat)
-    if (!ImGui::IsWindowAppearing() && ImGui::IsKeyPressed(ImGuiKey_Enter, false)) do_it = true;
+    if (!ImGui::IsWindowAppearing() && !on_cancel && !should_close && ImGui::IsKeyPressed(ImGuiKey_Enter, false)) do_it = true;
 
     if (do_it) {
         auto act = std::move(confirm_action_);
