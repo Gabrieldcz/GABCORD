@@ -6452,6 +6452,9 @@ void ClientCore::VideoDecodeLoop() {
         {
             std::unique_lock<std::mutex> lk(decode_q_mtx_);
             if (!dec_ready) {
+                // Prioridade baixa só depois da primeira imagem (abaixo): com o PC todo ocupado, abrir o decodificador
+                // já abaixo da normal deixava a transmissão preta por vários segundos
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
                 // Standby profundo sem nenhum despertar quando não há decoder de vídeo ativo!
                 decode_q_cv_.wait(lk, [&] {
                     return !decode_running_.load() || !decode_queue_.empty();
@@ -6545,6 +6548,9 @@ void ClientCore::VideoDecodeLoop() {
         }
 
         if (n_dec > 0) {
+            if (GetThreadPriority(GetCurrentThread()) != THREAD_PRIORITY_BELOW_NORMAL) {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
             last_video_decoded_ms_.store(NowSteadyMs(), std::memory_order_relaxed);
             auto& latest = decoded[n_dec - 1];
             uint32_t w = latest.width;

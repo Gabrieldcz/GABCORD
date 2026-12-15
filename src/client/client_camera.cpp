@@ -491,7 +491,9 @@ void ClientCore::StopCameraDecodeLocked() {
 
 void ClientCore::CameraDecodeLoop() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    // Prioridade baixa só depois da primeira imagem: com o PC todo ocupado, abrir o decodificador já abaixo da normal
+    // deixava a câmera preta de 4 a 12 segundos
+    bool opening = true;
 
     struct PeerDecoder {
         std::unique_ptr<MfVideoDecoder> dec;
@@ -560,6 +562,10 @@ void ClientCore::CameraDecodeLoop() {
                 continue;
             }
             if (n_dec > 0) {
+                if (opening) {
+                    opening = false;
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
                 std::lock_guard<std::mutex> lk(cam_frames_mtx_);
                 auto it = cam_frames_.find(id);
                 if (it == cam_frames_.end()) it = cam_frames_.emplace(id, TakeFreeCamFrameLocked()).first;
