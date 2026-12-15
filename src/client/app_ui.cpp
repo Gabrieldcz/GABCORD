@@ -2196,8 +2196,9 @@ void AppUI::ApplyThemeColors(int theme_id) {
     c[ImGuiCol_ScrollbarGrabHovered] = ImGui::ColorConvertU32ToFloat4(WithAlpha(kColPressedRow, 240));
     c[ImGuiCol_ScrollbarGrabActive]  = ImGui::ColorConvertU32ToFloat4(kColBlurple);
     c[ImGuiCol_CheckMark]            = ImGui::ColorConvertU32ToFloat4(kColBlurple);
-    c[ImGuiCol_SliderGrab]           = ImVec4(0.95f, 0.96f, 0.99f, 1.00f);
-    c[ImGuiCol_SliderGrabActive]     = ImVec4(1.00f, 1.00f, 1.00f, 1.00f);
+    // Na cor de destaque: branco, o botão do slider escondia o valor escrito em cima dele ("Som 7|%")
+    c[ImGuiCol_SliderGrab]           = ImGui::ColorConvertU32ToFloat4(kColBlurple);
+    c[ImGuiCol_SliderGrabActive]     = ImGui::ColorConvertU32ToFloat4(kColBlurpleHov);
     c[ImGuiCol_Button]               = ImGui::ColorConvertU32ToFloat4(kColSecBtn);
     c[ImGuiCol_ButtonHovered]        = ImGui::ColorConvertU32ToFloat4(kColSecBtnHov);
     c[ImGuiCol_ButtonActive]         = ImGui::ColorConvertU32ToFloat4(kColSecBtnAct);
@@ -2314,6 +2315,7 @@ void AppUI::ApplyThemeAndFonts(float dpi_scale) {
     st.WindowPadding = ImVec2(16.0f, 14.0f);
     st.FramePadding = ImVec2(11.0f, 7.0f);
     st.ItemSpacing = ImVec2(10.0f, 8.0f);
+    st.ItemInnerSpacing = ImVec2(8.0f, 6.0f); // respiro entre a caixinha de marcar e o texto
     st.ScrollbarSize = 9.0f;
     st.WindowRounding = 12.0f;
     st.ChildRounding = 0.0f;
