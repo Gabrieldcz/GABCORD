@@ -2526,6 +2526,28 @@ void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
     cw->done.store(true);
 }
 
+void VeloxServer::PaceDownload(size_t bytes) {
+    bool in_call = false;
+    {
+        const uint32_t now_ms = NowSteadyMs();
+        std::lock_guard<std::mutex> slk(sfu_mtx_);
+        for (const auto& r : sfu_routes_) {
+            if (r.voice_channel_id != 0 && CanReceiveMedia(r, now_ms)) { in_call = true; break; }
+        }
+    }
+    if (!in_call) return;
+    constexpr double kBytesPerSec = 4.0 * 1024.0 * 1024.0;
+    std::chrono::steady_clock::time_point until;
+    {
+        std::lock_guard<std::mutex> lk(pace_mtx_);
+        const auto now = std::chrono::steady_clock::now();
+        if (pace_next_ < now) pace_next_ = now;
+        pace_next_ += std::chrono::microseconds(static_cast<int64_t>(static_cast<double>(bytes) * 1e6 / kBytesPerSec));
+        until = pace_next_;
+    }
+    std::this_thread::sleep_until(until);
+}
+
 void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
     uint8_t hdr[72]{};
     if (!sock.RecvExact(hdr, sizeof(hdr), 10000)) return;
@@ -2858,7 +2880,9 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
         }
 
         uint64_t remaining = total_sz;
+        buf.resize(64u * 1024u); // pedaços pequenos: com o limite da call, o envio sai espaçado em vez de em rajadas
         while (remaining > 0 && running_.load()) {
+            PaceDownload(static_cast<size_t>(std::min<uint64_t>(remaining, buf.size())));
 #ifdef _WIN32
             DWORD want = static_cast<DWORD>(std::min<uint64_t>(remaining, buf.size()));
             DWORD got = 0;

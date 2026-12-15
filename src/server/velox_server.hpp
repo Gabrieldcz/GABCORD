@@ -272,6 +272,10 @@ private:
     void SendSfuSealed(const uint8_t* data, size_t len, const Endpoint& dst, const std::shared_ptr<UdpCipher>& cipher);
     void ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw);
     void HandleFileStreamConnection(TcpSocket& sock);
+    // Com gente na call, os downloads somados ficam em ~4 MB/s: a VM tem 50 Mbps e um arquivo grande engasgava a voz
+    void PaceDownload(size_t bytes);
+    std::mutex pace_mtx_;
+    std::chrono::steady_clock::time_point pace_next_{};
     void ClientLoop(std::shared_ptr<ClientSession> session);
 
     void HandleControlMessage(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg);

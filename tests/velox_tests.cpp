@@ -6794,6 +6794,21 @@ void TestServerLeveza() {
                   "Leve: arquivo repetido ocupa o disco uma vez e sobrevive a apagar a primeira mensagem");
         }
 
+        // 10. Download não engole a rede enquanto há call; sem call, vai na velocidade toda
+        {
+            Endpoint srv;
+            ResolveEndpoint("127.0.0.1", server.UdpPort(), srv, AF_UNSPEC);
+            UdpHelloBind(a, srv);
+            double with_call = 0.0, alone = 0.0;
+            const bool ok1 = download(big_id, &with_call) == big;
+            a.tcp.SendJsonFrame({{"type", "leave_voice"}});
+            b.tcp.SendJsonFrame({{"type", "leave_voice"}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            const bool ok2 = download(big_id, &alone) == big;
+            std::printf("    download de 5 MB: %.2f s com call, %.2f s sem\n", with_call, alone);
+            CHECK(ok1 && ok2 && with_call > 1.1 && alone < with_call, "Leve: download fica limitado só enquanto há gente na call");
+        }
+
         server.Stop();
     }
     cleanup();
