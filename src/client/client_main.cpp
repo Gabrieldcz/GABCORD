@@ -392,19 +392,7 @@ LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DROPFILES: {
             HDROP drop = reinterpret_cast<HDROP>(wp);
             if (drop) {
-                UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
-                std::vector<std::string> dropped;
-                for (UINT i = 0; i < count && i < 32u; ++i) {
-                    UINT len = DragQueryFileW(drop, i, nullptr, 0);
-                    if (len > 0 && len < 32768u) {
-                        std::wstring path(len, L'\0');
-                        DragQueryFileW(drop, i, path.data(), len + 1);
-                        DWORD attr = GetFileAttributesW(path.c_str());
-                        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                            dropped.push_back(WideToUtf8Main(path.c_str()));
-                        }
-                    }
-                }
+                std::vector<std::string> dropped = velox::PathsFromDrop(drop);
                 DragFinish(drop);
                 if (!dropped.empty()) {
                     std::lock_guard<std::mutex> lk(g_ipc_mtx);

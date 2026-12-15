@@ -15,6 +15,7 @@
 
 #include <imgui.h>
 
+#include <shlobj.h>
 #include <wincodec.h>
 
 #include <atomic>
@@ -610,6 +611,20 @@ void TestClipboard() {
             RCHECK(!ClipboardHasAttachment(), "Colar: texto copiado do Excel não vira foto");
             CopyImageToClipboard(nullptr, "", png);
             RCHECK(ClipboardHasAttachment(), "Colar: print continua virando foto");
+
+            // Arquivos copiados no Explorer (com uma pasta no meio)
+            struct { DROPFILES head; wchar_t list[64]; } files{};
+            files.head.pFiles = sizeof(DROPFILES);
+            files.head.fWide = TRUE;
+            const wchar_t names[] = L"C:\\a\\foto ção.png\0C:\\Windows\0";
+            std::memcpy(files.list, names, sizeof(names));
+            if (OpenClipboard(nullptr)) {
+                EmptyClipboard();
+                PutClipboard(CF_HDROP, &files, sizeof(files));
+                CloseClipboard();
+            }
+            RCHECK(ExtractClipboardAttachments(nullptr, paths) && paths.size() == 2 && paths[0] == "C:\\a\\foto ção.png" && paths[1] == "C:\\Windows",
+                   "Colar: arquivos do Explorer, com acento");
         }
     }
     RCHECK(GetClipboardSequenceNumber() == owner_seq, "Copiar e colar: a área de transferência da pessoa não foi tocada");

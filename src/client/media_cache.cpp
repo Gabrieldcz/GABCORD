@@ -646,25 +646,27 @@ bool ClipboardHasAttachment() {
     return IsClipboardFormatAvailable(CF_DIB) && !IsClipboardFormatAvailable(CF_UNICODETEXT);
 }
 
+// Pasta vai junto na lista: quem recebe diz que é pasta e que precisa compactar (antes ela sumia sem aviso)
+std::vector<std::string> PathsFromDrop(HDROP drop) {
+    std::vector<std::string> out;
+    const UINT count = drop ? std::min(DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0), 200u) : 0u;
+    for (UINT i = 0; i < count; ++i) {
+        const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+        if (len == 0 || len >= 32768u) continue;
+        std::wstring path(len + 1, L'\0');
+        DragQueryFileW(drop, i, path.data(), len + 1);
+        out.push_back(WideToUtf8(path.c_str()));
+    }
+    return out;
+}
+
 bool ExtractClipboardAttachments(HWND owner, std::vector<std::string>& out_utf8_paths) {
     out_utf8_paths.clear();
     if (!OpenClipboardRetry(owner)) return false;
 
     // 1. Verifica arquivos copiados (CF_HDROP)
     if (HANDLE hdrop = GetClipboardData(CF_HDROP)) {
-        HDROP drop = static_cast<HDROP>(hdrop);
-        UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
-        for (UINT i = 0; i < count && i < 16u; ++i) {
-            UINT len = DragQueryFileW(drop, i, nullptr, 0);
-            if (len > 0 && len < 32768u) {
-                std::wstring path(len, L'\0');
-                DragQueryFileW(drop, i, path.data(), len + 1);
-                DWORD attr = GetFileAttributesW(path.c_str());
-                if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                    out_utf8_paths.push_back(WideToUtf8(path.c_str()));
-                }
-            }
-        }
+        out_utf8_paths = PathsFromDrop(static_cast<HDROP>(hdrop));
         CloseClipboard();
         return !out_utf8_paths.empty();
     }

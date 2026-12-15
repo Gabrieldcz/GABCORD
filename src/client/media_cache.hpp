@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <d3d11.h>
+#include <shellapi.h>
 
 #include <condition_variable>
 #include <cstddef>
@@ -64,6 +65,7 @@ bool OpenImageFileDialog(HWND owner, std::string& out_utf8_path);
 bool OpenAnyFilesDialog(HWND owner, std::vector<std::string>& out_utf8_paths);
 bool SaveFileAsDialog(HWND owner, const std::string& default_filename, std::string& out_utf8_path);
 // Extrai o print da área de transferência (CF_DIB) ou os arquivos copiados (CF_HDROP) em caminhos prontos para enviar no chat
+std::vector<std::string> PathsFromDrop(HDROP drop); // arquivos e pastas arrastados ou copiados do Explorer
 bool ExtractClipboardAttachments(HWND owner, std::vector<std::string>& out_utf8_paths);
 
 // Imagem (PNG/JPG/GIF...) no formato que o Windows usa para colar (CF_DIB); de GIF vai o primeiro quadro.
