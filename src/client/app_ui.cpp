@@ -433,7 +433,12 @@ bool AppUI::BeginCleanModal(const char* name, ImVec2 unscaled_size, bool& out_sh
         }
     }
 
-    if (!open || clicked_outside || (allow_esc && ImGui::IsKeyPressed(ImGuiKey_Escape))) {
+    // Com uma lista, menu ou confirmação aberta por cima, Esc e clique fora fecham só o que está por cima. O quadro
+    // anterior também conta: o ImGui já fechou a lista quando chegamos aqui.
+    const int frame = ImGui::GetFrameCount();
+    if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) modal_child_popup_frame_ = frame;
+    const bool child_on_top = modal_child_popup_frame_ > 0 && frame - modal_child_popup_frame_ <= 1;
+    if (!open || (!child_on_top && (clicked_outside || (allow_esc && ImGui::IsKeyPressed(ImGuiKey_Escape, false))))) {
         out_should_close = true;
         ImGui::CloseCurrentPopup();
     }
