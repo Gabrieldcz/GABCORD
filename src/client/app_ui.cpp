@@ -7428,7 +7428,10 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
 
     if (showing_video) {
         const float bar_h = S(66.0f);
-        const float grid_h = stream_theatre_mode_ ? 0.0f : S(128.0f);
+        // Conta o respiro entre vídeo, barra e cartões: sem ele os cartões de baixo (e a barra, em tela cheia)
+        // passavam da janela e saíam cortados
+        const float row_gap = ImGui::GetStyle().ItemSpacing.y;
+        const float grid_h = stream_theatre_mode_ ? row_gap : S(132.0f) + row_gap * 2.0f;
         const float video_h = std::max(S(180.0f), ImGui::GetContentRegionAvail().y - bar_h - grid_h);
 
         std::string streamer_label = snap.local_preview ? "Sua tela" : "Transmissão";
