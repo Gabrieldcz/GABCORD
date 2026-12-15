@@ -429,6 +429,32 @@ void TestPhotoOrientation() {
         dib_ok = dib_ok && (hd.biHeight > hd.biWidth) == c.portrait;
     }
     RCHECK(preview_ok, "Foto de celular: a miniatura do chat sai em pé");
+    {
+        // Foto de verdade (cheia de detalhe) vai em JPEG; figura com transparência continua em PNG
+        const uint32_t w = 800, h = 600;
+        std::vector<uint8_t> bmp(54 + w * h * 3);
+        const uint32_t size = static_cast<uint32_t>(bmp.size()), off = 54, hs = 40;
+        bmp[0] = 'B';
+        bmp[1] = 'M';
+        std::memcpy(&bmp[2], &size, 4);
+        std::memcpy(&bmp[10], &off, 4);
+        std::memcpy(&bmp[14], &hs, 4);
+        std::memcpy(&bmp[18], &w, 4);
+        std::memcpy(&bmp[22], &h, 4);
+        bmp[26] = 1;
+        bmp[28] = 24;
+        uint32_t r = 1;
+        for (size_t i = 54; i < bmp.size(); ++i) bmp[i] = static_cast<uint8_t>(100 + (i / 2400) % 80 + ((r = r * 1664525u + 1013904223u) >> 28));
+        std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(bmp.data()), static_cast<std::streamsize>(bmp.size()));
+        std::vector<uint8_t> photo, art;
+        RCHECK(PrepareChatPreviewForUpload(path, photo) && photo.size() > 2 && photo[0] == 0xFF && photo[1] == 0xD8 && photo.size() < 160u * 1024u,
+               "Miniatura: foto vai em JPEG, leve");
+        const std::vector<uint8_t> png = TestPng(900, 900);
+        std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+        DecodedMedia dec;
+        RCHECK(PrepareChatPreviewForUpload(path, art) && art[0] == 0x89 && DecodeChatPreviewBytes(art.data(), art.size(), dec) && dec.frames[0].rgba[3] == 200,
+               "Miniatura: figura com transparência continua PNG");
+    }
     RCHECK(crop_ok, "Foto de celular: a foto de perfil abre em pé");
     RCHECK(dib_ok, "Foto de celular: copiada em pé");
     std::error_code ec;

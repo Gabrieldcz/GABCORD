@@ -294,34 +294,49 @@ bool LoadUprightRgba(IWICImagingFactory* factory, IWICBitmapFrameDecode* frame, 
     return true;
 }
 
-bool EncodeRgbaToPngBytes(IWICImagingFactory* factory, const uint8_t* rgba, uint32_t w, uint32_t h,
-                          std::vector<uint8_t>& out_png) {
+// JPEG sem transparência (miniatura de foto) ou PNG
+bool EncodeRgbaImage(IWICImagingFactory* factory, const uint8_t* rgba, uint32_t w, uint32_t h, bool jpeg,
+                     std::vector<uint8_t>& out_png) {
     if (!factory || !rgba || w == 0 || h == 0) return false;
 
-    // Converte RGBA -> BGRA para o encoder PNG do WIC
-    std::vector<uint8_t> bgra(static_cast<size_t>(w) * h * 4);
-    for (size_t i = 0; i < bgra.size(); i += 4) {
-        bgra[i + 0] = rgba[i + 2];
-        bgra[i + 1] = rgba[i + 1];
-        bgra[i + 2] = rgba[i + 0];
-        bgra[i + 3] = rgba[i + 3];
+    // Converte RGBA -> BGRA (PNG) ou BGR (JPEG) para o encoder do WIC
+    const size_t bpp = jpeg ? 3 : 4;
+    const size_t count = static_cast<size_t>(w) * h;
+    std::vector<uint8_t> bgra(count * bpp);
+    for (size_t i = 0; i < count; ++i) {
+        uint8_t* d = bgra.data() + i * bpp;
+        const uint8_t* p = rgba + i * 4;
+        d[0] = p[2];
+        d[1] = p[1];
+        d[2] = p[0];
+        if (!jpeg) d[3] = p[3];
     }
 
     ComPtr<IStream> mem_stream;
     if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, mem_stream.Put())) || !mem_stream) return false;
 
     ComPtr<IWICBitmapEncoder> encoder;
-    if (FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.Put())) || !encoder) return false;
+    if (FAILED(factory->CreateEncoder(jpeg ? GUID_ContainerFormatJpeg : GUID_ContainerFormatPng, nullptr, encoder.Put())) || !encoder) return false;
     if (FAILED(encoder->Initialize(mem_stream.p, WICBitmapEncoderNoCache))) return false;
 
     ComPtr<IWICBitmapFrameEncode> frame;
-    if (FAILED(encoder->CreateNewFrame(frame.Put(), nullptr)) || !frame) return false;
-    if (FAILED(frame->Initialize(nullptr))) return false;
+    ComPtr<IPropertyBag2> props;
+    if (FAILED(encoder->CreateNewFrame(frame.Put(), props.Put())) || !frame) return false;
+    if (jpeg && props) {
+        PROPBAG2 opt{};
+        wchar_t name[] = L"ImageQuality";
+        opt.pstrName = name;
+        VARIANT v{};
+        v.vt = VT_R4;
+        v.fltVal = 0.88f;
+        props->Write(1, &opt, &v);
+    }
+    if (FAILED(frame->Initialize(props.p))) return false;
     if (FAILED(frame->SetSize(w, h))) return false;
 
-    WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+    WICPixelFormatGUID fmt = jpeg ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA;
     if (FAILED(frame->SetPixelFormat(&fmt))) return false;
-    if (FAILED(frame->WritePixels(h, w * 4, static_cast<UINT>(bgra.size()), bgra.data()))) return false;
+    if (FAILED(frame->WritePixels(h, w * static_cast<UINT>(bpp), static_cast<UINT>(bgra.size()), bgra.data()))) return false;
     if (FAILED(frame->Commit())) return false;
     if (FAILED(encoder->Commit())) return false;
 
@@ -338,6 +353,10 @@ bool EncodeRgbaToPngBytes(IWICImagingFactory* factory, const uint8_t* rgba, uint
     }
     out_png.resize(read_bytes);
     return !out_png.empty();
+}
+
+bool EncodeRgbaToPngBytes(IWICImagingFactory* factory, const uint8_t* rgba, uint32_t w, uint32_t h, std::vector<uint8_t>& out_png) {
+    return EncodeRgbaImage(factory, rgba, w, h, false, out_png);
 }
 
 bool EncodeFramesToGifBytes(IWICImagingFactory* factory, const std::vector<DecodedMediaFrame>& frames,
@@ -781,7 +800,7 @@ bool PrepareChatPreviewForUpload(const std::string& utf8_path, std::vector<uint8
 
     std::vector<uint8_t> raw;
     std::string dummy_err;
-    if (!ReadWholeFileWide(wpath, 16u * 1024u * 1024u, raw, dummy_err) || raw.empty()) {
+    if (!ReadWholeFileWide(wpath, 64u * 1024u * 1024u, raw, dummy_err) || raw.empty()) {
         return false;
     }
 
@@ -811,7 +830,16 @@ bool PrepareChatPreviewForUpload(const std::string& utf8_path, std::vector<uint8
 
     uint32_t w = 0, h = 0;
     std::vector<uint8_t> px;
-    return LoadUprightRgba(factory.p, frame.p, 640u, w, h, px) && EncodeRgbaToPngBytes(factory.p, px.data(), w, h, out_bytes);
+    if (!LoadUprightRgba(factory.p, frame.p, 640u, w, h, px) || !EncodeRgbaToPngBytes(factory.p, px.data(), w, h, out_bytes)) return false;
+    // Print e desenho continuam em PNG, que fica nítido. Foto em PNG passa de 500 KB, e todo mundo do canal baixa
+    // essa miniatura: em JPEG dá uns 60 KB com a mesma cara
+    if (out_bytes.size() > 160u * 1024u) {
+        bool opaque = true;
+        for (size_t i = 3; i < px.size() && opaque; i += 4) opaque = px[i] == 255;
+        std::vector<uint8_t> jpg;
+        if (opaque && EncodeRgbaImage(factory.p, px.data(), w, h, true, jpg) && jpg.size() < out_bytes.size() / 2) out_bytes = std::move(jpg);
+    }
+    return true;
 }
 
 bool PrepareProfileMediaForUpload(const std::string& utf8_path, bool is_banner,

@@ -3813,11 +3813,12 @@ std::string ClientCore::UploadChatFile(uint64_t guild_id, uint64_t channel_id,
         for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     }
     const bool is_gif = (ext == ".gif");
-    const bool is_image = is_gif || ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".webp";
+    const bool is_image = is_gif || ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".jfif" ||
+                          ext == ".bmp" || ext == ".webp"; // .jfif: é como o navegador salva foto do WhatsApp
     std::string mime = "application/octet-stream";
     if (is_gif) mime = "image/gif";
     else if (ext == ".png") mime = "image/png";
-    else if (ext == ".jpg" || ext == ".jpeg") mime = "image/jpeg";
+    else if (ext == ".jpg" || ext == ".jpeg" || ext == ".jfif") mime = "image/jpeg";
     else if (ext == ".bmp") mime = "image/bmp";
     else if (ext == ".webp") mime = "image/webp";
     else if (ext == ".mp4") mime = "video/mp4";
