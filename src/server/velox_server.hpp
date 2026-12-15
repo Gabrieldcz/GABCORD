@@ -167,7 +167,11 @@ private:
         // Fila de saída com thread própria: um cliente com internet lenta só atrasa a si mesmo, nunca os outros
         std::mutex out_mtx;
         std::condition_variable out_cv;
-        std::deque<std::shared_ptr<const std::string>> out_q;
+        struct OutFrame {
+            std::shared_ptr<const std::string> wire;
+            bool state_sync = false;
+        };
+        std::deque<OutFrame> out_q;
         size_t out_bytes = 0;
         bool out_stop = false;
         bool out_busy = false; // escritor no meio de um envio
@@ -270,7 +274,8 @@ private:
     bool SendToClient(const std::shared_ptr<ClientSession>& session, const nlohmann::json& j);
     // Mesmo quadro já serializado para vários clientes (monta o JSON uma vez só)
     static std::shared_ptr<const std::string> MakeWireFrame(const nlohmann::json& j);
-    bool SendWireToClient(const std::shared_ptr<ClientSession>& session, const std::shared_ptr<const std::string>& wire);
+    bool SendWireToClient(const std::shared_ptr<ClientSession>& session, const std::shared_ptr<const std::string>& wire,
+                          bool is_state_sync = false);
     void SessionWriterLoop(std::shared_ptr<ClientSession> session);
     static void StopSessionWriter(ClientSession& s);
     static constexpr size_t kMaxSessionOutBytes = 32u * 1024u * 1024u; // acima disso o cliente está travado: desconecta

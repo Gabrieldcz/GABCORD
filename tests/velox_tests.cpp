@@ -6569,6 +6569,12 @@ void TestServerLeveza() {
                   }, 4000), "Leve: imagem de perfil aceita");
             lento.tcp.SendJsonFrame({{"type", "get_peer_media"}, {"hash", hash}});
             b.DropBacklog();
+            // Enquanto a imagem ocupa a fila dele, 5 mudanças no grupo: só a última precisa chegar
+            for (int i = 0; i < 5; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                a.tcp.SendJsonFrame({{"type", "create_channel"}, {"guild_id", gid}, {"name", "lento" + std::to_string(i)}});
+            }
+            b.WaitFor([](const nlohmann::json& m) { return m.dump().find("lento4") != std::string::npos; }, 2000);
             const auto t0 = std::chrono::steady_clock::now();
             uint32_t hdr[2]{};
             bool ok = lento.tcp.RecvExact(hdr, sizeof(hdr), 5000);
@@ -6590,6 +6596,14 @@ void TestServerLeveza() {
             CHECK(ok && secs > 5.5 && body.find(b64) != std::string::npos,
                   "Leve: cliente lento recebe a imagem inteira sem cair (mais de 5 s num quadro só)");
             CHECK(others_ok, "Leve: cliente lento não atrasa o chat dos outros");
+            int syncs = 0;
+            bool last_ok = false;
+            nlohmann::json ss;
+            while (ok && lento.WaitType("state_sync", 700, &ss)) {
+                ++syncs;
+                last_ok = ss.dump().find("lento4") != std::string::npos;
+            }
+            CHECK(syncs == 1 && last_ok, "Leve: fila de cliente lento guarda só o state_sync mais novo");
         }
 
         server.Stop();

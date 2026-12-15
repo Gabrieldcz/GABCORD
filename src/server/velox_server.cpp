@@ -1903,11 +1903,19 @@ bool VeloxServer::SendToClient(const std::shared_ptr<ClientSession>& session, co
 }
 
 bool VeloxServer::SendWireToClient(const std::shared_ptr<ClientSession>& session,
-                                   const std::shared_ptr<const std::string>& wire) {
+                                   const std::shared_ptr<const std::string>& wire, bool is_state_sync) {
     if (!session || !wire || !session->alive.load()) return false;
     {
         std::lock_guard<std::mutex> lk(session->out_mtx);
         if (session->out_stop) return false;
+        if (is_state_sync) {
+            // O novo traz o estado inteiro: o que ainda estava na fila de um cliente lento não serve mais
+            for (auto it = session->out_q.begin(); it != session->out_q.end();) {
+                if (!it->state_sync) { ++it; continue; }
+                session->out_bytes -= it->wire->size();
+                it = session->out_q.erase(it);
+            }
+        }
         if (session->out_bytes + wire->size() > kMaxSessionOutBytes) {
             // Cliente parado há muito tempo: derruba só ele (o app reconecta sozinho). Só shutdown aqui:
             // a thread de leitura vê o erro e faz a limpeza (HandleDisconnect) sem travar quem chamou
@@ -1918,7 +1926,7 @@ bool VeloxServer::SendWireToClient(const std::shared_ptr<ClientSession>& session
             return false;
         }
         session->out_bytes += wire->size();
-        session->out_q.push_back(wire);
+        session->out_q.push_back({wire, is_state_sync});
     }
     session->out_cv.notify_one();
     return true;
@@ -1943,14 +1951,14 @@ void VeloxServer::SessionWriterLoop(std::shared_ptr<ClientSession> session) {
             std::unique_lock<std::mutex> lk(session->out_mtx);
             session->out_cv.wait(lk, [&] { return session->out_stop || !session->out_q.empty(); });
             if (session->out_q.empty()) return; // parado e sem nada pendente
-            frame = std::move(session->out_q.front());
+            frame = std::move(session->out_q.front().wire);
             session->out_q.pop_front();
             session->out_bytes -= frame->size();
             while (!session->out_q.empty() &&
-                   (merged.empty() ? frame->size() : merged.size()) + session->out_q.front()->size() <= kMergeFramesUpTo) {
+                   (merged.empty() ? frame->size() : merged.size()) + session->out_q.front().wire->size() <= kMergeFramesUpTo) {
                 if (merged.empty()) merged = *frame;
-                merged += *session->out_q.front();
-                session->out_bytes -= session->out_q.front()->size();
+                merged += *session->out_q.front().wire;
+                session->out_bytes -= session->out_q.front().wire->size();
                 session->out_q.pop_front();
             }
             session->out_busy = true;
@@ -2058,7 +2066,7 @@ void VeloxServer::SendStateSyncNowLocked(uint32_t except_peer_id) {
         if (!wire) {
             wire = MakeWireFrame(nlohmann::json{{"type", "state_sync"}, {"guilds", std::move(vis)}, {"peers", peers}});
         }
-        SendWireToClient(s, wire);
+        SendWireToClient(s, wire, true);
     }
 }
 
