@@ -3035,14 +3035,17 @@ void AppUI::Render() {
         last_rendered_stream_key_ = cur_stream_key;
     }
 
+    // A transmissão só aparece no palco da call (ou na tela cheia). Lendo o chat ou em Amigos ninguém vê o vídeo
+    const bool stream_on_screen = cur_stream_key != 0 &&
+                                  (stream_theatre_mode_ || (viewing_voice_stage_ && !viewing_friends_));
     static DecodedNv12Frame new_frame; // fica entre quadros: os buffers vão e voltam do decodificador por troca
-    if (core_->ConsumeLatestVideoFrame(new_frame) && cur_stream_key != 0) {
+    if (core_->ConsumeLatestVideoFrame(new_frame) && stream_on_screen) {
         nv12_renderer_.UploadAndConvert(new_frame.y_plane.data(), new_frame.y_stride,
                                         new_frame.uv_plane.data(), new_frame.uv_stride,
                                         new_frame.width, new_frame.height);
     }
 
-    wants_high_fps_ = (cur_stream_key != 0 || telem.active);
+    wants_high_fps_ = stream_on_screen;
 
     // Câmeras da call: a grade fica no palco da call (fora da tela cheia do stream). Fora dele nada é recebido nem decodificado.
     const bool cam_grid_visible = viewing_voice_stage_ && !viewing_friends_ && snap.active_voice_channel_id != 0 &&
