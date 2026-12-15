@@ -531,6 +531,15 @@ void AppUI::Shutdown() {
 }
 
 void AppUI::OnEnterBackground() {
+    // Escondida com as configurações abertas, a janela para de desenhar mas o teste de microfone seguia tocando a
+    // própria voz e o teste de câmera seguia com a câmera ligada
+    if (core_) {
+        core_->Audio().SetMicTestEnabled(false);
+        if (camera_test_open_) {
+            core_->StopCameraTest();
+            camera_test_open_ = false;
+        }
+    }
     nv12_renderer_.Clear();
     last_rendered_stream_key_ = 0;
     ReleaseCameraTextures();
