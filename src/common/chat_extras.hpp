@@ -87,6 +87,12 @@ bool FindChatLink(const std::string& text, size_t pos, size_t& out_begin, size_t
 // ---------------------------------------------------------------------------
 // Corta em até max_bytes sem partir um caractere UTF-8 no meio; se cortou, termina com "..."
 std::string EllipsizeUtf8(const std::string& s, size_t max_bytes);
+// Anexo de texto que dá para ler no próprio chat (.txt, .log, .cfg...)
+bool IsTextFilename(const std::string& filename);
+inline constexpr size_t kTextPreviewMaxFile = 256 * 1024;
+// Começo de um arquivo de texto para mostrar no chat, sempre em UTF-8 válido. Entende UTF-8, UTF-16 do Bloco de Notas e
+// o ANSI antigo. cut = o arquivo tem mais. Devolve vazio se não é texto
+std::string TextFilePreview(const std::string& bytes, size_t max_lines, size_t max_bytes, bool& cut);
 // Prévia de uma linha só: esconde ||spoiler||, troca quebras de linha por espaço e corta com EllipsizeUtf8
 std::string ChatPreviewLine(const std::string& text, size_t max_bytes);
 // Texto para buscar e ordenar: minúsculas e sem acento ("Ação" -> "acao")

@@ -5299,6 +5299,51 @@ void AppUI::OpenChatFile(const ChatAttachment& att) {
                    "Abrir", [path]() { OpenFileWithShell(path, false); });
 }
 
+void AppUI::ToggleTextPreview(const ChatAttachment& att) {
+    const bool close = text_preview_id_ == att.file_id;
+    text_preview_id_ = close ? std::string() : att.file_id;
+    text_preview_path_.clear();
+    text_preview_.clear();
+    if (!close && core_->GetDownloadedFilePath(att.file_id, true).empty()) core_->DownloadChatFile(att);
+}
+
+void AppUI::RenderTextPreview(const ChatAttachment& att, const std::string& local_path, float w) {
+    if (!local_path.empty() && text_preview_path_ != local_path) {
+        text_preview_path_ = local_path;
+        std::ifstream f(PathFromUtf8(local_path), std::ios::binary);
+        std::string bytes(kTextPreviewMaxFile, '\0');
+        f.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        bytes.resize(static_cast<size_t>(std::max<std::streamsize>(0, f.gcount())));
+        text_preview_ = TextFilePreview(bytes, 20, 4000, text_preview_cut_);
+    }
+    std::string text = text_preview_path_.empty() ? "Baixando..." : text_preview_.empty() ? "Arquivo vazio ou que não é de texto." : text_preview_;
+    if (!text_preview_path_.empty() && text_preview_cut_) text += "\n[...] Abra o arquivo para ver o resto.";
+    const bool mono = font_mono_ && !text_preview_.empty();
+    const float pad = S(12.0f), wrap = w - pad * 2.0f;
+    if (mono) ImGui::PushFont(font_mono_);
+    const ImVec2 sz = ImGui::CalcTextSize(text.data(), text.data() + text.size(), false, wrap);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const ImVec2 q(p.x + w, p.y + sz.y + pad * 2.0f);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p, q, kColInputBg, S(8.0f));
+    dl->AddRect(p, q, kColBorderElev, S(8.0f), 0, 1.0f);
+    dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(p.x + pad, p.y + pad), kColTextPrimary, text.data(), text.data() + text.size(), wrap);
+    if (mono) ImGui::PopFont();
+    ImGui::PushID(att.file_id.c_str());
+    if (!text_preview_.empty()) {
+        ImGui::SetCursorScreenPos(ImVec2(q.x - S(34.0f), p.y + S(6.0f)));
+        if (icons::IconButton("##txt_copy", ImVec2(S(28.0f), S(28.0f)), kColActiveRow, kColBlurple,
+                              [this](ImDrawList* d, ImVec2 c, bool) { icons::DrawCopy(d, c, S(13.0f), kColTextPrimary); },
+                              text_preview_cut_ ? "Copiar o que aparece aqui" : "Copiar o texto", S(6.0f))) {
+            ImGui::SetClipboardText(text_preview_.c_str());
+            ShowToast("Texto copiado!", ToastKind::Success, 1600);
+        }
+    }
+    ImGui::PopID();
+    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + S(4.0f)));
+    ImGui::Dummy(ImVec2(0, 0));
+}
+
 void AppUI::AttachTextAsFile(const std::string& text) {
     std::time_t now_t = std::time(nullptr);
     std::tm tm_loc{};
@@ -6612,13 +6657,17 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             if (font_small_) ImGui::PushFont(font_small_);
             std::string meta = FileExtensionUpper(att.filename) + "  •  " + FormatHumanBytes(att.size_bytes);
             if (!local_dl.empty()) meta += "  •  Baixado";
+            const bool readable = IsTextFilename(att.filename) && att.size_bytes <= kTextPreviewMaxFile;
+            const bool reading = readable && text_preview_id_ == att.file_id;
+            if (readable) meta += reading ? "  •  Clique para fechar" : "  •  Clique para ler";
             dl->AddText(ImVec2(text_x, fp.y + S(31.0f)), !local_dl.empty() ? kColGreen : kColTextMuted, meta.c_str());
             if (font_small_) ImGui::PopFont();
 
             // Retângulo invisível de hover sobre o nome do arquivo, para o tooltip com o nome completo + menu de contexto Salvar como
             ImGui::SetCursorScreenPos(ImVec2(text_x, fp.y + S(8.0f)));
             ImGui::SetNextItemAllowOverlap();
-            ImGui::InvisibleButton("##att_info", ImVec2(max_fn_w, S(40.0f)));
+            if (ImGui::InvisibleButton("##att_info", ImVec2(max_fn_w, S(40.0f))) && readable) ToggleTextPreview(att);
+            if (readable && ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             if (ImGui::IsItemHovered() && fn_trunc != att.filename) {
                 std::string sz_sub = FormatHumanBytes(att.size_bytes) + " · clique direito para mais opções";
                 icons::ShowItemTooltip(att.filename.c_str(), sz_sub.c_str());
@@ -6670,6 +6719,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             }
 
             ImGui::SetCursorScreenPos(ImVec2(fp.x, fp.y + fch + S(4.0f)));
+            if (reading) RenderTextPreview(att, local_dl, max_card_w);
             ImGui::PopID();
         }
 

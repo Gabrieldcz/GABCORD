@@ -137,6 +137,7 @@ struct Fuzz {
             text("ChatPreviewLine", [&] { return ChatPreviewLine(in, n); }, std::max<size_t>(n, 3));
         }
         text("MaskSpoilers", [&] { return MaskSpoilers(in); }, in.size() * 3 + 16);
+        text("TextFilePreview", [&] { bool cut = false; return TextFilePreview(in, 20, 4000, cut); }, 4000);
         text("StripEmojiModifiers", [&] { return StripEmojiModifiers(in); }, in.size());
         const std::string folded = text("FoldSearchText", [&] { return FoldSearchText(in); }, in.size() * 2);
         const std::string names = text("ReplaceEmojiNames", [&] { return ReplaceEmojiNames(in); }, in.size());

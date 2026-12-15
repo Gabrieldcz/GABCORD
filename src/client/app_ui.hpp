@@ -388,6 +388,13 @@ private:
     static bool PasteTooBig(const WrappedInputState& field, const char* buf, size_t buf_size);
     void AttachTextAsFile(const std::string& text); // texto colado que não cabe na mensagem vira um .txt pendente
     void OpenChatFile(const ChatAttachment& att); // baixado: abre no Windows (programa: pergunta antes). Sumiu: baixa de novo
+    // Prévia do anexo de texto, uma aberta por vez
+    void ToggleTextPreview(const ChatAttachment& att);
+    void RenderTextPreview(const ChatAttachment& att, const std::string& local_path, float w);
+    std::string text_preview_id_;   // file_id do que está aberto; vazio = nenhum
+    std::string text_preview_path_; // de onde text_preview_ foi lido; vazio = ainda baixando
+    std::string text_preview_;
+    bool text_preview_cut_ = false;
     void FinishVoiceNote(); // encerra a gravação e manda para o canal onde ela começou
     void InsertIntoComposer(const std::string& piece, bool pad_space);
     void FormatComposer(const char* open, const char* close); // seleção do campo entre os marcadores

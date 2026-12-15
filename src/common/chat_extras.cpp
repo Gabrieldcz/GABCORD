@@ -325,6 +325,88 @@ std::string UpperUtf8(const std::string& utf8) {
     return out;
 }
 
+bool IsTextFilename(const std::string& filename) {
+    const size_t dot = filename.rfind('.');
+    if (dot == std::string::npos) return false;
+    const std::string ext = FoldSearchText(filename.substr(dot + 1));
+    for (const char* e : {"txt", "log", "cfg", "ini", "md", "json", "csv", "xml", "yml", "yaml", "toml", "properties", "srt", "lua", "py", "cpp",
+                          "hpp", "c", "h", "java", "css", "sql"}) {
+        if (ext == e) return true;
+    }
+    return false;
+}
+
+std::string TextFilePreview(const std::string& bytes, size_t max_lines, size_t max_bytes, bool& cut) {
+    cut = false;
+    const auto at = [&](size_t i) { return static_cast<unsigned char>(bytes[i]); };
+    const auto put = [](std::string& s, uint32_t cp) {
+        if (cp < 0x80) s.push_back(static_cast<char>(cp));
+        else if (cp < 0x800) { s.push_back(static_cast<char>(0xC0 | (cp >> 6))); s.push_back(static_cast<char>(0x80 | (cp & 63))); }
+        else if (cp < 0x10000) {
+            s.push_back(static_cast<char>(0xE0 | (cp >> 12))); s.push_back(static_cast<char>(0x80 | ((cp >> 6) & 63))); s.push_back(static_cast<char>(0x80 | (cp & 63)));
+        } else {
+            s.push_back(static_cast<char>(0xF0 | (cp >> 18))); s.push_back(static_cast<char>(0x80 | ((cp >> 12) & 63)));
+            s.push_back(static_cast<char>(0x80 | ((cp >> 6) & 63))); s.push_back(static_cast<char>(0x80 | (cp & 63)));
+        }
+    };
+    // Tamanho do caractere UTF-8 em i, ou 0 se está quebrado
+    const auto utf8_len = [&](size_t i) -> size_t {
+        const unsigned char c = at(i);
+        const size_t n = c < 0x80 ? 1 : (c >= 0xC2 && c < 0xE0) ? 2 : (c >= 0xE0 && c < 0xF0) ? 3 : (c >= 0xF0 && c < 0xF5) ? 4 : 0;
+        if (n == 0 || i + n > bytes.size()) return 0;
+        for (size_t k = 1; k < n; ++k) if ((at(i + k) & 0xC0) != 0x80) return 0;
+        if ((c == 0xE0 && at(i + 1) < 0xA0) || (c == 0xED && at(i + 1) > 0x9F) || (c == 0xF0 && at(i + 1) < 0x90) || (c == 0xF4 && at(i + 1) > 0x8F)) return 0;
+        return n;
+    };
+    const bool le = bytes.size() >= 2 && at(0) == 0xFF && at(1) == 0xFE, be = bytes.size() >= 2 && at(0) == 0xFE && at(1) == 0xFF;
+    const bool wide = le || be;
+    size_t i = wide ? 2 : (bytes.size() >= 3 && at(0) == 0xEF && at(1) == 0xBB && at(2) == 0xBF) ? 3 : 0;
+    bool utf8 = true;
+    if (!wide) {
+        if (bytes.find('\0') != std::string::npos) return {}; // programa, foto, zip...
+        for (size_t k = i; k < bytes.size() && utf8;) {
+            const size_t n = utf8_len(k);
+            utf8 = n != 0;
+            k += n;
+        }
+    }
+    const auto unit = [&](size_t k) { return static_cast<uint32_t>(le ? (at(k) | (at(k + 1) << 8)) : ((at(k) << 8) | at(k + 1))); };
+    std::string out;
+    size_t lines = 1;
+    while (i < bytes.size()) {
+        uint32_t cp = 0;
+        std::string ch;
+        if (wide) {
+            if (i + 1 >= bytes.size()) break;
+            cp = unit(i);
+            i += 2;
+            if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < bytes.size() && unit(i) >= 0xDC00 && unit(i) < 0xE000) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (unit(i) - 0xDC00);
+                i += 2;
+            } else if (cp >= 0xD800 && cp < 0xE000) cp = '?';
+            put(ch, cp);
+        } else if (utf8) {
+            const size_t n = utf8_len(i);
+            cp = n == 1 ? at(i) : 0x100;
+            ch = bytes.substr(i, n);
+            i += n;
+        } else {
+            cp = at(i++); // ANSI: os acentos do português têm o mesmo número no Unicode
+            put(ch, cp);
+        }
+        if (cp == '\t') ch = "    ";
+        else if (cp != '\n' && (cp < 32 || cp == 127)) continue;
+        if (out.size() + ch.size() > max_bytes || (cp == '\n' && lines >= max_lines)) {
+            cut = i < bytes.size() || cp != '\n';
+            break;
+        }
+        if (cp == '\n') ++lines;
+        out += ch;
+    }
+    while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) out.pop_back();
+    return out;
+}
+
 bool PasteFits(const std::string& pasted, size_t used, size_t buf_size) {
     const size_t n = pasted.size() - static_cast<size_t>(std::count(pasted.begin(), pasted.end(), '\r'));
     return used + n + 1 <= buf_size;

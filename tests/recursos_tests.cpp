@@ -1182,6 +1182,14 @@ static void TestNames() {
     RCHECK(SanitizeAttachmentFilename("foto\xE2\x80\xAEgpj.exe") == "fotogpj.exe" && SanitizeAttachmentFilename("CON.txt") == "_CON.txt" &&
                SanitizeAttachmentFilename("com1") == "_com1" && SanitizeAttachmentFilename("contas.txt") == "contas.txt" &&
                SanitizeAttachmentFilename("preço €.txt") == "preço €.txt", "Arquivos: nome que engana ou que o Windows não aceita é corrigido");
+    bool cut = false;
+    RCHECK(IsTextFilename("autoexec.CFG") && !IsTextFilename("a.exe") && !IsTextFilename("txt") &&
+               TextFilePreview("\xEF\xBB\xBF" "oi\r\n\tcoração\n\n", 20, 4000, cut) == "oi\n    coração" && !cut, "Texto: prévia de UTF-8");
+    RCHECK(TextFilePreview("cora\xE7\xE3o", 20, 4000, cut) == "coração" &&
+               TextFilePreview(std::string("\xFF\xFE" "a\0\xE3\0=\xD8\0\xDE", 10), 20, 4000, cut) == "aã\xF0\x9F\x98\x80", "Texto: prévia de ANSI e UTF-16");
+    RCHECK(TextFilePreview("1\n2\n3\n4", 2, 4000, cut) == "1\n2" && cut && TextFilePreview("1\n2\n", 2, 4000, cut) == "1\n2" && !cut &&
+               TextFilePreview(std::string(10, 'x') + "çç", 20, 11, cut) == std::string(10, 'x') && cut, "Texto: prévia cortada sem partir letra");
+    RCHECK(TextFilePreview(std::string("MZ\0\1", 4), 20, 4000, cut).empty() && TextFilePreview("", 20, 4000, cut).empty(), "Texto: programa não vira prévia");
     RCHECK(PasteFits(std::string(2047, 'a'), 0, 2048) && !PasteFits(std::string(2048, 'a'), 0, 2048) && !PasteFits("abc", 2045, 2048) &&
                PasteFits("a\r\nb", 2044, 2048), "Colar: sabe quando o texto não cabe no campo");
     RCHECK(NameInitials("") == "G" && NameInitials("\xF0\x9F\x94\xA5 fogo") == "F" && NameInitials("a\xC3") == "A" && NameInitials("\xC3") == "G",

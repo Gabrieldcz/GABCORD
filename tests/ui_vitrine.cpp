@@ -942,6 +942,27 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
                   }, [](UiVitrine& v, int q) {
                       if (q == 8) v.ui.OpenChatFile(v.core.messages_[kCanalGeral].back().attachments[0]);
                   }});
+    cs.push_back({"chat-texto", [](UiVitrine& v) {
+                      v.MontaLogado();
+                      const std::string cfg = GetAppDataDirUtf8() + "\\autoexec.cfg";
+                      std::string txt = "// autoexec do Zé, atualizado para a temporada\nbind \"mouse4\" \"+jumpthrow\"\nsensitivity 1.2\n"
+                                        "cl_crosshairgap -3; cl_crosshairsize 2; cl_crosshairthickness 0.5; cl_crosshaircolor 1; cl_crosshairdot 0\n";
+                      for (int i = 0; i < 30; ++i) txt += "alias \"passo" + std::to_string(i) + "\" \"say pronto\"\n";
+                      WriteFileAtomicUtf8(cfg, txt);
+                      v.core.downloaded_files_["cfg"] = cfg;
+                      v.core.has_downloaded_files_.store(true);
+                      ChatMessage m = v.core.messages_[kCanalGeral].back();
+                      ChatAttachment a;
+                      a.file_id = "cfg";
+                      a.filename = "autoexec.cfg";
+                      a.size_bytes = txt.size();
+                      ++m.id;
+                      m.content = "meu autoexec, pode copiar";
+                      m.attachments = {a};
+                      v.core.messages_[kCanalGeral].push_back(m);
+                  }, [](UiVitrine& v, int q) {
+                      if (q == 6) v.ui.ToggleTextPreview(v.core.messages_[kCanalGeral].back().attachments[0]);
+                  }});
     cs.push_back({"chat-foto-mouse", logado, [](UiVitrine& v, int q) {
         if (q == 3) v.ui.jump_to_msg_id_ = v.core.messages_[kCanalGeral].back().id - 5; // a da foto
         Mouse(600.0f, 420.0f);
