@@ -680,7 +680,20 @@ std::string PostaToken(uint16_t porta, const std::string& segredo, const std::st
                      "access_token=" + std::string(40, 'a') + "&refresh_token=r", host);
 }
 
+// A porta de retorno do login é fixa: outra suíte rodando ao mesmo tempo recebia as visitas desta
+struct VezDaPortaDeLogin {
+    HANDLE h = CreateMutexW(nullptr, FALSE, L"Local\\gabcord-testes-porta-login");
+    VezDaPortaDeLogin() { WaitForSingleObject(h, 120000); }
+    ~VezDaPortaDeLogin() {
+        ReleaseMutex(h);
+        CloseHandle(h);
+    }
+    VezDaPortaDeLogin(const VezDaPortaDeLogin&) = delete;
+    VezDaPortaDeLogin& operator=(const VezDaPortaDeLogin&) = delete;
+};
+
 void TestEmailConfirmOnlyForPendingEmail() {
+    const VezDaPortaDeLogin vez;
     SetSupabaseMockForTests([](const std::string&, const std::string& p, const std::string&) {
         SupabaseMockReply r{200, "[]", 0};
         // Os dois tokens são válidos: o da Ana (esperado) e o de outra pessoa
@@ -757,6 +770,7 @@ struct LoginGoogle {
 };
 
 void TestGoogleLoginOnlyFromOurPage() {
+    const VezDaPortaDeLogin vez;
     const auto recusa = [](const std::string& resp) { return resp.rfind("HTTP/1.1 403", 0) == 0; };
     bool barrou = false, segredo_muda = false;
     std::string segredo1, pagina;

@@ -6505,9 +6505,46 @@ static void RemoveLeftoverTestBackups() {
     }
 }
 
+// Pasta temporária só desta rodada: duas suítes ao mesmo tempo (uma por worktree) gravavam nos mesmos arquivos, e o
+// começo de uma apagava as cópias de segurança da outra. Os processos filhos herdam a pasta do pai.
+class PastaTempDaRodada {
+public:
+    PastaTempDaRodada() {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path geral = fs::temp_directory_path(ec);
+        const std::wstring prefixo = L"gabcord-testes-";
+        if ((geral.has_filename() ? geral : geral.parent_path()).filename().wstring().rfind(prefixo, 0) == 0) return;
+        for (const auto& e : fs::directory_iterator(geral, ec)) { // sobra de rodada que caiu ou foi fechada à força
+            const std::wstring n = e.path().filename().wstring();
+            if (n.rfind(prefixo, 0) != 0) continue;
+            HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, std::wcstoul(n.c_str() + prefixo.size(), nullptr, 10));
+            const bool viva = p && WaitForSingleObject(p, 0) == WAIT_TIMEOUT;
+            if (p) CloseHandle(p);
+            std::error_code ec2;
+            if (!viva) fs::remove_all(e.path(), ec2);
+        }
+        const fs::path minha = geral / (prefixo + std::to_wstring(GetCurrentProcessId()));
+        if (!fs::create_directories(minha, ec)) return;
+        SetEnvironmentVariableW(L"TMP", minha.c_str());
+        SetEnvironmentVariableW(L"TEMP", minha.c_str());
+        pasta_ = minha;
+    }
+    ~PastaTempDaRodada() {
+        std::error_code ec;
+        if (!pasta_.empty()) std::filesystem::remove_all(pasta_, ec);
+    }
+    PastaTempDaRodada(const PastaTempDaRodada&) = delete;
+    PastaTempDaRodada& operator=(const PastaTempDaRodada&) = delete;
+
+private:
+    std::filesystem::path pasta_;
+};
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     InstalaFiltroDeQueda();
+    const PastaTempDaRodada temp;
     // O Supabase de verdade só com --supabase-real (em qualquer posição): a suíte normal não gasta o plano grátis
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) != "--supabase-real") continue;
