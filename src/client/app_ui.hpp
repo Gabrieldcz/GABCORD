@@ -335,6 +335,7 @@ private:
 
     // Buffers do editor de amigos e cargos
     char buf_add_friend_[128]{};
+    char buf_friend_search_[64]{};
     FriendList friend_list_;
     int roles_modal_tab_ = 0; // 0 = Cargos, 1 = Banidos
     uint64_t selected_role_id_ = 0;

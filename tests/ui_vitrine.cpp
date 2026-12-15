@@ -994,6 +994,21 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         Mouse(600.0f, 208.0f);
         if (q == 2 || q == 3) ImGui::GetIO().AddMouseButtonEvent(1, q == 2);
     }});
+    cs.push_back({"amigos-busca", [logado](UiVitrine& v) {
+        logado(v);
+        for (const char* nome : {"Marília", "Otávio", "Mariana"}) {
+            FriendEntry f;
+            f.account_id = 9600 + v.core.friends_.size();
+            f.handle = "amigo" + std::to_string(v.core.friends_.size());
+            f.display_name = nome;
+            v.core.friends_.push_back(f);
+        }
+        v.core.BumpStateVersion();
+    }, [](UiVitrine& v, int) {
+        v.ui.viewing_friends_ = true;
+        v.ui.friends_tab_ = 1;
+        std::snprintf(v.ui.buf_friend_search_, sizeof(v.ui.buf_friend_search_), "mari");
+    }});
     cs.push_back({"amigos-pendentes", logado, [](UiVitrine& v, int) {
         v.ui.viewing_friends_ = true;
         v.ui.friends_tab_ = 2;

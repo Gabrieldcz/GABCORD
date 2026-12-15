@@ -1696,7 +1696,12 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
             ImGui::Dummy(ImVec2(0, S(6.0f)));
 
             const float row_h = S(58.0f);
-            for (const auto& req : snap.friend_requests) {
+            // Recebidos primeiro: são os que esperam uma resposta sua
+            std::vector<const FriendRequestEntry*> reqs;
+            for (const auto& r : snap.friend_requests) if (r.incoming) reqs.push_back(&r);
+            for (const auto& r : snap.friend_requests) if (!r.incoming) reqs.push_back(&r);
+            for (const FriendRequestEntry* rq : reqs) {
+                const FriendRequestEntry& req = *rq;
                 PushId64(req.account_id);
                 ImGui::SetCursorPosX(S(24.0f));
                 ImVec2 rp = ImGui::GetCursorScreenPos();
@@ -1744,8 +1749,23 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
         }
     } else {
         friend_list_.Sync(snap.friends);
-        const std::vector<FriendRow> list = friend_list_.Rows(snap.peers, friends_tab_ == 0, {});
-        if (list.empty()) {
+        // Com poucos amigos a busca só ocuparia espaço
+        const bool can_search = snap.friends.size() > 6;
+        if (!can_search) buf_friend_search_[0] = '\0';
+        if (can_search) {
+            ImGui::SetNextItemWidth(content_w);
+            ImGui::InputTextWithHint("##fr_search", "Procurar amigo pelo nome ou @usuário", buf_friend_search_, sizeof(buf_friend_search_));
+            DrawItemFocusBorder(S(8.0f));
+            ImGui::Dummy(ImVec2(0, S(6.0f)));
+            ImGui::SetCursorPosX(S(24.0f));
+        }
+        std::string filter = FoldSearchText(buf_friend_search_);
+        while (!filter.empty() && filter.back() == ' ') filter.pop_back();
+        filter.erase(0, filter.find_first_not_of(" @") == std::string::npos ? filter.size() : filter.find_first_not_of(" @"));
+        const std::vector<FriendRow> list = friend_list_.Rows(snap.peers, friends_tab_ == 0, filter);
+        if (list.empty() && !filter.empty()) {
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextSecondary), friends_tab_ == 0 ? "Nenhum amigo online com esse nome." : "Nenhum amigo com esse nome.");
+        } else if (list.empty()) {
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColCardBg));
             ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(kColBorderPane));
             ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, S(10.0f));
