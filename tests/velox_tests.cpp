@@ -20,6 +20,7 @@
 #include "common/global_keys.hpp"
 #include "common/app_version.hpp"
 #include "common/supabase_client.hpp"
+#include "common/realtime_thread.hpp"
 #include "server/velox_server.hpp"
 #include "video/camera_capture.hpp"
 #include "video/mf_decoder.hpp"
@@ -1906,7 +1907,7 @@ void TestLiveCloudRelayEndToEnd() {
     auto cli_bridge = std::make_shared<RudpPeer>();
     auto cli_relay = std::make_shared<SupabaseRelaySession>();
 
-    std::atomic<bool> got_pong{false};
+    std::atomic<bool> got_pong{false}, rx_prio{false}, pump_prio{false};
     std::atomic<uint32_t> relay_rtt_ms{0};
     std::mutex rel_cipher_mtx;
     std::shared_ptr<UdpCipher> rel_cipher;
@@ -1914,6 +1915,7 @@ void TestLiveCloudRelayEndToEnd() {
         auth_cfg, "", nonce_hex, sid,
         [&](const uint8_t* data, size_t len) {
             if (!data || len == 0) return;
+            rx_prio.store(ThisThreadIsRealtime());
             uint8_t dec[kMaxUdpDatagramBytes + 64];
             if (UdpCipher::IsEnvelope(data, len)) {
                 std::shared_ptr<UdpCipher> c;
@@ -1944,6 +1946,7 @@ void TestLiveCloudRelayEndToEnd() {
     bool br_ok = cli_joined && cli_bridge->StartClientBridge(
         sid, virt_ep,
         [&](const uint8_t* data, size_t len, const Endpoint&) {
+            pump_prio.store(ThisThreadIsRealtime());
             cli_relay->SendPacket(data, len);
         },
         bridge_port);
@@ -2014,6 +2017,7 @@ void TestLiveCloudRelayEndToEnd() {
     if (rel_pid != 0 && rel_tok != 0) ping();
     std::printf("  Measured live Cloud Relay (sa-east-1 TLS 443) Ping/Pong RTT: %u ms\n", relay_rtt_ms.load());
     CHECK(got_pong.load(), "Live UDP Ping/Pong succeeds over Supabase Realtime TLS 443 Cloud Relay");
+    CHECK(rx_prio.load() && pump_prio.load(), "Relay e túnel rodam na prioridade das threads de voz, acima do jogo");
 
     // 5. Repasse de áudio ao vivo pelo SFU de voz, do peer no Cloud Relay -> peer direto local!
     TcpSocket local_ctrl;

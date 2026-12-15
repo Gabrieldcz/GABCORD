@@ -2,7 +2,7 @@
 #include "client/profile_merge.hpp"
 #include "client/link_watchdog.hpp"
 #include "client/cloud_poll_policy.hpp"
-#include "audio/realtime_thread.hpp"
+#include "common/realtime_thread.hpp"
 #include "video/video_load_guard.hpp"
 #include "client/media_cache.hpp"
 #include "common/app_paths.hpp"

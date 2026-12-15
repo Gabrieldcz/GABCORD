@@ -1,6 +1,8 @@
 #include "common/rudp_tunnel.hpp"
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include "common/realtime_thread.hpp"
+#else
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/select.h>
@@ -528,7 +530,8 @@ void RudpPeer::ProcessIncoming(const IncomingDatagram& dg, uint32_t now_ms) {
 
 void RudpPeer::PumpLoop() {
 #ifdef _WIN32
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    // Confirmações atrasadas por um jogo em prioridade Alta viravam reenvio à toa e voz picotada
+    const RealtimeThreadScope prio(RealtimeThreadScope::Use::Network);
 #endif
     uint32_t last_ping_ms = NowSteadyMs();
     std::vector<uint8_t> read_buf(kRudpMaxPayload);

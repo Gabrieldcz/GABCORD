@@ -1,5 +1,6 @@
 #include "common/cloud_relay.hpp"
 #include "common/app_paths.hpp"
+#include "common/realtime_thread.hpp"
 #include "common/supabase_client.hpp"
 
 #include <windows.h>
@@ -644,7 +645,8 @@ bool SupabaseRelaySession::IsAlive(uint32_t timeout_ms) const {
 }
 
 void SupabaseRelaySession::RxLoop() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    // Com internet ruim a voz inteira passa por aqui, e "acima do normal" perde a vez para um jogo em prioridade Alta
+    const RealtimeThreadScope prio(RealtimeThreadScope::Use::Network);
     std::string msg;
     msg.reserve(32768);
     std::vector<uint8_t> raw;
@@ -797,7 +799,7 @@ void SupabaseRelaySession::RxLoop() {
 }
 
 void SupabaseRelaySession::TxLoop() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    const RealtimeThreadScope prio(RealtimeThreadScope::Use::Network);
     uint32_t last_hb_ms = NowSteadyMs();
     uint32_t last_send_ms = 0;
     uint32_t last_video_tx_ms = 0;

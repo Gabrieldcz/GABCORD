@@ -1,5 +1,5 @@
 #include "audio/sound_effects.hpp"
-#include "audio/realtime_thread.hpp"
+#include "common/realtime_thread.hpp"
 #include "audio/audio_dsp.hpp"
 
 #include <algorithm>

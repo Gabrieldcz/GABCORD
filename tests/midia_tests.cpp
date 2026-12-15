@@ -5,7 +5,7 @@
 #include "audio/sound_effects.hpp"
 #include "audio/soundboard.hpp"
 #include "audio/voice_note.hpp"
-#include "audio/realtime_thread.hpp"
+#include "common/realtime_thread.hpp"
 #include "audio/recent_voice_table.hpp"
 #include "audio/render_queue.hpp"
 #include "audio/jitter_buffer.hpp"
