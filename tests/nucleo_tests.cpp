@@ -30,6 +30,14 @@ void TestUpdateVersionString() {
            "Versão: barra, '..', espaço, ponto solto e texto enorme são recusados (vira nome de arquivo)");
 }
 
+void TestCompareVersionsHuge() {
+    const std::string huge = "1." + std::string(60, '9');
+    NCHECK(CompareVersions(huge, "1.9") > 0 && CompareVersions("1.9", huge) < 0 && CompareVersions(huge, huge) == 0,
+           "Versão: número gigante não estoura a conta e continua maior");
+    NCHECK(CompareVersions("1.10.0", "1.9.3") > 0 && CompareVersions("1.8.1", "1.8.1") == 0,
+           "Versão: comparação normal continua igual");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -37,5 +45,6 @@ int RunNucleoTests() {
     std::printf("\n=== Núcleo do cliente e rede: versões, protocolo, config e cache ===\n");
     g_nuc_failures = 0;
     TestUpdateVersionString();
+    TestCompareVersionsHuge();
     return g_nuc_failures;
 }

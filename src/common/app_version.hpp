@@ -16,9 +16,16 @@ inline constexpr const char* kOfficialUpdateUrlPrefix = "https://github.com/Gabr
 inline int CompareVersions(const std::string& a, const std::string& b) {
     size_t ia = 0, ib = 0;
     for (int part = 0; part < 4; ++part) {
+        // Trava em 1 bilhão: um número enorme vindo da rede estourava o long (comportamento indefinido)
         long va = 0, vb = 0;
-        while (ia < a.size() && a[ia] >= '0' && a[ia] <= '9') va = va * 10 + (a[ia++] - '0');
-        while (ib < b.size() && b[ib] >= '0' && b[ib] <= '9') vb = vb * 10 + (b[ib++] - '0');
+        while (ia < a.size() && a[ia] >= '0' && a[ia] <= '9') {
+            if (va < 1000000000L) va = va * 10 + (a[ia] - '0');
+            ++ia;
+        }
+        while (ib < b.size() && b[ib] >= '0' && b[ib] <= '9') {
+            if (vb < 1000000000L) vb = vb * 10 + (b[ib] - '0');
+            ++ib;
+        }
         if (va != vb) return va < vb ? -1 : 1;
         if (ia < a.size() && a[ia] == '.') ++ia;
         if (ib < b.size() && b[ib] == '.') ++ib;
