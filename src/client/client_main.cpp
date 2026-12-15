@@ -712,6 +712,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     bool done = false;
     bool was_background = false;
     bool process_trimmed = false;
+    DWORD hidden_since = 0; // 0 = janela à vista
+    bool photos_released = false;
     velox::PowerMode power_mode = velox::PowerMode::Unset;
     bool did_startup_dxgi_trim = false;
     const DWORD startup_tick = GetTickCount();
@@ -848,6 +850,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
                 ui.OnEnterBackground();
                 TrimDxgiDriverMemory(g_d3d_device);
             }
+            // Só depois de um minuto: abrir e fechar rápido não mostra as iniciais no lugar das fotos
+            if (hidden_since == 0) hidden_since = std::max<DWORD>(GetTickCount(), 1u);
+            if (!photos_released && GetTickCount() - hidden_since >= 60000u) {
+                photos_released = true;
+                ui.OnLongBackground();
+                TrimDxgiDriverMemory(g_d3d_device);
+            }
             if (!IsWindowVisible(hwnd)) ParkBackBuffers();
             trim_process_once();
             set_power(velox::PowerMode::Economy);
@@ -891,6 +900,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         }
         if (was_background) g_redraw_requested = true;
         was_background = process_trimmed = false;
+        hidden_since = 0;
+        photos_released = false;
         set_power(velox::PowerMode::Normal);
         core.SetWindowVisible(true);
 

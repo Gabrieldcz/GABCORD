@@ -117,6 +117,8 @@ public:
     void Init(ID3D11Device* device);
     void Shutdown();
     void TrimChatPreviews();
+    // Solta tudo da placa e o que estava sendo aberto; volta do disco quando for desenhado de novo
+    void ReleaseAll();
     // Solta da placa de vídeo as fotos do chat que não aparecem na tela há esse tempo (rolou para longe, trocou de
     // canal). Elas voltam do disco quando aparecerem de novo. Devolve quantas soltou.
     size_t DropIdleChatPreviews(uint32_t idle_ms);

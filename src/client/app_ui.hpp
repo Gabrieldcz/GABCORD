@@ -39,6 +39,7 @@ public:
     void OnDeviceLost();
     bool OnDeviceRestored(ID3D11Device* device, ID3D11DeviceContext* ctx);
     void OnEnterBackground();
+    void OnLongBackground() { media_cache_.ReleaseAll(); } // um minuto escondida: fotos de perfil e banners saem da placa
 
     void ApplyThemeAndFonts(float dpi_scale = 1.0f);
     void ApplyThemeColors(int theme_id);

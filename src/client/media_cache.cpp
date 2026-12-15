@@ -1600,6 +1600,26 @@ void MediaTextureCache::TrimChatPreviews() {
     }
 }
 
+void MediaTextureCache::ReleaseAll() {
+    // Um GIF pela metade voltaria para a placa logo depois. Não espera a thread terminar: com um jogo ocupando a CPU
+    // ela pode levar segundos, e a que sobrar é ignorada no Pump
+    if (worker_) {
+        std::lock_guard<std::mutex> lk(worker_->mtx);
+        worker_->queue.clear();
+        worker_->done.clear();
+    }
+    in_flight_.clear();
+    uploads_.clear();
+    for (auto it = entries_.begin(); it != entries_.end(); ) {
+        if (it->second.ready) {
+            ReleaseEntry(it->second);
+            it = entries_.erase(it);
+        } else {
+            ++it; // a estragada continua marcada: não é lida do disco de novo
+        }
+    }
+}
+
 size_t MediaTextureCache::DropIdleChatPreviews(uint32_t idle_ms) {
     const uint64_t now = GetTickCount64();
     size_t dropped = 0;
@@ -1831,6 +1851,7 @@ void MediaTextureCache::Pump(size_t max_bytes, uint32_t max_us) {
     }
     if (!done.empty()) worker_->cv.notify_one();
     for (auto& d : done) {
+        if (!in_flight_.count(d.job.key)) continue; // ReleaseAll desistiu desta
         if (!d.have_bytes) {
             in_flight_.erase(d.job.key);
             if (retry_at_.size() > 500) retry_at_.clear();

@@ -513,6 +513,19 @@ void TestPreviewWorker() {
         RCHECK(!c.Busy(), "Fotos: a que não deu para ler espera antes de tentar de novo");
         c.TrimChatPreviews();
         RCHECK(c.GpuBytes() == 0, "Fotos: conta de memória da placa volta a zero");
+        for (int volta = 0; volta < 2; ++volta) { // muito tempo na bandeja solta tudo, e as fotos voltam sozinhas
+            c.Request(MediaKind::Avatar, "pessoa");
+            c.Request(MediaKind::Preview, "ruim", 360, 260);
+            c.Request(MediaKind::Preview, "b", 360, 260);
+            for (int i = 0; i < 2000 && c.Busy(); ++i) {
+                c.Pump(1u << 20, 2000);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            RCHECK(c.GpuBytes() != 0 && c.GetSrv("pessoa", false, 0), "Fotos: aparece (de novo, depois da bandeja)");
+            c.Request(MediaKind::Preview, "a", 360, 260);
+            c.ReleaseAll();
+            RCHECK(c.GpuBytes() == 0 && !c.Busy() && !c.HasEntry("pessoa", false) && c.HasChatPreview("ruim"), "Fotos: bandeja solta tudo, até a que abria");
+        }
         for (int i = 0; i < 50; ++i) c.Request(MediaKind::Preview, "x" + std::to_string(i), 360, 260);
         c.Shutdown(); // fechar o app com fotos na fila não trava nem cai
         RCHECK(!c.Busy(), "Fotos: fechar com fotos na fila");
