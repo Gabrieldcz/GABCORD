@@ -21,6 +21,7 @@ void ClientCore::InitExtras() {
 }
 
 void ClientCore::ShutdownExtras() {
+    file_writer_.Stop(); // o que já estava na fila sai antes: o Save daqui é o mais novo
     std::lock_guard<std::mutex> lk(extras_mtx_);
     if (extras_dirty_) {
         extras_.Save();
@@ -39,7 +40,7 @@ void ClientCore::UpdateExtras(const std::function<void(ExtrasConfig&)>& fn, bool
     fn(extras_);
     audio_.SetPttExtras(extras_.ptt_release_ms, extras_.ptt_beep);
     if (save_now) {
-        extras_.Save();
+        file_writer_.Post(ExtrasConfig::DefaultPath(), extras_.ToText());
         extras_dirty_ = false;
     } else {
         extras_dirty_ = true;
@@ -49,7 +50,7 @@ void ClientCore::UpdateExtras(const std::function<void(ExtrasConfig&)>& fn, bool
 void ClientCore::FlushExtrasIfDirty() {
     std::lock_guard<std::mutex> lk(extras_mtx_);
     if (!extras_dirty_) return;
-    extras_.Save();
+    file_writer_.Post(ExtrasConfig::DefaultPath(), extras_.ToText());
     extras_dirty_ = false;
 }
 

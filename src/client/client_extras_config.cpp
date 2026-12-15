@@ -77,7 +77,10 @@ bool ExtrasConfig::Load(const std::string& path_in) {
 }
 
 bool ExtrasConfig::Save(const std::string& path_in) const {
-    const std::string path = path_in.empty() ? DefaultPath() : path_in;
+    return WriteFileAtomicUtf8(path_in.empty() ? DefaultPath() : path_in, ToText());
+}
+
+std::string ExtrasConfig::ToText() const {
     nlohmann::json cn = nlohmann::json::object();
     for (const auto& [id, m] : channel_notify) {
         if (m != kNotifyAll) cn[std::to_string(id)] = m;
@@ -104,7 +107,7 @@ bool ExtrasConfig::Save(const std::string& path_in) const {
         {"streamer_mode", streamer_mode},
         {"sb_hotkeys", hks},
     };
-    return WriteFileAtomicUtf8(path, j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace));
+    return j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 } // namespace velox
