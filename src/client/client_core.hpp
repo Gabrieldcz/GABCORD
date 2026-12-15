@@ -284,6 +284,7 @@ public:
     std::string UploadChatFile(uint64_t guild_id, uint64_t channel_id, const std::string& local_path,
                                const std::string& caption = "");
     std::string DownloadChatFile(const ChatAttachment& att, const std::string& custom_dest_path = "");
+    static bool CheckUploadFile(const std::string& local_path, uint64_t& out_size, std::string& out_error);
     void CancelFileTransfer(const std::string& transfer_id);
     void DismissFileTransfer(const std::string& transfer_id);
     bool RetryFileTransfer(const std::string& transfer_id); // põe de novo na fila uma que falhou
@@ -722,7 +723,6 @@ private:
     void EnqueueTransfer(const std::shared_ptr<ActiveTransfer>& tr);
     void StartQueuedTransfer(const std::shared_ptr<ActiveTransfer>& tr);
     void TransferPumpLoop();
-    static bool CheckUploadFile(const std::string& local_path, uint64_t& out_size, std::string& out_error);
     std::thread transfer_pump_;
     std::condition_variable transfer_cv_;
     bool transfer_stop_ = false; // com transfer_mtx_

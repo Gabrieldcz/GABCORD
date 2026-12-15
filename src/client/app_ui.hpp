@@ -393,6 +393,12 @@ private:
     void BeginEditMessage(const ChatMessage& m);        // abre a edição com o cursor no fim do texto
     ChatRows chat_rows_; // o que já foi calculado de cada mensagem do canal aberto
     std::shared_ptr<const ChannelMessageSnapshot> chat_rows_snap_; // segura a lista para o endereço não ser reaproveitado
+    // Arquivos escolhidos, colados ou soltos que ainda não foram: vão junto com a mensagem, ao apertar Enter
+    struct PendingFile { uint64_t channel_id = 0; std::string path, name; uint64_t size = 0; bool is_image = false; };
+    std::vector<PendingFile> pending_files_;
+    size_t PendingFileCount(uint64_t channel_id) const;
+    void RenderPendingFiles(uint64_t channel_id, float height);
+    bool SendPendingFiles(uint64_t guild_id, uint64_t channel_id, const std::string& caption); // falso: nenhum foi
     std::unordered_map<uint64_t, std::string> chat_drafts_; // texto meio digitado de cada canal
     bool focus_chat_input_ = false;
     uint64_t last_scrolled_channel_id_ = 0;

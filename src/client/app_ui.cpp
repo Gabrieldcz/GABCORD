@@ -480,6 +480,7 @@ bool AppUI::Init(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* ctx, Clie
     CreateLogoTexture(device, core_ ? core_->Config().ui_theme : 0);
     media_cache_.Init(device);
     media_cache_.SetLoader([core](const std::string& hash, std::vector<uint8_t>& out) { // roda na thread que abre as imagens
+        if (hash.rfind("file:", 0) == 0) return ReadFileBytes(hash.substr(5), 64u * 1024u * 1024u, out); // anexo ainda não enviado
         if (!core->TryGetMediaBytes(hash, out)) return false;
         core->ReleaseMediaBytes(hash);
         return true;
@@ -2188,16 +2189,28 @@ void AppUI::HandleDroppedFiles(const std::vector<std::string>& utf8_paths) {
         ShowToast("Entre em um canal de texto para enviar arquivos.", ToastKind::Error);
         return;
     }
-    int started = 0;
+    std::string problem;
     for (const auto& p : utf8_paths) {
-        if (!core_->UploadChatFile(selected_guild_id_, selected_text_channel_id_, p).empty()) {
-            ++started;
+        const auto same = [&](const PendingFile& f) { return f.channel_id == selected_text_channel_id_ && f.path == p; };
+        if (std::any_of(pending_files_.begin(), pending_files_.end(), same)) continue;
+        if (PendingFileCount(selected_text_channel_id_) >= 20) {
+            problem = "Dá para anexar até 20 arquivos por mensagem.";
+            break;
         }
+        PendingFile f;
+        f.channel_id = selected_text_channel_id_;
+        f.path = p;
+        std::string err;
+        if (!ClientCore::CheckUploadFile(p, f.size, err)) {
+            problem = err;
+            continue;
+        }
+        f.name = SanitizeAttachmentFilename(p);
+        f.is_image = IsImageFilename(f.name);
+        pending_files_.push_back(std::move(f));
     }
-    if (started > 0) {
-        ShowToast(started == 1 ? "Enviando arquivo..." : ("Enviando " + std::to_string(started) + " arquivos..."),
-                  ToastKind::Info);
-    }
+    if (!problem.empty()) ShowToast(problem, ToastKind::Error, 3600);
+    focus_chat_input_ = true;
 }
 
 void AppUI::ShowToast(const std::string& msg, ToastKind kind, uint32_t duration_ms) {
@@ -5470,6 +5483,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                                        ? 0.0f
                                        : (std::min<size_t>(strip_transfers.size(), 3u) * transfer_row_h + S(8.0f)) +
                                              (strip_transfers.size() > 3 ? S(26.0f) : 0.0f);
+    const size_t pending_n = PendingFileCount(active_text_ch->id);
+    const float pending_h = pending_n == 0 ? 0.0f : S(72.0f);
     const float search_bar_h = show_chat_search_ ? S(50.0f) : 0.0f;
     const float reply_bar_h = (replying_to_msg_id_ != 0) ? S(38.0f) : 0.0f;
 
@@ -5488,7 +5503,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     const float composer_h = S(76.0f) + static_cast<float>(composer_extra_lines) * ImGui::GetTextLineHeight();
     float cur_pane_y = ImGui::GetCursorPosY();
     const float feed_h = std::max(S(80.0f), ImGui::GetContentRegionAvail().y - mini_call_h - search_bar_h - composer_h -
-                                                transfer_strip_h - reply_bar_h - typing_bar_h);
+                                                transfer_strip_h - pending_h - reply_bar_h - typing_bar_h);
 
     // Minibanner interativo da call ativa ao navegar pelos textos estando em call de voz (v2.2)
     if (show_mini_call_bar) {
@@ -7271,6 +7286,11 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         ImGui::EndChild();
         cur_pane_y += transfer_strip_h;
     }
+    if (pending_n != 0) {
+        ImGui::SetCursorPosY(cur_pane_y);
+        RenderPendingFiles(active_text_ch->id, pending_h);
+        cur_pane_y += pending_h;
+    }
 
     // Campo de mensagem flutuante arredondado com botões de 44px de anexar, formatar, digitar, gravar mensagem de voz e enviar!
     ImGui::SetCursorPosY(cur_pane_y);
@@ -7500,6 +7520,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     std::string hint = (w >= S(500.0f))
                            ? ("Conversar em #" + active_text_ch->name + " · Ctrl+V cola imagem ou arquivo")
                            : ("Conversar em #" + active_text_ch->name);
+    if (pending_n != 0) hint = pending_n == 1 ? "Escreva uma legenda, se quiser, e aperte Enter para enviar" : "Escreva algo, se quiser, e aperte Enter para enviar os arquivos";
     // Enter envia; Shift+Enter quebra a linha. Texto comprido quebra sozinho na borda e o campo cresce
     composer_.format_keys = edit_input_.format_keys = true;
     if (!composer_.on_tab) {
@@ -7589,7 +7610,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         }
     }
 
-    const bool has_text = (buf_chat_input_[0] != '\0');
+    const bool has_text = (buf_chat_input_[0] != '\0') || pending_n != 0;
     ImGui::SameLine(0, S(6.0f));
     ImGui::SetCursorPosY(cy);
     if (icons::IconButton("##send_msg", ImVec2(btn_sz, btn_sz),
@@ -7612,9 +7633,12 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                           std::to_string(kChatMessageMaxBytes) + "). Corte um pouco ou mande como arquivo.",
                       ToastKind::Error, 3600);
             focus_chat_input_ = true;
-        } else if (!out_txt.empty()) {
-            core_->SendChatMessage(active_guild->id, active_text_ch->id, out_txt, replying_to_msg_id_);
-            buf_chat_input_[0] = '\0';
+        } else if (!out_txt.empty() || pending_n != 0) {
+            // Legenda vai no primeiro arquivo. Resposta e enquete são mensagens próprias: vão antes, separadas
+            const bool as_caption = pending_n != 0 && replying_to_msg_id_ == 0 && !ParsePollCommand(out_txt, poll_spec, poll_err);
+            if (!out_txt.empty() && !as_caption) core_->SendChatMessage(active_guild->id, active_text_ch->id, out_txt, replying_to_msg_id_);
+            const bool files_gone = pending_n != 0 && SendPendingFiles(active_guild->id, active_text_ch->id, as_caption ? out_txt : "");
+            if (!as_caption || files_gone) buf_chat_input_[0] = '\0'; // nenhum arquivo foi: a legenda fica para tentar de novo
             composer_.cursor = composer_.sel_start = composer_.sel_end = 0;
             replying_to_msg_id_ = 0;
             focus_chat_input_ = true;

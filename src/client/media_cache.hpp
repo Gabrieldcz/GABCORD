@@ -92,6 +92,8 @@ bool PrepareProfileMediaForUploadCropped(const std::string& utf8_path, bool is_b
                                          std::vector<uint8_t>& out_bytes, std::string& out_error);
 
 // Prepara uma miniatura de prévia que preserva a proporção para anexos de imagem/GIF do chat (máx. 640px)
+bool IsImageFilename(const std::string& name); // pela extensão: png, jpg, jfif, gif, bmp, webp
+bool ReadFileBytes(const std::string& utf8_path, size_t max_bytes, std::vector<uint8_t>& out_bytes);
 bool PrepareChatPreviewForUpload(const std::string& utf8_path, std::vector<uint8_t>& out_bytes);
 
 // Decodifica bytes PNG/JPG/BMP/GIF em quadros RGBA via Windows Imaging Component (WIC):

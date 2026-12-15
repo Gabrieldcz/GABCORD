@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <new>
@@ -870,6 +871,18 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
                       tr("print (13).png", "", true, 0, 1800000);
                       tr("print (14).png", "", true, 0, 1800000);
                       v.core.has_file_transfers_.store(true);
+                  }});
+    cs.push_back({"chat-anexos", [](UiVitrine& v) {
+                      v.MontaLogado();
+                      const std::string foto = GetAppDataDirUtf8() + "\\print do jogo.png";
+                      for (const auto& [h, b] : v.core.media_bytes_) {
+                          if (b.size() < 20000) continue;
+                          std::ofstream(PathFromUtf8(foto), std::ios::binary).write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+                          break;
+                      }
+                      v.ui.pending_files_ = {{kCanalGeral, foto, "print do jogo.png", 481000, true},
+                                             {kCanalGeral, "C:\\x", "trabalho de redes versão final (2).docx", 2400000, false},
+                                             {kCanalGeral, "C:\\y", "clipe.mp4", 91000000, false}};
                   }});
     cs.push_back({"chat-foto-mouse", logado, [](UiVitrine& v, int q) {
         if (q == 3) v.ui.jump_to_msg_id_ = v.core.messages_[kCanalGeral].back().id - 5; // a da foto

@@ -795,6 +795,20 @@ bool CopyImageToClipboard(HWND owner, const std::string& utf8_path, const std::v
     return ok;
 }
 
+bool IsImageFilename(const std::string& name) {
+    const size_t dot = name.rfind('.');
+    if (dot == std::string::npos) return false;
+    std::string ext = name.substr(dot + 1);
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    for (const char* e : {"png", "jpg", "jpeg", "jfif", "gif", "bmp", "webp"}) if (ext == e) return true; // .jfif: foto do WhatsApp
+    return false;
+}
+
+bool ReadFileBytes(const std::string& utf8_path, size_t max_bytes, std::vector<uint8_t>& out_bytes) {
+    std::string err;
+    return ReadWholeFileWide(Utf8ToWide(utf8_path), max_bytes, out_bytes, err);
+}
+
 bool PrepareChatPreviewForUpload(const std::string& utf8_path, std::vector<uint8_t>& out_bytes) {
     out_bytes.clear();
     std::wstring wpath = Utf8ToWide(utf8_path);
