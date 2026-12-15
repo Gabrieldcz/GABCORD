@@ -4905,8 +4905,10 @@ void AppUI::RenderCenterArea(const ClientSnapshot& snap, const GuildInfo* active
                                            FormatTimeHHMM(it->timestamp_ms).c_str());
                         if (font_small_) ImGui::PopFont();
                         if (!it->content.empty()) {
+                            // Sem abrir ||spoiler|| e com teto de tamanho (uma fixada de 2000 caracteres tomava o popover todo)
+                            const std::string pin_txt = EllipsizeUtf8(MaskSpoilers(it->content), 400);
                             ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x);
-                            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextPrimary), "%s", it->content.c_str());
+                            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextPrimary), "%s", pin_txt.c_str());
                             ImGui::PopTextWrapPos();
                         }
                         if (!it->attachments.empty()) {
