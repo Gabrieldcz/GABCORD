@@ -7582,6 +7582,8 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColStageBg));
     ImGui::BeginChild("##StageRoot", ImVec2(0, 0), false, ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleColor();
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, 0u); // vídeo, cards e barra aproveitam o fundo que o palco acabou de pintar
 
     if (showing_video) {
         const float bar_h = S(66.0f);
@@ -7601,7 +7603,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             }
         }
 
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColStageBg));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, 0u);
         ImGui::BeginChild("##VideoCanvas", ImVec2(0, video_h), false, ImGuiWindowFlags_NoScrollbar);
         ImVec2 avail = ImGui::GetContentRegionAvail();
         ID3D11ShaderResourceView* srv = nv12_renderer_.BgraSrv();
