@@ -387,6 +387,7 @@ private:
     // Ctrl+V neste quadro com um texto que não cabe? Chamar antes de desenhar o campo
     static bool PasteTooBig(const WrappedInputState& field, const char* buf, size_t buf_size);
     void AttachTextAsFile(const std::string& text); // texto colado que não cabe na mensagem vira um .txt pendente
+    void OpenChatFile(const ChatAttachment& att); // baixado: abre no Windows (programa: pergunta antes). Sumiu: baixa de novo
     void FinishVoiceNote(); // encerra a gravação e manda para o canal onde ela começou
     void InsertIntoComposer(const std::string& piece, bool pad_space);
     void FormatComposer(const char* open, const char* close); // seleção do campo entre os marcadores

@@ -731,9 +731,14 @@ void TestAttachments() {
             const std::string i0 = cli.DownloadChatFile(d0);
             RCHECK(cli.DownloadChatFile(d0) == i0, "Baixar: clicar duas vezes não baixa em dobro");
             cli.DownloadChatFile(d1);
-            RCHECK(until([&] { return !cli.GetDownloadedFilePath(d0.file_id, true).empty() && !cli.GetDownloadedFilePath(d1.file_id, true).empty(); }, 8000) &&
+            // Quem mandou já tem o arquivo original: só vale quando o caminho passa a ser o da pasta de downloads
+            const auto baixado = [&](const ChatAttachment& a) { return cli.GetDownloadedFilePath(a.file_id, true).rfind(GetDownloadsDirUtf8(), 0) == 0; };
+            RCHECK(until([&] { return baixado(d0) && baixado(d1); }, 8000) &&
                        cli.GetDownloadedFilePath(d0.file_id) != cli.GetDownloadedFilePath(d1.file_id),
                    "Baixar: dois arquivos de mesmo nome juntos não se atropelam");
+            std::ifstream zona(std::filesystem::path(PathFromUtf8(cli.GetDownloadedFilePath(d0.file_id)).wstring() + L":Zone.Identifier"));
+            const std::string marca((std::istreambuf_iterator<char>(zona)), {});
+            RCHECK(marca.find("ZoneId=3") != std::string::npos, "Baixar: o Windows sabe que o arquivo veio da internet");
 
             // A conexão cai com arquivos na fila: continuam sozinhos quando ela volta
             const std::string link = cli.BuildShareableInviteLink(gid);
@@ -1172,6 +1177,11 @@ static void TestNames() {
     RCHECK(UpperUtf8("Moderação ÷ ñ z") == "MODERAÇÃO ÷ Ñ Z" && UpperUtf8("日本 ok") == "日本 OK", "Nome: maiúsculas com acento");
     RCHECK(NameInitials("Érica Souza") == "ÉS" && NameInitials("índio") == "Í" && NameInitials("joão-pedro silva") == "JP",
            "Nome: inicial com acento não é pulada");
+    RCHECK(IsProgramFilename("hack do cs.EXE") && IsProgramFilename("foto.png.bat") && IsProgramFilename("x.lnk ") && !IsProgramFilename("exe") &&
+               !IsProgramFilename("foto.png") && !IsProgramFilename("cfg.txt"), "Arquivos: reconhece o que executa ao abrir");
+    RCHECK(SanitizeAttachmentFilename("foto\xE2\x80\xAEgpj.exe") == "fotogpj.exe" && SanitizeAttachmentFilename("CON.txt") == "_CON.txt" &&
+               SanitizeAttachmentFilename("com1") == "_com1" && SanitizeAttachmentFilename("contas.txt") == "contas.txt" &&
+               SanitizeAttachmentFilename("preço €.txt") == "preço €.txt", "Arquivos: nome que engana ou que o Windows não aceita é corrigido");
     RCHECK(PasteFits(std::string(2047, 'a'), 0, 2048) && !PasteFits(std::string(2048, 'a'), 0, 2048) && !PasteFits("abc", 2045, 2048) &&
                PasteFits("a\r\nb", 2044, 2048), "Colar: sabe quando o texto não cabe no campo");
     RCHECK(NameInitials("") == "G" && NameInitials("\xF0\x9F\x94\xA5 fogo") == "F" && NameInitials("a\xC3") == "A" && NameInitials("\xC3") == "G",

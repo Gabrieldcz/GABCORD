@@ -5018,12 +5018,8 @@ void AppUI::RenderCenterArea(const ClientSnapshot& snap, const GuildInfo* active
                             }
                             if (!local_dl.empty()) {
                                 if (ImGui::Button("Abrir", ImVec2(S(74.0f), S(26.0f)))) {
-                                    std::string verified = core_->GetDownloadedFilePath(att.file_id, true);
-                                    if (!verified.empty()) OpenFileWithShell(verified, false);
-                                    else {
-                                        core_->DownloadChatFile(att);
-                                        ShowToast("Arquivo movido — baixando novamente...", ToastKind::Info);
-                                    }
+                                    OpenChatFile(att);
+                                    if (confirm_open_req_) ImGui::CloseCurrentPopup(); // a pergunta abre no lugar da lista
                                 }
                                 if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                                 ImGui::SameLine(0, S(6.0f));
@@ -5286,6 +5282,21 @@ bool AppUI::PasteTooBig(const WrappedInputState& field, const char* buf, size_t 
     const char* clip = ImGui::GetClipboardText();
     const size_t sel = static_cast<size_t>(std::abs(field.sel_end - field.sel_start)), used = std::strlen(buf);
     return clip && !PasteFits(clip, used - std::min(used, sel), buf_size);
+}
+
+void AppUI::OpenChatFile(const ChatAttachment& att) {
+    const std::string path = core_->GetDownloadedFilePath(att.file_id, true);
+    if (path.empty()) {
+        core_->DownloadChatFile(att);
+        ShowToast("Arquivo movido — baixando novamente...", ToastKind::Info);
+        return;
+    }
+    if (!IsProgramFilename(path)) {
+        OpenFileWithShell(path, false);
+        return;
+    }
+    RequestConfirm("Abrir este programa?", "\"" + att.filename + "\" pode mexer no seu computador.\n\nSó abra se você conhece quem mandou e estava esperando o arquivo.",
+                   "Abrir", [path]() { OpenFileWithShell(path, false); });
 }
 
 void AppUI::AttachTextAsFile(const std::string& text) {
@@ -6311,11 +6322,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 }
                 if (!local_dl.empty()) {
                     ImGui::Separator();
-                    if (ImGui::MenuItem("Abrir arquivo")) {
-                        std::string ver = core_->GetDownloadedFilePath(att.file_id, true);
-                        if (!ver.empty()) OpenFileWithShell(ver, false);
-                        else { core_->DownloadChatFile(att); ShowToast("Arquivo movido — baixando novamente...", ToastKind::Info); }
-                    }
+                    if (ImGui::MenuItem("Abrir arquivo")) OpenChatFile(att);
                     if (ImGui::MenuItem("Mostrar na pasta")) {
                         std::string ver = core_->GetDownloadedFilePath(att.file_id, true);
                         if (!ver.empty()) OpenFileWithShell(ver, true);
@@ -6640,9 +6647,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                                       [this](ImDrawList* d, ImVec2 c, bool) {
                                           icons::DrawFullscreen(d, c, S(13.0f), kColTextPrimary);
                                       }, "Abrir arquivo", S(6.0f))) {
-                    std::string ver = core_->GetDownloadedFilePath(att.file_id, true);
-                    if (!ver.empty()) OpenFileWithShell(ver, false);
-                    else { core_->DownloadChatFile(att); ShowToast("Arquivo movido — baixando novamente...", ToastKind::Info); }
+                    OpenChatFile(att);
                 }
                 ImGui::SetCursorScreenPos(ImVec2(fp.x + max_card_w - S(38.0f), fp.y + S(14.0f)));
                 if (icons::IconButton("##att_dir", ImVec2(S(28.0f), S(28.0f)), kColActiveRow, kColHoverRow,

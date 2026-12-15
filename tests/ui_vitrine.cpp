@@ -924,6 +924,24 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
                                              {kCanalGeral, "C:\\x", "trabalho de redes versão final (2).docx", 2400000, false},
                                              {kCanalGeral, "C:\\y", "clipe.mp4", 91000000, false}};
                   }});
+    // "Abrir" num programa baixado pergunta antes (o arquivo é de mentira e ninguém confirma)
+    cs.push_back({"chat-programa", [](UiVitrine& v) {
+                      v.MontaLogado();
+                      const std::string exe = GetAppDataDirUtf8() + "\\instalador.exe";
+                      WriteFileAtomicUtf8(exe, "nada");
+                      v.core.downloaded_files_["prog"] = exe;
+                      v.core.has_downloaded_files_.store(true);
+                      ChatMessage m = v.core.messages_[kCanalGeral].back();
+                      ++m.id;
+                      ChatAttachment a;
+                      a.file_id = "prog";
+                      a.filename = "instalador do mod de textura.exe";
+                      a.size_bytes = 48200000;
+                      m.attachments = {a};
+                      v.core.messages_[kCanalGeral].push_back(m);
+                  }, [](UiVitrine& v, int q) {
+                      if (q == 8) v.ui.OpenChatFile(v.core.messages_[kCanalGeral].back().attachments[0]);
+                  }});
     cs.push_back({"chat-foto-mouse", logado, [](UiVitrine& v, int q) {
         if (q == 3) v.ui.jump_to_msg_id_ = v.core.messages_[kCanalGeral].back().id - 5; // a da foto
         Mouse(600.0f, 420.0f);

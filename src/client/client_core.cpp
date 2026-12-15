@@ -4357,6 +4357,7 @@ void ClientCore::StartDownloadStreamWorker(const std::string& req_id, const std:
             finish_err("Falha ao finalizar salvamento do arquivo.");
             return;
         }
+        MarkFileFromInternet(tr->info.local_path);
 
         {
             std::lock_guard<std::mutex> lk(transfer_mtx_);

@@ -38,6 +38,11 @@ void AppendAppLog(const std::string& line);
 
 // Sanitizador seguro de nome de arquivo de anexo (remove travessia de diretório, separadores de caminho e caracteres de controle)
 std::string SanitizeAttachmentFilename(const std::string& raw);
+// Arquivo que executa alguma coisa ao ser aberto (.exe, .bat, .lnk, .js...): o app pergunta antes de abrir
+bool IsProgramFilename(const std::string& filename);
+// Marca o arquivo como vindo da internet, como os navegadores fazem: o Windows (SmartScreen, Word) avisa antes de
+// abrir o que for perigoso. Em pendrive FAT não dá para marcar, e tudo bem
+void MarkFileFromInternet(const std::string& utf8_path);
 // Corta o texto em no máximo max_bytes sem partir um caractere UTF-8 no meio
 // (o que sobrar de um caractere incompleto no fim também sai)
 std::string TruncateUtf8(const std::string& s, size_t max_bytes);
