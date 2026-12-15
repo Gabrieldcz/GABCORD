@@ -2,6 +2,9 @@
 
 #include <atomic>
 #include <cstdint>
+#ifdef _WIN32
+#include <thread>
+#endif
 
 namespace velox::global_keys {
 namespace {
@@ -11,8 +14,26 @@ std::atomic<uint8_t> g_down[256];
 std::atomic<uint32_t> g_presses[256];
 std::atomic<int> g_down_count{0};
 #ifdef _WIN32
-HWND g_hwnd = nullptr;
+std::atomic<uint32_t> g_down_tick[256]; // quando desceu
 #endif
+std::atomic<uint8_t> g_has_consumer[256]; // teclas que alguém lê com ConsumePress: só elas acordam a interface
+#ifdef _WIN32
+std::thread g_thread;
+std::atomic<DWORD> g_thread_id{0};
+std::atomic<HWND> g_wake_hwnd{nullptr};
+std::atomic<UINT> g_wake_msg{0};
+HANDLE g_ui_thread = nullptr; // criado antes da thread das teclas e fechado depois dela
+#endif
+
+void WakeConsumer() {
+#ifdef _WIN32
+    const HWND hwnd = g_wake_hwnd.load(std::memory_order_acquire);
+    if (!hwnd) return;
+    // Com a CPU tomada pelo jogo, a interface em prioridade normal levaria até segundos para ganhar a vez
+    if (g_ui_thread) SetThreadPriority(g_ui_thread, THREAD_PRIORITY_TIME_CRITICAL);
+    PostMessageW(hwnd, g_wake_msg.load(std::memory_order_relaxed), 0, 0);
+#endif
+}
 
 bool IsMouseVk(int vk) {
     return vk == 0x01 || vk == 0x02 || (vk >= 0x04 && vk <= 0x06);
@@ -20,10 +41,14 @@ bool IsMouseVk(int vk) {
 
 void SetKey(int vk, bool down) {
     if (vk <= 0 || vk > 255) return;
+#ifdef _WIN32
+    if (down && !g_down[vk].load(std::memory_order_relaxed)) g_down_tick[vk].store(GetTickCount(), std::memory_order_relaxed);
+#endif
     const uint8_t was = g_down[vk].exchange(down ? 1 : 0, std::memory_order_acq_rel);
     if (down && !was) {
         g_presses[vk].fetch_add(1, std::memory_order_acq_rel);
         g_down_count.fetch_add(1, std::memory_order_relaxed);
+        if (g_has_consumer[vk].load(std::memory_order_relaxed)) WakeConsumer();
     } else if (!down && was) {
         g_down_count.fetch_sub(1, std::memory_order_relaxed);
     }
@@ -39,29 +64,73 @@ void SetSidedKey(int generic, int side_vk, int other_vk, bool down) {
 } // namespace
 
 #ifdef _WIN32
-bool Register(HWND hwnd) {
+namespace {
+
+bool RegisterKeyboard(HWND target) {
     RAWINPUTDEVICE rid{};
     rid.usUsagePage = 0x01; // Generic Desktop
     rid.usUsage = 0x06;     // Teclado
-    rid.dwFlags = RIDEV_INPUTSINK;
-    rid.hwndTarget = hwnd;
-    if (!RegisterRawInputDevices(&rid, 1, sizeof(rid))) return false;
-    g_hwnd = hwnd;
-    g_active.store(true, std::memory_order_release);
-    return true;
+    rid.dwFlags = target ? RIDEV_INPUTSINK : RIDEV_REMOVE;
+    rid.hwndTarget = target;
+    return RegisterRawInputDevices(&rid, 1, sizeof(rid)) != FALSE;
 }
 
-void Unregister() {
-    if (!g_active.exchange(false)) return;
-    RAWINPUTDEVICE rid{};
-    rid.usUsagePage = 0x01;
-    rid.usUsage = 0x06;
-    rid.dwFlags = RIDEV_REMOVE;
-    rid.hwndTarget = nullptr;
-    RegisterRawInputDevices(&rid, 1, sizeof(rid));
-    g_hwnd = nullptr;
+void HandleRawInput(LPARAM lp);
+
+void KeyThread(HANDLE ready) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    // Janela só de mensagens: não aparece em lugar nenhum, existe para o Windows ter onde entregar as teclas
+    HWND wnd = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+    g_thread_id.store(GetCurrentThreadId());
+    g_active.store(wnd && RegisterKeyboard(wnd), std::memory_order_release);
+    SetEvent(ready);
+    if (IsActive()) {
+        MSG msg;
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            if (msg.message == WM_INPUT) HandleRawInput(msg.lParam);
+            DispatchMessageW(&msg); // o DefWindowProc solta o pacote do WM_INPUT
+        }
+        RegisterKeyboard(nullptr);
+    }
+    if (wnd) DestroyWindow(wnd);
 }
 
+} // namespace
+
+void SetWakeForTest(HWND wake_hwnd, UINT wake_msg) {
+    g_wake_hwnd.store(nullptr, std::memory_order_release);
+    if (g_ui_thread) CloseHandle(g_ui_thread);
+    g_ui_thread = nullptr;
+    if (!wake_hwnd) return;
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_ui_thread, THREAD_SET_INFORMATION, FALSE, 0);
+    g_wake_msg.store(wake_msg, std::memory_order_relaxed);
+    g_wake_hwnd.store(wake_hwnd, std::memory_order_release);
+}
+
+bool Start(HWND wake_hwnd, UINT wake_msg) {
+    if (g_thread.joinable()) return IsActive();
+    SetWakeForTest(wake_hwnd, wake_msg);
+    const HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_thread = std::thread(KeyThread, ready);
+    WaitForSingleObject(ready, INFINITE);
+    CloseHandle(ready);
+    return IsActive();
+}
+
+void Stop() {
+    if (g_thread.joinable()) {
+        PostThreadMessageW(g_thread_id.load(), WM_QUIT, 0, 0);
+        g_thread.join();
+    }
+    g_active.store(false, std::memory_order_release);
+    SetWakeForTest(nullptr, 0);
+}
+
+void HotkeyHandled() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+}
+
+namespace {
 void HandleRawInput(LPARAM lp) {
     RAWINPUT ri;
     UINT sz = sizeof(ri);
@@ -91,6 +160,7 @@ void HandleRawInput(LPARAM lp) {
             return;
     }
 }
+} // namespace
 #endif
 
 bool IsActive() {
@@ -107,6 +177,7 @@ bool IsDown(int vk) {
 
 bool ConsumePress(int vk) {
     if (vk <= 0 || vk > 255) return false;
+    g_has_consumer[vk].store(1, std::memory_order_relaxed);
 #ifdef _WIN32
     if (!IsActive() || IsMouseVk(vk)) {
         // Sem Raw Input: borda pelo estado atual (comportamento antigo)
@@ -118,16 +189,14 @@ bool ConsumePress(int vk) {
     return g_presses[vk].exchange(0, std::memory_order_acq_rel) != 0;
 }
 
-bool HasPress(int vk) {
-    return vk > 0 && vk <= 255 && g_presses[vk].load(std::memory_order_acquire) != 0;
-}
-
 void RevalidateStuckKeys() {
 #ifdef _WIN32
     if (!IsActive() || g_down_count.load(std::memory_order_relaxed) <= 0) return;
     for (int vk = 1; vk < 256; ++vk) {
         if (IsMouseVk(vk)) continue;
-        if (g_down[vk].load(std::memory_order_relaxed) && (GetAsyncKeyState(vk) & 0x8000) == 0) {
+        // Recém-apertada não conta como presa: a nossa thread pode ver a tecla antes de o GetAsyncKeyState mudar
+        if (g_down[vk].load(std::memory_order_acquire) && GetTickCount() - g_down_tick[vk].load(std::memory_order_relaxed) > 500u &&
+            (GetAsyncKeyState(vk) & 0x8000) == 0) {
             SetKey(vk, false);
         }
     }

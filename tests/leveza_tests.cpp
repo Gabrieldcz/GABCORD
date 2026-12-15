@@ -38,6 +38,38 @@ int FramesPerMinute(const std::function<void(FramePace&, uint32_t)>& situation) 
     return frames;
 }
 
+// O aviso do atalho chega na thread da interface, e só para teclas que são atalho
+void TestHotkeyWake() {
+    const HWND wnd = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+    constexpr UINT kWake = WM_APP + 7;
+    MSG m{};
+    const auto woke = [&] { return PeekMessageW(&m, wnd, kWake, kWake, PM_REMOVE) != 0; };
+    global_keys::SetActiveForTest(true);
+    global_keys::SetWakeForTest(wnd, kWake);
+    global_keys::ConsumePress(0x78); // F9 passa a ser um atalho
+    global_keys::InjectForTest(0x57, true); // W, a tecla de andar do jogo
+    global_keys::InjectForTest(0x57, false);
+    LCHECK(!woke() && GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL, "tecla do jogo não acorda a interface");
+    global_keys::InjectForTest(0x78, true);
+    LCHECK(woke() && GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_TIME_CRITICAL,
+           "atalho acorda a interface com prioridade para atender na hora");
+    LCHECK(global_keys::ConsumePress(0x78), "e o toque está lá para ser atendido");
+    global_keys::HotkeyHandled();
+    LCHECK(GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL, "depois de atender, a prioridade volta ao normal");
+    global_keys::RevalidateStuckKeys();
+    LCHECK(global_keys::IsDown(0x78), "tecla recém-apertada não é tomada por presa");
+    global_keys::InjectForTest(0x78, false);
+    global_keys::SetWakeForTest(nullptr, 0);
+    global_keys::SetActiveForTest(false);
+    DestroyWindow(wnd);
+
+    // A thread de verdade liga e desliga sozinha, sem travar
+    const bool ok = global_keys::Start(nullptr, 0);
+    const bool active = global_keys::IsActive();
+    global_keys::Stop();
+    LCHECK(ok == active && !global_keys::IsActive(), "thread das teclas liga e desliga");
+}
+
 void TestFramePacing() {
     const int idle = FramesPerMinute([](FramePace&, uint32_t) {});
     LCHECK(idle <= 120, "janela parada: %d quadros por minuto", idle);
@@ -51,13 +83,6 @@ void TestFramePacing() {
     LCHECK(away_busy <= 1000, "call agitada (50 mudanças por segundo) sem foco: %d quadros por minuto", away_busy);
     LCHECK(UiTickMs(true, false) == 45 && UiTickMs(false, true) == 150 && UiTickMs(false, false) == 500,
            "ronda do TickUi: curta em call, longa com tudo parado");
-    global_keys::InjectForTest(0x78, true);
-    LCHECK(global_keys::HasPress(0x78) && global_keys::HasPress(0x78) && !global_keys::HasPress(0x79),
-           "atalho apertado aparece sem ser consumido");
-    global_keys::InjectForTest(0x78, false);
-    global_keys::SetActiveForTest(true);
-    LCHECK(global_keys::ConsumePress(0x78) && !global_keys::HasPress(0x78), "e some depois de atendido");
-    global_keys::SetActiveForTest(false);
     const int away_idle = FramesPerMinute([](FramePace& p, uint32_t) { p.focused = false; });
     LCHECK(away_idle <= 60, "parada e sem foco: %d quadros por minuto", away_idle);
     FramePace touch;
@@ -149,6 +174,7 @@ int RunLevezaTests() {
     using namespace velox;
     std::printf("\n=== Leveza do app: quadros, segundo plano e memória ===\n");
     g_lev_failures = 0;
+    TestHotkeyWake();
     TestFramePacing();
     TestWindowCover();
     TestPowerMode();

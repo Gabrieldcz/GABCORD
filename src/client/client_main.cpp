@@ -25,6 +25,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -45,6 +46,7 @@ constexpr wchar_t kGabcordWndClass[] = L"GabcordClientWindow";
 constexpr ULONG_PTR kCopyDataInviteLink = 0x47414231u; // 'GAB1'
 constexpr UINT WM_TRAYICON = WM_APP + 101;
 constexpr UINT WM_STATE_WAKE = WM_APP + 102;
+constexpr UINT WM_HOTKEY_WAKE = WM_APP + 103; // atalho global apertado (vem da thread das teclas)
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kCmdTrayOpen = 4001;
 constexpr UINT kCmdTrayMute = 4002;
@@ -65,6 +67,7 @@ UINT g_pending_dpi = 0;
 DWORD g_last_input_tick = 0;
 INT g_gpu_priority = 0;
 HANDLE g_frame_ready = nullptr; // o monitor já pegou o quadro anterior: dá para desenhar o próximo sem esperar no Present
+bool g_hotkey_pressed = false;  // atalho global esperando o TickUi
 bool g_state_changed = false;   // o ClientCore avisou de estado novo (WM_STATE_WAKE): o TickUi roda sem esperar a ronda
 bool g_mouse_moved = false;     // o mouse andou por cima sem botão apertado (pede quadro, mas sem pressa)
 bool g_redraw_requested = true; // clique, tecla, roda, mouse ou evento da janela ainda não desenhado
@@ -353,10 +356,9 @@ LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     switch (msg) {
-        case WM_INPUT:
-            // Teclas globais (atalhos e push-to-talk), mesmo com outro app em foco
-            velox::global_keys::HandleRawInput(lp);
-            return DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_HOTKEY_WAKE:
+            g_hotkey_pressed = true;
+            return 0;
         case WM_STATE_WAKE: {
             if (g_core_ptr) g_core_ptr->ClearUiWakePending();
             return 0;
@@ -648,7 +650,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     core.SetUiWakeWindow(hwnd, WM_STATE_WAKE);
     core.Initialize();
     core.SetUiThread(); // daqui em diante só esta thread escreve no config (as de fundo enfileiram)
-    if (!velox::global_keys::Register(hwnd)) {
+    if (!velox::global_keys::Start(hwnd, WM_HOTKEY_WAKE)) {
         velox::AppendAppLog("[Atalhos] Raw Input indisponível: atalhos e push-to-talk usam GetAsyncKeyState.");
     }
     InstallTrayIcon(hwnd, app_icon_small ? app_icon_small : app_icon_big);
@@ -726,11 +728,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     while (!done) {
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
-            // Teclas do jogo em foco chegam aqui por Raw Input, e o aviso de estado novo só acorda o laço:
-            // nenhum dos dois pede redesenho por si
+            // Atalho global e aviso de estado novo só acordam o laço: nenhum dos dois pede redesenho por si
             if ((msg.message == WM_MOUSEMOVE && (msg.wParam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0) ||
                 msg.message == WM_MOUSELEAVE) g_mouse_moved = true;
-            else if (msg.message != WM_INPUT && msg.message != WM_STATE_WAKE && msg.message != WM_TRAYICON) g_redraw_requested = true;
+            else if (msg.message != WM_HOTKEY_WAKE && msg.message != WM_STATE_WAKE && msg.message != WM_TRAYICON) g_redraw_requested = true;
             if (msg.message == WM_STATE_WAKE) g_state_changed = true;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -801,16 +802,17 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         const uint32_t tick_ms = velox::UiTickMs(in_voice_call, !connected || !velox::global_keys::IsActive() ||
                                                                     is_mouse_vk(hk.hotkey_mute_vk) || is_mouse_vk(hk.hotkey_deafen_vk) ||
                                                                     is_mouse_vk(hk.hotkey_leave_call_vk));
-        // Atalho apertado vale na hora. As outras teclas do jogo também acordam o laço, mas não pedem trabalho nenhum.
-        const bool hotkey_now = velox::global_keys::HasPress(hk.hotkey_mute_vk) ||
-                                velox::global_keys::HasPress(hk.hotkey_deafen_vk) ||
-                                velox::global_keys::HasPress(hk.hotkey_leave_call_vk);
-        auto tick_if_due = [&]() {
-            const DWORD now_tick = GetTickCount();
-            if (!hotkey_now && !g_state_changed && now_tick - last_ui_tick + 16u < tick_ms) return; // 16 = passo do GetTickCount
+        auto run_tick = [&]() {
+            const bool hotkey = std::exchange(g_hotkey_pressed, false); // antes do tick: um toque novo pede outro
             g_state_changed = false;
-            last_ui_tick = now_tick;
+            last_ui_tick = GetTickCount();
             core.TickUi();
+            if (hotkey) velox::global_keys::HotkeyHandled();
+        };
+        if (g_hotkey_pressed) run_tick(); // atalho apertado vale na hora, com a janela em qualquer estado
+        auto tick_if_due = [&]() {
+            if (!g_state_changed && GetTickCount() - last_ui_tick + 16u < tick_ms) return; // 16 = passo do GetTickCount
+            run_tick();
         };
         auto ms_until_tick = [&]() {
             const DWORD since = GetTickCount() - last_ui_tick;
@@ -993,9 +995,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             const uint32_t wait_ms = velox::MsUntilNextFrame(pace);
             if (wait_ms > 0) {
                 const uint32_t since_tick = now_tick - last_ui_tick;
-                if (hotkey_now || since_tick >= tick_ms) {
-                    last_ui_tick = now_tick;
-                    core.TickUi();
+                if (since_tick >= tick_ms) {
+                    run_tick();
                     continue; // o tick pode ter mudado alguma coisa: decide de novo
                 }
                 HANDLE vev = pace.video ? core.VideoFrameEvent() : nullptr;
@@ -1062,7 +1063,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     }
 
     core.SetUiWakeWindow(nullptr, 0);
-    velox::global_keys::Unregister();
+    velox::global_keys::Stop();
     RemoveTrayIcon();
     ui.Shutdown();
     g_core_ptr = nullptr;

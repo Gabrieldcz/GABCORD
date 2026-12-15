@@ -4,8 +4,11 @@
 // Por que Raw Input: antes os atalhos eram lidos com GetAsyncKeyState a cada TickUi. Com o app na
 // bandeja o TickUi roda a cada 45/150 ms, então um toque rápido podia cair entre duas leituras e
 // sumir; e o push-to-talk fazia uma chamada ao sistema a cada quadro de áudio. Com Raw Input
-// (RIDEV_INPUTSINK) o Windows entrega cada tecla para a janela mesmo com outro app em foco (jogo),
-// e aqui só se guarda o estado e conta os toques: nenhum toque se perde e ler o estado é um load atômico.
+// (RIDEV_INPUTSINK) o Windows entrega cada tecla mesmo com outro app em foco (jogo), e aqui só se guarda o
+// estado e conta os toques: nenhum toque se perde e ler o estado é um load atômico.
+//
+// As teclas chegam numa thread própria, de prioridade máxima e trabalho de microssegundos. Quando chegavam na
+// janela, um jogo em prioridade alta ocupando a CPU atrasava a interface, e com ela o mudo e o push-to-talk.
 //
 // Botões do mouse (VK_LBUTTON..VK_XBUTTON2) continuam por GetAsyncKeyState: registrar o mouse em
 // Raw Input faria a janela receber uma mensagem a cada movimento (1000/s num mouse gamer).
@@ -33,11 +36,11 @@
 namespace velox::global_keys {
 
 #ifdef _WIN32
-// Registra o teclado em Raw Input para a janela (recebe teclas com a janela em segundo plano).
-bool Register(HWND hwnd);
-void Unregister();
-// Chamar no WndProc em WM_INPUT (antes do DefWindowProc). Só lê o pacote: não aloca nada.
-void HandleRawInput(LPARAM lp);
+// Liga a thread das teclas. Quem chama é a thread da interface: quando uma tecla com consumidor é apertada, ela
+// ganha prioridade máxima e a janela recebe wake_msg; depois de atender, chame HotkeyHandled.
+bool Start(HWND wake_hwnd, UINT wake_msg);
+void Stop();
+void HotkeyHandled();
 #endif
 
 // Raw Input ligado (com janela). Sem ele (testes, sem janela) tudo cai no GetAsyncKeyState.
@@ -46,12 +49,13 @@ bool IsActive();
 bool IsDown(int vk);
 // Houve toque (tecla descendo) desde a última chamada para esta tecla? Cada tecla tem um só consumidor.
 bool ConsumePress(int vk);
-// Tem toque guardado esperando o ConsumePress? Só olha, não consome (botões do mouse: sempre não).
-bool HasPress(int vk);
 // Tecla marcada apertada mas o sistema diz que está solta (perdeu a soltura): corrige. Barato.
 void RevalidateStuckKeys();
 // Só para testes: simula o pacote de tecla do Raw Input (vk, apertada/solta) e liga o modo Raw Input sem janela.
 void InjectForTest(int vk, bool down);
 void SetActiveForTest(bool active);
+#ifdef _WIN32
+void SetWakeForTest(HWND wake_hwnd, UINT wake_msg); // como o Start, sem a thread das teclas
+#endif
 
 } // namespace velox::global_keys
