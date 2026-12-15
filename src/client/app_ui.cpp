@@ -3819,13 +3819,17 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
             if (unread) {
                 ldl->AddCircleFilled(ImVec2(rp.x - S(5.0f), rp.y + ch_h * 0.5f), S(3.6f), IM_COL32(255, 255, 255, 255));
             }
+            // Canal silenciado fica apagado na lista (como no Discord), para lembrar que ele não avisa
+            const bool muted_ch = !selected && core_->ChannelNotifyMode(ch.id) == kNotifyNone;
+            const ImU32 idle_name_col = muted_ch ? WithAlpha(kColTextMuted, 150) : kColTextSecondary;
             icons::DrawHash(ldl, ImVec2(rp.x + S(19.0f), rp.y + ch_h * 0.5f), S(16.5f),
-                            (selected || unread) ? kColBlurpleHov : (hov ? kColTextPrimary : kColTextMuted));
+                            (selected || unread) ? kColBlurpleHov
+                                                 : (hov ? kColTextPrimary : (muted_ch ? WithAlpha(kColTextMuted, 150) : kColTextMuted)));
             if (selected || unread) { if (font_semibold_) ImGui::PushFont(font_semibold_); }
             std::string cname = TruncateToWidth(ch.name, rsz.x - S(46.0f));
             float ty = std::round((ch_h - ImGui::GetTextLineHeight()) * 0.5f);
             ldl->AddText(ImVec2(rp.x + S(36.0f), rp.y + ty),
-                         (selected || unread || hov) ? kColTextPrimary : kColTextSecondary, cname.c_str());
+                         (selected || unread || hov) ? kColTextPrimary : idle_name_col, cname.c_str());
             if (selected || unread) { if (font_semibold_) ImGui::PopFont(); }
 
             if (BeginMenuPopup("##tch_ctx", 0)) {
