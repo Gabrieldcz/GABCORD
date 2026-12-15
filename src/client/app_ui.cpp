@@ -7503,14 +7503,16 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                 std::snprintf(badge, sizeof(badge), "AO VIVO  •  %s", streamer_label.c_str());
             }
             if (font_small_) ImGui::PushFont(font_small_);
-            ImVec2 hs = ImGui::CalcTextSize(badge);
             const float dot_w = S(14.0f);
+            // Nome comprido ou janela estreita: corta com reticências em vez de passar da borda do vídeo
+            const std::string badge_txt = TruncateToWidth(badge, std::max(S(60.0f), ImGui::GetWindowWidth() - S(24.0f) - dot_w - S(18.0f)));
+            ImVec2 hs = ImGui::CalcTextSize(badge_txt.c_str());
             ImVec2 r0(wp.x + S(12.0f), wp.y + S(12.0f));
             ImVec2 r1(r0.x + dot_w + hs.x + S(18.0f), r0.y + hs.y + S(12.0f));
             dl->AddRectFilled(r0, r1, WithAlpha(kColRailBg, 222), S(8.0f));
             dl->AddRect(r0, r1, kColBorderElev, S(8.0f), 0, 1.0f);
             dl->AddCircleFilled(ImVec2(r0.x + S(11.0f), (r0.y + r1.y) * 0.5f), S(4.0f), kColLiveRed, 16);
-            dl->AddText(ImVec2(r0.x + S(20.0f), r0.y + S(6.0f)), kColTextPrimary, badge);
+            dl->AddText(ImVec2(r0.x + S(20.0f), r0.y + S(6.0f)), kColTextPrimary, badge_txt.c_str());
             if (font_small_) ImGui::PopFont();
         }
         ImGui::EndChild();
