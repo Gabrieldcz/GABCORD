@@ -3092,6 +3092,14 @@ void AppUI::Render() {
             ImGui::IsKeyPressed(ImGuiKey_F, false) &&
             viewing_voice_stage_ && (snap.watching_streamer_id != 0 || snap.local_preview)) {
             stream_theatre_mode_ = !stream_theatre_mode_;
+        } else if (stream_theatre_mode_ && !io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape, false) &&
+                   !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+            stream_theatre_mode_ = false; // Esc sai da tela cheia, como em todo player de vídeo
+        }
+        // Na call: os atalhos que a mão já conhece do Discord, sem precisar configurar nada
+        if (snap.active_voice_channel_id != 0 && io.KeyCtrl && io.KeyShift && !io.KeyAlt) {
+            if (ImGui::IsKeyPressed(ImGuiKey_M, false)) core_->SetMuted(!core_->IsMuted());
+            if (ImGui::IsKeyPressed(ImGuiKey_D, false)) core_->SetDeafened(!core_->IsDeafened());
         }
         HandleExtraShortcuts(snap); // app_ui_extras.cpp
     }
@@ -10045,25 +10053,30 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
 
         // Card de atalhos internos com precisão de pixel (larguras de tecla uniformes, divisores de linha discretos, alinhamento bem no centro!)
         {
-            const std::pair<const char*, const char*> shortcuts[4] = {
+            const std::pair<const char*, const char*> shortcuts[] = {
                 { "Ctrl+K", "Busca rápida de canais, servidores e membros" },
                 { "Ctrl+F", "Buscar mensagens no canal atual" },
-                { "F",      "Alternar tela cheia ao assistir transmissão" },
+                { "F / Esc", "Entrar e sair da tela cheia ao assistir transmissão" },
+                { "Ctrl+Shift+M", "Ligar e desligar o microfone na call" },
+                { "Ctrl+Shift+D", "Ensurdecer e voltar a ouvir na call" },
+                { "Alt+Setas", "Ir para o canal de texto de cima ou de baixo" },
+                { "Ctrl + / -", "Aumentar e diminuir o zoom (Ctrl+0 volta ao normal)" },
                 { "Ctrl+V", "Colar captura de tela ou arquivo direto no chat" }
             };
+            const int n_shortcuts = static_cast<int>(std::size(shortcuts));
             const float cw = ImGui::GetContentRegionAvail().x;
             const float pad_x = S(16.0f);
             const float pad_y = S(8.0f);
             const float row_h = S(38.0f);
-            const float card_h = pad_y * 2.0f + row_h * 4.0f;
-            const float pill_w = S(78.0f);
+            const float card_h = pad_y * 2.0f + row_h * static_cast<float>(n_shortcuts);
+            const float pill_w = S(112.0f);
             const float pill_h = S(26.0f);
 
             const ImVec2 cp = ImGui::GetCursorScreenPos();
             bdl->AddRectFilled(cp, ImVec2(cp.x + cw, cp.y + card_h), kColSidebarBg, S(10.0f));
             bdl->AddRect(cp, ImVec2(cp.x + cw, cp.y + card_h), kColBorderPane, S(10.0f), 0, 1.0f);
 
-            for (int si = 0; si < 4; ++si) {
+            for (int si = 0; si < n_shortcuts; ++si) {
                 const float ry = cp.y + pad_y + static_cast<float>(si) * row_h;
                 if (si > 0) {
                     bdl->AddLine(ImVec2(cp.x + pad_x, ry), ImVec2(cp.x + cw - pad_x, ry), kColHairline, 1.0f);
