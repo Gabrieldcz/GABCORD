@@ -2435,6 +2435,21 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
         return;
     }
 
+    // Falha ao montar a ponte local depois de já ter achado o caminho: avisa a interface e, com link, deixa a
+    // reconexão automática tentar de novo (antes ficava "Desconectado" sem redesenhar e sem nova tentativa)
+    auto fail_bridge_locked = [&](const std::string& msg) {
+        conn_state_ = ConnectionState::Disconnected;
+        status_message_ = msg;
+        if (!raw_link.empty() && !auth_handshake_only) {
+            const std::string target_nm = display_name.empty() ? "servidor" : display_name;
+            reconnect_waiting_ = true;
+            reconnect_target_link_ = raw_link;
+            reconnect_target_name_ = target_nm;
+            next_reconnect_ms_ = NowSteadyMs() + NextReconnectDelayMsLocked();
+        }
+        BumpStateVersion();
+    };
+
     if (via_rudp) {
         // Instala o socket UDP com punch OU a sessão do Cloud Relay, inicia a ponte RUDP + UdpRecvLoop ANTES da conexão TCP local!
         if (via_relay) {
@@ -2473,8 +2488,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
                 udp_.Close();
             }
             std::lock_guard<std::mutex> lk(state_mtx_);
-            conn_state_ = ConnectionState::Disconnected;
-            status_message_ = via_relay ? "Falha ao iniciar túnel Relay local." : "Falha ao iniciar túnel P2P local.";
+            fail_bridge_locked(via_relay ? "Falha ao iniciar túnel Relay local." : "Falha ao iniciar túnel P2P local.");
             return;
         }
         {
@@ -2505,8 +2519,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
                 rudp_client_.reset();
             }
             std::lock_guard<std::mutex> lk(state_mtx_);
-            conn_state_ = ConnectionState::Disconnected;
-            status_message_ = via_relay ? "Falha ao conectar ao túnel Relay." : "Falha ao conectar ao túnel P2P.";
+            fail_bridge_locked(via_relay ? "Falha ao conectar ao túnel Relay." : "Falha ao conectar ao túnel P2P.");
             return;
         }
         winner_host = "127.0.0.1";
