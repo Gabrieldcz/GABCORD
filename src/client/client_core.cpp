@@ -5515,6 +5515,7 @@ void ClientCore::UdpRecvLoop() {
         return static_cast<int>(std::clamp<uint32_t>(1000u - el, 1u, 1000u));
     };
 
+    uint32_t recv_errors = 0;
     while (net_running_.load()) {
         pump_keepalives();
 
@@ -5536,6 +5537,10 @@ void ClientCore::UdpRecvLoop() {
         }
 
         const int got = udp_.RecvBatch(slots, kRecvBatch, next_wait_ms());
+        // Erro que persiste (placa de rede sumiu, socket inválido) volta na hora: sem a pausa o laço gastaria um
+        // núcleo inteiro. Um erro solto (pacote vazio ou grande demais) não atrasa a voz
+        recv_errors = got < 0 ? recv_errors + 1 : 0;
+        if (recv_errors >= 64) std::this_thread::sleep_for(std::chrono::milliseconds(20));
         for (int i = 0; i < got; ++i) process_datagram(slots[i].data, slots[i].len, slots[i].from);
     }
 }
