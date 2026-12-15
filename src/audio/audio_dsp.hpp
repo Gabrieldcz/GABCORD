@@ -78,6 +78,14 @@ public:
     void ProcessFrame(float* samples, size_t count, const VoiceDspConfig& cfg,
                       bool ptt_pressed, float& out_level_db, bool& out_voice_active);
 
+    // Começo de frase: o gate só tem certeza de que é fala depois que ela começou, e até lá o "f", o "s" ou a vogal
+    // fraca do início já passaram. Com isto ligado, ao abrir o gate o DSP devolve em OnsetFrames() até 'max_frames'
+    // quadros de 20 ms de ANTES (já limpos, com a mesma entrada suave), para quem transmite mandar na frente do atual.
+    // Quem recebe já espera uns 40 ms para começar a tocar, então quase tudo cabe nessa espera. 0 = desligado.
+    void AllowOnset(int max_frames) { onset_allowed_ = max_frames; }
+    static constexpr int kMaxOnsetFrames = 4;
+    const std::vector<float>& OnsetFrames() const { return onset_; } // vazio quando o gate não abriu neste quadro
+
     float LastNeuralVadProb() const { return last_neural_vad_; }
     float EffectiveVadThresholdDb() const { return effective_vad_db_; }
 
@@ -123,6 +131,21 @@ private:
     float last_neural_vad_ = 0.0f;
     float noise_floor_db_ = -62.0f;
     float effective_vad_db_ = -42.0f;
+
+    // AGC + compressor + gate + limitador em sequência (passos 7 e 8)
+    void ApplyDynamics(float* samples, size_t count, float target_gate);
+
+    // Últimos quadros com o gate fechado, para devolver o começo da frase
+    struct PastFrame {
+        std::vector<float> pcm;
+        float level_db = -90.0f;
+        float vad = 0.0f;
+    };
+    std::array<PastFrame, kMaxOnsetFrames> past_{};
+    size_t past_head_ = 0;  // onde entra o próximo
+    int past_count_ = 0;
+    int onset_allowed_ = 0;
+    std::vector<float> onset_;
 
     // Estado do AGC travado na fala + compressor vocal soft-knee + limitador por envelope
     float agc_gain_ = 1.0f;

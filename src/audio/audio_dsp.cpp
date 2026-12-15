@@ -74,6 +74,8 @@ VoiceDsp::VoiceDsp() {
     eq_presence_ = MakePeakingEq(3200.0, 0.85, 2.0);
     eq_deess_ = MakeHighShelf(7500.0, 0.85, -1.2);
     work_buf_.reserve(kAudioFrameSamples);
+    onset_.reserve(static_cast<size_t>(kAudioFrameSamples) * kMaxOnsetFrames);
+    for (auto& p : past_) p.pcm.reserve(kAudioFrameSamples);
     rnnoise_ = rnnoise_create(nullptr);
     Reset();
 }
@@ -105,9 +107,13 @@ void VoiceDsp::Reset() {
     agc_gain_ = 1.0f;
     comp_env_ = 0.0f;
     limiter_gain_ = 1.0f;
+    past_count_ = 0;
+    onset_.clear();
 }
 
 void VoiceDsp::ResumeAfterMute() {
+    past_count_ = 0; // o que foi dito no mudo nunca pode sair como "começo de frase"
+    onset_.clear();
     // O estado dos filtros também é de antes do mudo: sem zerar, ele "toca" o rabo da fala antiga
     hpf_.Reset();
     eq_mud_.Reset();
@@ -123,6 +129,7 @@ void VoiceDsp::ResumeAfterMute() {
 
 void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& cfg,
                             bool ptt_pressed, float& out_level_db, bool& out_voice_active) {
+    onset_.clear();
     if (!samples || count == 0) {
         out_level_db = -90.0f;
         out_voice_active = false;
@@ -269,6 +276,7 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
         }
     }
 
+    const bool was_closed = !gate_open_ && gate_gain_ <= 0.0f;
     if (trigger) {
         gate_open_ = true;
         float hold_ms = std::clamp(cfg.vad_hold_ms, 80.0f, 1500.0f);
@@ -308,8 +316,40 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
         agc_gain_ = 1.0f;
     }
 
+    // Frase começando: devolve os quadros guardados em que a fala já vinha surgindo. Com push-to-talk não: o que
+    // foi dito antes de apertar a tecla não é para sair.
+    if (was_closed && !cfg.use_push_to_talk && count == static_cast<size_t>(kAudioFrameSamples)) {
+        if (gate_open_) {
+            const int limit = std::min({onset_allowed_, past_count_, kMaxOnsetFrames});
+            int take = 0;
+            for (int back = 1; back <= limit; ++back) {
+                const PastFrame& p = past_[(past_head_ + past_.size() - static_cast<size_t>(back)) % past_.size()];
+                if (p.level_db > noise_floor_db_ + 5.0f || p.vad > 0.10f) take = back;
+            }
+            for (int back = take; back >= 1; --back) {
+                const PastFrame& p = past_[(past_head_ + past_.size() - static_cast<size_t>(back)) % past_.size()];
+                onset_.insert(onset_.end(), p.pcm.begin(), p.pcm.end());
+            }
+            if (!onset_.empty()) ApplyDynamics(onset_.data(), onset_.size(), 1.0f);
+            past_count_ = 0;
+        } else {
+            PastFrame& p = past_[past_head_];
+            p.pcm.assign(samples, samples + count);
+            p.level_db = out_level_db;
+            p.vad = ns_mode > 0 ? neural_vad : 0.0f;
+            past_head_ = (past_head_ + 1) % past_.size();
+            past_count_ = std::min(past_count_ + 1, kMaxOnsetFrames);
+        }
+    } else {
+        past_count_ = 0;
+    }
+
+    ApplyDynamics(samples, count, gate_open_ ? 1.0f : 0.0f);
+    out_voice_active = gate_open_ || (gate_gain_ > 0.01f);
+}
+
+void VoiceDsp::ApplyDynamics(float* samples, size_t count, float target_gate) {
     // 8. Envelope suave do gate + compressor vocal 3:1 com soft-knee + limitador de pico transparente por envelope
-    const float target_gate = gate_open_ ? 1.0f : 0.0f;
     // ataque rápido de 4ms sem clique (192 amostras), release suave e natural de 55ms (2640 amostras)
     const float gate_step = (target_gate > gate_gain_) ? (1.0f / 192.0f) : (1.0f / 2640.0f);
 
@@ -353,8 +393,6 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
 
         samples[i] = std::clamp(std::isfinite(v) ? v : 0.0f, -0.98f, 0.98f);
     }
-
-    out_voice_active = gate_open_ || (gate_gain_ > 0.01f);
 }
 
 OpusCodec::~OpusCodec() {

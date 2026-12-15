@@ -1211,6 +1211,7 @@ void AudioEngine::CaptureLoop() {
         CaptureConvertState conv_state{};
         int trailing_silence = 0;
         int muted_speech_frames = 0;
+        int unsent_frames = 0; // quadros seguidos que ficaram sem transmitir (gate fechado)
         uint32_t burst_frames = 0; // quadros tratados sem a fila do aparelho esvaziar (= atraso acumulado)
         bool was_muted = false;
         bool first_packet = true; // o primeiro pacote depois do Start sempre vem marcado como descontínuo
@@ -1337,6 +1338,8 @@ void AudioEngine::CaptureLoop() {
                         if (was_muted) dsp->ResumeAfterMute();
                         dsp_cfg = cfg.dsp;
                         if (guard_level >= DspGuard::kNoDenoise) dsp_cfg.noise_suppression_enabled = false;
+                        // Só oferece o que ainda não foi transmitido, e só na call (gravação e teste seguem em linha)
+                        dsp->AllowOnset((!rec_voice_note && call_active_.load()) ? unsent_frames : 0);
                         dsp->ProcessFrame(frame, kAudioFrameSamples, dsp_cfg,
                                           ptt_down, level_db, voice_active);
                     }
@@ -1386,6 +1389,16 @@ void AudioEngine::CaptureLoop() {
                         }
                     }
 
+                    unsent_frames = (should_send || is_muted) ? 0 : std::min(unsent_frames + 1, VoiceDsp::kMaxOnsetFrames);
+                    if (should_send && cb && !is_muted) {
+                        // Começo da frase que passou antes de o gate abrir: vai na frente, em pacotes seguidos
+                        const std::vector<float>& onset = dsp->OnsetFrames();
+                        for (size_t off = 0; off + kAudioFrameSamples <= onset.size(); off += kAudioFrameSamples) {
+                            const int encoded = encoder->Encode(onset.data() + off, kAudioFrameSamples,
+                                                                opus_out.data(), static_cast<int>(opus_out.size()));
+                            if (encoded > 0) cb(opus_out.data(), static_cast<size_t>(encoded), seq++, true);
+                        }
+                    }
                     if (should_send && cb) {
                         int encoded = encoder->Encode(frame, kAudioFrameSamples,
                                                       opus_out.data(), static_cast<int>(opus_out.size()));

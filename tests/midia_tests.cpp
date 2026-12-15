@@ -604,6 +604,74 @@ void TestKeyframeRequestMerger() {
     MCHECK(kfs == 4, "Quadro-chave: pedido repetido por UDP e TCP vale um só, e várias pessoas juntas também");
 }
 
+// Fala de mentira: 120 ms de "fff" fraco subindo e depois vogal (pulso glotal a 130 Hz por três formantes)
+std::vector<float> FalaSintetica(size_t silencio, size_t vogal, float nivel) {
+    std::vector<float> v(silencio, 0.0f);
+    uint32_t r = 12345;
+    const auto ruido = [&] { r = r * 1664525u + 1013904223u; return static_cast<float>(static_cast<int32_t>(r)) / 2147483648.0f; };
+    for (size_t i = 0; i < 5760; ++i) v.push_back(ruido() * nivel * 0.08f * static_cast<float>(i) / 5760.0f);
+    const double f[3] = {700.0, 1220.0, 2600.0}, bw[3] = {90.0, 110.0, 160.0};
+    double z1[3]{}, z2[3]{};
+    for (size_t i = 0; i < vogal; ++i) {
+        const double fase = std::fmod(static_cast<double>(i) * 130.0 / 48000.0, 1.0);
+        const double pulso = fase < 0.08 ? 1.0 : -0.08;
+        double y = 0.0;
+        for (int k = 0; k < 3; ++k) {
+            const double raio = std::exp(-3.14159265 * bw[k] / 48000.0);
+            const double o = pulso * (1.0 - raio) + 2.0 * raio * std::cos(6.2831853 * f[k] / 48000.0) * z1[k] - raio * raio * z2[k];
+            z2[k] = z1[k];
+            z1[k] = o;
+            y += o;
+        }
+        const double entra = std::min(1.0, static_cast<double>(i) / 960.0);
+        v.push_back(static_cast<float>(y * entra) * nivel * 0.35f + ruido() * nivel * 0.002f);
+    }
+    v.resize((v.size() + kAudioFrameSamples - 1) / kAudioFrameSamples * kAudioFrameSamples, 0.0f);
+    return v;
+}
+
+void TestPhraseOnset() {
+    const size_t silencio = 48000;
+    const auto roda = [&](VoiceDspConfig cfg, int onset, bool mudo_antes, bool ptt_tarde) {
+        std::vector<float> in = FalaSintetica(silencio, 24000, 1.0f);
+        VoiceDsp d;
+        size_t primeiro = in.size(); // primeira amostra de entrada que foi transmitida
+        float maior_salto = 0.0f;
+        std::vector<float> saida;
+        for (size_t i = 0; i + kAudioFrameSamples <= in.size(); i += kAudioFrameSamples) {
+            float db = 0.0f;
+            bool ativo = false;
+            d.AllowOnset(onset);
+            const bool tecla = ptt_tarde && i >= silencio + 7680;
+            if (mudo_antes && i == silencio + 1920) d.ResumeAfterMute();
+            d.ProcessFrame(&in[i], kAudioFrameSamples, cfg, tecla, db, ativo);
+            saida.insert(saida.end(), d.OnsetFrames().begin(), d.OnsetFrames().end());
+            if (!ativo) continue;
+            if (primeiro == in.size()) primeiro = i - d.OnsetFrames().size();
+            saida.insert(saida.end(), &in[i], &in[i] + kAudioFrameSamples);
+        }
+        if (!saida.empty()) maior_salto = std::fabs(saida[0]);
+        return std::pair<double, float>((static_cast<double>(primeiro) - static_cast<double>(silencio)) / 48.0, maior_salto);
+    };
+    VoiceDspConfig cfg;
+    const auto antes = roda(cfg, 0, false, false);
+    const auto depois = roda(cfg, VoiceDsp::kMaxOnsetFrames, false, false);
+    VoiceDspConfig sem = cfg;
+    sem.noise_suppression_enabled = false;
+    const auto antes_sem = roda(sem, 0, false, false);
+    const auto depois_sem = roda(sem, VoiceDsp::kMaxOnsetFrames, false, false);
+    std::printf("  começo da frase perdido: %.0f ms -> %.0f ms (sem supressão: %.0f -> %.0f)\n", antes.first, depois.first,
+                antes_sem.first, depois_sem.first);
+    MCHECK(antes.first >= 40.0 && antes_sem.first >= 20.0 && depois.first <= 1.0 && depois_sem.first <= 1.0 && depois.second < 0.01f,
+           "Voz: o começo fraco da frase é transmitido, entrando suave");
+    const auto mudo = roda(cfg, VoiceDsp::kMaxOnsetFrames, true, false);
+    VoiceDspConfig ptt = cfg;
+    ptt.use_push_to_talk = true;
+    const auto tecla = roda(ptt, VoiceDsp::kMaxOnsetFrames, false, true);
+    std::printf("  saindo do mudo aos 40 ms: %.0f ms; tecla aos 160 ms: %.0f ms\n", mudo.first, tecla.first);
+    MCHECK(mudo.first >= 40.0 && tecla.first >= 160.0, "Voz: o que foi dito no mudo ou antes do push-to-talk nunca sai");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -632,6 +700,7 @@ int RunMidiaTests() {
     TestSoundResample();
     TestShareGuardReal();
     TestKeyframeRequestMerger();
+    TestPhraseOnset();
     return g_midia_failures;
 }
 
