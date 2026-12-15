@@ -507,6 +507,12 @@ void AppUI::HandleExtraShortcuts(const ClientSnapshot& snap) {
             break;
         }
     }
+    // Esc respondendo uma mensagem: cancela a resposta primeiro (como no Discord); antes só dava pelo X
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && replying_to_msg_id_ != 0 && editing_msg_id_ == 0 &&
+        !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+        replying_to_msg_id_ = 0;
+        return;
+    }
     // Esc no canal aberto: marca tudo como lido e desce para o fim
     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && selected_text_channel_id_ != 0 && !viewing_voice_stage_ &&
         !viewing_friends_ && editing_msg_id_ == 0 &&

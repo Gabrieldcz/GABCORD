@@ -97,6 +97,34 @@ bool MessageMentionsSelf(const std::string& content, const std::string& handle, 
            ContainsMentionWord(content, handle) || ContainsMentionWord(content, username);
 }
 
+size_t MentionTokenLength(const std::string& text, size_t at) {
+    if (at >= text.size() || text[at] != '@') return 0;
+    if (at > 0 && IsMentionNameByte(static_cast<unsigned char>(text[at - 1]))) return 0;
+    size_t e = at + 1;
+    while (e < text.size()) {
+        const unsigned char c = static_cast<unsigned char>(text[e]);
+        if (IsMentionNameByte(c)) {
+            ++e;
+        } else if (c == '.' && e + 1 < text.size() && IsMentionNameByte(static_cast<unsigned char>(text[e + 1]))) {
+            ++e; // "@gab.silva" continua; "@gab." para antes do ponto
+        } else {
+            break;
+        }
+    }
+    return e > at + 1 ? e - at : 0;
+}
+
+bool FindTrailingMentionQuery(const std::string& text, size_t& out_at) {
+    const size_t at = text.rfind('@');
+    if (at == std::string::npos) return false;
+    if (at > 0 && !std::isspace(static_cast<unsigned char>(text[at - 1]))) return false;
+    for (size_t i = at + 1; i < text.size(); ++i) {
+        if (std::isspace(static_cast<unsigned char>(text[i]))) return false;
+    }
+    out_at = at;
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Enquete
 // ---------------------------------------------------------------------------
@@ -134,6 +162,10 @@ bool ParsePollCommand(const std::string& content, PollSpec& out, std::string& ou
 }
 
 bool IsPollMessage(const std::string& content) {
+    // Chamada para cada mensagem a cada quadro: sai sem alocar nada quando não começa com "/"
+    size_t i = 0;
+    while (i < content.size() && std::isspace(static_cast<unsigned char>(content[i]))) ++i;
+    if (i >= content.size() || content[i] != '/') return false;
     PollSpec ps;
     std::string err;
     return ParsePollCommand(content, ps, err) && err.empty();
@@ -193,6 +225,63 @@ std::string MaskSpoilers(const std::string& text) {
     std::string out;
     for (const auto& p : SplitSpoilers(text)) out += p.spoiler ? std::string("[spoiler]") : p.text;
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// Links
+// ---------------------------------------------------------------------------
+
+std::vector<std::string> ExtractChatLinks(const std::string& text, size_t max_links) {
+    std::vector<std::string> out;
+    static const char* const kSchemes[] = {"https://", "http://", "gabcord://"};
+    size_t pos = 0;
+    while (out.size() < max_links && pos < text.size()) {
+        // O link que começa primeiro (antes pegava sempre um https:// mesmo com um http:// antes dele)
+        size_t best = std::string::npos;
+        for (const char* sc : kSchemes) {
+            const size_t f = text.find(sc, pos);
+            if (f < best) best = f;
+        }
+        if (best == std::string::npos) break;
+        size_t end = best;
+        while (end < text.size()) {
+            const unsigned char c = static_cast<unsigned char>(text[end]);
+            if (std::isspace(c) || c == '"' || c == '<' || c == '>' || c == '|' || c == '`') break;
+            ++end;
+        }
+        std::string url = text.substr(best, end - best);
+        pos = end;
+        // Pontuação de fim de frase não faz parte do link; ")" só sai se não tiver "(" aberto no link
+        while (!url.empty()) {
+            const char b = url.back();
+            if (b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == '\'' || b == '*') {
+                url.pop_back();
+            } else if (b == ')' && std::count(url.begin(), url.end(), '(') < std::count(url.begin(), url.end(), ')')) {
+                url.pop_back();
+            } else {
+                break;
+            }
+        }
+        const size_t scheme_len = url.find("://") + 3;
+        if (url.size() <= scheme_len + 2) continue; // só "https://" ou quase nada depois
+        if (std::find(out.begin(), out.end(), url) == out.end()) out.push_back(std::move(url));
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Prévias curtas
+// ---------------------------------------------------------------------------
+
+std::string EllipsizeUtf8(const std::string& s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return s;
+    if (max_bytes <= 3) return CutUtf8(s, max_bytes);
+    return CutUtf8(s, max_bytes - 3) + "...";
+}
+
+std::string ChatPreviewLine(const std::string& text, size_t max_bytes) {
+    std::string t = OneLine(MaskSpoilers(text));
+    return EllipsizeUtf8(TrimSpaces(t), max_bytes);
 }
 
 // ---------------------------------------------------------------------------
@@ -412,6 +501,22 @@ std::vector<SlashCommandInfo> FilterSlashCommands(const std::string& typed) {
         if (std::string(c.name).compare(0, low.size(), low) == 0) out.push_back(c);
     }
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// Digitando
+// ---------------------------------------------------------------------------
+
+std::string FormatTypingText(const std::vector<std::string>& names) {
+    std::vector<std::string> u;
+    for (const auto& n : names) {
+        if (!n.empty() && std::find(u.begin(), u.end(), n) == u.end()) u.push_back(n);
+    }
+    if (u.empty()) return {};
+    if (u.size() == 1) return u[0] + " está digitando";
+    if (u.size() == 2) return u[0] + " e " + u[1] + " estão digitando";
+    if (u.size() == 3) return u[0] + ", " + u[1] + " e " + u[2] + " estão digitando";
+    return "Várias pessoas estão digitando";
 }
 
 // ---------------------------------------------------------------------------
