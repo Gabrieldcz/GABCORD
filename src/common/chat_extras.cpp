@@ -125,6 +125,48 @@ bool FindTrailingMentionQuery(const std::string& text, size_t& out_at) {
     return true;
 }
 
+bool FindMentionQueryAt(const std::string& text, size_t cursor, size_t& out_at, size_t& out_end) {
+    cursor = std::min(cursor, text.size());
+    size_t at = cursor;
+    while (at > 0 && text[at - 1] != '@') {
+        --at;
+        if (std::isspace(static_cast<unsigned char>(text[at]))) return false;
+    }
+    if (at == 0) return false;
+    --at;
+    if (at > 0 && IsMentionNameByte(static_cast<unsigned char>(text[at - 1]))) return false; // e-mail
+    out_at = at;
+    out_end = std::max(cursor, at + MentionTokenLength(text, at));
+    return true;
+}
+
+std::vector<MentionCandidate> FilterMentions(const std::vector<MentionCandidate>& people, const std::string& query, size_t max) {
+    const std::string q = FoldSearchText(query);
+    std::vector<std::pair<int, const MentionCandidate*>> found;
+    std::vector<std::string> seen;
+    for (const auto& p : people) {
+        if (p.token.empty()) continue;
+        const std::string tok = FoldSearchText(p.token);
+        if (std::find(seen.begin(), seen.end(), tok) != seen.end()) continue;
+        const std::string name = FoldSearchText(p.name);
+        int rank = 0;
+        if (!q.empty() && tok.compare(0, q.size(), q) != 0 && name.compare(0, q.size(), q) != 0) {
+            if (name.find(" " + q) != std::string::npos) rank = 1; // começo do sobrenome
+            else if (tok.find(q) != std::string::npos || name.find(q) != std::string::npos) rank = 2;
+            else continue;
+        }
+        seen.push_back(tok);
+        found.push_back({rank * 2 + (p.online ? 0 : 1), &p});
+    }
+    std::stable_sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<MentionCandidate> out;
+    for (const auto& f : found) {
+        if (out.size() >= max) break;
+        out.push_back(*f.second);
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // Enquete
 // ---------------------------------------------------------------------------

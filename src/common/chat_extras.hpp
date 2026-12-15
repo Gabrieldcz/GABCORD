@@ -30,6 +30,17 @@ size_t MentionTokenLength(const std::string& text, size_t at);
 // Autocompletar: o texto termina em "@algo" (com espaço ou quebra de linha antes do @ e nenhum depois)?
 // Devolve a posição do @ em out_at.
 bool FindTrailingMentionQuery(const std::string& text, size_t& out_at);
+// @nome que está sendo escrito onde o cursor está (também no meio do texto): posição do @ e fim do nome
+bool FindMentionQueryAt(const std::string& text, size_t cursor, size_t& out_at, size_t& out_end);
+
+struct MentionCandidate {
+    std::string token;  // o que vai depois do @ (identificador, ou o nome de quem está sem conta)
+    std::string name;
+    bool online = false;
+};
+// Quem combina com o que foi digitado, sem ligar para acento: primeiro quem começa com aquilo, e conectado antes de
+// desconectado. Cada token aparece uma vez (vale a primeira ocorrência).
+std::vector<MentionCandidate> FilterMentions(const std::vector<MentionCandidate>& people, const std::string& query, size_t max);
 
 // ---------------------------------------------------------------------------
 // Enquete: "/enquete Pergunta | opção 1 | opção 2 ..."

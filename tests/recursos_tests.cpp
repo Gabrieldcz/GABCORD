@@ -61,6 +61,18 @@ void TestMentionToken() {
     RCHECK(!FindTrailingMentionQuery("@gab oi", at) && !FindTrailingMentionQuery("a@b", at) &&
                !FindTrailingMentionQuery("@gab\n", at),
            "Autocompletar @: fecha depois do espaço e não abre em e-mail");
+    size_t end = 0;
+    RCHECK(FindMentionQueryAt("fala @ga, beleza", 8, at, end) && at == 5 && end == 8, "Autocompletar @: abre no meio do texto");
+    RCHECK(FindMentionQueryAt("@gabriel oi", 3, at, end) && at == 0 && end == 8, "Autocompletar @: cursor no meio troca o nome todo");
+    RCHECK(!FindMentionQueryAt("@gab oi", 6, at, end) && !FindMentionQueryAt("a@b", 3, at, end) && !FindMentionQueryAt("oi", 2, at, end),
+           "Autocompletar @: cursor fora do nome não abre");
+    const std::vector<MentionCandidate> gente = {{"joana", "Joana", true}, {"ana", "Ana", false}, {"bia", "Bia Anastácia", true},
+                                                 {"andre", "André", true}, {"ana", "Ana de novo", true}};
+    auto r = FilterMentions(gente, "an", 8);
+    RCHECK(r.size() == 4 && r[0].token == "andre" && r[1].token == "ana" && r[2].token == "bia" && r[3].token == "joana",
+           "Autocompletar @: começo do nome primeiro, conectado antes, sem repetir");
+    RCHECK(FilterMentions(gente, "ANDRÉ", 8).size() == 1 && FilterMentions(gente, "", 2).size() == 2 && FilterMentions(gente, "x", 8).empty(),
+           "Autocompletar @: sem ligar para acento e com limite");
 }
 
 void TestPollParser() {
