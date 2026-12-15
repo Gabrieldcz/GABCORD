@@ -776,6 +776,21 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         v.ui.show_chat_search_ = true;
         std::snprintf(v.ui.buf_chat_search_, sizeof(v.ui.buf_chat_search_), "patch");
     }});
+    // Resultado da busca com o mouse em cima, e a conversa depois de "Ver na conversa"
+    cs.push_back({"chat-busca-mouse", longo, [](UiVitrine& v, int q) {
+        if (q == 2) {
+            v.ui.show_chat_search_ = true;
+            std::snprintf(v.ui.buf_chat_search_, sizeof(v.ui.buf_chat_search_), "de:luna patch");
+        }
+        Mouse(600.0f, 390.0f);
+    }});
+    cs.push_back({"chat-busca-ir", longo, [](UiVitrine& v, int q) {
+        if (q == 2) {
+            v.ui.show_chat_search_ = true;
+            std::snprintf(v.ui.buf_chat_search_, sizeof(v.ui.buf_chat_search_), "patch");
+        }
+        if (q == 4) v.ui.jump_to_msg_id_ = v.core.messages_[kCanalGeral][40].id;
+    }});
     const auto escreve = [](const char* texto) {
         return [texto](UiVitrine& v, int q) {
             if (q != 3) return;
