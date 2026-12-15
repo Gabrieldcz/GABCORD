@@ -3038,6 +3038,7 @@ void AppUI::Render() {
     // A transmissão só aparece no palco da call (ou na tela cheia). Lendo o chat ou em Amigos ninguém vê o vídeo
     const bool stream_on_screen = cur_stream_key != 0 &&
                                   (stream_theatre_mode_ || (viewing_voice_stage_ && !viewing_friends_));
+    core_->SetStreamVideoVisible(stream_on_screen);
     static DecodedNv12Frame new_frame; // fica entre quadros: os buffers vão e voltam do decodificador por troca
     if (core_->ConsumeLatestVideoFrame(new_frame) && stream_on_screen) {
         nv12_renderer_.UploadAndConvert(new_frame.y_plane.data(), new_frame.y_stride,

@@ -4293,8 +4293,27 @@ void ClientCore::WatchStream(uint32_t streamer_id) {
 
 void ClientCore::SetWindowVisible(bool visible) {
     const bool prev = window_visible_.exchange(visible, std::memory_order_relaxed);
-    if (!visible) SetCameraGridVisible(false); // janela escondida: não recebe nem decodifica câmeras
+    if (!visible) {
+        SetCameraGridVisible(false); // janela escondida: não recebe nem decodifica câmeras
+        SetStreamVideoVisible(false);
+    }
     if (!prev && visible && streaming_active_.load() && local_preview_enabled_.load()) {
+        force_keyframe_.store(true);
+        WakeStreamThread();
+    }
+}
+
+void ClientCore::SetStreamVideoVisible(bool visible) {
+    if (stream_video_visible_.exchange(visible, std::memory_order_relaxed) == visible) return;
+    if (!visible) {
+        std::lock_guard<std::mutex> lk(decode_q_mtx_);
+        decode_queue_.clear();
+        decode_wait_keyframe_ = true;
+        return;
+    }
+    // Voltou para a tela: sem os quadros pulados não dá para continuar do meio, então pede um quadro-chave
+    if (watching_streamer_id_.load(std::memory_order_relaxed) != 0) RequestStreamKeyframeThrottled();
+    if (streaming_active_.load() && local_preview_enabled_.load()) {
         force_keyframe_.store(true);
         WakeStreamThread();
     }
@@ -5297,7 +5316,7 @@ void ClientCore::UdpRecvLoop() {
                                          now_ms, frame, need_pli)) {
                 EnqueueVideoForDecode(std::move(frame));
             }
-            if (need_pli) {
+            if (need_pli && stream_video_visible_.load(std::memory_order_relaxed)) {
                 SendVideoPli(watch_id);
             }
         }
@@ -5448,6 +5467,12 @@ void ClientCore::RequestStreamKeyframeThrottled() {
 }
 
 void ClientCore::EnqueueVideoForDecode(AssembledVideoFrame&& frame) {
+    if (!stream_video_visible_.load(std::memory_order_relaxed)) {
+        // Ninguém vê (janela na bandeja, chat aberto): não gasta decodificador. Conta como "em dia" para o
+        // vigia de transmissão travada não ficar pedindo quadro-chave a quem transmite
+        last_video_decoded_ms_.store(NowSteadyMs(), std::memory_order_relaxed);
+        return;
+    }
     bool need_kf = false;
     {
         std::lock_guard<std::mutex> lk(decode_q_mtx_);
@@ -5618,7 +5643,8 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
 
         const bool has_viewers = (remote_stream_viewers_.load(std::memory_order_relaxed) > 0);
         const bool want_preview = local_preview_enabled_.load(std::memory_order_relaxed) &&
-                                  window_visible_.load(std::memory_order_relaxed);
+                                  window_visible_.load(std::memory_order_relaxed) &&
+                                  stream_video_visible_.load(std::memory_order_relaxed);
 
         // Modo ocioso com zero espectadores + janela escondida/minimizada/em jogo:
         // ZERO acquire no DXGI, ZERO conversão NV12 na GPU, ZERO encode NVENC e ZERO upload!
@@ -5631,7 +5657,8 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
                     return !streaming_active_.load() ||
                            remote_stream_viewers_.load(std::memory_order_relaxed) > 0 ||
                            (local_preview_enabled_.load(std::memory_order_relaxed) &&
-                            window_visible_.load(std::memory_order_relaxed));
+                            window_visible_.load(std::memory_order_relaxed) &&
+                            stream_video_visible_.load(std::memory_order_relaxed));
                 });
             }
             next_tick = std::chrono::steady_clock::now();

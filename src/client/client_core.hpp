@@ -294,6 +294,8 @@ public:
     void StopScreenShare();
     void WatchStream(uint32_t streamer_id); // 0 = parar de assistir
     void SetWindowVisible(bool visible);
+    // O vídeo da transmissão está aparecendo agora? Fora da tela ele chega, mas não é decodificado (o som continua)
+    void SetStreamVideoVisible(bool visible);
     uint32_t RemoteStreamViewers() const { return remote_stream_viewers_.load(std::memory_order_relaxed); }
 
     // Câmera na call (webcam ou qualquer câmera). Só liga dentro de um canal de voz; pode ficar junto com a tela.
@@ -726,6 +728,7 @@ private:
     std::atomic<bool> streaming_active_{false};
     std::atomic<bool> local_preview_enabled_{false};
     std::atomic<bool> window_visible_{true};
+    std::atomic<bool> stream_video_visible_{true};
     std::atomic<uint32_t> remote_stream_viewers_{0};
     std::atomic<bool> force_keyframe_{false};
     std::atomic<bool> fallback_h264_requested_{false};
