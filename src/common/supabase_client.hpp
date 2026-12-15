@@ -298,12 +298,6 @@ bool SupabaseFetchCloudGuild(const AuthServerConfig& cfg,
                              CloudGuildRecord& out_guild,
                              bool* out_not_found = nullptr);
 
-// Verificação leve em lote de quais invite_codes salvos têm snapshots de guild 24/7 na nuvem prontos para acordar.
-bool SupabaseCheckCloudGuildsExist(const AuthServerConfig& cfg,
-                                   const std::string& access_token,
-                                   const std::vector<std::string>& invite_codes,
-                                   std::unordered_set<std::string>& out_cloud_codes);
-
 // Upsert em lote das mensagens de chat (novas, editadas, fixadas, com reação ou com exclusão lógica) em public.cloud_messages.
 bool SupabaseUpsertCloudMessages(const AuthServerConfig& cfg,
                                  const std::string& access_token,

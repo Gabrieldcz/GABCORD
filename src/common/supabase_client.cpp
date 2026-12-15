@@ -1390,7 +1390,8 @@ bool SupabaseCheckServersOnline(const AuthServerConfig& cfg,
             std::string code = r.value("invite_code", std::string{});
             const std::string upd = (r.contains("host_updated_at") && r["host_updated_at"].is_string())
                                         ? r["host_updated_at"].get<std::string>() : std::string{};
-            if (!code.empty() && !upd.empty() && IsIsoTimestampRecent(upd, 40, hr.server_utc)) {
+            const bool host_on = !upd.empty() && IsIsoTimestampRecent(upd, 40, hr.server_utc);
+            if (!code.empty() && (host_on || r.value("in_cloud", false))) {
                 out_online_codes.insert(std::move(code));
             }
         }
@@ -1669,37 +1670,6 @@ bool SupabaseFetchCloudGuild(const AuthServerConfig& cfg,
         // Linha sem estado utilizável conta como ausente: quem chama pode semear de novo e consertar
         if (out_guild.state_json.empty() && out_not_found) *out_not_found = true;
         return !out_guild.invite_code.empty() && !out_guild.state_json.empty();
-    } catch (...) {
-        return false;
-    }
-}
-
-bool SupabaseCheckCloudGuildsExist(const AuthServerConfig& cfg,
-                                   const std::string& access_token,
-                                   const std::vector<std::string>& invite_codes,
-                                   std::unordered_set<std::string>& out_cloud_codes) {
-    out_cloud_codes.clear();
-    if (!cfg.HasSupabaseConfigured() || access_token.empty() || invite_codes.empty()) return false;
-    std::string in_list;
-    for (const auto& c : invite_codes) {
-        if (c.empty()) continue;
-        if (!in_list.empty()) in_list += ",";
-        in_list += UrlEnc(c);
-    }
-    if (in_list.empty()) return false;
-    nlohmann::json codes = nlohmann::json::array();
-    for (const auto& c : invite_codes) if (!c.empty()) codes.push_back(c);
-    SbHttpResp hr = SupabaseHttp(cfg, "POST", "/rest/v1/rpc/guild_presence",
-                                 nlohmann::json{{"p_codes", codes}}.dump(), access_token);
-    if (!hr.ok || hr.status != 200) return false;
-    try {
-        auto arr = nlohmann::json::parse(hr.body);
-        if (!arr.is_array()) return true;
-        for (const auto& r : arr) {
-            std::string code = r.value("invite_code", std::string{});
-            if (!code.empty() && r.value("in_cloud", false)) out_cloud_codes.insert(std::move(code));
-        }
-        return true;
     } catch (...) {
         return false;
     }

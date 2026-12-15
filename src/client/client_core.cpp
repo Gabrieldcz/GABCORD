@@ -432,8 +432,9 @@ void ClientCore::StartCloudFriendsLoop() {
                     cfg_copy = auth_config_;
                     tok = cloud_access_token_;
                     uuid = self_account_.cloud_uuid;
+                    // No modo de servidor oficial único a barra não mostra servidores salvos: nem pergunta por eles
                     std::lock_guard<std::recursive_mutex> ck(config_mtx_);
-                    for (const auto& bm : config_.recent_servers) {
+                    if (!kSingleOfficialServerMode) for (const auto& bm : config_.recent_servers) {
                         InviteLinkData d{};
                         if (DecodeInviteLink(bm.link, d) && !d.invite_code.empty()) {
                             if (std::find(saved_codes.begin(), saved_codes.end(), d.invite_code) == saved_codes.end()) {
@@ -466,11 +467,7 @@ void ClientCore::StartCloudFriendsLoop() {
                 }
                 if (!saved_codes.empty() && (poll_now || last_srv_poll_ms == 0 || (now_ms - last_srv_poll_ms) >= 25000u)) {
                     std::unordered_set<std::string> online_set;
-                    std::unordered_set<std::string> cloud_set;
-                    bool got_hosts = SupabaseCheckServersOnline(cfg_copy, tok, saved_codes, online_set);
-                    bool got_cloud = SupabaseCheckCloudGuildsExist(cfg_copy, tok, saved_codes, cloud_set);
-                    if (got_hosts || got_cloud) {
-                        for (const auto& cc : cloud_set) online_set.insert(cc);
+                    if (SupabaseCheckServersOnline(cfg_copy, tok, saved_codes, online_set)) {
                         std::lock_guard<std::mutex> lk(state_mtx_);
                         online_saved_codes_ = std::move(online_set);
                         BumpStateVersion();
