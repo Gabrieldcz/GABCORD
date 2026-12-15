@@ -1214,10 +1214,17 @@ static void SavePeerMediaToDisk(const std::string& hash, const std::vector<uint8
     }
     if (files.size() <= 300 && total <= 64ull * 1024 * 1024) return;
     std::sort(files.begin(), files.end());
+    // Conta o que sobra: files.size() nunca diminui, e com ele no teste o laço apagava o cache inteiro
+    size_t remaining = files.size();
     for (const auto& [t, p] : files) {
-        if (files.size() <= 300 && total <= 64ull * 1024 * 1024) break;
+        if (remaining <= 300 && total <= 64ull * 1024 * 1024) break;
+        if (p == f) continue;
         uintmax_t sz = std::filesystem::file_size(p, ec);
-        if (p != f && std::filesystem::remove(p, ec)) total -= sz;
+        if (ec) sz = 0;
+        if (std::filesystem::remove(p, ec)) {
+            total -= std::min(total, sz);
+            --remaining;
+        }
     }
 }
 
