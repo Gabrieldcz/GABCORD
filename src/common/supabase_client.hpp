@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <ctime>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -36,6 +37,7 @@ struct SupabaseAuthResult {
     std::string bio;
     bool is_app_owner = false;
     bool has_google = false;
+    bool profile_loaded = false; // nome, cores, status e bio vieram da nuvem (false = são os valores de fábrica)
 };
 
 struct SupabaseFriendsResult {
@@ -55,6 +57,32 @@ struct SupabaseMockReply {
 using SupabaseMockFn = std::function<SupabaseMockReply(const std::string& method, const std::string& path,
                                                        const std::string& body)>;
 void SetSupabaseMockForTests(SupabaseMockFn fn);
+
+// Corta os pedidos à nuvem feitos dentro de um SupabaseCancelScope: o que está parado na rede volta na hora com
+// erro, e os seguintes nem saem, até o Reset. Só no cliente do Windows.
+class SupabaseCancel {
+public:
+    void Cancel();
+    void Reset();
+
+private:
+    friend struct SupabaseRequestSlot;
+    std::mutex mtx_;
+    bool cancelled_ = false;
+    std::unordered_set<void*> requests_; // HINTERNET em andamento
+};
+
+// Enquanto existir, os pedidos desta thread podem ser cortados por "cancel"
+class SupabaseCancelScope {
+public:
+    explicit SupabaseCancelScope(SupabaseCancel& cancel);
+    ~SupabaseCancelScope();
+    SupabaseCancelScope(const SupabaseCancelScope&) = delete;
+    SupabaseCancelScope& operator=(const SupabaseCancelScope&) = delete;
+
+private:
+    SupabaseCancel* prev_;
+};
 
 // ID numérico de 64 bits, determinístico e diferente de zero, derivado de uma string UUID do Supabase
 uint64_t UuidToAccountId(const std::string& uuid);

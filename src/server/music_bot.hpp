@@ -25,13 +25,18 @@ enum class BotCmd : uint8_t {
     Stop,
     Volume,
     Queue,
-    Help
+    Help,
+    NowPlaying,
+    Remove,
+    Clear,
+    Repeat
 };
 
 struct ParsedBotCommand {
     BotCmd cmd = BotCmd::None;
     std::string arg;     // texto depois do comando (já sem espaços nas pontas)
     int volume = -1;     // /volume N (0..200); -1 = sem número (só mostrar o volume atual)
+    int index = 0;       // /remover N (posição na fila, a partir de 1)
     std::string error;   // erro de sintaxe para responder no chat ("" = ok)
 };
 

@@ -9564,6 +9564,8 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             RequestConfirm("Sair da conta", "Sair da conta " + who + " neste PC? Você vai precisar entrar de novo com e-mail e senha.",
                            "Sair", [this]() {
                                core_->AuthLogout();
+                               chat_drafts_.clear(); // o rascunho é de quem saiu
+                               buf_chat_input_[0] = '\0';
                                viewing_friends_ = false;
                                viewing_voice_stage_ = false;
                            });
