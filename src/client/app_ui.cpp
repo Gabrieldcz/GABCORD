@@ -1834,6 +1834,7 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
     if (open_roles_modal_) {
         draft_role_loaded_ = false;
         selected_role_id_ = 0;
+        awaiting_new_role_ = focus_role_name_ = false;
         roles_modal_tab_ = 0;
         ImGui::OpenPopup("Cargos e moderação");
         open_roles_modal_ = false;
@@ -1885,6 +1886,9 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
                 ImGui::SetCursorPosX(S(8.0f));
                 PushPrimaryBtnStyle();
                 if (ImGui::Button("+ Criar cargo", ImVec2(list_w - S(16.0f), S(32.0f)))) {
+                    role_ids_before_create_.clear();
+                    for (const auto& r : active_guild->roles) role_ids_before_create_.push_back(r.id);
+                    awaiting_new_role_ = true;
                     core_->CreateRole(active_guild->id, "Novo Cargo", 0x0EA5E9, kDefaultEveryonePerms, false);
                 }
                 if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -1892,6 +1896,17 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
                 ImGui::Dummy(ImVec2(0, S(6.0f)));
             }
 
+            // O cargo recém-criado já abre para editar, com o nome em foco
+            if (awaiting_new_role_) {
+                for (const auto& r : active_guild->roles) {
+                    if (std::find(role_ids_before_create_.begin(), role_ids_before_create_.end(), r.id) != role_ids_before_create_.end()) continue;
+                    selected_role_id_ = r.id;
+                    draft_role_loaded_ = false;
+                    focus_role_name_ = true;
+                    awaiting_new_role_ = false;
+                    break;
+                }
+            }
             if (selected_role_id_ == 0 && !active_guild->roles.empty()) {
                 selected_role_id_ = active_guild->roles[0].id;
             }
@@ -2017,7 +2032,11 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
                     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "NOME DO CARGO");
                     if (font_small_) ImGui::PopFont();
                     ImGui::SetNextItemWidth(-S(8.0f));
-                    ImGui::InputText("##rname", buf_role_name_, sizeof(buf_role_name_));
+                    if (focus_role_name_) {
+                        ImGui::SetKeyboardFocusHere();
+                        focus_role_name_ = false;
+                    }
+                    ImGui::InputText("##rname", buf_role_name_, sizeof(buf_role_name_), ImGuiInputTextFlags_AutoSelectAll);
                     if (ImGui::IsItemDeactivatedAfterEdit() && buf_role_name_[0]) draft_role_.name = buf_role_name_;
                     DrawItemFocusBorder(S(8.0f));
 

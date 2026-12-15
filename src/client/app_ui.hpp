@@ -327,6 +327,9 @@ private:
     uint64_t selected_role_id_ = 0;
     RoleInfo draft_role_{};
     bool draft_role_loaded_ = false;
+    std::vector<uint64_t> role_ids_before_create_; // para reconhecer o cargo novo quando o servidor responder
+    bool awaiting_new_role_ = false;
+    bool focus_role_name_ = false;
     RoleInfo draft_role_sent_{};          // último estado enviado ao servidor (salvamento automático)
     uint32_t draft_role_sent_ms_ = 0;
     uint32_t role_saved_flash_ms_ = 0;
