@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <new>
@@ -741,6 +742,8 @@ struct UiVitrine {
             QueryPerformanceFrequency(&f);
             v->ui.Init(nullptr, a.dev, a.ctx, &v->core);
             v->AparelhosInventados();
+            v->ui.media_cache_.SetSynchronous(true); // a imagem sai igual toda vez
+            v->ui.voice_notes_.SetSynchronous(true);
             QueryPerformanceCounter(&t0);
             v->ui.ApplyThemeAndFonts(escala);
             ImGui_ImplDX11_CreateDeviceObjects();
@@ -960,6 +963,120 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         Mouse(442.0f, 742.0f);
         if (q == 4 || q == 5) ImGui::GetIO().AddMouseButtonEvent(0, q == 4);
     }});
+    cs.push_back({"chat-envios", [](UiVitrine& v) {
+                      v.MontaLogado();
+                      const auto tr = [&v](const char* nome, const char* erro, bool fila, uint64_t feito, uint64_t total) {
+                          auto t = std::make_shared<ClientCore::ActiveTransfer>();
+                          t->info.transfer_id = nome;
+                          t->info.filename = nome;
+                          t->info.channel_id = kCanalGeral;
+                          t->info.failed = erro[0] != 0;
+                          t->info.error = erro;
+                          t->info.active = !t->info.failed;
+                          t->info.queued = fila;
+                          t->info.bytes_done = feito;
+                          t->info.total_bytes = total;
+                          t->info.speed_mbps = 3.4f;
+                          t->done.store(t->info.failed);
+                          v.core.file_transfers_.push_back(t);
+                      };
+                      tr("planilha.xlsx", "planilha.xlsx está aberto em outro programa. Feche e tente de novo.", false, 0, 80000);
+                      tr("clipe da final.mp4", "", false, 31000000, 72000000);
+                      tr("print (12).png", "", true, 0, 1800000);
+                      tr("print (13).png", "", true, 0, 1800000);
+                      tr("print (14).png", "", true, 0, 1800000);
+                      v.core.has_file_transfers_.store(true);
+                  }});
+    cs.push_back({"chat-audio", [](UiVitrine& v) { // ouvindo, por baixar e num formato que o app não abre
+                      v.MontaLogado();
+                      std::vector<float> pcm(48000 * 14);
+                      for (size_t i = 0; i < pcm.size(); ++i) {
+                          const float t = static_cast<float>(i) / 48000.0f;
+                          pcm[i] = 0.4f * std::fabs(std::sin(t * 2.1f) * std::sin(t * 0.7f)) * std::sin(t * 1400.0f);
+                      }
+                      std::vector<uint8_t> wav;
+                      EncodeVoiceNoteWav24k(pcm.data(), pcm.size(), wav);
+                      const auto msg = [&v](uint64_t id, const char* arq, const std::vector<uint8_t>* dados) {
+                          auto& ms = v.core.messages_[kCanalGeral];
+                          ChatMessage m = ms.back();
+                          m.id = ms.back().id + 1;
+                          m.author_account_id = v.core.peers_[id].account_id;
+                          m.author_name = v.core.peers_[id].username;
+                          m.content.clear();
+                          m.attachments.clear();
+                          ChatAttachment a;
+                          a.file_id = arq;
+                          a.filename = arq;
+                          a.size_bytes = 672044;
+                          m.attachments = {a};
+                          if (dados) {
+                              const std::string p = GetAppDataDirUtf8() + "\\" + arq;
+                              std::ofstream(PathFromUtf8(p), std::ios::binary).write(reinterpret_cast<const char*>(dados->data()), static_cast<std::streamsize>(dados->size()));
+                              v.core.downloaded_files_[arq] = p;
+                              v.core.has_downloaded_files_.store(true);
+                          }
+                          ms.push_back(m);
+                      };
+                      const std::vector<uint8_t> ruim(200, 7);
+                      msg(1, "audio_ok.wav", &wav);
+                      msg(3, "audio_nuvem.wav", nullptr);
+                      msg(4, "audio_ruim.wav", &ruim);
+                      msg(2, "forró da firma (ao vivo no sítio do Zé).mp3", &wav);
+                      msg(5, "podcast.mp3", nullptr);
+                      v.core.cached_channel_msgs_.clear();
+                      v.core.BumpStateVersion();
+                  }});
+    cs.push_back({"chat-anexos", [](UiVitrine& v) {
+                      v.MontaLogado();
+                      const std::string foto = GetAppDataDirUtf8() + "\\print do jogo.png";
+                      for (const auto& [h, b] : v.core.media_bytes_) {
+                          if (b.size() < 20000) continue;
+                          std::ofstream(PathFromUtf8(foto), std::ios::binary).write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+                          break;
+                      }
+                      v.ui.pending_files_ = {{kCanalGeral, foto, "print do jogo.png", 481000, true},
+                                             {kCanalGeral, "C:\\x", "trabalho de redes versão final (2).docx", 2400000, false},
+                                             {kCanalGeral, "C:\\y", "clipe.mp4", 91000000, false}};
+                  }});
+    // "Abrir" num programa baixado pergunta antes (o arquivo é de mentira e ninguém confirma)
+    cs.push_back({"chat-programa", [](UiVitrine& v) {
+                      v.MontaLogado();
+                      const std::string exe = GetAppDataDirUtf8() + "\\instalador.exe";
+                      WriteFileAtomicUtf8(exe, "nada");
+                      v.core.downloaded_files_["prog"] = exe;
+                      v.core.has_downloaded_files_.store(true);
+                      ChatMessage m = v.core.messages_[kCanalGeral].back();
+                      ++m.id;
+                      ChatAttachment a;
+                      a.file_id = "prog";
+                      a.filename = "instalador do mod de textura.exe";
+                      a.size_bytes = 48200000;
+                      m.attachments = {a};
+                      v.core.messages_[kCanalGeral].push_back(m);
+                  }, [](UiVitrine& v, int q) {
+                      if (q == 8) v.ui.OpenChatFile(v.core.messages_[kCanalGeral].back().attachments[0]);
+                  }});
+    cs.push_back({"chat-texto", [](UiVitrine& v) {
+                      v.MontaLogado();
+                      const std::string cfg = GetAppDataDirUtf8() + "\\autoexec.cfg";
+                      std::string txt = "// autoexec do Zé, atualizado para a temporada\nbind \"mouse4\" \"+jumpthrow\"\nsensitivity 1.2\n"
+                                        "cl_crosshairgap -3; cl_crosshairsize 2; cl_crosshairthickness 0.5; cl_crosshaircolor 1; cl_crosshairdot 0\n";
+                      for (int i = 0; i < 30; ++i) txt += "alias \"passo" + std::to_string(i) + "\" \"say pronto\"\n";
+                      WriteFileAtomicUtf8(cfg, txt);
+                      v.core.downloaded_files_["cfg"] = cfg;
+                      v.core.has_downloaded_files_.store(true);
+                      ChatMessage m = v.core.messages_[kCanalGeral].back();
+                      ChatAttachment a;
+                      a.file_id = "cfg";
+                      a.filename = "autoexec.cfg";
+                      a.size_bytes = txt.size();
+                      ++m.id;
+                      m.content = "meu autoexec, pode copiar";
+                      m.attachments = {a};
+                      v.core.messages_[kCanalGeral].push_back(m);
+                  }, [](UiVitrine& v, int q) {
+                      if (q == 6) v.ui.ToggleTextPreview(v.core.messages_[kCanalGeral].back().attachments[0]);
+                  }});
     cs.push_back({"chat-foto-mouse", logado, [](UiVitrine& v, int q) {
         if (q == 3) v.ui.jump_to_msg_id_ = v.core.messages_[kCanalGeral].back().id - 5; // a da foto
         Mouse(600.0f, 420.0f);
@@ -1089,9 +1206,37 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         }
         v.core.BumpStateVersion();
     }});
+    cs.push_back({"amigos-menu", logado, [](UiVitrine& v, int q) { // clique direito num amigo
+        v.ui.viewing_friends_ = true;
+        Mouse(600.0f, 208.0f);
+        if (q == 2 || q == 3) ImGui::GetIO().AddMouseButtonEvent(1, q == 2);
+    }});
+    cs.push_back({"amigos-busca", [logado](UiVitrine& v) {
+        logado(v);
+        for (const char* nome : {"Marília", "Otávio", "Mariana"}) {
+            FriendEntry f;
+            f.account_id = 9600 + v.core.friends_.size();
+            f.handle = "amigo" + std::to_string(v.core.friends_.size());
+            f.display_name = nome;
+            v.core.friends_.push_back(f);
+        }
+        v.core.BumpStateVersion();
+    }, [](UiVitrine& v, int) {
+        v.ui.viewing_friends_ = true;
+        v.ui.friends_tab_ = 1;
+        std::snprintf(v.ui.buf_friend_search_, sizeof(v.ui.buf_friend_search_), "mari");
+    }});
     cs.push_back({"amigos-pendentes", logado, [](UiVitrine& v, int) {
         v.ui.viewing_friends_ = true;
         v.ui.friends_tab_ = 2;
+    }});
+    cs.push_back({"perfil-pedido", logado, [](UiVitrine& v, int q) { // quem pediu amizade, com o cartão aberto
+        if (q != 2) return;
+        PeerInfo p{};
+        p.account_id = 9500;
+        p.handle = "novato";
+        p.username = "Novato";
+        v.ui.OpenProfilePopout(p, false, ImVec2(500.0f * s_escala, 200.0f * s_escala), false);
     }});
     const char* abas[] = {"config-voz", "config-perfil", "config-atalhos", "config-aparencia", "config-camera", "config-avisos"};
     for (int i = 0; i < 6; ++i) {

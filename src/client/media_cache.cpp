@@ -230,34 +230,113 @@ void ApplyCircularAlphaMask(std::vector<uint8_t>& rgba, uint32_t w, uint32_t h) 
     }
 }
 
-bool EncodeRgbaToPngBytes(IWICImagingFactory* factory, const uint8_t* rgba, uint32_t w, uint32_t h,
-                          std::vector<uint8_t>& out_png) {
+// Foto de celular é gravada deitada, com uma anotação (EXIF) dizendo para girar. Sem ler isso ela aparecia de lado
+void OrientPixels(std::vector<uint8_t>& px, uint32_t& w, uint32_t& h, uint32_t orientation) {
+    if (orientation < 2 || orientation > 8) return;
+    const bool swap = orientation >= 5;
+    const uint32_t nw = swap ? h : w, nh = swap ? w : h;
+    std::vector<uint8_t> out(px.size());
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            uint32_t nx = x, ny = y;
+            switch (orientation) {
+                case 2: nx = w - 1 - x; break;
+                case 3: nx = w - 1 - x; ny = h - 1 - y; break;
+                case 4: ny = h - 1 - y; break;
+                case 5: nx = y; ny = x; break;
+                case 6: nx = h - 1 - y; ny = x; break;
+                case 7: nx = h - 1 - y; ny = w - 1 - x; break;
+                default: nx = y; ny = w - 1 - x; break;
+            }
+            std::memcpy(out.data() + (static_cast<size_t>(ny) * nw + nx) * 4u, px.data() + (static_cast<size_t>(y) * w + x) * 4u, 4);
+        }
+    }
+    px.swap(out);
+    w = nw;
+    h = nh;
+}
+
+// Pixels RGBA da foto já em pé, com o lado maior em até max_side. Reduz lendo por faixas: abrir uma foto de
+// 48 megapixels inteira pedia 190 MB de uma vez
+bool LoadUprightRgba(IWICImagingFactory* factory, IWICBitmapFrameDecode* frame, uint32_t max_side,
+                     uint32_t& w, uint32_t& h, std::vector<uint8_t>& px) {
+    UINT sw = 0, sh = 0;
+    if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0 || sw > 32768 || sh > 32768) return false;
+    uint32_t orientation = 1;
+    {
+        ComPtr<IWICMetadataQueryReader> meta;
+        if (SUCCEEDED(frame->GetMetadataQueryReader(meta.Put())) && meta) ReadMetadataUInt(meta.p, L"/app1/ifd/{ushort=274}", orientation);
+    }
+    w = sw;
+    h = sh;
+    if (sw > max_side || sh > max_side) {
+        const double sc = static_cast<double>(max_side) / std::max(sw, sh);
+        w = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(sw * sc)), 1u, max_side);
+        h = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(sh * sc)), 1u, max_side);
+    }
+    ComPtr<IWICFormatConverter> pre, conv;
+    ComPtr<IWICBitmapScaler> scaler;
+    if (FAILED(factory->CreateFormatConverter(conv.Put()))) return false;
+    IWICBitmapSource* src = frame;
+    if (w != sw || h != sh) {
+        // Reduz com o alfa multiplicado: senão a borda do desenho transparente escurece
+        if (FAILED(factory->CreateFormatConverter(pre.Put())) || FAILED(factory->CreateBitmapScaler(scaler.Put())) ||
+            FAILED(pre->Initialize(frame, GUID_WICPixelFormat32bppPRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)) ||
+            FAILED(scaler->Initialize(pre.p, w, h, WICBitmapInterpolationModeFant))) {
+            return false;
+        }
+        src = scaler.p;
+    }
+    if (FAILED(conv->Initialize(src, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) return false;
+    px.resize(static_cast<size_t>(w) * h * 4u);
+    if (FAILED(conv->CopyPixels(nullptr, w * 4u, static_cast<UINT>(px.size()), px.data()))) return false;
+    OrientPixels(px, w, h, orientation);
+    return true;
+}
+
+// JPEG sem transparência (miniatura de foto) ou PNG
+bool EncodeRgbaImage(IWICImagingFactory* factory, const uint8_t* rgba, uint32_t w, uint32_t h, bool jpeg,
+                     std::vector<uint8_t>& out_png) {
     if (!factory || !rgba || w == 0 || h == 0) return false;
 
-    // Converte RGBA -> BGRA para o encoder PNG do WIC
-    std::vector<uint8_t> bgra(static_cast<size_t>(w) * h * 4);
-    for (size_t i = 0; i < bgra.size(); i += 4) {
-        bgra[i + 0] = rgba[i + 2];
-        bgra[i + 1] = rgba[i + 1];
-        bgra[i + 2] = rgba[i + 0];
-        bgra[i + 3] = rgba[i + 3];
+    // Converte RGBA -> BGRA (PNG) ou BGR (JPEG) para o encoder do WIC
+    const size_t bpp = jpeg ? 3 : 4;
+    const size_t count = static_cast<size_t>(w) * h;
+    std::vector<uint8_t> bgra(count * bpp);
+    for (size_t i = 0; i < count; ++i) {
+        uint8_t* d = bgra.data() + i * bpp;
+        const uint8_t* p = rgba + i * 4;
+        d[0] = p[2];
+        d[1] = p[1];
+        d[2] = p[0];
+        if (!jpeg) d[3] = p[3];
     }
 
     ComPtr<IStream> mem_stream;
     if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, mem_stream.Put())) || !mem_stream) return false;
 
     ComPtr<IWICBitmapEncoder> encoder;
-    if (FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.Put())) || !encoder) return false;
+    if (FAILED(factory->CreateEncoder(jpeg ? GUID_ContainerFormatJpeg : GUID_ContainerFormatPng, nullptr, encoder.Put())) || !encoder) return false;
     if (FAILED(encoder->Initialize(mem_stream.p, WICBitmapEncoderNoCache))) return false;
 
     ComPtr<IWICBitmapFrameEncode> frame;
-    if (FAILED(encoder->CreateNewFrame(frame.Put(), nullptr)) || !frame) return false;
-    if (FAILED(frame->Initialize(nullptr))) return false;
+    ComPtr<IPropertyBag2> props;
+    if (FAILED(encoder->CreateNewFrame(frame.Put(), props.Put())) || !frame) return false;
+    if (jpeg && props) {
+        PROPBAG2 opt{};
+        wchar_t name[] = L"ImageQuality";
+        opt.pstrName = name;
+        VARIANT v{};
+        v.vt = VT_R4;
+        v.fltVal = 0.88f;
+        props->Write(1, &opt, &v);
+    }
+    if (FAILED(frame->Initialize(props.p))) return false;
     if (FAILED(frame->SetSize(w, h))) return false;
 
-    WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+    WICPixelFormatGUID fmt = jpeg ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA;
     if (FAILED(frame->SetPixelFormat(&fmt))) return false;
-    if (FAILED(frame->WritePixels(h, w * 4, static_cast<UINT>(bgra.size()), bgra.data()))) return false;
+    if (FAILED(frame->WritePixels(h, w * static_cast<UINT>(bpp), static_cast<UINT>(bgra.size()), bgra.data()))) return false;
     if (FAILED(frame->Commit())) return false;
     if (FAILED(encoder->Commit())) return false;
 
@@ -274,6 +353,10 @@ bool EncodeRgbaToPngBytes(IWICImagingFactory* factory, const uint8_t* rgba, uint
     }
     out_png.resize(read_bytes);
     return !out_png.empty();
+}
+
+bool EncodeRgbaToPngBytes(IWICImagingFactory* factory, const uint8_t* rgba, uint32_t w, uint32_t h, std::vector<uint8_t>& out_png) {
+    return EncodeRgbaImage(factory, rgba, w, h, false, out_png);
 }
 
 bool EncodeFramesToGifBytes(IWICImagingFactory* factory, const std::vector<DecodedMediaFrame>& frames,
@@ -530,25 +613,60 @@ bool SaveFileAsDialog(HWND owner, const std::string& default_filename, std::stri
     return !out_utf8_path.empty();
 }
 
+// O histórico do Windows e os gerenciadores de área de transferência seguram ela por um instante a cada cópia
+static bool OpenClipboardRetry(HWND owner) {
+    for (int i = 0; i < 15; ++i) {
+        if (OpenClipboard(owner)) return true;
+        Sleep(10);
+    }
+    return false;
+}
+
+bool CopyTextToClipboard(HWND owner, const std::string& utf8) {
+    const std::wstring ws = Utf8ToWide(utf8);
+    const size_t bytes = (ws.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!mem) return false;
+    if (void* p = GlobalLock(mem)) {
+        std::memcpy(p, ws.c_str(), bytes);
+        GlobalUnlock(mem);
+        if (OpenClipboardRetry(owner)) {
+            EmptyClipboard();
+            const bool ok = SetClipboardData(CF_UNICODETEXT, mem) != nullptr;
+            CloseClipboard();
+            if (ok) return true;
+        }
+    }
+    GlobalFree(mem);
+    return false;
+}
+
+bool ClipboardHasAttachment() {
+    if (IsClipboardFormatAvailable(CF_HDROP)) return true;
+    return IsClipboardFormatAvailable(CF_DIB) && !IsClipboardFormatAvailable(CF_UNICODETEXT);
+}
+
+// Pasta vai junto na lista: quem recebe diz que é pasta e que precisa compactar (antes ela sumia sem aviso)
+std::vector<std::string> PathsFromDrop(HDROP drop) {
+    std::vector<std::string> out;
+    const UINT count = drop ? std::min(DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0), 200u) : 0u;
+    for (UINT i = 0; i < count; ++i) {
+        const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+        if (len == 0 || len >= 32768u) continue;
+        std::wstring path(len + 1, L'\0');
+        DragQueryFileW(drop, i, path.data(), len + 1);
+        out.push_back(WideToUtf8(path.c_str()));
+    }
+    return out;
+}
+
 bool ExtractClipboardAttachments(HWND owner, std::vector<std::string>& out_utf8_paths) {
     out_utf8_paths.clear();
-    if (!OpenClipboard(owner)) return false;
+    if (!OpenClipboardRetry(owner)) return false;
 
     // 1. Verifica arquivos copiados (CF_HDROP)
     if (HANDLE hdrop = GetClipboardData(CF_HDROP)) {
-        HDROP drop = static_cast<HDROP>(hdrop);
-        UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
-        for (UINT i = 0; i < count && i < 16u; ++i) {
-            UINT len = DragQueryFileW(drop, i, nullptr, 0);
-            if (len > 0 && len < 32768u) {
-                std::wstring path(len, L'\0');
-                DragQueryFileW(drop, i, path.data(), len + 1);
-                DWORD attr = GetFileAttributesW(path.c_str());
-                if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                    out_utf8_paths.push_back(WideToUtf8(path.c_str()));
-                }
-            }
-        }
+        out_utf8_paths = PathsFromDrop(static_cast<HDROP>(hdrop));
         CloseClipboard();
         return !out_utf8_paths.empty();
     }
@@ -599,7 +717,7 @@ bool ExtractClipboardAttachments(HWND owner, std::vector<std::string>& out_utf8_
                                            IID_PPV_ARGS(factory.Put()))) && factory) {
                 std::vector<uint8_t> png_bytes;
                 if (EncodeRgbaToPngBytes(factory.p, rgba.data(), w, h, png_bytes) && !png_bytes.empty()) {
-                    std::string out_file = GetDownloadsDirUtf8() + "\\imagem_" + std::to_string(NowEpochMs()) + ".png";
+                    std::string out_file = GetPastedDirUtf8() + "\\imagem_" + std::to_string(NowEpochMs()) + ".png";
                     if (WriteFileAtomicUtf8(out_file, png_bytes.data(), png_bytes.size())) {
                         out_utf8_paths.push_back(out_file);
                         return true;
@@ -623,19 +741,15 @@ std::vector<uint8_t> ImageBytesToDib(const uint8_t* bytes, size_t len) {
     ComPtr<IWICStream> stream;
     ComPtr<IWICBitmapDecoder> decoder;
     ComPtr<IWICBitmapFrameDecode> frame;
-    ComPtr<IWICFormatConverter> conv;
-    UINT w = 0, h = 0;
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> px;
     if (FAILED(factory->CreateStream(stream.Put())) ||
         FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(bytes), static_cast<DWORD>(len))) ||
         FAILED(factory->CreateDecoderFromStream(stream.p, nullptr, WICDecodeMetadataCacheOnDemand, decoder.Put())) ||
-        FAILED(decoder->GetFrame(0, frame.Put())) || FAILED(factory->CreateFormatConverter(conv.Put())) ||
-        FAILED(conv->Initialize(frame.p, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)) ||
-        FAILED(conv->GetSize(&w, &h)) || w == 0 || h == 0 || w > 8192 || h > 8192) {
+        FAILED(decoder->GetFrame(0, frame.Put())) || !LoadUprightRgba(factory.p, frame.p, 8192u, w, h, px)) {
         return {};
     }
     const size_t stride = static_cast<size_t>(w) * 4u;
-    std::vector<uint8_t> px(stride * h);
-    if (FAILED(conv->CopyPixels(nullptr, static_cast<UINT>(stride), static_cast<UINT>(px.size()), px.data()))) return {};
 
     std::vector<uint8_t> dib(sizeof(BITMAPINFOHEADER) + px.size());
     BITMAPINFOHEADER hdr{};
@@ -652,7 +766,7 @@ std::vector<uint8_t> ImageBytesToDib(const uint8_t* bytes, size_t len) {
         uint8_t* dst = dib.data() + sizeof(hdr) + stride * (h - 1 - y);
         for (UINT x = 0; x < w; ++x, src += 4, dst += 4) {
             const uint32_t a = src[3];
-            for (int c = 0; c < 3; ++c) dst[c] = static_cast<uint8_t>((src[c] * a + 255u * (255u - a) + 127u) / 255u);
+            for (int c = 0; c < 3; ++c) dst[c] = static_cast<uint8_t>((src[2 - c] * a + 255u * (255u - a) + 127u) / 255u);
             dst[3] = 255;
         }
     }
@@ -666,7 +780,7 @@ bool CopyImageToClipboard(HWND owner, const std::string& utf8_path, const std::v
         dib = ImageBytesToDib(raw.data(), raw.size());
     }
     if (dib.empty()) dib = ImageBytesToDib(fallback_bytes.data(), fallback_bytes.size());
-    if (dib.empty() || !OpenClipboard(owner)) return false;
+    if (dib.empty() || !OpenClipboardRetry(owner)) return false;
     EmptyClipboard();
     bool ok = false;
     if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, dib.size())) {
@@ -681,6 +795,20 @@ bool CopyImageToClipboard(HWND owner, const std::string& utf8_path, const std::v
     return ok;
 }
 
+bool IsImageFilename(const std::string& name) {
+    const size_t dot = name.rfind('.');
+    if (dot == std::string::npos) return false;
+    std::string ext = name.substr(dot + 1);
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    for (const char* e : {"png", "jpg", "jpeg", "jfif", "gif", "bmp", "webp"}) if (ext == e) return true; // .jfif: foto do WhatsApp
+    return false;
+}
+
+bool ReadFileBytes(const std::string& utf8_path, size_t max_bytes, std::vector<uint8_t>& out_bytes) {
+    std::string err;
+    return ReadWholeFileWide(Utf8ToWide(utf8_path), max_bytes, out_bytes, err);
+}
+
 bool PrepareChatPreviewForUpload(const std::string& utf8_path, std::vector<uint8_t>& out_bytes) {
     out_bytes.clear();
     std::wstring wpath = Utf8ToWide(utf8_path);
@@ -688,7 +816,7 @@ bool PrepareChatPreviewForUpload(const std::string& utf8_path, std::vector<uint8
 
     std::vector<uint8_t> raw;
     std::string dummy_err;
-    if (!ReadWholeFileWide(wpath, 16u * 1024u * 1024u, raw, dummy_err) || raw.empty()) {
+    if (!ReadWholeFileWide(wpath, 64u * 1024u * 1024u, raw, dummy_err) || raw.empty()) {
         return false;
     }
 
@@ -716,31 +844,18 @@ bool PrepareChatPreviewForUpload(const std::string& utf8_path, std::vector<uint8
     ComPtr<IWICBitmapFrameDecode> frame;
     if (FAILED(decoder->GetFrame(0, frame.Put())) || !frame) return false;
 
-    UINT sw = 0, sh = 0;
-    if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0 || sw > 16384 || sh > 16384) return false;
-
-    ComPtr<IWICFormatConverter> conv;
-    if (FAILED(factory->CreateFormatConverter(conv.Put())) || !conv) return false;
-    if (FAILED(conv->Initialize(frame.p, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
-                                nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-        return false;
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> px;
+    if (!LoadUprightRgba(factory.p, frame.p, 640u, w, h, px) || !EncodeRgbaToPngBytes(factory.p, px.data(), w, h, out_bytes)) return false;
+    // Print e desenho continuam em PNG, que fica nítido. Foto em PNG passa de 500 KB, e todo mundo do canal baixa
+    // essa miniatura: em JPEG dá uns 60 KB com a mesma cara
+    if (out_bytes.size() > 160u * 1024u) {
+        bool opaque = true;
+        for (size_t i = 3; i < px.size() && opaque; i += 4) opaque = px[i] == 255;
+        std::vector<uint8_t> jpg;
+        if (opaque && EncodeRgbaImage(factory.p, px.data(), w, h, true, jpg) && jpg.size() < out_bytes.size() / 2) out_bytes = std::move(jpg);
     }
-    std::vector<uint8_t> src_rgba(static_cast<size_t>(sw) * sh * 4u);
-    if (FAILED(conv->CopyPixels(nullptr, sw * 4u, static_cast<UINT>(src_rgba.size()), src_rgba.data()))) {
-        return false;
-    }
-
-    constexpr uint32_t kMaxPreviewDim = 640u;
-    uint32_t tw = sw, th = sh;
-    if (tw > kMaxPreviewDim || th > kMaxPreviewDim) {
-        double scale = std::min(static_cast<double>(kMaxPreviewDim) / static_cast<double>(tw),
-                                static_cast<double>(kMaxPreviewDim) / static_cast<double>(th));
-        tw = std::max<uint32_t>(1u, static_cast<uint32_t>(std::round(tw * scale)));
-        th = std::max<uint32_t>(1u, static_cast<uint32_t>(std::round(th * scale)));
-    }
-    std::vector<uint8_t> resized;
-    CoverCropResizeRgba(src_rgba.data(), sw, sh, tw, th, resized);
-    return EncodeRgbaToPngBytes(factory.p, resized.data(), tw, th, out_bytes);
+    return true;
 }
 
 bool PrepareProfileMediaForUpload(const std::string& utf8_path, bool is_banner,
@@ -804,26 +919,10 @@ bool PrepareProfileMediaForUpload(const std::string& utf8_path, bool is_banner,
         return false;
     }
 
-    UINT sw = 0, sh = 0;
-    if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0 || sw > 16384 || sh > 16384) {
-        out_error = "Dimensões de imagem inválidas.";
-        return false;
-    }
-
-    ComPtr<IWICFormatConverter> conv;
-    if (FAILED(factory->CreateFormatConverter(conv.Put())) || !conv) {
-        out_error = "Falha ao converter imagem.";
-        return false;
-    }
-    if (FAILED(conv->Initialize(frame.p, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
-                                nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-        out_error = "Falha ao converter pixels da imagem.";
-        return false;
-    }
-
-    std::vector<uint8_t> src_rgba(static_cast<size_t>(sw) * sh * 4);
-    if (FAILED(conv->CopyPixels(nullptr, sw * 4, static_cast<UINT>(src_rgba.size()), src_rgba.data()))) {
-        out_error = "Falha ao ler pixels da imagem.";
+    uint32_t sw = 0, sh = 0;
+    std::vector<uint8_t> src_rgba;
+    if (!LoadUprightRgba(factory.p, frame.p, 4096u, sw, sh, src_rgba)) {
+        out_error = "Não deu para ler esta imagem.";
         return false;
     }
 
@@ -885,26 +984,10 @@ bool LoadImageForCropPreview(const std::string& utf8_path, CropSourceImage& out,
         return false;
     }
 
-    UINT sw = 0, sh = 0;
-    if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0 || sw > 16384 || sh > 16384) {
-        out_error = "Dimensões de imagem inválidas.";
-        return false;
-    }
-
-    ComPtr<IWICFormatConverter> conv;
-    if (FAILED(factory->CreateFormatConverter(conv.Put())) || !conv) {
-        out_error = "Falha ao converter imagem.";
-        return false;
-    }
-    if (FAILED(conv->Initialize(frame.p, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
-                                nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-        out_error = "Falha ao converter pixels da imagem.";
-        return false;
-    }
-
-    std::vector<uint8_t> src_rgba(static_cast<size_t>(sw) * sh * 4u);
-    if (FAILED(conv->CopyPixels(nullptr, sw * 4u, static_cast<UINT>(src_rgba.size()), src_rgba.data()))) {
-        out_error = "Falha ao ler pixels da imagem.";
+    uint32_t sw = 0, sh = 0;
+    std::vector<uint8_t> src_rgba;
+    if (!LoadUprightRgba(factory.p, frame.p, 4096u, sw, sh, src_rgba)) {
+        out_error = "Não deu para ler esta imagem.";
         return false;
     }
 
@@ -1102,24 +1185,10 @@ bool PrepareProfileMediaForUploadCropped(const std::string& utf8_path, bool is_b
         out_error = "Imagem corrompida.";
         return false;
     }
-    UINT sw = 0, sh = 0;
-    if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0 || sw > 16384 || sh > 16384) {
-        out_error = "Dimensões de imagem inválidas.";
-        return false;
-    }
-    ComPtr<IWICFormatConverter> conv;
-    if (FAILED(factory->CreateFormatConverter(conv.Put())) || !conv) {
-        out_error = "Falha ao converter imagem.";
-        return false;
-    }
-    if (FAILED(conv->Initialize(frame.p, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
-                                nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-        out_error = "Falha ao converter pixels da imagem.";
-        return false;
-    }
-    std::vector<uint8_t> src_rgba(static_cast<size_t>(sw) * sh * 4u);
-    if (FAILED(conv->CopyPixels(nullptr, sw * 4u, static_cast<UINT>(src_rgba.size()), src_rgba.data()))) {
-        out_error = "Falha ao ler pixels da imagem.";
+    uint32_t sw = 0, sh = 0;
+    std::vector<uint8_t> src_rgba;
+    if (!LoadUprightRgba(factory.p, frame.p, 4096u, sw, sh, src_rgba)) {
+        out_error = "Não deu para ler esta imagem.";
         return false;
     }
 
@@ -1327,7 +1396,7 @@ bool DecodeMediaBytes(const uint8_t* bytes, size_t len, bool is_banner, DecodedM
     return !out.frames.empty();
 }
 
-bool DecodeChatPreviewBytes(const uint8_t* bytes, size_t len, DecodedMedia& out) {
+bool DecodeChatPreviewBytes(const uint8_t* bytes, size_t len, DecodedMedia& out, uint32_t max_w, uint32_t max_h) {
     out = DecodedMedia{};
     if (!bytes || len == 0 || len > kMaxProfileStaticFileBytes) return false;
 
@@ -1370,6 +1439,8 @@ bool DecodeChatPreviewBytes(const uint8_t* bytes, size_t len, DecodedMedia& out)
         canvas_h = fh;
     }
     if (canvas_w == 0 || canvas_h == 0 || canvas_w > 8192 || canvas_h > 8192) return false;
+    // O GIF é montado num quadro inteiro do tamanho original: 16 milhões de pontos já são 64 MB
+    if (max_frames > 1 && static_cast<uint64_t>(canvas_w) * canvas_h > 16'000'000ull) return false;
 
     const uint32_t max_dim = (max_frames > 1) ? 420u : 640u;
     uint32_t out_w = canvas_w, out_h = canvas_h;
@@ -1380,26 +1451,36 @@ bool DecodeChatPreviewBytes(const uint8_t* bytes, size_t len, DecodedMedia& out)
         out_h = std::max<uint32_t>(1u, static_cast<uint32_t>(std::round(out_h * sc)));
     }
 
+    out.width = out_w;
+    out.height = out_h;
+    // Textura do tamanho em que aparece: a foto de 640 px ocupava 4 vezes mais memória do que os 320 px mostrados
+    if (max_w != 0 && max_h != 0 && (out_w > max_w || out_h > max_h)) {
+        const double sc = std::min(static_cast<double>(max_w) / out_w, static_cast<double>(max_h) / out_h);
+        out_w = std::max<uint32_t>(1u, static_cast<uint32_t>(std::ceil(out_w * sc)));
+        out_h = std::max<uint32_t>(1u, static_cast<uint32_t>(std::ceil(out_h * sc)));
+    }
+
     if (max_frames == 1) {
+        // O redutor do Windows lê a imagem por faixas: um PNG de 8192x8192 não aloca mais 256 MB de uma vez
         ComPtr<IWICBitmapFrameDecode> frame;
-        if (FAILED(decoder->GetFrame(0, frame.Put())) || !frame) return false;
-        ComPtr<IWICFormatConverter> conv;
-        if (FAILED(factory->CreateFormatConverter(conv.Put())) || !conv) return false;
-        if (FAILED(conv->Initialize(frame.p, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
-                                    nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-            return false;
-        }
-        std::vector<uint8_t> src_rgba(static_cast<size_t>(canvas_w) * canvas_h * 4u);
-        if (FAILED(conv->CopyPixels(nullptr, canvas_w * 4u, static_cast<UINT>(src_rgba.size()), src_rgba.data()))) {
+        ComPtr<IWICFormatConverter> pre, conv;
+        ComPtr<IWICBitmapScaler> scaler;
+        const auto convert = [](IWICFormatConverter* c, IWICBitmapSource* src, REFWICPixelFormatGUID fmt) {
+            return SUCCEEDED(c->Initialize(src, fmt, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom));
+        };
+        if (FAILED(decoder->GetFrame(0, frame.Put())) || FAILED(factory->CreateFormatConverter(pre.Put())) ||
+            FAILED(factory->CreateFormatConverter(conv.Put())) || FAILED(factory->CreateBitmapScaler(scaler.Put())) ||
+            !convert(pre.p, frame.p, GUID_WICPixelFormat32bppPRGBA) || // com alfa multiplicado a borda não fica escura
+            FAILED(scaler->Initialize(pre.p, out_w, out_h, WICBitmapInterpolationModeFant)) ||
+            !convert(conv.p, scaler.p, GUID_WICPixelFormat32bppRGBA)) {
             return false;
         }
         DecodedMediaFrame df;
         df.width = out_w;
         df.height = out_h;
         df.delay_ms = 100;
-        CoverCropResizeRgba(src_rgba.data(), canvas_w, canvas_h, out_w, out_h, df.rgba);
-        out.width = out_w;
-        out.height = out_h;
+        df.rgba.resize(static_cast<size_t>(out_w) * out_h * 4u);
+        if (FAILED(conv->CopyPixels(nullptr, out_w * 4u, static_cast<UINT>(df.rgba.size()), df.rgba.data()))) return false;
         out.is_animated = false;
         out.frames.push_back(std::move(df));
         return true;
@@ -1408,8 +1489,6 @@ bool DecodeChatPreviewBytes(const uint8_t* bytes, size_t len, DecodedMedia& out)
     std::vector<uint8_t> canvas(static_cast<size_t>(canvas_w) * canvas_h * 4u, 0);
     std::vector<uint8_t> prev_canvas;
     std::vector<uint8_t> frame_buf;
-    out.width = out_w;
-    out.height = out_h;
     out.is_animated = true;
     out.frames.reserve(max_frames);
 
@@ -1507,15 +1586,36 @@ void MediaTextureCache::Shutdown() {
     entries_.clear();
     lru_clock_ = 0;
     device_ = nullptr;
+    StopWorker();
 }
 
 void MediaTextureCache::TrimChatPreviews() {
     for (auto it = entries_.begin(); it != entries_.end(); ) {
-        if (it->first.rfind("ch:", 0) == 0) {
+        if (it->first[0] == 'c') {
             ReleaseEntry(it->second);
             it = entries_.erase(it);
         } else {
             ++it;
+        }
+    }
+}
+
+void MediaTextureCache::ReleaseAll() {
+    // Um GIF pela metade voltaria para a placa logo depois. Não espera a thread terminar: com um jogo ocupando a CPU
+    // ela pode levar segundos, e a que sobrar é ignorada no Pump
+    if (worker_) {
+        std::lock_guard<std::mutex> lk(worker_->mtx);
+        worker_->queue.clear();
+        worker_->done.clear();
+    }
+    in_flight_.clear();
+    uploads_.clear();
+    for (auto it = entries_.begin(); it != entries_.end(); ) {
+        if (it->second.ready) {
+            ReleaseEntry(it->second);
+            it = entries_.erase(it);
+        } else {
+            ++it; // a estragada continua marcada: não é lida do disco de novo
         }
     }
 }
@@ -1525,7 +1625,7 @@ size_t MediaTextureCache::DropIdleChatPreviews(uint32_t idle_ms) {
     size_t dropped = 0;
     for (auto it = entries_.begin(); it != entries_.end(); ) {
         // A que não abriu (arquivo estragado) fica marcada, senão seria lida do disco de novo a cada quadro
-        if (it->second.ready && it->first.rfind("ch:", 0) == 0 && now - it->second.last_drawn_ms >= idle_ms) {
+        if (it->second.ready && it->first[0] == 'c' && now - it->second.last_drawn_ms >= idle_ms) {
             ReleaseEntry(it->second);
             it = entries_.erase(it);
             ++dropped;
@@ -1552,7 +1652,7 @@ void MediaTextureCache::SetMaxEntries(size_t max_entries) {
 bool MediaTextureCache::HasActiveAnimatedEntries() const {
     if (freeze_animations_) return false;
     for (const auto& [k, e] : entries_) {
-        if (e.ready && e.is_animated && e.frames.size() > 1) return true;
+        if (e.ready && e.is_animated && !e.loading && e.frames.size() > 1) return true;
     }
     return false;
 }
@@ -1567,12 +1667,19 @@ void MediaTextureCache::ReleaseEntry(Entry& e) {
         if (f.tex) { f.tex->Release(); f.tex = nullptr; }
     }
     e.frames.clear();
+    gpu_bytes_ -= std::min(gpu_bytes_, e.bytes);
+    e.bytes = 0;
     e.ready = false;
+}
+
+std::string MediaTextureCache::KeyFor(MediaKind kind, const std::string& hash) {
+    static const char* kPrefix[] = {"av:", "bn:", "ch:", "cl:"}; // as do chat começam com 'c'
+    return kPrefix[static_cast<size_t>(kind)] + hash;
 }
 
 void MediaTextureCache::EvictIfNeeded() {
     const uint64_t now = GetTickCount64();
-    while (entries_.size() > max_entries_) {
+    while (entries_.size() > max_entries_ || gpu_bytes_ > 48u * 1024u * 1024u) {
         auto victim = entries_.end();
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             // O que está na tela não sai: com mais imagens visíveis do que o limite, uma expulsava a outra e todas
@@ -1594,59 +1701,222 @@ bool MediaTextureCache::HasEntry(const std::string& hash, bool is_banner) const 
     return entries_.find(MakeKey(hash, is_banner)) != entries_.end();
 }
 
-bool MediaTextureCache::UploadFromBytes(const std::string& hash, bool is_banner, const std::vector<uint8_t>& raw_bytes) {
-    if (!device_ || hash.empty()) return false;
-    std::string key = MakeKey(hash, is_banner);
-    auto existing = entries_.find(key);
-    if (existing != entries_.end()) {
-        existing->second.last_used_tick = ++lru_clock_;
-        return existing->second.ready;
-    }
+bool MediaTextureCache::AddFrame(Entry& entry, const DecodedMediaFrame& df) {
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = df.width;
+    td.Height = df.height;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = df.rgba.data();
+    init.SysMemPitch = df.width * 4u;
 
+    ID3D11Texture2D* tex = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    if (FAILED(device_->CreateTexture2D(&td, &init, &tex)) || !tex) return false;
+    if (FAILED(device_->CreateShaderResourceView(tex, nullptr, &srv)) || !srv) {
+        tex->Release();
+        return false;
+    }
+    entry.frames.push_back(GpuFrame{tex, srv, df.delay_ms});
+    entry.total_duration_ms += df.delay_ms;
+    entry.bytes += df.rgba.size();
+    gpu_bytes_ += df.rgba.size();
+    return true;
+}
+
+// Guarda a entrada, mesmo a que não abriu: sem isso ela seria lida e tentada de novo a cada quadro
+void MediaTextureCache::Finish(const std::string& key, const std::string& hash, Entry&& e) {
+    e.ready = !e.frames.empty();
+    e.last_used_tick = ++lru_clock_;
+    if (e.ready && key[0] == 'c') {
+        if (chat_sizes_.size() > 4000) chat_sizes_.clear();
+        chat_sizes_[hash] = {e.width, e.height};
+        e.last_drawn_ms = GetTickCount64(); // acabou de ser pedida: não é solta antes de aparecer
+    }
+    if (auto it = entries_.find(key); it != entries_.end()) ReleaseEntry(it->second);
+    entries_[key] = std::move(e);
+    EvictIfNeeded();
+}
+
+bool MediaTextureCache::UploadNow(const std::string& key, const std::string& hash, DecodedMedia& dec, bool ok) {
     Entry entry;
-    entry.last_used_tick = ++lru_clock_;
-    DecodedMedia dec;
-    if (!raw_bytes.empty() && DecodeMediaBytes(raw_bytes.data(), raw_bytes.size(), is_banner, dec) && !dec.frames.empty()) {
+    if (ok) {
         entry.width = dec.width;
         entry.height = dec.height;
-        entry.is_animated = dec.is_animated && (dec.frames.size() > 1);
+        entry.is_animated = dec.is_animated && dec.frames.size() > 1;
         entry.frames.reserve(dec.frames.size());
-
-        uint32_t total_ms = 0;
-        for (const auto& df : dec.frames) {
-            D3D11_TEXTURE2D_DESC td{};
-            td.Width = df.width;
-            td.Height = df.height;
-            td.MipLevels = 1;
-            td.ArraySize = 1;
-            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            td.SampleDesc.Count = 1;
-            td.Usage = D3D11_USAGE_IMMUTABLE;
-            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
-            D3D11_SUBRESOURCE_DATA init{};
-            init.pSysMem = df.rgba.data();
-            init.SysMemPitch = df.width * 4;
-
-            ID3D11Texture2D* tex = nullptr;
-            ID3D11ShaderResourceView* srv = nullptr;
-            if (SUCCEEDED(device_->CreateTexture2D(&td, &init, &tex)) && tex) {
-                if (SUCCEEDED(device_->CreateShaderResourceView(tex, nullptr, &srv)) && srv) {
-                    entry.frames.push_back(GpuFrame{tex, srv, df.delay_ms});
-                    total_ms += df.delay_ms;
-                } else {
-                    tex->Release();
-                }
-            }
-        }
-        entry.total_duration_ms = std::max<uint32_t>(total_ms, 100u);
-        entry.ready = !entry.frames.empty();
+        for (const auto& df : dec.frames) AddFrame(entry, df);
     }
+    const bool ready = !entry.frames.empty();
+    Finish(key, hash, std::move(entry));
+    return ready && entries_.count(key) != 0;
+}
 
-    bool ok = entry.ready;
-    entries_[key] = std::move(entry);
+bool MediaTextureCache::Decode(const Job& job, const std::vector<uint8_t>& raw, DecodedMedia& out) {
+    if (raw.empty()) return false;
+    const bool ok = job.kind == MediaKind::Avatar || job.kind == MediaKind::Banner
+                        ? DecodeMediaBytes(raw.data(), raw.size(), job.kind == MediaKind::Banner, out)
+                        : DecodeChatPreviewBytes(raw.data(), raw.size(), out, job.max_w, job.max_h);
+    return ok && !out.frames.empty();
+}
+
+void MediaTextureCache::WorkerMain(Worker* w, Loader loader) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); // quem joga não sente a foto abrindo
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::unique_lock<std::mutex> lk(w->mtx);
+    for (;;) {
+        // Com 6 prontas esperando a interface, para: cada GIF aberto são vários MB de RAM
+        w->cv.wait(lk, [&] { return w->stop || (!w->queue.empty() && w->done.size() < 6); });
+        if (w->stop) break;
+        // A pedida mais recentemente primeiro: é a que está na tela agora
+        const auto it = std::max_element(w->queue.begin(), w->queue.end(), [](const Job& a, const Job& b) { return a.frame < b.frame; });
+        Done d;
+        d.job = std::move(*it);
+        w->queue.erase(it);
+        if (d.job.frame + 20 >= w->frame) { // a que já passou rolando não é aberta à toa
+            lk.unlock();
+            std::vector<uint8_t> raw;
+            d.have_bytes = loader && loader(d.job.hash, raw) && !raw.empty();
+            if (d.have_bytes && !Decode(d.job, raw, d.dec)) d.dec = DecodedMedia{};
+            lk.lock();
+        } else {
+            d.job.frame = 0; // deixada de lado: pode ser pedida de novo já
+        }
+        w->done.push_back(std::move(d));
+    }
+    lk.unlock();
+    if (SUCCEEDED(com)) CoUninitialize();
+}
+
+void MediaTextureCache::StopWorker() {
+    if (worker_) {
+        {
+            std::lock_guard<std::mutex> lk(worker_->mtx);
+            worker_->stop = true;
+        }
+        worker_->cv.notify_all();
+        if (worker_->th.joinable()) worker_->th.join();
+        worker_.reset();
+    }
+    in_flight_.clear();
+    uploads_.clear();
+    retry_at_.clear();
+}
+
+bool MediaTextureCache::IsLoading(MediaKind kind, const std::string& hash) const {
+    return in_flight_.count(KeyFor(kind, hash)) != 0;
+}
+
+void MediaTextureCache::Request(MediaKind kind, const std::string& hash, uint32_t max_w, uint32_t max_h) {
+    if (!device_ || !loader_ || hash.empty()) return;
+    const std::string key = KeyFor(kind, hash);
+    if (entries_.count(key)) return;
+    if (auto it = retry_at_.find(key); it != retry_at_.end() && GetTickCount64() < it->second) return;
+    Job job{key, hash, kind, max_w, max_h, 1};
+    if (synchronous_) {
+        std::vector<uint8_t> raw;
+        DecodedMedia dec;
+        if (loader_(hash, raw) && UploadNow(key, hash, dec, Decode(job, raw, dec))) entries_[key].last_drawn_ms = GetTickCount64();
+        return;
+    }
+    if (!worker_) {
+        worker_ = std::make_unique<Worker>();
+        worker_->frame = 1;
+        worker_->th = std::thread(WorkerMain, worker_.get(), loader_);
+    }
+    {
+        std::lock_guard<std::mutex> lk(worker_->mtx);
+        job.frame = worker_->frame;
+        if (!in_flight_.insert(key).second) {
+            for (auto& j : worker_->queue) if (j.key == key) j.frame = job.frame;
+            return;
+        }
+        worker_->queue.push_back(std::move(job));
+    }
+    worker_->cv.notify_one();
+}
+
+void MediaTextureCache::Pump(size_t max_bytes, uint32_t max_us) {
+    if (!device_ || !worker_) return;
+    std::vector<Done> done;
+    {
+        std::lock_guard<std::mutex> lk(worker_->mtx);
+        ++worker_->frame;
+        done.swap(worker_->done);
+    }
+    if (!done.empty()) worker_->cv.notify_one();
+    for (auto& d : done) {
+        if (!in_flight_.count(d.job.key)) continue; // ReleaseAll desistiu desta
+        if (!d.have_bytes) {
+            in_flight_.erase(d.job.key);
+            if (retry_at_.size() > 500) retry_at_.clear();
+            if (d.job.frame != 0) retry_at_[d.job.key] = GetTickCount64() + 2000;
+        } else if (d.dec.frames.empty()) {
+            in_flight_.erase(d.job.key);
+            Finish(d.job.key, d.job.hash, Entry{});
+        } else {
+            uploads_.push_back(Upload{d.job.key, d.job.hash, std::move(d.dec), 0});
+        }
+    }
+    if (uploads_.empty()) return;
+
+    LARGE_INTEGER freq, t0, t1;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+    size_t sent = 0;
+    const auto spent = [&] {
+        QueryPerformanceCounter(&t1);
+        return sent >= max_bytes || static_cast<uint64_t>(t1.QuadPart - t0.QuadPart) * 1000000ull / static_cast<uint64_t>(freq.QuadPart) >= max_us;
+    };
+    // Primeiro o quadro inicial de cada uma (todas aparecem logo), depois o resto dos GIFs
+    for (auto& u : uploads_) {
+        if (u.next != 0) continue;
+        if (sent != 0 && spent()) return;
+        Entry e;
+        e.width = u.dec.width;
+        e.height = u.dec.height;
+        e.is_animated = u.dec.is_animated && u.dec.frames.size() > 1;
+        e.loading = e.is_animated;
+        e.last_drawn_ms = GetTickCount64(); // senão a próxima que chega neste mesmo quadro expulsaria esta
+        AddFrame(e, u.dec.frames[0]);
+        sent += u.dec.frames[0].rgba.size();
+        u.next = 1;
+        in_flight_.erase(u.key);
+        Finish(u.key, u.hash, std::move(e));
+    }
+    while (!uploads_.empty()) {
+        Upload& u = uploads_.front();
+        const auto it = entries_.find(u.key);
+        if (it != entries_.end() && it->second.ready) {
+            while (u.next < u.dec.frames.size()) {
+                if (sent != 0 && spent()) return;
+                DecodedMediaFrame& df = u.dec.frames[u.next++];
+                AddFrame(it->second, df);
+                sent += df.rgba.size();
+                std::vector<uint8_t>().swap(df.rgba); // já está na placa: solta da RAM
+            }
+            it->second.loading = false;
+        }
+        uploads_.erase(uploads_.begin());
+    }
     EvictIfNeeded();
-    return ok;
+}
+
+bool MediaTextureCache::UploadFromBytes(const std::string& hash, bool is_banner, const std::vector<uint8_t>& raw_bytes) {
+    if (!device_ || hash.empty()) return false;
+    const std::string key = MakeKey(hash, is_banner);
+    if (auto it = entries_.find(key); it != entries_.end()) {
+        it->second.last_used_tick = ++lru_clock_;
+        return it->second.ready;
+    }
+    DecodedMedia dec;
+    const bool ok = !raw_bytes.empty() && DecodeMediaBytes(raw_bytes.data(), raw_bytes.size(), is_banner, dec);
+    return UploadNow(key, hash, dec, ok);
 }
 
 ID3D11ShaderResourceView* MediaTextureCache::GetSrv(const std::string& hash, bool is_banner, uint32_t now_ms,
@@ -1663,7 +1933,7 @@ ID3D11ShaderResourceView* MediaTextureCache::GetSrv(const std::string& hash, boo
     e.last_used_tick = ++lru_clock_;
     e.last_drawn_ms = GetTickCount64();
     if (out_is_animated) *out_is_animated = e.is_animated && !freeze_animations_;
-    if (freeze_animations_ || e.frames.size() == 1 || e.total_duration_ms == 0) {
+    if (freeze_animations_ || e.loading || e.frames.size() == 1 || e.total_duration_ms == 0) {
         return e.frames[0].srv;
     }
 
@@ -1691,71 +1961,23 @@ bool MediaTextureCache::HasChatPreview(const std::string& hash) const {
 
 bool MediaTextureCache::UploadChatPreview(const std::string& hash, const std::vector<uint8_t>& raw_bytes) {
     if (!device_ || hash.empty()) return false;
-    std::string key = "ch:" + hash;
-    auto existing = entries_.find(key);
-    if (existing != entries_.end()) {
-        existing->second.last_used_tick = ++lru_clock_;
-        return existing->second.ready;
+    const std::string key = "ch:" + hash;
+    if (auto it = entries_.find(key); it != entries_.end()) {
+        it->second.last_used_tick = ++lru_clock_;
+        return it->second.ready;
     }
-
-    Entry entry;
-    entry.last_used_tick = ++lru_clock_;
     DecodedMedia dec;
-    if (!raw_bytes.empty() && DecodeChatPreviewBytes(raw_bytes.data(), raw_bytes.size(), dec) && !dec.frames.empty()) {
-        entry.width = dec.width;
-        entry.height = dec.height;
-        entry.is_animated = dec.is_animated && (dec.frames.size() > 1);
-        entry.frames.reserve(dec.frames.size());
-
-        uint32_t total_ms = 0;
-        for (const auto& df : dec.frames) {
-            D3D11_TEXTURE2D_DESC td{};
-            td.Width = df.width;
-            td.Height = df.height;
-            td.MipLevels = 1;
-            td.ArraySize = 1;
-            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            td.SampleDesc.Count = 1;
-            td.Usage = D3D11_USAGE_IMMUTABLE;
-            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
-            D3D11_SUBRESOURCE_DATA init{};
-            init.pSysMem = df.rgba.data();
-            init.SysMemPitch = df.width * 4u;
-
-            ID3D11Texture2D* tex = nullptr;
-            ID3D11ShaderResourceView* srv = nullptr;
-            if (SUCCEEDED(device_->CreateTexture2D(&td, &init, &tex)) && tex) {
-                if (SUCCEEDED(device_->CreateShaderResourceView(tex, nullptr, &srv)) && srv) {
-                    entry.frames.push_back(GpuFrame{tex, srv, df.delay_ms});
-                    total_ms += df.delay_ms;
-                } else {
-                    tex->Release();
-                }
-            }
-        }
-        entry.total_duration_ms = std::max<uint32_t>(total_ms, 100u);
-        entry.ready = !entry.frames.empty();
-    }
-
-    bool ok = entry.ready;
-    if (ok) {
-        if (chat_sizes_.size() > 4000) chat_sizes_.clear();
-        chat_sizes_[hash] = {entry.width, entry.height};
-        entry.last_drawn_ms = GetTickCount64(); // acabou de ser pedida: não é solta antes de aparecer
-    }
-    entries_[key] = std::move(entry);
-    EvictIfNeeded();
-    return ok;
+    const bool ok = !raw_bytes.empty() && DecodeChatPreviewBytes(raw_bytes.data(), raw_bytes.size(), dec);
+    return UploadNow(key, hash, dec, ok);
 }
 
 ID3D11ShaderResourceView* MediaTextureCache::GetChatPreviewSrv(const std::string& hash, uint32_t now_ms,
-                                                               uint32_t* out_w, uint32_t* out_h) const {
+                                                               uint32_t* out_w, uint32_t* out_h, bool large) const {
     if (out_w) *out_w = 0;
     if (out_h) *out_h = 0;
     if (hash.empty()) return nullptr;
 
-    auto it = entries_.find("ch:" + hash);
+    auto it = entries_.find((large ? "cl:" : "ch:") + hash);
     if (it == entries_.end() || !it->second.ready || it->second.frames.empty()) return nullptr;
 
     const Entry& e = it->second;
@@ -1763,7 +1985,7 @@ ID3D11ShaderResourceView* MediaTextureCache::GetChatPreviewSrv(const std::string
     e.last_drawn_ms = GetTickCount64();
     if (out_w) *out_w = e.width;
     if (out_h) *out_h = e.height;
-    if (freeze_animations_ || e.frames.size() == 1 || e.total_duration_ms == 0) {
+    if (freeze_animations_ || e.loading || e.frames.size() == 1 || e.total_duration_ms == 0) {
         return e.frames[0].srv;
     }
     return AnimatedSrv(e, now_ms);

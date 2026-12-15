@@ -196,6 +196,8 @@ public:
     bool SetLocalBanner(const std::vector<uint8_t>& bytes);
     std::string GetSelfAvatarHash() const;
     std::string GetSelfBannerHash() const;
+    // Dá para abrir esta imagem agora (RAM ou disco)? Falso enquanto ela ainda vem pela rede. Não lê o disco.
+    bool CanLoadMedia(const std::string& hash) const;
     bool TryGetMediaBytes(const std::string& hash, std::vector<uint8_t>& out_bytes);
     // Depois que a imagem já foi para a placa de vídeo, solta a cópia da RAM se ela estiver salva no disco
     void ReleaseMediaBytes(const std::string& hash);
@@ -261,7 +263,7 @@ public:
     void AssignRole(uint64_t guild_id, uint64_t target_account_id, uint64_t role_id, bool assign);
     void ModerateMember(uint64_t guild_id, uint32_t target_peer_id, uint64_t target_account_id,
                         const std::string& action, const std::string& reason = "");
-    void DeleteChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id);
+    bool DeleteChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id);
 
     // Ações de guild / canal / chat
     void CreateGuild(const std::string& name, uint32_t accent_color, bool open_to_all);
@@ -271,8 +273,8 @@ public:
     void UpdateChannel(uint64_t guild_id, uint64_t channel_id, const std::string& name, const std::string& topic);
     void DeleteChannel(uint64_t guild_id, uint64_t channel_id);
     void SendChatMessage(uint64_t guild_id, uint64_t channel_id, const std::string& content, uint64_t reply_to_id = 0);
-    void EditChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& new_content);
-    void PinChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id);
+    bool EditChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& new_content);
+    bool PinChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id);
     void ToggleMessageReaction(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& emoji);
     void SendTypingIndicator(uint64_t guild_id, uint64_t channel_id);
     // tail_only: na reconexão pede só as últimas mensagens e mescla com o que já está na tela
@@ -280,12 +282,14 @@ public:
     // Pede a página anterior (before_id) quando o usuário rola até o topo. false = nada a pedir agora.
     bool RequestOlderHistory(uint64_t guild_id, uint64_t channel_id);
 
-    // Transferências de arquivo no chat por streaming, sem limite de tamanho (stream binário de 256 KiB com RAM O(1) sobre 'VLF1')
+    // Transferências de arquivo no chat por streaming, até 100 MB cada (stream binário de 256 KiB com RAM O(1) sobre 'VLF1')
     std::string UploadChatFile(uint64_t guild_id, uint64_t channel_id, const std::string& local_path,
                                const std::string& caption = "");
     std::string DownloadChatFile(const ChatAttachment& att, const std::string& custom_dest_path = "");
+    static bool CheckUploadFile(const std::string& local_path, uint64_t& out_size, std::string& out_error);
     void CancelFileTransfer(const std::string& transfer_id);
     void DismissFileTransfer(const std::string& transfer_id);
+    bool RetryFileTransfer(const std::string& transfer_id); // põe de novo na fila uma que falhou
     std::vector<FileTransferProgress> GetFileTransfers() const;
     std::string GetDownloadedFilePath(const std::string& file_id, bool verify_on_disk = false) const;
 
@@ -425,6 +429,8 @@ public:
         uint64_t channel_id = 0;
         uint64_t reply_to_id = 0;
         std::string content;
+        uint64_t after_id = 0;  // última mensagem do canal quando esta foi mandada
+        bool unsure = false;    // saiu daqui, mas a conexão caiu antes de o servidor confirmar: pode ter chegado
     };
     bool PeekFailedSend(FailedSend& out) const;
     void DropFailedSend();
@@ -469,6 +475,12 @@ private:
     std::string extras_activity_;
     CallInvite extras_call_invite_;
     std::deque<FailedSend> extras_failed_sends_;
+    // Mandadas que o servidor ainda não devolveu. Conexão morta demora até 26 s para ser percebida, e o que era
+    // escrito nesse tempo sumia sem aviso
+    std::deque<std::pair<FailedSend, uint32_t>> extras_unconfirmed_; // a segunda parte é quando saiu
+    void NoteSent(FailedSend m);
+    void NoteArrived(uint64_t channel_id, const std::vector<ChatMessage>& msgs); // não chamar com state_mtx_ preso
+    void UnconfirmedToFailed(); // a conexão caiu
     void TickSoundboardHotkeys(bool authed);
     std::array<bool, 256> extras_sb_prev_{};
     mutable std::mutex extras_mtx_;
@@ -523,9 +535,9 @@ private:
     void PostUiWake() const;
     void BumpStateVersion();
     void InvalidateChannelMsgCacheLocked(uint64_t channel_id);
-    void StopAllFileTransfers();
+    void StopAllFileTransfers(bool keep_for_reconnect = false);
     // Falha os envios/downloads que ainda esperam a resposta do servidor (nenhuma thread começou ainda)
-    void FailWaitingFileTransfers(const std::string& why);
+    void RequeueWaitingTransfers();
     void StartUploadStreamWorker(const std::string& req_id, const std::string& token, const std::string& file_id);
     void StartDownloadStreamWorker(const std::string& req_id, const std::string& token,
                                    const std::string& file_id, uint64_t expected_size, const std::string& expected_sha);
@@ -546,6 +558,8 @@ private:
     bool PushCloudProfile(CloudProfileSent& last);
 
     bool SendControl(const nlohmann::json& j);
+    // Ação de um clique (apagar, reagir, fixar, votar...): sem conexão avisa, em vez de não acontecer nada
+    bool SendAction(const nlohmann::json& j);
     void HandleSoundboardMessage(const std::string& type, const nlohmann::json& msg);
     void TcpRecvLoop();
     void UdpRecvLoop();
@@ -649,6 +663,9 @@ private:
     std::string pending_flash_title_;
     std::string pending_flash_body_;
     bool has_pending_flash_ = false;
+    bool friends_known_ = false; // a primeira lista depois de entrar não é novidade
+    // Troca a lista de amigos e avisa de pedido novo e de pedido aceito. Chamar com state_mtx_; true = algo mudou
+    bool ApplyFriendsLocked(std::vector<FriendEntry> friends, std::vector<FriendRequestEntry> requests);
 
     // Snapshot versionado sem cópia e cache de mensagens de chat por canal
     std::atomic<uint64_t> state_version_{1};
@@ -726,14 +743,24 @@ private:
     std::unordered_set<std::string> media_requested_;
     std::unordered_set<std::string> media_on_disk_; // soltas da RAM, relidas do disco se precisar de novo
 
-    // Transferências de arquivo no chat por streaming, sem limite de tamanho
+    // Transferências de arquivo no chat por streaming: fila, 2 envios e 2 downloads por vez
     struct ActiveTransfer {
         FileTransferProgress info;
         std::string expected_sha256;
         std::atomic<bool> cancel{false};
         std::atomic<bool> done{false};
         std::thread worker;
+        nlohmann::json init;      // pedido que vai ao servidor quando chegar a vez (com transfer_mtx_)
+        bool user_cancel = false; // a pessoa desistiu (e não a conexão que caiu)
+        int attempts = 0;
     };
+    std::shared_ptr<ActiveTransfer> RequeueCopy(const ActiveTransfer& t);
+    void EnqueueTransfer(const std::shared_ptr<ActiveTransfer>& tr);
+    void StartQueuedTransfer(const std::shared_ptr<ActiveTransfer>& tr);
+    void TransferPumpLoop();
+    std::thread transfer_pump_;
+    std::condition_variable transfer_cv_;
+    bool transfer_stop_ = false; // com transfer_mtx_
     mutable std::mutex transfer_mtx_;
     std::vector<std::shared_ptr<ActiveTransfer>> file_transfers_;
     std::unordered_map<std::string, std::string> downloaded_files_; // file_id -> caminho local

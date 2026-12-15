@@ -180,7 +180,7 @@ bool MatchesSearch(const ChatSearch& s, const ChatRow& r, const ChatMessage& m) 
         if (!r.links.empty()) got |= ChatSearch::kLink;
         if (r.is_poll) got |= ChatSearch::kPoll;
         for (const auto& a : m.attachments) {
-            got |= a.is_image ? ChatSearch::kPhoto : (IsVoiceAudioFilename(a.filename) ? ChatSearch::kAudio : ChatSearch::kFile);
+            got |= a.is_image ? ChatSearch::kPhoto : ((IsVoiceAudioFilename(a.filename) || IsChatMusicFilename(a.filename)) ? ChatSearch::kAudio : ChatSearch::kFile);
         }
         if ((got & s.has) != s.has) return false;
     }

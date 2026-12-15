@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <numeric>
 #include <random>
 
 namespace velox {
@@ -398,14 +399,14 @@ bool DecodeSoundClip(const uint8_t* data, size_t len, std::vector<float>& out) {
 // ------------------------------------------------------------------------------------------------
 // Arquivo de áudio -> mono 48 kHz (Media Foundation Source Reader)
 // ------------------------------------------------------------------------------------------------
-bool DecodeAudioFileToMono48k(const std::string& utf8_path, uint32_t max_ms, std::vector<float>& out, std::string& err) {
+bool DecodeAudioFileToMono48k(const std::string& utf8_path, uint32_t max_ms, std::vector<float>& out, std::string& err, uint64_t max_bytes) {
     out.clear();
     err.clear();
     std::error_code ec;
     const std::filesystem::path p = PathFromUtf8(utf8_path);
     const auto fsize = std::filesystem::file_size(p, ec);
     if (ec) { err = "Não consegui abrir o arquivo."; return false; }
-    if (fsize > kSoundFileMaxBytes) { err = "O arquivo passa de 500 KB."; return false; }
+    if (fsize > max_bytes) { err = "O arquivo passa de " + std::to_string(max_bytes / 1024) + " KB."; return false; }
 
     const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool co_ok = SUCCEEDED(co);
@@ -445,7 +446,7 @@ bool DecodeAudioFileToMono48k(const std::string& utf8_path, uint32_t max_ms, std
         // Lê até um pouco mais que o limite (o silêncio do começo ainda vai ser cortado)
         const size_t max_src = static_cast<size_t>(rate) * (max_ms + 3000u) / 1000u;
         std::vector<float> mono;
-        mono.reserve(max_src);
+        mono.reserve(std::min<size_t>(max_src, static_cast<size_t>(rate) * 10u));
         for (;;) {
             DWORD flags = 0;
             IMFSample* sample = nullptr;
@@ -524,22 +525,39 @@ std::vector<float> ResampleTo48k(const float* in, size_t n, uint32_t rate, size_
     const size_t total = std::min(max_out, static_cast<size_t>(static_cast<double>(n) / step));
     out.reserve(total);
     const double pi = 3.14159265358979323846;
-    for (size_t k = 0; k < total; ++k) {
-        const double pos = static_cast<double>(k) * step;
-        const long long c = static_cast<long long>(pos);
-        double acc = 0.0, norm = 0.0;
-        for (long long i = c - half + 1; i <= c + half; ++i) {
-            const double d = static_cast<double>(i) - pos;
+    const size_t taps = static_cast<size_t>(half) * 2u;
+    // Pesos para quem cai frac depois da amostra c: g[0] é o da amostra c - half + 1. Já divididos pela soma
+    const auto weights = [&](double frac, double* g) {
+        double norm = 0.0;
+        for (size_t t = 0; t < taps; ++t) {
+            const double d = static_cast<double>(static_cast<long long>(t) - half + 1) - frac;
             const double r = d / static_cast<double>(half);
-            if (r <= -1.0 || r >= 1.0) continue;
+            if (r <= -1.0 || r >= 1.0) { g[t] = 0.0; continue; }
             const double x = pi * d * cutoff;
             const double sinc = (std::fabs(x) < 1e-9) ? 1.0 : std::sin(x) / x;
-            const double w = 0.42 + 0.5 * std::cos(pi * r) + 0.08 * std::cos(2.0 * pi * r); // Blackman
-            const double g = sinc * w;
-            norm += g;
-            if (i >= 0 && i < static_cast<long long>(n)) acc += g * static_cast<double>(in[i]);
+            g[t] = sinc * (0.42 + 0.5 * std::cos(pi * r) + 0.08 * std::cos(2.0 * pi * r)); // Blackman
+            norm += g[t];
         }
-        out.push_back(std::clamp(static_cast<float>(norm > 1e-9 ? acc / norm : 0.0), -1.0f, 1.0f));
+        for (size_t t = 0; t < taps; ++t) g[t] = norm > 1e-9 ? g[t] / norm : 0.0;
+    };
+    // As posições se repetem (160 diferentes de 44,1 para 48 kHz): calcula cada uma uma vez só. Uma música de
+    // 4 minutos levava mais de 6 s só de seno e cosseno
+    const uint64_t div = std::gcd(static_cast<uint64_t>(rate), uint64_t{48000});
+    const size_t phases = static_cast<size_t>(48000u / div);
+    const bool table = phases <= 1000;
+    std::vector<double> g(taps * (table ? phases : 1u));
+    if (table) for (size_t p = 0; p < phases; ++p) weights(static_cast<double>(p) / static_cast<double>(phases), &g[p * taps]);
+    for (size_t k = 0; k < total; ++k) {
+        const uint64_t at = static_cast<uint64_t>(k) * rate;
+        const long long first = static_cast<long long>(at / 48000u) - half + 1;
+        const uint64_t rest = at % 48000u;
+        if (!table) weights(static_cast<double>(rest) / 48000.0, g.data());
+        const double* w = table ? &g[static_cast<size_t>(rest / div) * taps] : g.data();
+        const size_t from = first < 0 ? static_cast<size_t>(-first) : 0u;
+        const size_t to = static_cast<size_t>(std::clamp<long long>(static_cast<long long>(n) - first, 0, static_cast<long long>(taps)));
+        double acc = 0.0;
+        for (size_t t = from; t < to; ++t) acc += w[t] * static_cast<double>(in[first + static_cast<long long>(t)]);
+        out.push_back(std::clamp(static_cast<float>(acc), -1.0f, 1.0f));
     }
     return out;
 }

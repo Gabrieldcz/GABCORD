@@ -3,6 +3,7 @@
 #include "client/client_core.hpp"
 #include "client/frame_pacing.hpp"
 #include "client/process_power.hpp"
+#include "client/media_cache.hpp"
 #include "client/theme_icon_gen.hpp"
 #include "client/window_cover.hpp"
 #include "common/app_paths.hpp"
@@ -439,19 +440,7 @@ LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DROPFILES: {
             HDROP drop = reinterpret_cast<HDROP>(wp);
             if (drop) {
-                UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
-                std::vector<std::string> dropped;
-                for (UINT i = 0; i < count && i < 32u; ++i) {
-                    UINT len = DragQueryFileW(drop, i, nullptr, 0);
-                    if (len > 0 && len < 32768u) {
-                        std::wstring path(len, L'\0');
-                        DragQueryFileW(drop, i, path.data(), len + 1);
-                        DWORD attr = GetFileAttributesW(path.c_str());
-                        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                            dropped.push_back(WideToUtf8Main(path.c_str()));
-                        }
-                    }
-                }
+                std::vector<std::string> dropped = velox::PathsFromDrop(drop);
                 DragFinish(drop);
                 if (!dropped.empty()) {
                     std::lock_guard<std::mutex> lk(g_ipc_mtx);
@@ -648,6 +637,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 
     ImGui_ImplWin32_Init(hwnd);
+    // O copiar do ImGui desiste na hora se outro programa estiver com a área de transferência aberta
+    ImGui::GetPlatformIO().Platform_SetClipboardTextFn = [](ImGuiContext*, const char* text) {
+        velox::CopyTextToClipboard(static_cast<HWND>(ImGui::GetMainViewport()->PlatformHandleRaw), text ? text : "");
+    };
     ImGui_ImplDX11_Init(g_d3d_device, g_d3d_ctx);
 
     velox::ClientCore core;
@@ -720,6 +713,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     bool done = false;
     bool was_background = false;
     bool process_trimmed = false;
+    DWORD hidden_since = 0; // 0 = janela à vista
+    bool photos_released = false;
     velox::PowerMode power_mode = velox::PowerMode::Unset;
     bool did_startup_dxgi_trim = false;
     const DWORD startup_tick = GetTickCount();
@@ -856,6 +851,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
                 ui.OnEnterBackground();
                 TrimDxgiDriverMemory(g_d3d_device);
             }
+            // Só depois de um minuto: abrir e fechar rápido não mostra as iniciais no lugar das fotos
+            if (hidden_since == 0) hidden_since = std::max<DWORD>(GetTickCount(), 1u);
+            if (!photos_released && GetTickCount() - hidden_since >= 60000u) {
+                photos_released = true;
+                ui.OnLongBackground();
+                TrimDxgiDriverMemory(g_d3d_device);
+            }
             if (!IsWindowVisible(hwnd)) ParkBackBuffers();
             trim_process_once();
             set_power(velox::PowerMode::Economy);
@@ -899,6 +901,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         }
         if (was_background) g_redraw_requested = true;
         was_background = process_trimmed = false;
+        hidden_since = 0;
+        photos_released = false;
         set_power(velox::PowerMode::Normal);
         core.SetWindowVisible(true);
 

@@ -248,6 +248,8 @@ add_executable(GABCORD WIN32
     src/client/client_core_extras.cpp
     src/client/client_extras_config.cpp
     src/client/chat_rows.cpp
+    src/client/friend_list.cpp
+    src/client/voice_note_cache.cpp
     src/client/chat_text.cpp
     src/client/wrapped_input.cpp
     src/client/app_updater.cpp
@@ -286,6 +288,7 @@ gabcord_apply_warnings(GABCORD)
 add_executable(gabcord_tests
     tests/velox_tests.cpp
     tests/recursos_tests.cpp
+  tests/texto_tests.cpp
     tests/midia_tests.cpp
     tests/queda.cpp
     tests/carga_tests.cpp
@@ -305,6 +308,8 @@ add_executable(gabcord_tests
     src/client/client_core_extras.cpp
     src/client/client_extras_config.cpp
     src/client/chat_rows.cpp
+    src/client/friend_list.cpp
+    src/client/voice_note_cache.cpp
     src/client/chat_text.cpp
     src/client/wrapped_input.cpp
     src/client/app_updater.cpp

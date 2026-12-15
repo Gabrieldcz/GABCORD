@@ -1,4 +1,6 @@
 #include "client/client_core.hpp"
+#include "client/friend_list.hpp"
+#include "audio/voice_note.hpp"
 #include "client/profile_merge.hpp"
 #include "client/link_watchdog.hpp"
 #include "client/cloud_poll_policy.hpp"
@@ -508,21 +510,8 @@ void ClientCore::StartCloudFriendsLoop() {
                 }
                 if (fr.ok) {
                     std::lock_guard<std::mutex> lk(state_mtx_);
-                    const bool new_req = HasNewIncomingRequest(friend_requests_, fr.requests);
                     // Quase sempre volta tudo igual: só acorda a interface quando algo mudou
-                    const bool changed = fr.friends != friends_ || fr.requests != friend_requests_;
-                    friends_ = std::move(fr.friends);
-                    friend_requests_ = std::move(fr.requests);
-                    bool dnd_now = false;
-                    {
-                        std::lock_guard<std::recursive_mutex> ck(config_mtx_);
-                        dnd_now = (config_.presence_status == PresenceStatus::Dnd);
-                    }
-                    if (new_req && !dnd_now) {
-                        pending_flash_title_ = "GABCORD — Novo pedido de amizade";
-                        pending_flash_body_ = "Você recebeu uma nova solicitação de amizade.";
-                        has_pending_flash_ = true;
-                    }
+                    const bool changed = ApplyFriendsLocked(std::move(fr.friends), std::move(fr.requests));
                     if (changed) BumpStateVersion();
                 }
                 if (!saved_codes.empty() && (poll_now || last_srv_poll_ms == 0 || (now_ms - last_srv_poll_ms) >= 25000u)) {
@@ -611,6 +600,34 @@ void ClientCore::RecheckCloudFriendsPace() {
         cloud_friends_recheck_.store(true);
     }
     cloud_friends_wake_cv_.notify_all();
+}
+
+bool ClientCore::ApplyFriendsLocked(std::vector<FriendEntry> friends, std::vector<FriendRequestEntry> requests) {
+    const bool changed = friends != friends_ || requests != friend_requests_;
+    if (changed) {
+        const FriendNews news = DiffFriends(friends_, friend_requests_, friends, requests);
+        bool dnd = false;
+        {
+            std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+            dnd = config_.presence_status == PresenceStatus::Dnd;
+        }
+        if (!news.incoming.empty() && !dnd) {
+            // Com a janela fechada na bandeja vale também o pedido que chegou enquanto o app estava desligado
+            pending_flash_title_ = "GABCORD — Novo pedido de amizade";
+            pending_flash_body_ = news.incoming.size() == 1
+                                      ? news.incoming[0] + " quer ser seu amigo."
+                                      : std::to_string(news.incoming.size()) + " pessoas querem ser suas amigas.";
+            has_pending_flash_ = true;
+        }
+        if (friends_known_ && !dnd) {
+            for (const auto& n : news.incoming) pending_notifications_.push_back(n + " quer ser seu amigo. Veja em Amigos, Pendentes.");
+            for (const auto& n : news.accepted) pending_notifications_.push_back(n + " aceitou seu pedido de amizade.");
+        }
+        friends_ = std::move(friends);
+        friend_requests_ = std::move(requests);
+    }
+    friends_known_ = true;
+    return changed;
 }
 
 void ClientCore::SetFriendsViewOpen(bool open) {
@@ -1367,11 +1384,20 @@ static void SavePeerMediaToDisk(const std::string& hash, const std::vector<uint8
     }
 }
 
+bool ClientCore::CanLoadMedia(const std::string& hash) const {
+    if (hash.empty()) return false;
+    std::lock_guard<std::mutex> lk(media_mtx_);
+    if ((hash == self_avatar_hash_ && !self_avatar_bytes_.empty()) || (hash == self_banner_hash_ && !self_banner_bytes_.empty())) return true;
+    auto it = media_bytes_.find(hash);
+    if (it != media_bytes_.end()) return !it->second.empty();
+    return media_on_disk_.count(hash) != 0 || media_requested_.count(hash) == 0; // já pedida pela rede: espera chegar
+}
+
 bool ClientCore::TryGetMediaBytes(const std::string& hash, std::vector<uint8_t>& out_bytes) {
     out_bytes.clear();
     if (hash.empty()) return false;
 
-    bool should_fetch = false;
+    bool had_on_disk = false;
     {
         std::lock_guard<std::mutex> lk(media_mtx_);
         if (hash == self_avatar_hash_ && !self_avatar_bytes_.empty()) { out_bytes = self_avatar_bytes_; return true; }
@@ -1382,34 +1408,31 @@ bool ClientCore::TryGetMediaBytes(const std::string& hash, std::vector<uint8_t>&
             out_bytes = it->second;
             return true;
         }
-        if (media_on_disk_.count(hash)) {
-            // Já tinha ido para a GPU e foi solta da RAM: relê do disco (sem guardar de novo)
-            const std::filesystem::path f = PeerMediaCacheFile(hash);
-            std::vector<uint8_t> disk;
-            const auto u8 = f.u8string();
-            if (!f.empty() && ReadBinaryFile(std::string(u8.begin(), u8.end()), kMaxProfileGifBytes, disk) &&
-                !disk.empty() && ComputeMediaHashHex(disk.data(), disk.size()) == hash) {
-                out_bytes = std::move(disk);
-                return true;
-            }
-            media_on_disk_.erase(hash); // arquivo sumiu (limpeza do cache): busca pela rede
-            media_requested_.erase(hash);
+        had_on_disk = media_on_disk_.count(hash) != 0;
+        // Primeira vez que esta imagem é pedida: tenta o cache do disco antes de pedir pela rede
+        if (!had_on_disk && !media_requested_.insert(hash).second) return false;
+    }
+
+    // Lê o disco sem segurar a trava: num HD lento a interface e a rede ficavam esperando por ela
+    std::vector<uint8_t> disk;
+    const std::filesystem::path f = PeerMediaCacheFile(hash);
+    const auto u8 = f.u8string();
+    const bool ok = !f.empty() && ReadBinaryFile(std::string(u8.begin(), u8.end()), kMaxProfileGifBytes, disk) && !disk.empty() &&
+                    ComputeMediaHashHex(disk.data(), disk.size()) == hash;
+    bool should_fetch = false;
+    {
+        std::lock_guard<std::mutex> lk(media_mtx_);
+        if (ok) {
+            media_on_disk_.insert(hash); // já está no disco: não precisa de outra cópia na RAM
+            out_bytes = std::move(disk);
+            return true;
         }
-        if (media_requested_.insert(hash).second) {
-            // Primeira vez que esta imagem é pedida: tenta o cache do disco antes de pedir pela rede
-            std::vector<uint8_t> disk;
-            const std::filesystem::path f = PeerMediaCacheFile(hash);
-            if (!f.empty()) {
-                const auto u8 = f.u8string();
-                if (ReadBinaryFile(std::string(u8.begin(), u8.end()), kMaxProfileGifBytes, disk) && !disk.empty() &&
-                    ComputeMediaHashHex(disk.data(), disk.size()) == hash) {
-                    out_bytes = disk;
-                    media_bytes_[hash] = std::move(disk);
-                    return true;
-                }
-            }
-            if (net_running_.load()) should_fetch = true;
-            else media_requested_.erase(hash);
+        media_on_disk_.erase(hash); // arquivo sumiu (limpeza do cache): busca pela rede
+        if (net_running_.load()) {
+            media_requested_.insert(hash);
+            should_fetch = true;
+        } else {
+            media_requested_.erase(hash);
         }
     }
     if (should_fetch) {
@@ -2808,7 +2831,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
 
 void ClientCore::Disconnect(bool preserve_voice_resume) {
     connect_gen_.fetch_add(1);
-    StopAllFileTransfers();
+    StopAllFileTransfers(preserve_voice_resume);
     StopAllCamera();
     StopScreenShare();
     net_running_.store(false);
@@ -2959,6 +2982,16 @@ std::string ClientCore::BuildShareableInviteLink(uint64_t guild_id) const {
 bool ClientCore::SendControl(const nlohmann::json& j) {
     if (!tcp_.IsValid()) return false;
     return control_out_.Push(j);
+}
+
+bool ClientCore::SendAction(const nlohmann::json& j) {
+    if (SendControl(j)) return true;
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    const std::string msg = "Sem conexão com o servidor. Tente de novo quando ela voltar.";
+    if (std::find(pending_notifications_.begin(), pending_notifications_.end(), msg) == pending_notifications_.end()) {
+        pending_notifications_.push_back(msg); // clicou 10 vezes: um aviso
+    }
+    return false;
 }
 
 void ClientCore::EnsureAuthBackendConnected() {
@@ -3255,6 +3288,7 @@ void ClientCore::AuthLogout() {
         self_account_ = AccountProfile{};
         friends_.clear();
         friend_requests_.clear();
+        friends_known_ = false;
         EditConfig([](ClientConfig& c) {
             if (c.profile_uuid.empty()) c.profile_uuid = c.cached_cloud_uuid; // config de versão antiga
             c.session_token.clear();
@@ -3324,7 +3358,7 @@ void ClientCore::SendFriendRequest(const std::string& handle_or_email) {
         });
         return;
     }
-    SendControl({{"type", "friend_request"}, {"target", handle_or_email}});
+    SendAction({{"type", "friend_request"}, {"target", handle_or_email}});
 }
 
 void ClientCore::RespondFriendRequest(uint64_t account_id, bool accept) {
@@ -3350,7 +3384,7 @@ void ClientCore::RespondFriendRequest(uint64_t account_id, bool accept) {
         });
         return;
     }
-    SendControl({{"type", "friend_respond"}, {"account_id", account_id}, {"accept", accept}});
+    SendAction({{"type", "friend_respond"}, {"account_id", account_id}, {"accept", accept}});
 }
 
 void ClientCore::RemoveFriend(uint64_t account_id) {
@@ -3376,7 +3410,7 @@ void ClientCore::RemoveFriend(uint64_t account_id) {
         });
         return;
     }
-    SendControl({{"type", "friend_remove"}, {"account_id", account_id}});
+    SendAction({{"type", "friend_remove"}, {"account_id", account_id}});
 }
 
 void ClientCore::CreateRole(uint64_t guild_id, const std::string& name, uint32_t color, uint32_t permissions, bool hoist) {
@@ -3437,8 +3471,8 @@ void ClientCore::ModerateMember(uint64_t guild_id, uint32_t target_peer_id, uint
     });
 }
 
-void ClientCore::DeleteChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id) {
-    SendControl({
+bool ClientCore::DeleteChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id) {
+    return SendAction({
         {"type", "delete_message"},
         {"guild_id", guild_id},
         {"channel_id", channel_id},
@@ -3505,14 +3539,21 @@ void ClientCore::SendChatMessage(uint64_t guild_id, uint64_t channel_id, const s
     if (reply_to_id != 0) {
         payload["reply_to_id"] = reply_to_id;
     }
+    FailedSend sent{guild_id, channel_id, reply_to_id, content};
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        const auto it = messages_.find(channel_id);
+        if (it != messages_.end() && !it->second.empty()) sent.after_id = it->second.back().id;
+    }
+    NoteSent(std::move(sent)); // antes de mandar: a resposta pode chegar primeiro
     if (!SendControl(payload)) NoteFailedSend(guild_id, channel_id, content, reply_to_id); // client_core_extras.cpp
     std::lock_guard<std::mutex> lk(state_mtx_);
     last_typing_channel_ = 0; // a mensagem apaga o "digitando" nos outros; a próxima tecla avisa de novo
 }
 
-void ClientCore::EditChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& new_content) {
-    if (new_content.empty() || message_id == 0) return;
-    SendControl({
+bool ClientCore::EditChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& new_content) {
+    if (new_content.empty() || message_id == 0) return false;
+    return SendAction({
         {"type", "edit_message"},
         {"guild_id", guild_id},
         {"channel_id", channel_id},
@@ -3521,9 +3562,9 @@ void ClientCore::EditChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_
     });
 }
 
-void ClientCore::PinChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id) {
-    if (message_id == 0) return;
-    SendControl({
+bool ClientCore::PinChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t message_id) {
+    if (message_id == 0) return false;
+    return SendAction({
         {"type", "pin_message"},
         {"guild_id", guild_id},
         {"channel_id", channel_id},
@@ -3533,7 +3574,7 @@ void ClientCore::PinChatMessage(uint64_t guild_id, uint64_t channel_id, uint64_t
 
 void ClientCore::ToggleMessageReaction(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, const std::string& emoji) {
     if (message_id == 0 || emoji.empty()) return;
-    SendControl({
+    SendAction({
         {"type", "toggle_reaction"},
         {"guild_id", guild_id},
         {"channel_id", channel_id},
@@ -3612,32 +3653,228 @@ uint32_t ClientCore::NextReconnectDelayMsLocked() {
     return static_cast<uint32_t>(static_cast<int64_t>(base) * (100 + jit(rng)) / 100);
 }
 
-void ClientCore::StopAllFileTransfers() {
+void ClientCore::StopAllFileTransfers(bool keep_for_reconnect) {
     std::vector<std::shared_ptr<ActiveTransfer>> list;
+    std::thread pump;
     {
         std::lock_guard<std::mutex> lk(transfer_mtx_);
+        transfer_stop_ = true;
+        pump.swap(transfer_pump_);
         for (auto& t : file_transfers_) {
-            t->cancel.store(true);
+            if (!t->done.load()) t->cancel.store(true);
             list.push_back(t);
         }
         file_transfers_.clear();
         has_file_transfers_.store(false, std::memory_order_release);
     }
+    transfer_cv_.notify_all();
+    if (pump.joinable()) pump.join();
     for (auto& t : list) {
         if (t->worker.joinable()) {
             t->worker.join();
         }
     }
+    if (!keep_for_reconnect) return;
+    // A conexão caiu: o que estava na fila ou pela metade continua sozinho quando ela voltar. Sem isto a lista era
+    // apagada e a pessoa só descobria depois que o arquivo não foi
+    for (auto& t : list) {
+        if (t->info.completed) continue;
+        std::shared_ptr<ActiveTransfer> n = t;
+        if (!t->done.load() || t->cancel.load()) {
+            if (t->user_cancel) continue;
+            // Já tinha mandado tudo e faltava só a confirmação: pode ter chegado, e repetir postaria duas vezes
+            const bool maybe_arrived = t->info.is_upload && t->info.total_bytes > 0 && t->info.bytes_done >= t->info.total_bytes;
+            n = RequeueCopy(*t);
+            if (!t->info.queued) ++n->attempts;
+            if (maybe_arrived || n->attempts > 3) {
+                n->info.queued = n->info.active = false;
+                n->info.failed = true;
+                n->info.error = maybe_arrived ? "A conexão caiu no fim do envio. Veja se ele chegou antes de tentar de novo."
+                                              : "A conexão caiu várias vezes.";
+                n->done.store(true);
+            }
+        }
+        EnqueueTransfer(n);
+    }
 }
 
-void ClientCore::FailWaitingFileTransfers(const std::string& why) {
+std::shared_ptr<ClientCore::ActiveTransfer> ClientCore::RequeueCopy(const ActiveTransfer& t) {
+    auto n = std::make_shared<ActiveTransfer>();
+    n->info = t.info;
+    n->info.transfer_id = GenerateRandomHexToken(16);
+    if (n->info.is_upload) n->info.file_id.clear();
+    n->info.bytes_done = 0;
+    n->info.speed_mbps = 0.0f;
+    n->info.error.clear();
+    n->info.completed = n->info.failed = n->info.cancelled = false;
+    n->info.active = n->info.queued = true;
+    n->expected_sha256 = t.expected_sha256;
+    n->init = t.init;
+    n->attempts = t.attempts;
+    return n;
+}
+
+void ClientCore::EnqueueTransfer(const std::shared_ptr<ActiveTransfer>& tr) {
+    {
+        std::lock_guard<std::mutex> lk(transfer_mtx_);
+        file_transfers_.push_back(tr);
+        has_file_transfers_.store(true, std::memory_order_release);
+        if (!transfer_pump_.joinable()) {
+            transfer_stop_ = false;
+            transfer_pump_ = std::thread(&ClientCore::TransferPumpLoop, this);
+        }
+    }
+    transfer_cv_.notify_all();
+}
+
+// Começa as transferências da fila, poucas por vez e na ordem em que foram pedidas. Cada uma é uma conexão, e o
+// servidor aceita 8 por IP: soltar 15 fotos no chat abria 15 de uma vez e metade falhava
+void ClientCore::TransferPumpLoop() {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED); // a miniatura é feita aqui
+    std::unique_lock<std::mutex> lk(transfer_mtx_);
+    while (!transfer_stop_) {
+        std::vector<std::shared_ptr<ActiveTransfer>> finished;
+        std::shared_ptr<ActiveTransfer> next;
+        int running[2] = {0, 0};
+        bool waiting = false;
+        for (auto it = file_transfers_.begin(); it != file_transfers_.end();) {
+            ActiveTransfer& t = **it;
+            if (t.done.load() && !t.info.failed) { // terminou ou foi cancelada: sai da lista
+                finished.push_back(*it);
+                it = file_transfers_.erase(it);
+                continue;
+            }
+            if (!t.done.load() && !t.info.queued) ++running[t.info.is_upload ? 1 : 0];
+            ++it;
+        }
+        for (auto& t : file_transfers_) {
+            if (t->done.load()) continue;
+            waiting = true;
+            if (!next && t->info.queued && running[t->info.is_upload ? 1 : 0] < 2) next = t;
+        }
+        has_file_transfers_.store(!file_transfers_.empty(), std::memory_order_release);
+        if (!finished.empty()) {
+            lk.unlock();
+            for (auto& t : finished) if (t->worker.joinable()) t->worker.join();
+            finished.clear();
+            lk.lock();
+            continue;
+        }
+        if (!waiting) {
+            transfer_cv_.wait(lk); // nada em andamento: nem acorda
+            continue;
+        }
+        if (next) {
+            lk.unlock();
+            bool online = false;
+            {
+                std::lock_guard<std::mutex> slk(state_mtx_);
+                online = conn_state_ == ConnectionState::Connected;
+            }
+            if (online) StartQueuedTransfer(next);
+            lk.lock();
+            if (online) continue;
+        }
+        transfer_cv_.wait_for(lk, std::chrono::milliseconds(150));
+    }
+    lk.unlock();
+    if (SUCCEEDED(com)) CoUninitialize();
+}
+
+void ClientCore::StartQueuedTransfer(const std::shared_ptr<ActiveTransfer>& tr) {
+    nlohmann::json init;
+    {
+        std::lock_guard<std::mutex> lk(transfer_mtx_);
+        if (tr->done.load() || tr->cancel.load()) return;
+        tr->info.queued = false;
+        init = tr->init;
+        init["client_req_id"] = tr->info.transfer_id;
+    }
+    // Abrir e reduzir a foto leva de dezenas a centenas de ms: feito na interface, travava a janela a cada anexo
+    if (init.value("is_image", false) && !init.contains("thumb_hash")) {
+        std::vector<uint8_t> preview;
+        std::string hash, b64;
+        if (PrepareChatPreviewForUpload(tr->info.local_path, preview) && !preview.empty()) {
+            hash = ComputeMediaHashHex(preview.data(), preview.size());
+            b64 = MediaBase64Encode(preview.data(), preview.size());
+            std::lock_guard<std::mutex> mlk(media_mtx_);
+            media_bytes_[hash] = std::move(preview);
+        }
+        init["thumb_hash"] = hash;
+        init["thumb_b64"] = std::move(b64);
+    }
+    if (tr->cancel.load()) return;
+    // A conexão caiu bem agora: volta para a fila
+    if (!SendControl(init)) {
+        std::lock_guard<std::mutex> lk(transfer_mtx_);
+        if (!tr->done.load()) tr->info.queued = true;
+    }
+}
+
+bool ClientCore::RetryFileTransfer(const std::string& transfer_id) {
+    std::shared_ptr<ActiveTransfer> old;
+    {
+        std::lock_guard<std::mutex> lk(transfer_mtx_);
+        for (auto it = file_transfers_.begin(); it != file_transfers_.end(); ++it) {
+            if ((*it)->info.transfer_id == transfer_id && (*it)->done.load() && (*it)->info.failed) {
+                old = *it;
+                file_transfers_.erase(it);
+                break;
+            }
+        }
+    }
+    if (!old) return false;
+    if (old->worker.joinable()) old->worker.join(); // já terminou: não espera
+    auto n = RequeueCopy(*old);
+    n->attempts = 0;
+    if (n->info.is_upload) {
+        std::string err;
+        if (!CheckUploadFile(n->info.local_path, n->info.total_bytes, err)) { // ainda com problema: diz qual é agora
+            n->info.queued = n->info.active = false;
+            n->info.failed = true;
+            n->info.error = err;
+            n->done.store(true);
+        }
+        n->init["size_bytes"] = n->info.total_bytes;
+    }
+    const bool ok = !n->done.load();
+    EnqueueTransfer(n);
+    return ok;
+}
+
+// Dá para enviar este arquivo? out_error diz em português o que fazer quando não dá
+bool ClientCore::CheckUploadFile(const std::string& local_path, uint64_t& out_size, std::string& out_error) {
+    out_size = 0;
+    const std::filesystem::path p = PathFromUtf8(local_path);
+    const std::string name = SanitizeAttachmentFilename(local_path);
+    HANDLE hf = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) {
+        const DWORD e = GetLastError();
+        const DWORD attr = GetFileAttributesW(p.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) out_error = name + " é uma pasta. Compacte em .zip para enviar.";
+        else if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) out_error = name + " não existe mais nesta pasta.";
+        else if (e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION) out_error = name + " está aberto em outro programa. Feche e tente de novo.";
+        else if (e == ERROR_ACCESS_DENIED) out_error = "O Windows não deixou ler " + name + ".";
+        else out_error = "Não deu para abrir " + name + ".";
+        return false;
+    }
+    LARGE_INTEGER li{};
+    const bool got = GetFileSizeEx(hf, &li) != FALSE && li.QuadPart >= 0;
+    CloseHandle(hf);
+    if (!got) { out_error = "Não deu para abrir " + name + "."; return false; }
+    if (li.QuadPart == 0) { out_error = name + " está vazio."; return false; }
+    out_size = static_cast<uint64_t>(li.QuadPart);
+    // Mesmo limite do servidor: avisa na hora, sem ler o arquivo nem pedir o envio
+    if (out_size > 100ULL * 1024ULL * 1024ULL) { out_error = name + " é grande demais: o máximo é 100 MB."; return false; }
+    return true;
+}
+
+// A conexão caiu com pedidos sem resposta: o servidor novo não os conhece, então voltam para a fila
+void ClientCore::RequeueWaitingTransfers() {
     std::lock_guard<std::mutex> lk(transfer_mtx_);
     for (auto& t : file_transfers_) {
-        if (t->done.load() || t->worker.joinable()) continue;
-        t->info.active = false;
-        t->info.failed = true;
-        t->info.error = why;
-        t->done.store(true);
+        if (!t->done.load() && !t->worker.joinable()) t->info.queued = true;
     }
 }
 
@@ -3645,28 +3882,13 @@ std::string ClientCore::UploadChatFile(uint64_t guild_id, uint64_t channel_id,
                                        const std::string& local_path, const std::string& caption) {
     if (!net_running_.load() || guild_id == 0 || channel_id == 0 || local_path.empty()) return {};
 
-    std::filesystem::path fpath = PathFromUtf8(local_path);
-    HANDLE hf = CreateFileW(fpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hf == INVALID_HANDLE_VALUE) {
-        std::lock_guard<std::mutex> lk(state_mtx_);
-        pending_notifications_.push_back("Não foi possível abrir o arquivo selecionado.");
-        return {};
-    }
-    LARGE_INTEGER li{};
-    bool got_sz = GetFileSizeEx(hf, &li) != FALSE && li.QuadPart >= 0;
-    CloseHandle(hf);
-    if (!got_sz) {
-        std::lock_guard<std::mutex> lk(state_mtx_);
-        pending_notifications_.push_back("Não foi possível ler o tamanho do arquivo.");
-        return {};
-    }
-    const uint64_t size_bytes = static_cast<uint64_t>(li.QuadPart);
-    // Mesmo limite do servidor (100 MB): avisa na hora, sem ler o arquivo nem pedir o envio
-    if (size_bytes > 100ULL * 1024ULL * 1024ULL) {
-        std::lock_guard<std::mutex> lk(state_mtx_);
-        pending_notifications_.push_back("Arquivo grande demais: máximo 100 MB.");
-        BumpStateVersion();
+    uint64_t size_bytes = 0;
+    if (std::string err; !CheckUploadFile(local_path, size_bytes, err)) {
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            pending_notifications_.push_back(err);
+        }
+        BumpStateVersion(); // acorda a interface para mostrar o aviso já
         return {};
     }
     const std::string filename = SanitizeAttachmentFilename(local_path);
@@ -3678,11 +3900,11 @@ std::string ClientCore::UploadChatFile(uint64_t guild_id, uint64_t channel_id,
         for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     }
     const bool is_gif = (ext == ".gif");
-    const bool is_image = is_gif || ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".webp";
+    const bool is_image = IsImageFilename(filename);
     std::string mime = "application/octet-stream";
     if (is_gif) mime = "image/gif";
     else if (ext == ".png") mime = "image/png";
-    else if (ext == ".jpg" || ext == ".jpeg") mime = "image/jpeg";
+    else if (ext == ".jpg" || ext == ".jpeg" || ext == ".jfif") mime = "image/jpeg";
     else if (ext == ".bmp") mime = "image/bmp";
     else if (ext == ".webp") mime = "image/webp";
     else if (ext == ".mp4") mime = "video/mp4";
@@ -3692,18 +3914,6 @@ std::string ClientCore::UploadChatFile(uint64_t guild_id, uint64_t channel_id,
     else if (ext == ".wav") mime = "audio/wav";
     else if (ext == ".pdf") mime = "application/pdf";
     else if (ext == ".zip") mime = "application/zip";
-
-    std::string thumb_hash;
-    std::string thumb_b64;
-    if (is_image && size_bytes <= 16ULL * 1024ULL * 1024ULL) {
-        std::vector<uint8_t> preview_bytes;
-        if (PrepareChatPreviewForUpload(local_path, preview_bytes) && !preview_bytes.empty()) {
-            thumb_hash = ComputeMediaHashHex(preview_bytes.data(), preview_bytes.size());
-            thumb_b64 = MediaBase64Encode(preview_bytes.data(), preview_bytes.size());
-            std::lock_guard<std::mutex> mlk(media_mtx_);
-            media_bytes_[thumb_hash] = std::move(preview_bytes);
-        }
-    }
 
     const std::string req_id = GenerateRandomHexToken(16);
     auto tr = std::make_shared<ActiveTransfer>();
@@ -3715,17 +3925,9 @@ std::string ClientCore::UploadChatFile(uint64_t guild_id, uint64_t channel_id,
     tr->info.is_upload = true;
     tr->info.bytes_done = 0;
     tr->info.total_bytes = size_bytes;
-    tr->info.active = true;
-
-    {
-        std::lock_guard<std::mutex> lk(transfer_mtx_);
-        file_transfers_.push_back(tr);
-        has_file_transfers_.store(true, std::memory_order_release);
-    }
-
-    const bool sent = SendControl({
+    tr->info.active = tr->info.queued = true;
+    tr->init = {
         {"type", "file_upload_init"},
-        {"client_req_id", req_id},
         {"guild_id", guild_id},
         {"channel_id", channel_id},
         {"filename", filename},
@@ -3733,24 +3935,34 @@ std::string ClientCore::UploadChatFile(uint64_t guild_id, uint64_t channel_id,
         {"mime_type", mime},
         {"caption", caption},
         {"is_image", is_image},
-        {"is_gif", is_gif},
-        {"thumb_hash", thumb_hash},
-        {"thumb_b64", thumb_b64}
-    });
-    // A conexão caiu entre o clique e o envio: sem pedido no servidor, a resposta nunca viria
-    if (!sent) FailWaitingFileTransfers("Sem conexão com o servidor para enviar o arquivo.");
+        {"is_gif", is_gif}
+    };
+    EnqueueTransfer(tr);
     return req_id;
 }
 
 std::string ClientCore::DownloadChatFile(const ChatAttachment& att, const std::string& custom_dest_path) {
     if (!net_running_.load() || att.file_id.empty()) return {};
 
+    // Nomes que os downloads em andamento vão usar: o arquivo final só aparece no fim, e dois "print.png" pedidos
+    // juntos iam para o mesmo lugar
+    std::unordered_set<std::wstring> taken;
+    {
+        std::lock_guard<std::mutex> lk(transfer_mtx_);
+        for (const auto& t : file_transfers_) {
+            if (t->info.is_upload || t->done.load()) continue;
+            if (t->info.file_id == att.file_id && custom_dest_path.empty()) return t->info.transfer_id; // já está baixando
+            taken.insert(PathFromUtf8(t->info.local_path).wstring());
+        }
+    }
+    const auto in_use = [&](const std::filesystem::path& p) { return taken.count(p.wstring()) != 0 || std::filesystem::exists(p); };
+
     std::string dest = custom_dest_path;
     if (dest.empty()) {
         std::string safe = SanitizeAttachmentFilename(att.filename);
         std::filesystem::path base_dir = PathFromUtf8(GetDownloadsDirUtf8());
         std::filesystem::path cand = base_dir / PathFromUtf8(safe);
-        if (std::filesystem::exists(cand)) {
+        if (in_use(cand)) {
             std::string stem = safe;
             std::string ext;
             size_t dot = safe.rfind('.');
@@ -3760,7 +3972,7 @@ std::string ClientCore::DownloadChatFile(const ChatAttachment& att, const std::s
             }
             for (int n = 1; n < 1000; ++n) {
                 cand = base_dir / PathFromUtf8(stem + " (" + std::to_string(n) + ")" + ext);
-                if (!std::filesystem::exists(cand)) break;
+                if (!in_use(cand)) break;
             }
         }
         int wn = WideCharToMultiByte(CP_UTF8, 0, cand.wstring().c_str(), -1, nullptr, 0, nullptr, nullptr);
@@ -3780,22 +3992,10 @@ std::string ClientCore::DownloadChatFile(const ChatAttachment& att, const std::s
     tr->info.is_upload = false;
     tr->info.bytes_done = 0;
     tr->info.total_bytes = att.size_bytes;
-    tr->info.active = true;
+    tr->info.active = tr->info.queued = true;
     tr->expected_sha256 = att.sha256;
-
-    {
-        std::lock_guard<std::mutex> lk(transfer_mtx_);
-        file_transfers_.push_back(tr);
-        has_file_transfers_.store(true, std::memory_order_release);
-    }
-
-    if (!SendControl({
-            {"type", "file_download_init"},
-            {"client_req_id", req_id},
-            {"file_id", att.file_id}
-        })) {
-        FailWaitingFileTransfers("Sem conexão com o servidor para baixar o arquivo.");
-    }
+    tr->init = {{"type", "file_download_init"}, {"file_id", att.file_id}};
+    EnqueueTransfer(tr);
     return req_id;
 }
 
@@ -3804,6 +4004,7 @@ void ClientCore::CancelFileTransfer(const std::string& transfer_id) {
     for (auto& t : file_transfers_) {
         if (t->info.transfer_id == transfer_id) {
             t->cancel.store(true);
+            t->user_cancel = true;
             t->info.cancelled = true;
             // Ainda esperando a resposta do servidor (sem thread): ninguém mais marcaria como terminada, e a
             // transferência cancelada ficava na lista sem poder ser dispensada
@@ -3895,6 +4096,7 @@ void ClientCore::StartUploadStreamWorker(const std::string& req_id, const std::s
                 std::lock_guard<std::mutex> lk(state_mtx_);
                 pending_notifications_.push_back(err);
             }
+            BumpStateVersion();
         };
 
         if (host.empty() || port == 0 || token.size() != 64) {
@@ -3903,7 +4105,7 @@ void ClientCore::StartUploadStreamWorker(const std::string& req_id, const std::s
         }
 
         HANDLE hf = CreateFileW(PathFromUtf8(tr->info.local_path).c_str(), GENERIC_READ,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (hf == INVALID_HANDLE_VALUE) {
             finish_err("Falha ao abrir arquivo local para envio.");
@@ -4038,6 +4240,7 @@ void ClientCore::StartDownloadStreamWorker(const std::string& req_id, const std:
                 std::lock_guard<std::mutex> lk(state_mtx_);
                 pending_notifications_.push_back(err);
             }
+            BumpStateVersion();
         };
 
         if (host.empty() || port == 0 || token.size() != 64) {
@@ -4157,6 +4360,7 @@ void ClientCore::StartDownloadStreamWorker(const std::string& req_id, const std:
             finish_err("Falha ao finalizar salvamento do arquivo.");
             return;
         }
+        MarkFileFromInternet(tr->info.local_path);
 
         {
             std::lock_guard<std::mutex> lk(transfer_mtx_);
@@ -4167,8 +4371,10 @@ void ClientCore::StartDownloadStreamWorker(const std::string& req_id, const std:
             has_downloaded_files_.store(true, std::memory_order_release);
         }
         {
+            // Áudio do chat baixa para tocar na hora: o próprio cartão já mostra que ficou pronto
+            const bool quiet = (IsVoiceAudioFilename(tr->info.filename) || IsChatMusicFilename(tr->info.filename)) && tr->info.local_path.rfind(GetDownloadsDirUtf8(), 0) == 0;
             std::lock_guard<std::mutex> lk(state_mtx_);
-            pending_notifications_.push_back("Download concluído: " + tr->info.filename);
+            if (!quiet) pending_notifications_.push_back("Download concluído: " + tr->info.filename);
         }
         tr->done.store(true);
         BumpStateVersion();
@@ -4622,10 +4828,11 @@ void ClientCore::TcpRecvLoop() {
         }
     }
 
+    control_out_.Break();
+
     if (net_running_.load()) {
-        // Pedidos de arquivo ainda sem resposta morrem com a conexão (o servidor novo não conhece o pedido):
-        // sem isso ficavam "enviando..." para sempre na lista
-        FailWaitingFileTransfers("A conexão caiu antes de o servidor responder. Tente de novo.");
+        RequeueWaitingTransfers();
+        UnconfirmedToFailed();
         // Lembra o que estava ligado para religar quando a reconexão devolver o usuário à call
         const bool had_stream = streaming_active_.load();
         const bool had_camera = (camera_mode_.load() == kCameraModeCall);
@@ -4731,12 +4938,15 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
 
     if (type == "friends_sync") {
         std::lock_guard<std::mutex> lk(state_mtx_);
+        std::vector<FriendEntry> friends = friends_;
+        std::vector<FriendRequestEntry> requests = friend_requests_;
         if (msg.contains("friends") && msg["friends"].is_array()) {
-            friends_ = msg["friends"].get<std::vector<FriendEntry>>();
+            friends = msg["friends"].get<std::vector<FriendEntry>>();
         }
         if (msg.contains("requests") && msg["requests"].is_array()) {
-            friend_requests_ = msg["requests"].get<std::vector<FriendRequestEntry>>();
+            requests = msg["requests"].get<std::vector<FriendRequestEntry>>();
         }
+        ApplyFriendsLocked(std::move(friends), std::move(requests));
         BumpStateVersion();
         return;
     }
@@ -5124,6 +5334,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
     if (type == "chat_message") {
         if (!msg.contains("message") || !msg["message"].is_object()) return;
         ChatMessage cm = msg["message"].get<ChatMessage>();
+        NoteArrived(cm.channel_id, {cm});
         bool play_msg_snd = false;
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
@@ -5252,6 +5463,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         if (cid == 0 || !msg.contains("messages") || !msg["messages"].is_array()) return;
         auto incoming = msg["messages"].get<std::vector<ChatMessage>>();
         const bool append = msg.value("append", false);
+        NoteArrived(cid, incoming);
         std::lock_guard<std::mutex> lk(state_mtx_);
         auto& dst = messages_[cid];
         // Servidor com paginação manda has_more; respostas de página antiga (before_id) chegam com append
@@ -5321,8 +5533,11 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
             if (decoded.size() <= kMaxProfileGifBytes && ComputeMediaHashHex(decoded.data(), decoded.size()) == hash) {
                 SavePeerMediaToDisk(hash, decoded);
             }
-            std::lock_guard<std::mutex> lk(media_mtx_);
-            media_bytes_[hash] = std::move(decoded);
+            {
+                std::lock_guard<std::mutex> lk(media_mtx_);
+                media_bytes_[hash] = std::move(decoded);
+            }
+            BumpStateVersion(); // acorda a janela: parada, ela só mostrava a foto no próximo quadro ocioso
         }
         return;
     }

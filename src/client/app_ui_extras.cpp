@@ -4,6 +4,7 @@
 #include "client/app_ui.hpp"
 #include "client/app_ui_shared.hpp"
 #include "client/ui_icons.hpp"
+#include "common/app_paths.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -562,6 +563,87 @@ float AppUI::RenderComposerSuggestions(ImVec2 input_min, float max_w) {
     return pop_h + S(6.0f);
 }
 
+size_t AppUI::PendingFileCount(uint64_t channel_id) const {
+    return static_cast<size_t>(std::count_if(pending_files_.begin(), pending_files_.end(),
+                                             [&](const PendingFile& f) { return f.channel_id == channel_id; }));
+}
+
+bool AppUI::SendPendingFiles(uint64_t guild_id, uint64_t channel_id, const std::string& caption) {
+    std::string text = caption;
+    bool any = false;
+    for (auto it = pending_files_.begin(); it != pending_files_.end();) {
+        // O que não deu para abrir fica na fila de anexos, com o motivo no aviso: é só fechar o programa e tentar de novo
+        if (it->channel_id != channel_id || core_->UploadChatFile(guild_id, channel_id, it->path, text).empty()) {
+            ++it;
+            continue;
+        }
+        any = true;
+        text.clear();
+        it = pending_files_.erase(it);
+    }
+    return any;
+}
+
+// Cartões dos arquivos que vão com a próxima mensagem
+void AppUI::RenderPendingFiles(uint64_t channel_id, float height) {
+    const ui::Palette pal = ui::Pal();
+    ImGui::BeginChild("##PendingFiles", ImVec2(0, height), false, ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    if (ImGui::IsWindowHovered() && ImGui::GetIO().MouseWheel != 0.0f) ImGui::SetScrollX(ImGui::GetScrollX() - ImGui::GetIO().MouseWheel * S(60.0f));
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float card_w = S(206.0f), card_h = S(54.0f);
+    float x = S(16.0f);
+    size_t remove = pending_files_.size();
+    for (size_t i = 0; i < pending_files_.size(); ++i) {
+        const PendingFile& f = pending_files_[i];
+        if (f.channel_id != channel_id) continue;
+        ImGui::PushID(static_cast<int>(i) + 9700);
+        ImGui::SetCursorPos(ImVec2(x, S(6.0f)));
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const ImVec2 q(p.x + card_w, p.y + card_h);
+        ImGui::Dummy(ImVec2(card_w, card_h));
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", f.name.c_str());
+        dl->AddRectFilled(p, q, pal.card_bg, S(8.0f));
+        dl->AddRect(p, q, pal.border_elev, S(8.0f));
+        const ImVec2 b0(p.x + S(6.0f), p.y + S(6.0f)), b1(b0.x + S(42.0f), b0.y + S(42.0f));
+        ID3D11ShaderResourceView* srv = nullptr;
+        uint32_t iw = 0, ih = 0;
+        if (f.is_image) {
+            const std::string key = "file:" + f.path;
+            const uint32_t side = static_cast<uint32_t>(S(84.0f)); // folga para cortar no quadrado sem borrar
+            srv = media_cache_.GetChatPreviewSrv(key, NowSteadyMs(), &iw, &ih);
+            if (!srv) media_cache_.Request(MediaKind::Preview, key, side, side);
+        }
+        dl->AddRectFilled(b0, b1, pal.input_bg, S(6.0f));
+        if (srv && iw > 0 && ih > 0) {
+            const float cut = std::min(iw, ih) * 0.5f;
+            const float cu = cut / static_cast<float>(iw), cv = cut / static_cast<float>(ih);
+            dl->AddImageRounded(reinterpret_cast<ImTextureID>(srv), b0, b1, ImVec2(0.5f - cu, 0.5f - cv), ImVec2(0.5f + cu, 0.5f + cv),
+                                IM_COL32_WHITE, S(6.0f));
+        } else {
+            icons::DrawFile(dl, ImVec2((b0.x + b1.x) * 0.5f, (b0.y + b1.y) * 0.5f), S(18.0f), pal.blurple_hov);
+        }
+        if (font_small_) ImGui::PushFont(font_small_);
+        const float tx = b1.x + S(8.0f), tw = q.x - S(30.0f) - tx, lh = ImGui::GetTextLineHeight();
+        const float ty = std::round((p.y + q.y) * 0.5f - lh - S(1.0f));
+        dl->AddText(ImVec2(tx, ty), pal.text_primary, TruncateToWidth(f.name, tw).c_str());
+        dl->AddText(ImVec2(tx, ty + lh + S(2.0f)), pal.text_muted, FormatHumanBytes(f.size).c_str());
+        if (font_small_) ImGui::PopFont();
+        ImGui::SetCursorScreenPos(ImVec2(q.x - S(28.0f), p.y + (card_h - S(24.0f)) * 0.5f));
+        if (icons::IconButton("##pend_x", ImVec2(S(24.0f), S(24.0f)), 0, pal.hover_row,
+                              [&](ImDrawList* d, ImVec2 c, bool h) { icons::DrawCloseX(d, c, S(11.0f), h ? pal.text_primary : pal.text_muted); },
+                              "Tirar", S(5.0f))) {
+            remove = i;
+        }
+        ImGui::PopID();
+        x += card_w + S(8.0f);
+    }
+    ImGui::EndChild();
+    if (remove < pending_files_.size()) {
+        pending_files_.erase(pending_files_.begin() + static_cast<ptrdiff_t>(remove));
+        focus_chat_input_ = true;
+    }
+}
+
 void AppUI::RenderUnsentBanner(ImVec2 input_min, float max_w) {
     ClientCore::FailedSend f;
     if (!core_->PeekFailedSend(f)) return;
@@ -577,7 +659,7 @@ void AppUI::RenderUnsentBanner(ImVec2 input_min, float max_w) {
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
                          ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.red), "Mensagem não enviada (sem conexão)");
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.red), f.unsure ? "A conexão caiu: esta mensagem pode não ter ido" : "Mensagem não enviada (sem conexão)");
         if (font_small_) ImGui::PushFont(font_small_);
         std::string prev = f.content;
         for (char& c : prev) if (c == '\n' || c == '\r') c = ' ';

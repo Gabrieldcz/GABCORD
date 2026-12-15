@@ -692,13 +692,13 @@ int UiVitrine::TestaInteracao(Alvo& a) {
         auto linhas = []() {
             return std::count_if(g_itens.begin(), g_itens.end(), [](const ItemVisto& i) { return i.nome == "Remover"; });
         };
-        UCHECK(linhas() > 5 && s.Clica("##fr_busca"), "Amigos: lista comprida tem busca");
+        UCHECK(linhas() > 5 && s.Clica("##fr_search"), "Amigos: lista comprida tem busca");
         s.Digita("antonia");
         s.Quadros(2);
         UCHECK(linhas() == 1, "Amigos: a busca ignora acento e maiúscula");
         s.Digita("zzz");
         s.Quadros(2);
-        UCHECK(linhas() == 0 && s.Acha("##fr_busca"), "Amigos: sem resultado, o campo continua lá para apagar");
+        UCHECK(linhas() == 0 && s.Acha("##fr_search"), "Amigos: sem resultado, o campo continua lá para apagar");
     }
 
     // Menus do botão direito

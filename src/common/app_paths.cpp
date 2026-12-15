@@ -208,6 +208,33 @@ std::string GetDownloadsDirUtf8() {
 #endif
 }
 
+std::string GetPastedDirUtf8() {
+    const std::filesystem::path dir = EnsureDir(PathFromUtf8(GetAppDataDirUtf8()) / "colados");
+#ifdef _WIN32
+    const std::string out = WideToUtf8Paths(dir.wstring());
+#else
+    const std::string out = dir.string();
+#endif
+    static std::once_flag once;
+    std::call_once(once, [&] { RemoveOldFiles(out, std::chrono::hours(24 * 7)); });
+    return out;
+}
+
+size_t RemoveOldFiles(const std::string& utf8_dir, std::chrono::hours max_age) {
+    std::error_code ec;
+    size_t n = 0;
+    const auto limit = std::filesystem::file_time_type::clock::now() - max_age;
+    std::filesystem::directory_iterator it(PathFromUtf8(utf8_dir), ec), end;
+    while (!ec && it != end) {
+        const std::filesystem::path p = it->path();
+        std::error_code e;
+        const bool old = it->is_regular_file(e) && !e && it->last_write_time(e) < limit && !e;
+        it.increment(ec);
+        if (old && std::filesystem::remove(p, e)) ++n;
+    }
+    return n;
+}
+
 std::string GetAppLogPath() {
 #ifdef _WIN32
     std::filesystem::path p = PathFromUtf8(GetAppDataDirUtf8()) / L"gabcord.log";
@@ -282,7 +309,17 @@ std::string SanitizeAttachmentFilename(const std::string& raw) {
     }
     std::string out;
     out.reserve(base.size());
-    for (unsigned char c : base) {
+    for (size_t i = 0; i < base.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(base[i]);
+        // Marcas invisíveis que invertem a escrita (U+200E/F, U+202A-E, U+2066-9): no Explorer "fotogpj.exe" aparecia
+        // como "fotoexe.jpg"
+        if (c == 0xE2 && i + 2 < base.size()) {
+            const unsigned char c1 = static_cast<unsigned char>(base[i + 1]), c2 = static_cast<unsigned char>(base[i + 2]);
+            if ((c1 == 0x80 && (c2 == 0x8E || c2 == 0x8F || (c2 >= 0xAA && c2 <= 0xAE))) || (c1 == 0x81 && c2 >= 0xA6 && c2 <= 0xA9)) {
+                i += 2;
+                continue;
+            }
+        }
         if (c < 32 || c == '<' || c == '>' || c == ':' || c == '"' ||
             c == '/' || c == '\\' || c == '|' || c == '?' || c == '*') {
             out.push_back('_');
@@ -302,7 +339,40 @@ std::string SanitizeAttachmentFilename(const std::string& raw) {
         }
     }
     if (out.empty()) out = "arquivo.bin";
+    // Nomes que o Windows reserva para aparelhos ("con.txt", "aux.cfg"): o Windows 10 não deixa criar o arquivo
+    std::string stem = out.substr(0, out.find('.'));
+    for (char& ch : stem) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+    const bool port = stem.size() == 4 && (stem.rfind("com", 0) == 0 || stem.rfind("lpt", 0) == 0) && stem[3] >= '1' && stem[3] <= '9';
+    if (port || stem == "con" || stem == "prn" || stem == "aux" || stem == "nul") out.insert(out.begin(), '_');
     return out;
+}
+
+bool IsProgramFilename(const std::string& filename) {
+    std::string name = filename;
+    while (!name.empty() && (name.back() == ' ' || name.back() == '.')) name.pop_back(); // o Windows ignora
+    const size_t dot = name.rfind('.');
+    if (dot == std::string::npos) return false;
+    std::string ext = name.substr(dot + 1);
+    for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    static const char* const kExts[] = {"exe", "com", "scr", "pif", "bat", "cmd", "msi", "msp", "msix", "appx", "ps1", "vbs", "vbe", "js", "jse",
+                                        "wsf", "wsh", "hta", "lnk", "url", "reg", "cpl", "jar", "chm", "msc", "dll", "scf", "inf", "application",
+                                        "iso", "img", "vhd", "vhdx"};
+    return std::any_of(std::begin(kExts), std::end(kExts), [&](const char* e) { return ext == e; });
+}
+
+void MarkFileFromInternet(const std::string& utf8_path) {
+#ifdef _WIN32
+    const std::wstring ads = PathFromUtf8(utf8_path).wstring() + L":Zone.Identifier";
+    HANDLE h = CreateFileW(ads.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    static const char kZone[] = "[ZoneTransfer]\r\nZoneId=3\r\n";
+    DWORD wrote = 0;
+    WriteFile(h, kZone, static_cast<DWORD>(sizeof(kZone) - 1), &wrote, nullptr);
+    CloseHandle(h);
+#else
+    (void)utf8_path;
+#endif
 }
 
 std::string FormatHumanBytes(uint64_t bytes) {

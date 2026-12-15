@@ -123,18 +123,6 @@ struct FriendRequestEntry {
     bool operator==(const FriendRequestEntry&) const = default;
 };
 
-// Chegou pedido RECEBIDO que não estava na lista? (o que o próprio usuário mandou não conta)
-inline bool HasNewIncomingRequest(const std::vector<FriendRequestEntry>& before,
-                                  const std::vector<FriendRequestEntry>& now) {
-    for (const auto& n : now) {
-        if (!n.incoming) continue;
-        bool known = false;
-        for (const auto& b : before) known = known || (b.incoming && b.account_id == n.account_id);
-        if (!known) return true;
-    }
-    return false;
-}
-
 struct StreamSettings {
     ResolutionPreset preset = ResolutionPreset::FHD_1080p;
     uint32_t width = 1920;
@@ -170,6 +158,7 @@ struct FileTransferProgress {
     uint64_t total_bytes = 0;
     float speed_mbps = 0.0f;
     bool active = false;
+    bool queued = false; // esperando a vez (também conta como active)
     bool completed = false;
     bool failed = false;
     bool cancelled = false;

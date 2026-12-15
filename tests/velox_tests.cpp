@@ -7088,6 +7088,7 @@ void TestServerLeveza() {
 } // namespace
 
 int RunRecursosTests(); // tests/recursos_tests.cpp
+int RunTextoTests(); // tests/texto_tests.cpp
 int RunMidiaTests();    // tests/midia_tests.cpp
 int RunEncoderReopenStress(int ciclos);
 int RunCargaTests(int ms);  // tests/carga_tests.cpp
@@ -7593,7 +7594,7 @@ int main(int argc, char** argv) {
 
     if (argc >= 2 && std::string(argv[1]) == "--recursos-only") {
         TestRecursosServidor();
-        const int f = RunRecursosTests() + g_failures;
+        const int f = RunRecursosTests() + RunTextoTests() + g_failures;
         CoUninitialize();
         std::printf("\n%s (%d falha(s))\n", f == 0 ? "RECURSOS OK" : "RECURSOS COM FALHAS", f);
         return f == 0 ? 0 : 1;
@@ -7753,6 +7754,7 @@ int main(int argc, char** argv) {
     TestMobileDualSession();
     TestScreenShareCursor();
     g_failures += RunRecursosTests();
+    g_failures += RunTextoTests();
     g_failures += RunNucleoTests();
     g_failures += RunInterfaceTests();
     g_failures += RunFilhoTests();

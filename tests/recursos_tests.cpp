@@ -2,10 +2,14 @@
 // e as mensagens novas do servidor). Rodam junto com a suíte toda ou sozinhos com --recursos-only.
 
 #include "client/chat_rows.hpp"
+#include "client/friend_list.hpp"
+#include "client/voice_note_cache.hpp"
+#include "client/client_core.hpp"
 #include "client/client_extras_config.hpp"
 #include "client/wrapped_input.hpp"
 #include "client/chat_text.hpp"
 #include "client/media_cache.hpp"
+#include "common/app_paths.hpp"
 #include "common/chat_extras.hpp"
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"
@@ -13,9 +17,15 @@
 
 #include <imgui.h>
 
+#include <shlobj.h>
+#include <wincodec.h>
+
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
 #include <thread>
@@ -339,6 +349,566 @@ void TestEmojiNames() {
     RCHECK(ReplaceEmojiNames("a :fogo::FIRE: b") == "a " + fogo + fogo + " b", "Emoji por nome: :fogo: vira emoji ao enviar");
     RCHECK(ReplaceEmojiNames("`:fogo:` 12:100:30 a:b:c :nada:") == "`:fogo:` 12:100:30 a:b:c :nada:",
            "Emoji por nome: código, placar e nome que não existe ficam como estão");
+}
+
+// Imagem de uma cor só, do tamanho pedido. JPEG: metade de cima branca, a de baixo preta, com o "girar" do celular
+std::vector<uint8_t> TestPng(uint32_t w, uint32_t h, uint16_t jpeg_orientation = 0) {
+    std::vector<uint8_t> out;
+    IWICImagingFactory* f = nullptr;
+    IStream* st = nullptr;
+    IWICBitmapEncoder* enc = nullptr;
+    IWICBitmapFrameEncode* fr = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) &&
+        SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &st)) && SUCCEEDED(f->CreateEncoder(jpeg_orientation ? GUID_ContainerFormatJpeg : GUID_ContainerFormatPng, nullptr, &enc)) &&
+        SUCCEEDED(enc->Initialize(st, WICBitmapEncoderNoCache)) && SUCCEEDED(enc->CreateNewFrame(&fr, nullptr)) &&
+        SUCCEEDED(fr->Initialize(nullptr)) && SUCCEEDED(fr->SetSize(w, h))) {
+        if (jpeg_orientation) {
+            WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
+            fr->SetPixelFormat(&fmt);
+            IWICMetadataQueryWriter* meta = nullptr;
+            if (SUCCEEDED(fr->GetMetadataQueryWriter(&meta))) {
+                PROPVARIANT pv{};
+                pv.vt = VT_UI2;
+                pv.uiVal = jpeg_orientation;
+                meta->SetMetadataByName(L"/app1/ifd/{ushort=274}", &pv);
+                meta->Release();
+            }
+            std::vector<uint8_t> px(static_cast<size_t>(w) * h * 3, 0);
+            std::fill(px.begin(), px.begin() + static_cast<ptrdiff_t>(px.size() / 2), uint8_t{255});
+            fr->WritePixels(h, w * 3, static_cast<UINT>(px.size()), px.data());
+        } else {
+            WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+            fr->SetPixelFormat(&fmt);
+            std::vector<uint8_t> px(static_cast<size_t>(w) * h * 4, 200);
+            fr->WritePixels(h, w * 4, static_cast<UINT>(px.size()), px.data());
+        }
+        fr->Commit();
+        enc->Commit();
+        HGLOBAL mem = nullptr;
+        STATSTG stat{};
+        if (SUCCEEDED(GetHGlobalFromStream(st, &mem)) && SUCCEEDED(st->Stat(&stat, STATFLAG_NONAME))) {
+            const auto* p = static_cast<const uint8_t*>(GlobalLock(mem));
+            out.assign(p, p + stat.cbSize.QuadPart);
+            GlobalUnlock(mem);
+        }
+    }
+    if (fr) fr->Release();
+    if (enc) enc->Release();
+    if (st) st->Release();
+    if (f) f->Release();
+    return out;
+}
+
+// Foto de celular: gravada deitada com a anotação de girar
+void TestPhotoOrientation() {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const std::filesystem::path p = std::filesystem::temp_directory_path() / ("gabcord-foto-" + std::to_string(GetCurrentProcessId()) + ".jpg");
+    const auto us = p.u8string();
+    const std::string path(us.begin(), us.end());
+    struct Case { uint16_t orientation; bool portrait; int white_x, white_y; }; // canto branco depois de girar (0 a 1)
+    bool preview_ok = true, crop_ok = true, dib_ok = true;
+    for (const Case& c : {Case{1, false, 0, 0}, Case{3, false, 0, 1}, Case{6, true, 1, 0}, Case{8, true, 0, 0}}) {
+        const std::vector<uint8_t> jpg = TestPng(1600, 800, c.orientation);
+        std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(jpg.data()), static_cast<std::streamsize>(jpg.size()));
+        const auto right = [&](const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h) {
+            if ((h > w) != c.portrait || rgba.size() < static_cast<size_t>(w) * h * 4) return false;
+            const auto px = [&](int cx, int cy) { // perto do canto pedido
+                const uint32_t x = cx ? w - 1 - w / 8 : w / 8, y = cy ? h - 1 - h / 8 : h / 8;
+                return rgba[(static_cast<size_t>(y) * w + x) * 4];
+            };
+            const int bx = c.portrait ? 1 - c.white_x : c.white_x, by = c.portrait ? c.white_y : 1 - c.white_y;
+            return px(c.white_x, c.white_y) > 240 && px(bx, by) < 15;
+        };
+        std::vector<uint8_t> up;
+        DecodedMedia dec;
+        preview_ok = preview_ok && PrepareChatPreviewForUpload(path, up) && DecodeChatPreviewBytes(up.data(), up.size(), dec) &&
+                     std::max(dec.width, dec.height) == 640 && right(dec.frames[0].rgba, dec.frames[0].width, dec.frames[0].height);
+        CropSourceImage crop;
+        std::string err;
+        crop_ok = crop_ok && LoadImageForCropPreview(path, crop, err) && right(crop.preview_rgba, crop.preview_width, crop.preview_height);
+        const std::vector<uint8_t> dib = ImageBytesToDib(jpg.data(), jpg.size());
+        BITMAPINFOHEADER hd{};
+        if (dib.size() > sizeof(hd)) std::memcpy(&hd, dib.data(), sizeof(hd));
+        dib_ok = dib_ok && (hd.biHeight > hd.biWidth) == c.portrait;
+    }
+    RCHECK(preview_ok, "Foto de celular: a miniatura do chat sai em pé");
+    {
+        // Foto de verdade (cheia de detalhe) vai em JPEG; figura com transparência continua em PNG
+        const uint32_t w = 800, h = 600;
+        std::vector<uint8_t> bmp(54 + w * h * 3);
+        const uint32_t size = static_cast<uint32_t>(bmp.size()), off = 54, hs = 40;
+        bmp[0] = 'B';
+        bmp[1] = 'M';
+        std::memcpy(&bmp[2], &size, 4);
+        std::memcpy(&bmp[10], &off, 4);
+        std::memcpy(&bmp[14], &hs, 4);
+        std::memcpy(&bmp[18], &w, 4);
+        std::memcpy(&bmp[22], &h, 4);
+        bmp[26] = 1;
+        bmp[28] = 24;
+        uint32_t r = 1;
+        for (size_t i = 54; i < bmp.size(); ++i) bmp[i] = static_cast<uint8_t>(100 + (i / 2400) % 80 + ((r = r * 1664525u + 1013904223u) >> 28));
+        std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(bmp.data()), static_cast<std::streamsize>(bmp.size()));
+        std::vector<uint8_t> photo, art;
+        RCHECK(PrepareChatPreviewForUpload(path, photo) && photo.size() > 2 && photo[0] == 0xFF && photo[1] == 0xD8 && photo.size() < 160u * 1024u,
+               "Miniatura: foto vai em JPEG, leve");
+        const std::vector<uint8_t> png = TestPng(900, 900);
+        std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+        DecodedMedia dec;
+        RCHECK(PrepareChatPreviewForUpload(path, art) && art[0] == 0x89 && DecodeChatPreviewBytes(art.data(), art.size(), dec) && dec.frames[0].rgba[3] == 200,
+               "Miniatura: figura com transparência continua PNG");
+    }
+    RCHECK(crop_ok, "Foto de celular: a foto de perfil abre em pé");
+    RCHECK(dib_ok, "Foto de celular: copiada em pé");
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+    if (SUCCEEDED(com)) CoUninitialize();
+}
+
+void TestPreviewWorker() {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const std::vector<uint8_t> big = TestPng(1600, 900);
+    DecodedMedia dec;
+    RCHECK(DecodeChatPreviewBytes(big.data(), big.size(), dec, 360, 260) && dec.width == 640 && dec.height == 360 &&
+               dec.frames[0].width == 360 && dec.frames[0].height == 203 && dec.frames[0].rgba[0] == 200,
+           "Fotos: textura do tamanho em que aparece, e o lugar na conversa continua o mesmo");
+    const std::vector<uint8_t> huge = TestPng(5000, 5000);
+    RCHECK(DecodeChatPreviewBytes(huge.data(), huge.size(), dec, 360, 260) && dec.frames[0].width == 260, "Fotos: imagem enorme abre reduzida");
+
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
+        MediaTextureCache c;
+        c.Init(dev);
+        std::atomic<int> reads{0};
+        std::atomic<bool> other_thread{true};
+        const std::thread::id me = std::this_thread::get_id();
+        c.SetLoader([&](const std::string& h, std::vector<uint8_t>& out) {
+            ++reads;
+            if (std::this_thread::get_id() == me) other_thread = false;
+            if (h == "sumiu") return false;
+            out = h == "ruim" ? std::vector<uint8_t>{1, 2, 3} : big;
+            return true;
+        });
+        // Como na tela: o que está visível é pedido de novo a cada quadro
+        const auto visible = [&] { for (const char* h : {"a", "b", "c", "ruim", "sumiu"}) c.Request(MediaKind::Preview, h, 360, 260); };
+        visible();
+        visible();
+        RCHECK(c.Busy() && c.IsLoading(MediaKind::Preview, "a") && !c.HasChatPreview("a"), "Fotos: pedir não espera abrir");
+        int frames_with_upload = 0;
+        size_t before = 0;
+        for (int i = 0; i < 2000 && c.Busy(); ++i) {
+            visible();
+            c.Pump(1, 0); // o mínimo por quadro: uma foto
+            if (c.GpuBytes() > before) ++frames_with_upload;
+            RCHECK(c.GpuBytes() - before <= 360u * 203u * 4u, "Fotos: o envio para a placa respeita o limite por quadro");
+            before = c.GpuBytes();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        RCHECK(!c.Busy() && frames_with_upload == 3 && c.GetChatPreviewSrv("a", 0) && c.GetChatPreviewSrv("c", 0) && other_thread,
+               "Fotos: abertas noutra thread, uma por quadro");
+        RCHECK(reads == 5 && c.HasChatPreview("ruim") && !c.GetChatPreviewSrv("ruim", 0) && !c.HasChatPreview("sumiu"),
+               "Fotos: a estragada não é tentada de novo; a que sumiu pode ser");
+        c.Request(MediaKind::Preview, "sumiu", 360, 260);
+        RCHECK(!c.Busy(), "Fotos: a que não deu para ler espera antes de tentar de novo");
+        c.TrimChatPreviews();
+        RCHECK(c.GpuBytes() == 0, "Fotos: conta de memória da placa volta a zero");
+        for (int volta = 0; volta < 2; ++volta) { // muito tempo na bandeja solta tudo, e as fotos voltam sozinhas
+            c.Request(MediaKind::Avatar, "pessoa");
+            c.Request(MediaKind::Preview, "ruim", 360, 260);
+            c.Request(MediaKind::Preview, "b", 360, 260);
+            for (int i = 0; i < 2000 && c.Busy(); ++i) {
+                c.Pump(1u << 20, 2000);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            RCHECK(c.GpuBytes() != 0 && c.GetSrv("pessoa", false, 0), "Fotos: aparece (de novo, depois da bandeja)");
+            c.Request(MediaKind::Preview, "a", 360, 260);
+            c.ReleaseAll();
+            RCHECK(c.GpuBytes() == 0 && !c.Busy() && !c.HasEntry("pessoa", false) && c.HasChatPreview("ruim"), "Fotos: bandeja solta tudo, até a que abria");
+        }
+        for (int i = 0; i < 50; ++i) c.Request(MediaKind::Preview, "x" + std::to_string(i), 360, 260);
+        c.Shutdown(); // fechar o app com fotos na fila não trava nem cai
+        RCHECK(!c.Busy(), "Fotos: fechar com fotos na fila");
+        ctx->Release();
+        dev->Release();
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
+}
+
+// Uma "estação" do Windows só para o teste, com a própria área de transferência: copiar e colar de verdade, pelas
+// mesmas chamadas do app, sem encostar no que a pessoa tiver copiado
+struct PrivateClipboard {
+    HWINSTA old = GetProcessWindowStation();
+    HWINSTA mine = CreateWindowStationW(nullptr, 0, WINSTA_ALL_ACCESS, nullptr);
+    bool ok = mine && SetProcessWindowStation(mine) != FALSE;
+    ~PrivateClipboard() {
+        if (ok) SetProcessWindowStation(old);
+        if (mine) CloseWindowStation(mine);
+    }
+};
+
+void PutClipboard(UINT fmt, const void* data, size_t n) {
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, n);
+    std::memcpy(GlobalLock(mem), data, n);
+    GlobalUnlock(mem);
+    if (!SetClipboardData(fmt, mem)) GlobalFree(mem);
+}
+
+void TestClipboard() {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const DWORD owner_seq = GetClipboardSequenceNumber();
+    {
+        PrivateClipboard priv;
+        if (!priv.ok) {
+            std::printf("  (copiar e colar: o Windows não deixou abrir uma área separada; teste pulado)\n");
+        } else {
+            // Copiar foto: o que os outros programas leem (bitmap) tem o tamanho e a cor da foto
+            const std::vector<uint8_t> png = TestPng(37, 21);
+            RCHECK(CopyImageToClipboard(nullptr, "", png), "Copiar foto: foi para a área de transferência");
+            uint8_t blue = 0;
+            LONG w = 0, h = 0;
+            if (OpenClipboard(nullptr)) {
+                if (HANDLE d = GetClipboardData(CF_DIB)) {
+                    const auto* hd = static_cast<const BITMAPINFOHEADER*>(GlobalLock(d));
+                    w = hd->biWidth;
+                    h = hd->biHeight;
+                    blue = reinterpret_cast<const uint8_t*>(hd)[hd->biSize];
+                    GlobalUnlock(d);
+                }
+                CloseClipboard();
+            }
+            RCHECK(w == 37 && h == 21 && blue == 212, "Copiar foto: lida de volta igual"); // 200 com alfa 200 sobre branco
+            std::vector<std::string> paths;
+            RCHECK(ExtractClipboardAttachments(nullptr, paths) && paths.size() == 1, "Colar foto: vira um arquivo para enviar");
+            if (!paths.empty()) {
+                std::ifstream f(PathFromUtf8(paths[0]), std::ios::binary);
+                const std::vector<uint8_t> back((std::istreambuf_iterator<char>(f)), {});
+                f.close();
+                DecodedMedia dec;
+                RCHECK(DecodeChatPreviewBytes(back.data(), back.size(), dec) && dec.width == 37 && dec.height == 21 &&
+                           dec.frames[0].rgba[0] == 212 && dec.frames[0].rgba[3] == 255,
+                       "Colar foto: o arquivo é a mesma foto");
+                std::error_code ec;
+                std::filesystem::remove(PathFromUtf8(paths[0]), ec);
+            }
+
+            // Outro programa (gerenciador de área de transferência) segurando por um instante não derruba a cópia
+            std::thread holder([] {
+                if (OpenClipboard(nullptr)) {
+                    Sleep(60);
+                    CloseClipboard();
+                }
+            });
+            Sleep(20);
+            const bool copied = CopyTextToClipboard(nullptr, "ação 🎮 \"ok\"");
+            holder.join();
+            std::string text;
+            if (OpenClipboard(nullptr)) {
+                if (HANDLE d = GetClipboardData(CF_UNICODETEXT)) {
+                    const std::wstring ws = static_cast<const wchar_t*>(GlobalLock(d));
+                    text.resize(ws.size() * 4);
+                    text.resize(static_cast<size_t>(WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), text.data(),
+                                                                        static_cast<int>(text.size()), nullptr, nullptr)));
+                    GlobalUnlock(d);
+                }
+                CloseClipboard();
+            }
+            RCHECK(copied && text == "ação 🎮 \"ok\"", "Copiar texto: espera o outro programa soltar e sai com acento e emoji");
+
+            // Célula do Excel e trecho do Word vêm como texto E como figura: no chat é texto
+            const std::vector<uint8_t> dib = ImageBytesToDib(png.data(), png.size());
+            if (OpenClipboard(nullptr)) {
+                EmptyClipboard();
+                PutClipboard(CF_UNICODETEXT, L"42", sizeof(L"42"));
+                PutClipboard(CF_DIB, dib.data(), dib.size());
+                CloseClipboard();
+            }
+            RCHECK(!ClipboardHasAttachment(), "Colar: texto copiado do Excel não vira foto");
+            CopyImageToClipboard(nullptr, "", png);
+            RCHECK(ClipboardHasAttachment(), "Colar: print continua virando foto");
+
+            // Arquivos copiados no Explorer (com uma pasta no meio)
+            struct { DROPFILES head; wchar_t list[64]; } files{};
+            files.head.pFiles = sizeof(DROPFILES);
+            files.head.fWide = TRUE;
+            const wchar_t names[] = L"C:\\a\\foto ção.png\0C:\\Windows\0";
+            std::memcpy(files.list, names, sizeof(names));
+            if (OpenClipboard(nullptr)) {
+                EmptyClipboard();
+                PutClipboard(CF_HDROP, &files, sizeof(files));
+                CloseClipboard();
+            }
+            RCHECK(ExtractClipboardAttachments(nullptr, paths) && paths.size() == 2 && paths[0] == "C:\\a\\foto ção.png" && paths[1] == "C:\\Windows",
+                   "Colar: arquivos do Explorer, com acento");
+        }
+    }
+    RCHECK(GetClipboardSequenceNumber() == owner_seq, "Copiar e colar: a área de transferência da pessoa não foi tocada");
+    if (SUCCEEDED(com)) CoUninitialize();
+}
+
+// Fio entre o cliente e o servidor que pode engasgar: engole um dos sentidos, ou corta
+class BadWire {
+public:
+    explicit BadWire(uint16_t server_port) : to_(server_port) {
+        door_.Listen(0, "127.0.0.1");
+        th_ = std::thread([this] { Run(); });
+    }
+    ~BadWire() {
+        stop_ = true;
+        th_.join();
+    }
+    uint16_t Port() const { return door_.BoundPort(); }
+    std::atomic<bool> eat_up{false}, eat_down{false}, cut{false};
+
+private:
+    void Run() {
+        while (!stop_) {
+            TcpSocket a, b;
+            if (!door_.Accept(a, nullptr, 50)) continue;
+            if (!b.Connect("127.0.0.1", to_, 2000)) continue;
+            char buf[16384];
+            while (!stop_ && !cut) {
+                fd_set r;
+                FD_ZERO(&r);
+                FD_SET(a.Raw(), &r);
+                FD_SET(b.Raw(), &r);
+                timeval tv{0, 20000};
+                if (select(0, &r, nullptr, nullptr, &tv) <= 0) continue;
+                const auto pass = [&](TcpSocket& from, TcpSocket& to, bool eat) {
+                    if (!FD_ISSET(from.Raw(), &r)) return true;
+                    const int n = recv(from.Raw(), buf, sizeof(buf), 0);
+                    return n > 0 && (eat || to.SendAll(buf, static_cast<size_t>(n)));
+                };
+                if (!pass(a, b, eat_up) || !pass(b, a, eat_down)) break;
+            }
+            cut = false;
+        }
+    }
+    uint16_t to_;
+    TcpSocket door_;
+    std::atomic<bool> stop_{false};
+    std::thread th_;
+};
+
+// Conexão que morre em silêncio: nada do que foi escrito some sem aviso
+void TestUnconfirmedMessages() {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("gabcord-semeco-" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::create_directories(dir);
+    const std::string real_data = GetAppDataDirUtf8();
+    SetAppDataDirForTests((dir / "dados").string());
+    const auto until = [](auto pred, int ms) {
+        for (int t = 0; t < ms && !pred(); t += 10) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return static_cast<bool>(pred());
+    };
+    {
+        VeloxServer srv;
+        srv.SetAllowGuestsForTesting(true);
+        srv.Start(0, (dir / "estado.json").string(), "Sem eco", 0x5865F2, true);
+        BadWire wire(srv.TcpPort());
+        ClientCore cli;
+        uint64_t gid = 0, cid = 0;
+        const auto online = [&] {
+            const auto s = cli.GetSnapshotPtr();
+            if (s->conn_state != ConnectionState::Connected || s->guilds.empty()) return false;
+            gid = s->guilds[0].id;
+            for (const auto& ch : s->guilds[0].channels) if (ch.type == ChannelType::Text && cid == 0) cid = ch.id;
+            return cid != 0;
+        };
+        const auto has = [&](const std::string& t) {
+            const auto m = cli.GetChannelMessagesPtr(cid)->messages;
+            return std::any_of(m.begin(), m.end(), [&](const ChatMessage& x) { return x.content == t; });
+        };
+        const auto offline = [&] { return cli.GetSnapshotPtr()->conn_state != ConnectionState::Connected; };
+        ClientCore::FailedSend f;
+        cli.ConnectAsync("127.0.0.1", wire.Port(), "");
+        RCHECK(until(online, 5000), "Sem confirmação: cliente conectado pelo fio ruim");
+        cli.SendChatMessage(gid, cid, "normal");
+        RCHECK(until([&] { return has("normal"); }, 4000) && !cli.PeekFailedSend(f), "Sem confirmação: a que chegou não vira aviso");
+        // 1. A mensagem não chega ao servidor
+        wire.eat_up = true;
+        cli.SendChatMessage(gid, cid, "perdida no caminho");
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        RCHECK(!cli.PeekFailedSend(f), "Sem confirmação: com a conexão viva ainda espera");
+        wire.cut = true;
+        RCHECK(until([&] { return offline() && cli.PeekFailedSend(f); }, 4000) && f.content == "perdida no caminho" && f.unsure,
+               "Sem confirmação: a conexão caiu, a mensagem aparece para mandar de novo");
+        wire.eat_up = false;
+        cli.ConnectAsync("127.0.0.1", wire.Port(), "");
+        RCHECK(until(online, 6000) && until([&] { return has("normal"); }, 4000), "Sem confirmação: voltou");
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        RCHECK(cli.PeekFailedSend(f) && !has("perdida no caminho"), "Sem confirmação: quem não chegou continua no aviso");
+        cli.RetryFailedSend();
+        RCHECK(until([&] { return has("perdida no caminho"); }, 4000) && !cli.PeekFailedSend(f), "Sem confirmação: mandar de novo resolve");
+        // 2. Chegou, mas a resposta não voltou
+        wire.eat_down = true;
+        cli.SendChatMessage(gid, cid, "chegou sem eco");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        wire.cut = true;
+        RCHECK(until([&] { return offline() && cli.PeekFailedSend(f); }, 4000) && f.unsure, "Sem confirmação: sem resposta, avisa que pode não ter ido");
+        wire.eat_down = false;
+        cli.ConnectAsync("127.0.0.1", wire.Port(), "");
+        RCHECK(until([&] { return online() && has("chegou sem eco") && !cli.PeekFailedSend(f); }, 8000),
+               "Sem confirmação: ao voltar vê que tinha chegado e tira o aviso (não manda em dobro)");
+        cli.Shutdown();
+        srv.Stop();
+    }
+    SetAppDataDirForTests(real_data);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+// Anexos de ponta a ponta, com servidor e cliente de verdade neste PC
+void TestAttachments() {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("gabcord-anexos-" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::create_directories(dir);
+    const auto u8 = [](const std::filesystem::path& p) {
+        const auto s = p.u8string();
+        return std::string(s.begin(), s.end());
+    };
+    const std::string st = u8(dir / "estado.json");
+    const std::string real_data = GetAppDataDirUtf8();
+    SetAppDataDirForTests(u8(dir / "dados")); // nada vai para a pasta de quem usa o PC
+    const auto until = [](auto pred, int ms) {
+        for (int t = 0; t < ms && !pred(); t += 10) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return static_cast<bool>(pred());
+    };
+    {
+        VeloxServer srv;
+        srv.SetAllowGuestsForTesting(true);
+        RCHECK(srv.Start(0, st, "Anexos", 0x5865F2, true), "Anexos: servidor de teste");
+        const uint16_t port = srv.TcpPort();
+        ClientCore cli;
+        cli.ConnectAsync("127.0.0.1", port, "");
+        uint64_t gid = 0, cid = 0;
+        const bool online = until([&] {
+            const auto s = cli.GetSnapshotPtr();
+            if (s->conn_state != ConnectionState::Connected || s->guilds.empty()) return false;
+            gid = s->guilds[0].id;
+            for (const auto& ch : s->guilds[0].channels) if (ch.type == ChannelType::Text && cid == 0) cid = ch.id;
+            return cid != 0;
+        }, 4000);
+        RCHECK(online, "Anexos: cliente de teste conectado");
+        const auto msgs = [&] { return cli.GetChannelMessagesPtr(cid)->messages; };
+        const auto notice = [&] {
+            std::string last, one;
+            while (cli.PopNotification(one)) last = one;
+            return last;
+        };
+        const auto write = [&](const std::string& name, const std::vector<uint8_t>& b) {
+            const std::filesystem::path p = dir / PathFromUtf8(name);
+            std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+            return u8(p);
+        };
+        if (online) {
+            // 15 arquivos soltos de uma vez: o servidor aceita 8 conexões por pessoa
+            const std::vector<uint8_t> photo = TestPng(900, 600);
+            std::vector<std::string> fotos; // gravadas antes: o antivírus no meio não é problema do app
+            for (int i = 0; i < 15; ++i) fotos.push_back(write("foto " + std::to_string(i) + ".png", photo));
+            const auto t0 = std::chrono::steady_clock::now();
+            for (const auto& f : fotos) cli.UploadChatFile(gid, cid, f);
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            RCHECK(ms < 250, "Anexos: soltar 15 fotos não segura a interface");
+            RCHECK(until([&] { return msgs().size() >= 15; }, 20000), "Anexos: 15 fotos de uma vez chegam todas");
+            const auto m = msgs();
+            RCHECK(m.size() == 15 && std::all_of(m.begin(), m.end(), [](const ChatMessage& x) {
+                       return x.attachments.size() == 1 && x.attachments[0].is_image && !x.attachments[0].thumb_hash.empty();
+                   }), "Anexos: cada uma com a sua miniatura");
+            RCHECK(until([&] { return cli.GetFileTransfers().empty(); }, 3000), "Anexos: o que terminou sai da lista");
+
+            // Arquivos com problema: cada um diz o que houve
+            notice();
+            RCHECK(cli.UploadChatFile(gid, cid, write("vazio.txt", {})).empty() && notice() == "vazio.txt está vazio.", "Anexos: arquivo vazio");
+            RCHECK(cli.UploadChatFile(gid, cid, u8(dir / "nunca.txt")).empty() && notice() == "nunca.txt não existe mais nesta pasta.",
+                   "Anexos: arquivo que sumiu");
+            RCHECK(cli.UploadChatFile(gid, cid, u8(dir)).empty() && notice().find("é uma pasta") != std::string::npos, "Anexos: pasta");
+            const std::string busy = write("ação.txt", {1, 2, 3});
+            HANDLE lock = CreateFileW(PathFromUtf8(busy).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            RCHECK(cli.UploadChatFile(gid, cid, busy).empty() && notice().find("ação.txt está aberto em outro programa") == 0,
+                   "Anexos: arquivo aberto por outro programa");
+            CloseHandle(lock);
+
+            // Some entre entrar na fila e chegar a vez; volta e "tentar de novo" envia
+            const std::string gone = write("some.bin", std::vector<uint8_t>(300000, 7));
+            for (int i = 0; i < 4; ++i) cli.UploadChatFile(gid, cid, write("antes " + std::to_string(i) + ".png", photo));
+            const std::string gone_id = cli.UploadChatFile(gid, cid, gone);
+            std::filesystem::remove(PathFromUtf8(gone));
+            const auto failed = [&] {
+                for (const auto& t : cli.GetFileTransfers()) if (t.failed) return t.transfer_id;
+                return std::string{};
+            };
+            RCHECK(until([&] { return !failed().empty(); }, 10000) && failed() == gone_id, "Anexos: sumiu na fila vira falha, não fica enviando");
+            RCHECK(!cli.RetryFileTransfer(failed()) && !failed().empty(), "Anexos: tentar de novo sem o arquivo continua falhando");
+            write("some.bin", std::vector<uint8_t>(300000, 7));
+            RCHECK(cli.RetryFileTransfer(failed()) && until([&] { return msgs().size() == 20; }, 8000), "Anexos: tentar de novo envia");
+
+            // Cancelar na fila e no meio
+            const std::string big = write("grande.bin", std::vector<uint8_t>(30u * 1024u * 1024u, 9));
+            const std::string a = cli.UploadChatFile(gid, cid, big), b = cli.UploadChatFile(gid, cid, big), c = cli.UploadChatFile(gid, cid, big);
+            cli.CancelFileTransfer(c);
+            cli.CancelFileTransfer(a);
+            cli.CancelFileTransfer(b);
+            RCHECK(until([&] { return cli.GetFileTransfers().empty(); }, 8000), "Anexos: cancelar tira da lista");
+
+            // Baixar dois de mesmo nome ao mesmo tempo
+            ChatAttachment d0 = msgs()[0].attachments[0], d1 = msgs()[1].attachments[0];
+            d0.filename = d1.filename = "igual " + std::to_string(GetCurrentProcessId()) + ".png";
+            const std::string i0 = cli.DownloadChatFile(d0);
+            RCHECK(cli.DownloadChatFile(d0) == i0, "Baixar: clicar duas vezes não baixa em dobro");
+            cli.DownloadChatFile(d1);
+            // Quem mandou já tem o arquivo original: só vale quando o caminho passa a ser o da pasta de downloads
+            const auto baixado = [&](const ChatAttachment& a) { return cli.GetDownloadedFilePath(a.file_id, true).rfind(GetDownloadsDirUtf8(), 0) == 0; };
+            RCHECK(until([&] { return baixado(d0) && baixado(d1); }, 8000) &&
+                       cli.GetDownloadedFilePath(d0.file_id) != cli.GetDownloadedFilePath(d1.file_id),
+                   "Baixar: dois arquivos de mesmo nome juntos não se atropelam");
+            std::ifstream zona(std::filesystem::path(PathFromUtf8(cli.GetDownloadedFilePath(d0.file_id)).wstring() + L":Zone.Identifier"));
+            const std::string marca((std::istreambuf_iterator<char>(zona)), {});
+            RCHECK(marca.find("ZoneId=3") != std::string::npos, "Baixar: o Windows sabe que o arquivo veio da internet");
+
+            // A conexão cai com arquivos na fila: continuam sozinhos quando ela volta
+            const std::string link = cli.BuildShareableInviteLink(gid);
+            InviteLinkData inv;
+            RCHECK(DecodeInviteLink(link, inv), "Anexos: convite do servidor de teste");
+            inv.public_ipv4.clear();
+            inv.public_ipv6.clear();
+            inv.custom_host.clear();
+            inv.lan_ipv4 = "127.0.0.1";
+            inv.port = port;
+            cli.JoinByInviteLink(EncodeInviteLink(inv));
+            until([&] { return cli.GetSnapshotPtr()->conn_state == ConnectionState::Connected && msgs().size() == 20; }, 8000);
+            for (int i = 0; i < 6; ++i) cli.UploadChatFile(gid, cid, u8(dir / ("foto " + std::to_string(i) + ".png")));
+            srv.Stop();
+            until([&] { return cli.GetSnapshotPtr()->conn_state != ConnectionState::Connected; }, 5000);
+            RCHECK(cli.GetFileTransfers().size() >= 4, "Anexos: com a conexão caída a fila continua lá");
+            notice();
+            for (int i = 0; i < 3; ++i) cli.ToggleMessageReaction(gid, cid, 1, "ok");
+            cli.SendChatMessage(gid, cid, "escrita logo depois da queda");
+            ClientCore::FailedSend perdida;
+            RCHECK(cli.PeekFailedSend(perdida) && perdida.content == "escrita logo depois da queda",
+                   "Sem conexão: mensagem mandada logo depois da queda não se perde");
+            const bool recusou = !cli.DeleteChatMessage(gid, cid, 1) && !cli.EditChatMessage(gid, cid, 1, "novo");
+            int avisos = 0; // outros avisos (a queda em si) podem estar na fila
+            for (std::string a; cli.PopNotification(a);) avisos += a.rfind("Sem conexão com o servidor", 0) == 0;
+            RCHECK(recusou && avisos == 1,
+                   "Sem conexão: apagar, editar e reagir avisam uma vez, em vez de não fazer nada");
+            srv.Start(port, st, "Anexos", 0x5865F2, true);
+            cli.JoinByInviteLink(EncodeInviteLink(inv), true); // o que a interface faz sozinha com a conta conectada
+            // Caiu com tudo enviado e só a confirmação faltando: de propósito não repete (postaria em dobro) e fica na
+            // lista pedindo para conferir. Depende de em que instante o servidor parou
+            const auto conferir = [&] {
+                size_t n = 0;
+                for (const auto& t : cli.GetFileTransfers()) n += t.failed && t.error.rfind("A conexão caiu no fim do envio", 0) == 0;
+                return n;
+            };
+            RCHECK(until([&] { return msgs().size() + conferir() >= 26; }, 25000), "Anexos: a fila continua depois de reconectar");
+            RCHECK(until([&] { return cli.GetFileTransfers().size() == conferir(); }, 3000), "Anexos: e a fila esvazia");
+            for (const auto& t : cli.GetFileTransfers()) if (t.failed) std::printf("  %s: %s\n", t.filename.c_str(), t.error.c_str());
+        }
+        cli.Shutdown();
+        srv.Stop();
+    }
+    SetAppDataDirForTests(real_data);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
 }
 
 void TestImageToDib() {
@@ -735,9 +1305,157 @@ void TestEmojiAtlasGrowth() {
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
+static void TestNames() {
+    RCHECK(UpperUtf8("Moderação ÷ ñ z") == "MODERAÇÃO ÷ Ñ Z" && UpperUtf8("日本 ok") == "日本 OK", "Nome: maiúsculas com acento");
+    RCHECK(NameInitials("Érica Souza") == "ÉS" && NameInitials("índio") == "Í" && NameInitials("joão-pedro silva") == "JP",
+           "Nome: inicial com acento não é pulada");
+    RCHECK(IsProgramFilename("hack do cs.EXE") && IsProgramFilename("foto.png.bat") && IsProgramFilename("x.lnk ") && !IsProgramFilename("exe") &&
+               !IsProgramFilename("foto.png") && !IsProgramFilename("cfg.txt"), "Arquivos: reconhece o que executa ao abrir");
+    RCHECK(SanitizeAttachmentFilename("foto\xE2\x80\xAEgpj.exe") == "fotogpj.exe" && SanitizeAttachmentFilename("CON.txt") == "_CON.txt" &&
+               SanitizeAttachmentFilename("com1") == "_com1" && SanitizeAttachmentFilename("contas.txt") == "contas.txt" &&
+               SanitizeAttachmentFilename("preço €.txt") == "preço €.txt", "Arquivos: nome que engana ou que o Windows não aceita é corrigido");
+    bool cut = false;
+    RCHECK(IsTextFilename("autoexec.CFG") && !IsTextFilename("a.exe") && !IsTextFilename("txt") &&
+               TextFilePreview("\xEF\xBB\xBF" "oi\r\n\tcoração\n\n", 20, 4000, cut) == "oi\n    coração" && !cut, "Texto: prévia de UTF-8");
+    RCHECK(TextFilePreview("cora\xE7\xE3o", 20, 4000, cut) == "coração" &&
+               TextFilePreview(std::string("\xFF\xFE" "a\0\xE3\0=\xD8\0\xDE", 10), 20, 4000, cut) == "aã\xF0\x9F\x98\x80", "Texto: prévia de ANSI e UTF-16");
+    RCHECK(TextFilePreview("1\n2\n3\n4", 2, 4000, cut) == "1\n2" && cut && TextFilePreview("1\n2\n", 2, 4000, cut) == "1\n2" && !cut &&
+               TextFilePreview(std::string(10, 'x') + "çç", 20, 11, cut) == std::string(10, 'x') && cut, "Texto: prévia cortada sem partir letra");
+    RCHECK(TextFilePreview(std::string("MZ\0\1", 4), 20, 4000, cut).empty() && TextFilePreview("", 20, 4000, cut).empty(), "Texto: programa não vira prévia");
+    RCHECK(PasteFits(std::string(2047, 'a'), 0, 2048) && !PasteFits(std::string(2048, 'a'), 0, 2048) && !PasteFits("abc", 2045, 2048) &&
+               PasteFits("a\r\nb", 2044, 2048), "Colar: sabe quando o texto não cabe no campo");
+    RCHECK(NameInitials("") == "G" && NameInitials("\xF0\x9F\x94\xA5 fogo") == "F" && NameInitials("a\xC3") == "A" && NameInitials("\xC3") == "G",
+           "Nome: emoji na frente, vazio e UTF-8 quebrado");
+}
+
+static void TestFriendList() {
+    std::vector<FriendEntry> fr(4);
+    const char* nomes[] = {"Zeca", "érica", "Bruno", "Ana"};
+    for (size_t i = 0; i < fr.size(); ++i) {
+        fr[i].account_id = 10 + i;
+        fr[i].display_name = nomes[i];
+        fr[i].handle = "conta" + std::to_string(i);
+    }
+    fr[1].online = fr[2].online = true;
+    SharedPart<FriendEntry> part;
+    part.Set(fr, nullptr);
+    std::vector<PeerInfo> peers(4);
+    peers[0].id = 1; peers[0].account_id = 10; peers[0].platform = "android";
+    peers[1].id = 2; peers[1].account_id = 10; peers[1].activity = "Jogando CS2";   // o mesmo, no PC
+    peers[2].id = 3; peers[2].account_id = 12; peers[2].presence = PresenceStatus::Invisible;
+    peers[3].id = 4; // sem conta
+    FriendList fl;
+    fl.Sync(part);
+    auto rows = fl.Rows(peers, false, {});
+    const auto order = [&] { std::string s; for (const auto& r : rows) s += r.entry->display_name + (r.online ? "+ " : "- "); return s; };
+    RCHECK(order() == "érica+ Zeca+ Ana- Bruno- ", "Amigos: online primeiro, por nome sem ligar para acento; quem está no servidor conta como online");
+    RCHECK(rows[1].live && rows[1].live->id == 2 && FriendStatusText(rows[1]) == "Jogando CS2" && FriendAsPeer(rows[1]).id == 2,
+           "Amigos: mostra o que a pessoa está fazendo, pela sessão do PC");
+    RCHECK(FriendStatusText(rows[0]) == "Online" && FriendStatusText(rows[3]) == "Offline" && !FriendAsPeer(rows[3]).online,
+           "Amigos: invisível aparece offline");
+    peers[0].voice_channel_id = 5;
+    RCHECK(FindLivePeer(peers, 10)->id == 1 && !FindLivePeer(peers, 0) && !FindLivePeer(peers, 999), "Amigos: vale a sessão que está na call");
+    rows = fl.Rows(peers, true, {});
+    RCHECK(order() == "érica+ Zeca+ ", "Amigos: aba Online só com quem está online");
+    rows = fl.Rows(peers, false, FoldSearchText("ÉR"));
+    RCHECK(order() == "érica+ ", "Amigos: procura pelo nome");
+    std::vector<FriendRequestEntry> antes(2), agora(1);
+    antes[0].account_id = 13; antes[0].incoming = false;                                // pedi para a Ana
+    antes[1].account_id = 10; antes[1].incoming = true;                                 // o Zeca pediu e eu aceitei
+    agora[0].account_id = 77; agora[0].handle = "novata"; agora[0].incoming = true;     // pedido novo, sem nome
+    const FriendNews nv = DiffFriends({fr[1], fr[2]}, antes, fr, agora);
+    RCHECK(nv.accepted == std::vector<std::string>{"Ana"} && nv.incoming == std::vector<std::string>{"@novata"},
+           "Amigos: avisa quem pediu e quem aceitou, não quem eu aceitei");
+    const FriendNews nada = DiffFriends(fr, agora, fr, agora);
+    RCHECK(nada.accepted.empty() && nada.incoming.empty(), "Amigos: lista igual não avisa nada");
+    rows = fl.Rows(peers, false, "conta3");
+    RCHECK(order() == "Ana- ", "Amigos: procura pelo @usuário");
+}
+
+static void TestVoiceNotes() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "gabcord_teste_voz";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    std::vector<float> pcm(48000 * 3);
+    for (size_t i = 0; i < pcm.size(); ++i) pcm[i] = i < 72000 ? 0.0f : 0.5f * std::sin(static_cast<float>(i) * 0.05f);
+    std::vector<uint8_t> wav;
+    RCHECK(EncodeVoiceNoteWav24k(pcm.data(), pcm.size(), wav), "Áudio: grava 3 segundos");
+    const auto save = [&](const char* name, const std::vector<uint8_t>& b) {
+        std::ofstream(dir / name, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+        return (dir / name).string();
+    };
+    const std::string bom = save("bom.wav", wav), ruim = save("ruim.wav", {'R', 'I', 'F', 'F', 1, 2, 3});
+    const auto wait = [](auto&& cond) {
+        for (int i = 0; i < 400; ++i) {
+            if (cond()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return false;
+    };
+    using St = VoiceNoteCache::State;
+    VoiceNoteCache c;
+    RCHECK(c.Get("a", bom).state == St::Loading, "Áudio: a primeira vez não espera o arquivo abrir");
+    RCHECK(wait([&] { return c.Get("a", bom).state == St::Ready; }), "Áudio: fica pronto em segundo plano");
+    const auto info = c.Get("a", bom);
+    RCHECK(info.duration_ms >= 2950 && info.duration_ms <= 3050 && info.bars[4] < 0.2f && info.bars[28] > 0.8f, "Áudio: duração e ondinhas certas");
+    c.Get("r", ruim);
+    c.Get("x", (dir / "sumiu.wav").string());
+    RCHECK(wait([&] { return c.Get("r", ruim).state == St::Failed && c.Get("x", (dir / "sumiu.wav").string()).state == St::Failed; }),
+           "Áudio: arquivo quebrado ou sumido não fica carregando para sempre");
+    // WAV de 8 bits: o leitor do app não conhece, o do Windows sim (o mesmo caminho do .mp3)
+    std::vector<uint8_t> w8 = {'R','I','F','F',0,0,0,0,'W','A','V','E','f','m','t',' ',16,0,0,0,1,0,1,0,0x40,0x1F,0,0,0x40,0x1F,0,0,1,0,8,0,'d','a','t','a',0x80,0x3E,0,0};
+    for (int i = 0; i < 16000; ++i) w8.push_back(static_cast<uint8_t>(128 + 90 * std::sin(i * 0.3)));
+    w8[4] = static_cast<uint8_t>((w8.size() - 8) & 0xFF); w8[5] = static_cast<uint8_t>((w8.size() - 8) >> 8);
+    const std::string oito = save("oito.mp3", w8);
+    c.Get("8", oito);
+    RCHECK(wait([&] { return c.Get("8", oito).state == St::Ready; }) && c.Get("8", oito).duration_ms > 1900 && c.Get("8", oito).duration_ms < 2100,
+           "Áudio: formato que só o Windows conhece também toca");
+    {
+        std::vector<float> dez(480000, 0.1f); // 10 segundos gravados
+        std::vector<uint8_t> wav;
+        RCHECK(EncodeVoiceNoteWav24k(dez.data(), dez.size(), wav) && VoiceNoteDurationFromSize("audio_20261215_101010.wav", wav.size()) == 10000 &&
+                   VoiceNoteDurationFromSize("audio_x.wav", 90000000) == 0 && VoiceNoteDurationFromSize("musica.wav", wav.size()) == 0,
+               "Áudio: duração pelo tamanho, antes de baixar");
+    }
+    RCHECK(IsChatMusicFilename("Forró do bom.MP3") && IsChatMusicFilename("a.m4a") && !IsChatMusicFilename("a.wav") && !IsChatMusicFilename("mp3"),
+           "Áudio: reconhece música pelo nome");
+    VoiceNoteCache::Playable p;
+    c.RequestPlay("r", ruim, 0.0f);
+    c.RequestPlay("a", bom, 0.5f);
+    RCHECK(wait([&] { return c.TakePlayable(p); }) && p.ok && p.id == "a" && p.start == 0.5f && p.audio.pcm_48k_mono.size() >= 142000,
+           "Áudio: clicou em dois, toca o último");
+    RCHECK(!c.TakePlayable(p) && !c.WaitingPlay("a"), "Áudio: toca uma vez só");
+    c.RequestPlay("r", ruim, 0.0f);
+    RCHECK(wait([&] { return c.TakePlayable(p); }) && !p.ok, "Áudio: o que não abre avisa em vez de ficar mudo");
+    c.RequestPlay("a", bom, 0.0f); // fechar com pedido na fila não trava nem cai
+    fs::remove_all(dir, ec);
+}
+
+static void TestPastedDir() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "gabcord_teste_colados";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "pasta", ec);
+    for (const char* n : {"velho.png", "novo.png"}) std::ofstream(dir / n) << "x";
+    fs::last_write_time(dir / "velho.png", fs::file_time_type::clock::now() - std::chrono::hours(24 * 8), ec);
+    fs::last_write_time(dir / "pasta", fs::file_time_type::clock::now() - std::chrono::hours(24 * 30), ec);
+    const size_t n = RemoveOldFiles(dir.string(), std::chrono::hours(24 * 7));
+    RCHECK(n == 1 && !fs::exists(dir / "velho.png") && fs::exists(dir / "novo.png") && fs::exists(dir / "pasta"),
+           "Colados: sai só o arquivo com mais de 7 dias");
+    RCHECK(RemoveOldFiles((dir / "não existe").string(), std::chrono::hours(1)) == 0, "Colados: pasta que não existe não é erro");
+    fs::remove_all(dir, ec);
+}
+
 int RunRecursosTests() {
     std::printf("\n=== Recursos extras: menções, enquete, spoiler, jogo, CS2, notificações e preferências ===\n");
     g_rec_failures = 0;
+    TestNames();
+    TestFriendList();
+    TestVoiceNotes();
+    TestPastedDir();
     TestMentions();
     TestPollParser();
     TestSpoilers();
@@ -751,6 +1469,11 @@ int RunRecursosTests() {
     TestChatPreviewCache();
     TestChatTextSelection();
     TestEmojiNames();
+    TestPhotoOrientation();
+    TestPreviewWorker();
+    TestClipboard();
+    TestAttachments();
+    TestUnconfirmedMessages();
     TestImageToDib();
     TestFullDate();
     TestWrapSelection();

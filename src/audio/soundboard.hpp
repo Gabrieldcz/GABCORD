@@ -38,7 +38,9 @@ std::vector<uint8_t> EncodeSoundClip(const std::vector<float>& mono48k);
 bool DecodeSoundClip(const uint8_t* data, size_t len, std::vector<float>& out_mono48k);
 
 // Decodifica .wav/.mp3/.ogg/... com o Media Foundation para mono 48 kHz, tira o silêncio do começo e corta em max_ms
-bool DecodeAudioFileToMono48k(const std::string& utf8_path, uint32_t max_ms, std::vector<float>& out, std::string& err);
+// Arquivo maior que max_bytes é recusado
+bool DecodeAudioFileToMono48k(const std::string& utf8_path, uint32_t max_ms, std::vector<float>& out, std::string& err,
+                              uint64_t max_bytes = kSoundFileMaxBytes);
 
 // Reamostra para 48 kHz com filtro: sem ele, o agudo de um arquivo de 96 kHz dobrava para dentro da voz como chiado.
 // Devolve no máximo max_out amostras

@@ -293,7 +293,7 @@ void ClientCore::DismissCallInvite() {
 
 void ClientCore::VotePoll(uint64_t guild_id, uint64_t channel_id, uint64_t message_id, int option) {
     if (message_id == 0 || option < 0) return;
-    SendControl({{"type", "poll_vote"}, {"guild_id", guild_id}, {"channel_id", channel_id},
+    SendAction({{"type", "poll_vote"}, {"guild_id", guild_id}, {"channel_id", channel_id},
                  {"message_id", message_id}, {"option", option}});
 }
 
@@ -471,13 +471,66 @@ void ClientCore::SetLastReadId(uint64_t channel_id, uint64_t message_id) {
 
 void ClientCore::NoteFailedSend(uint64_t guild_id, uint64_t channel_id, const std::string& content, uint64_t reply_to_id) {
     std::lock_guard<std::mutex> lk(extras_rt_mtx_);
+    const auto same = [&](const FailedSend& f) { return f.channel_id == channel_id && f.content == content; };
+    const auto w = std::find_if(extras_unconfirmed_.begin(), extras_unconfirmed_.end(), [&](const auto& u) { return same(u.first); });
+    if (w != extras_unconfirmed_.end()) extras_unconfirmed_.erase(w);
+    // A queda já tinha posto esta na lista como "não sei se foi": agora é certo que não
+    const auto f = std::find_if(extras_failed_sends_.begin(), extras_failed_sends_.end(), [&](const FailedSend& x) { return x.unsure && same(x); });
+    if (f != extras_failed_sends_.end()) {
+        f->unsure = false;
+        return;
+    }
     if (extras_failed_sends_.size() >= 5) extras_failed_sends_.pop_front();
     extras_failed_sends_.push_back({guild_id, channel_id, reply_to_id, content});
+}
+
+void ClientCore::NoteSent(FailedSend m) {
+    std::lock_guard<std::mutex> lk(extras_rt_mtx_);
+    if (extras_unconfirmed_.size() >= 20) extras_unconfirmed_.pop_front();
+    extras_unconfirmed_.emplace_back(std::move(m), NowSteadyMs());
+}
+
+void ClientCore::NoteArrived(uint64_t channel_id, const std::vector<ChatMessage>& msgs) {
+    uint64_t me = 0; // convidado não tem conta, e o número dele muda ao reconectar: vale o texto
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        me = self_account_.account_id;
+    }
+    std::lock_guard<std::mutex> lk(extras_rt_mtx_);
+    if (extras_unconfirmed_.empty() && extras_failed_sends_.empty()) return;
+    std::vector<uint64_t> used; // "oi" mandado duas vezes: cada um precisa da sua
+    const auto arrived = [&](const FailedSend& f) {
+        if (f.channel_id != channel_id) return false;
+        for (const auto& m : msgs) {
+            const bool mine = me == 0 || m.author_account_id == me;
+            if (!mine || m.id <= f.after_id || m.content != f.content || std::find(used.begin(), used.end(), m.id) != used.end()) continue;
+            used.push_back(m.id);
+            return true;
+        }
+        return false;
+    };
+    for (auto it = extras_unconfirmed_.begin(); it != extras_unconfirmed_.end();) it = arrived(it->first) ? extras_unconfirmed_.erase(it) : it + 1;
+    for (auto it = extras_failed_sends_.begin(); it != extras_failed_sends_.end();) {
+        it = it->unsure && arrived(*it) ? extras_failed_sends_.erase(it) : it + 1;
+    }
+}
+
+void ClientCore::UnconfirmedToFailed() {
+    std::lock_guard<std::mutex> lk(extras_rt_mtx_);
+    const uint32_t now = NowSteadyMs();
+    for (auto& [m, at] : extras_unconfirmed_) {
+        if (now - at > 60000u) continue; // sem resposta há um minuto com a conexão viva: o servidor recusou (sem permissão)
+        if (extras_failed_sends_.size() >= 5) extras_failed_sends_.pop_front();
+        m.unsure = true;
+        extras_failed_sends_.push_back(std::move(m));
+    }
+    extras_unconfirmed_.clear();
 }
 
 void ClientCore::ForgetAccountLeftovers() {
     {
         std::lock_guard<std::mutex> lk(extras_rt_mtx_);
+        extras_unconfirmed_.clear();
         extras_failed_sends_.clear(); // "Reenviar" mandaria o texto de uma conta com o nome da outra
         extras_call_invite_ = CallInvite{};
     }
