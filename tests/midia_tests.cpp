@@ -368,6 +368,34 @@ void TestJitterCushion() {
            "Colchão da voz: cresce só com engasgo repetido, tem teto e volta ao normal");
 }
 
+void TestDenoiseToggleNoClick() {
+    // Ligar/desligar a supressão no meio de um som contínuo não pode criar degrau na onda
+    VoiceDsp dsp;
+    VoiceDspConfig cfg;
+    cfg.agc_enabled = false;
+    cfg.voice_clarity_eq_enabled = false;
+    cfg.use_push_to_talk = true; // gate sempre aberto: só a troca interessa
+    std::vector<float> f(960);
+    float prev = 0.0f, normal = 0.0f, troca = 0.0f;
+    for (int q = 0; q < 120; ++q) {
+        cfg.noise_suppression_enabled = (q / 20) % 2 == 0;
+        for (int i = 0; i < 960; ++i) {
+            const float t = static_cast<float>(q * 960 + i) / 48000.0f;
+            f[static_cast<size_t>(i)] = 0.25f * std::sin(6.2831853f * 180.0f * t) + 0.1f * std::sin(6.2831853f * 360.0f * t);
+        }
+        float db = 0.0f;
+        bool va = false;
+        dsp.ProcessFrame(f.data(), f.size(), cfg, true, db, va);
+        float deg = std::fabs(f[0] - prev);
+        for (size_t i = 1; i < f.size(); ++i) deg = std::fmax(deg, std::fabs(f[i] - f[i - 1]));
+        prev = f.back();
+        if (q < 10) continue;
+        if (q % 20 < 5) troca = std::fmax(troca, deg); else normal = std::fmax(normal, deg);
+    }
+    std::printf("  (maior degrau: %.4f na troca, %.4f no resto)\n", troca, normal);
+    MCHECK(troca <= normal * 1.25f, "Supressão de ruído: ligar e desligar no meio da fala não estala");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -388,6 +416,7 @@ int RunMidiaTests() {
     TestRenderQueuePolicy();
     TestBacklogRecovery();
     TestJitterCushion();
+    TestDenoiseToggleNoClick();
     return g_midia_failures;
 }
 

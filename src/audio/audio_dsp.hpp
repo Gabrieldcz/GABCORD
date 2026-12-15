@@ -113,6 +113,8 @@ private:
     // linha de atraso de pre-roll de 10ms (gate de voz com lookahead)
     std::array<float, kPreRollSamples> preroll_{};
     std::vector<float> work_buf_;
+    // Ligar/desligar o RNNoise no meio da fala: -1 = começo (vale na hora), 0 = fora, 1..2 = aquecendo, 3 = ligado
+    int ns_stage_ = -1;
 
     // Estado do VAD híbrido (neural + energia) e do gate suave
     float gate_gain_ = 0.0f;
