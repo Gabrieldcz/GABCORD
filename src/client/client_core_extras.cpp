@@ -7,6 +7,8 @@
 #include "common/app_paths.hpp"
 #include "common/chat_extras.hpp"
 
+#include <chrono>
+#include <future>
 #include <windows.h>
 #include <tlhelp32.h>
 
@@ -116,7 +118,7 @@ std::string ClientCore::NotificationBodyFor(const ChatMessage& cm) const {
 
 namespace {
 
-// Nomes dos processos abertos (minúsculas, só ASCII): ~1-2 ms, chamado a cada 15 s
+// Nomes dos processos abertos (minúsculas, só ASCII): ~1-2 ms com o PC livre, chamado a cada 15 s
 std::vector<std::string> ListProcessNamesLower() {
     std::vector<std::string> out;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -160,11 +162,29 @@ void ClientCore::TickExtras(uint32_t now_ms) {
         away_min = extras_.auto_away_minutes;
     }
 
+    // Resposta da procura por jogo que rodou em segundo plano
+    bool game_scanned = false;
+    std::string game;
+    if (extras_game_scan_.valid() && extras_game_scan_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        game = extras_game_scan_.get();
+        game_scanned = true;
+    }
     // 1) Jogo aberto: a cada 15 s olha a lista de processos (só se a detecção ou o modo partida estiverem ligados)
     if (static_cast<int32_t>(now_ms - extras_next_game_check_ms_) >= 0) {
         extras_next_game_check_ms_ = now_ms + 15000;
-        std::string game;
-        if (game_detect || match_mode) game = DetectGameFromProcesses(ListProcessNamesLower(), DefaultGameList());
+        // Com o PC no limite a lista de processos demora dezenas de ms: fora da thread da interface
+        if (game_detect || match_mode) {
+            if (!extras_game_scan_.valid()) {
+                extras_game_scan_ = std::async(std::launch::async, [] {
+                    return DetectGameFromProcesses(ListProcessNamesLower(), DefaultGameList());
+                });
+            }
+        } else {
+            game.clear();
+            game_scanned = true;
+        }
+    }
+    if (game_scanned) {
         std::string activity = (game_detect && !game.empty()) ? ("Jogando " + game) : std::string{};
         bool changed = false;
         {

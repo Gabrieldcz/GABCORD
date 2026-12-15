@@ -30,6 +30,7 @@
 #include <array>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -425,6 +426,7 @@ private:
     // Mensagens novas do servidor (call_invite, call_ping_result); true = tratou
     bool HandleExtrasMessage(const std::string& type, const nlohmann::json& msg);
     uint32_t extras_next_game_check_ms_ = 0;
+    std::future<std::string> extras_game_scan_;
     uint32_t extras_next_ping_ms_ = 0;
     uint32_t extras_next_idle_check_ms_ = 0;
     uint32_t extras_next_flush_ms_ = 0;
