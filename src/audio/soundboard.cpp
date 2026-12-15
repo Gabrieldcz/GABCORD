@@ -8,12 +8,15 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
+#include <opus.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <memory>
 #include <numeric>
 #include <random>
 
@@ -397,8 +400,100 @@ bool DecodeSoundClip(const uint8_t* data, size_t len, std::vector<float>& out) {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Arquivo de áudio -> mono 48 kHz (Media Foundation Source Reader)
+// Arquivo de áudio -> mono 48 kHz (Media Foundation Source Reader; Ogg/Opus com o nosso decodificador)
 // ------------------------------------------------------------------------------------------------
+namespace {
+
+// Ogg com Opus dentro (.opus e os áudios do WhatsApp em .ogg): o Windows não abre, mas o decodificador da call sim.
+// Devolve false se o arquivo não for isso (Ogg Vorbis, por exemplo). Só mono e estéreo, que é o que existe na prática.
+bool ReadOggOpus(const std::filesystem::path& p, size_t max_samples, std::vector<float>& mono) {
+    std::ifstream in(p, std::ios::binary);
+    char magic[4]{};
+    if (!in.read(magic, 4) || std::memcmp(magic, "OggS", 4) != 0) return false;
+    in.seekg(0);
+    const std::vector<uint8_t> f((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    std::unique_ptr<OpusDecoder, decltype(&opus_decoder_destroy)> dec(nullptr, &opus_decoder_destroy);
+    int channels = 0;
+    size_t skip = 0, packets = 0;
+    uint32_t serial = 0;
+    uint64_t end_samples = 0; // posição da última página: o fim exato do áudio
+    std::vector<uint8_t> pkt; // pacote grande continua na página seguinte
+    std::vector<float> pcm;
+    bool bad = false;
+    const auto packet = [&] {
+        const size_t n = packets++;
+        if (n == 0) {
+            if (pkt.size() < 19 || std::memcmp(pkt.data(), "OpusHead", 8) != 0 || pkt[18] != 0 || pkt[9] < 1 || pkt[9] > 2) { bad = true; return; }
+            channels = pkt[9];
+            skip = static_cast<size_t>(pkt[10] | (pkt[11] << 8));
+            int e = OPUS_OK;
+            dec.reset(opus_decoder_create(48000, channels, &e));
+            if (e != OPUS_OK || !dec) { bad = true; return; }
+            opus_decoder_ctl(dec.get(), OPUS_SET_GAIN(static_cast<int16_t>(pkt[16] | (pkt[17] << 8))));
+            pcm.resize(5760u * static_cast<size_t>(channels)); // 120 ms, o maior pacote que existe
+            return;
+        }
+        if (n == 1) return; // nome da música, artista...
+        const int got = opus_decode_float(dec.get(), pkt.data(), static_cast<opus_int32>(pkt.size()), pcm.data(), 5760, 0);
+        for (int i = 0; i < got && mono.size() < max_samples; ++i) {
+            if (skip > 0) { --skip; continue; }
+            mono.push_back(channels == 2 ? (pcm[static_cast<size_t>(i) * 2] + pcm[static_cast<size_t>(i) * 2 + 1]) * 0.5f : pcm[static_cast<size_t>(i)]);
+        }
+    };
+    size_t pre_skip = 0;
+    for (size_t at = 0; at + 27 <= f.size() && !bad && mono.size() < max_samples;) {
+        const uint8_t* h = f.data() + at;
+        if (std::memcmp(h, "OggS", 4) != 0) { ++at; continue; } // trecho estragado: procura a próxima página
+        const size_t segs = h[26];
+        if (at + 27 + segs > f.size()) break;
+        uint32_t ser = 0;
+        uint64_t granule = 0;
+        std::memcpy(&granule, h + 6, 8);
+        std::memcpy(&ser, h + 14, 4);
+        size_t body = at + 27 + segs, len = 0;
+        for (size_t i = 0; i < segs; ++i) len += h[27 + i];
+        if (body + len > f.size()) break;
+        at = body + len;
+        if (packets == 0 && pkt.empty()) serial = ser;
+        if (ser != serial) continue;
+        bool lost = (h[5] & 1) != 0 && pkt.empty(); // continua um pacote cujo começo não temos
+        if ((h[5] & 1) == 0) pkt.clear();
+        for (size_t i = 0; i < segs && !bad; ++i) {
+            const uint8_t n = h[27 + i];
+            if (!lost) pkt.insert(pkt.end(), f.begin() + static_cast<std::ptrdiff_t>(body), f.begin() + static_cast<std::ptrdiff_t>(body + n));
+            body += n;
+            if (n == 255) continue;
+            if (!lost) packet();
+            if (packets == 1) pre_skip = skip;
+            lost = false;
+            pkt.clear();
+        }
+        if (granule != ~0ull) end_samples = granule;
+    }
+    if (bad || packets < 3) return false;
+    if (end_samples > pre_skip && end_samples - pre_skip < mono.size()) mono.resize(static_cast<size_t>(end_samples - pre_skip));
+    return true;
+}
+
+// Corta o silêncio do começo e o que passa do limite, e leva para 48 kHz
+bool FinishMono(const std::vector<float>& mono, uint32_t rate, uint32_t max_ms, std::vector<float>& out, std::string& err) {
+    // Tira o silêncio do começo (abaixo de -50 dBFS)
+    size_t lead = 0;
+    while (lead < mono.size() && std::fabs(mono[lead]) < 0.0032f) ++lead;
+    if (lead >= mono.size()) { err = "O arquivo está em silêncio."; return false; }
+    lead = (lead > static_cast<size_t>(rate) / 100u) ? lead - static_cast<size_t>(rate) / 100u : 0;
+
+    out = ResampleTo48k(mono.data() + lead, mono.size() - lead, rate, static_cast<size_t>(max_ms) * 48u);
+    // Rampa de 20 ms no fim para o corte nos 5 s não estalar
+    const size_t fade = std::min<size_t>(out.size(), 960);
+    for (size_t i = 0; i < fade; ++i) out[out.size() - 1 - i] *= static_cast<float>(i) / static_cast<float>(fade);
+    if (out.empty()) err = "Não consegui ler o áudio do arquivo.";
+    return !out.empty();
+}
+
+} // namespace
+
 bool DecodeAudioFileToMono48k(const std::string& utf8_path, uint32_t max_ms, std::vector<float>& out, std::string& err, uint64_t max_bytes) {
     out.clear();
     err.clear();
@@ -407,6 +502,8 @@ bool DecodeAudioFileToMono48k(const std::string& utf8_path, uint32_t max_ms, std
     const auto fsize = std::filesystem::file_size(p, ec);
     if (ec) { err = "Não consegui abrir o arquivo."; return false; }
     if (fsize > max_bytes) { err = "O arquivo passa de " + std::to_string(max_bytes / 1024) + " KB."; return false; }
+
+    if (std::vector<float> mono; ReadOggOpus(p, static_cast<size_t>(max_ms + 3000u) * 48u, mono)) return FinishMono(mono, 48000, max_ms, out, err);
 
     const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool co_ok = SUCCEEDED(co);
@@ -476,18 +573,7 @@ bool DecodeAudioFileToMono48k(const std::string& utf8_path, uint32_t max_ms, std
             if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) || mono.size() >= max_src) break;
         }
 
-        // Tira o silêncio do começo (abaixo de -50 dBFS)
-        size_t lead = 0;
-        while (lead < mono.size() && std::fabs(mono[lead]) < 0.0032f) ++lead;
-        if (lead >= mono.size()) { err = "O arquivo está em silêncio."; break; }
-        lead = (lead > static_cast<size_t>(rate) / 100u) ? lead - static_cast<size_t>(rate) / 100u : 0;
-
-        out = ResampleTo48k(mono.data() + lead, mono.size() - lead, rate, static_cast<size_t>(max_ms) * 48u);
-        // Rampa de 20 ms no fim para o corte nos 5 s não estalar
-        const size_t fade = std::min<size_t>(out.size(), 960);
-        for (size_t i = 0; i < fade; ++i) out[out.size() - 1 - i] *= static_cast<float>(i) / static_cast<float>(fade);
-        ok = !out.empty();
-        if (!ok) err = "Não consegui ler o áudio do arquivo.";
+        ok = FinishMono(mono, rate, max_ms, out, err);
     } while (false);
 
     if (got) got->Release();

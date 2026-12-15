@@ -233,8 +233,10 @@ private:
     void BuildMemberList(const ClientSnapshot& snap, const GuildInfo* active_guild);
     bool AnyoneSpeaking(const ClientSnapshot& snap) const;
     void AskRedrawIn(uint32_t ms); // vale para o próximo quadro; o menor pedido ganha
+    void AskRedrawForPending();    // fim do Render: o que este quadro deixou para o seguinte
     bool redraw_asked_ = false;
     uint32_t redraw_due_ms_ = 0;
+    uint32_t media_arrivals_seen_ = 0;
     uint32_t last_rendered_stream_key_ = 0;
     uint64_t last_active_voice_channel_id_ = 0; // detecta a saída da call por fora (expulso, queda, outro aparelho)
     uint32_t last_audio_topo_ver_ = 0;

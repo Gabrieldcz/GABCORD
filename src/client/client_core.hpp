@@ -197,6 +197,7 @@ public:
     std::string GetSelfAvatarHash() const;
     std::string GetSelfBannerHash() const;
     // Dá para abrir esta imagem agora (RAM ou disco)? Falso enquanto ela ainda vem pela rede. Não lê o disco.
+    uint32_t MediaArrivals() const { return media_arrivals_.load(std::memory_order_acquire); } // quantas fotos já chegaram pela rede
     bool CanLoadMedia(const std::string& hash) const;
     bool TryGetMediaBytes(const std::string& hash, std::vector<uint8_t>& out_bytes);
     // Depois que a imagem já foi para a placa de vídeo, solta a cópia da RAM se ela estiver salva no disco
@@ -739,6 +740,7 @@ private:
     std::vector<uint8_t> self_banner_bytes_;
     std::unordered_map<std::string, std::vector<uint8_t>> media_bytes_;
     std::unordered_set<std::string> media_requested_;
+    std::atomic<uint32_t> media_arrivals_{0};
     std::unordered_set<std::string> media_on_disk_; // soltas da RAM, relidas do disco se precisar de novo
 
     // Transferências de arquivo no chat por streaming: fila, 2 envios e 2 downloads por vez

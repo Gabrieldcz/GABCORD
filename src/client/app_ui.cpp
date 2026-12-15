@@ -3115,6 +3115,11 @@ void AppUI::Render() {
     if (hwnd_ && GetForegroundWindow() != hwnd_) media_cache_.SetFreezeAnimations(true); // GIF para com a pessoa em outra janela
     media_cache_.DropIdleChatPreviews(20000);
     media_cache_.Pump();
+    // A foto que não estava no disco é pedida ao servidor e só era tentada de novo 2 s depois, mesmo chegando em 0,1 s
+    if (const uint32_t n = core_->MediaArrivals(); n != media_arrivals_seen_) {
+        media_arrivals_seen_ = n;
+        media_cache_.RetryNow();
+    }
     icons::BeginFrameTooltips(dpi_scale_, WithAlpha(kColRailBg, 248), kColBorderElev, kColCardBg, kColSidebarBg);
     const uint32_t topo_ver = core_->Audio().DeviceTopologyVersion();
     if (topo_ver != last_audio_topo_ver_) {
@@ -3296,6 +3301,7 @@ void AppUI::Render() {
         RenderUpdateCard(snap, vp);
         RenderAuthConfigModal();
         icons::RenderPendingTooltip();
+        AskRedrawForPending();
         ImGui::End();
         return;
     }
@@ -3409,6 +3415,7 @@ void AppUI::Render() {
     // GIF na tela: próximo quadro na hora em que ele muda
     if (media_cache_.NextGifChangeMs() != 0xFFFFFFFFu) AskRedrawIn(media_cache_.NextGifChangeMs());
     if (media_cache_.Busy() || voice_notes_.Busy()) AskRedrawIn(33); // foto ou áudio abrindo em segundo plano: aparece assim que ficar pronto
+    AskRedrawForPending();
 
     ImGui::End();
 }
@@ -5709,6 +5716,10 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     auto msg_snap = core_->GetChannelMessagesPtr(active_text_ch->id);
     const auto& msgs = msg_snap->messages;
     auto all_transfers = core_->GetFileTransfers();
+    // Os bytes andam na thread do envio, sem mudar o estado: sem este pedido a barra dava um pulo a cada 0,5 a 1 s
+    for (const auto& tr : all_transfers) {
+        if (tr.active && !tr.queued) { AskRedrawIn(modo_leve_ui_ ? 250u : 100u); break; }
+    }
 
     // Filtra os cards de transferência visíveis para a faixa de transferências de baixo (uploads ativos neste canal ou downloads ativos/com falha)
     std::vector<FileTransferProgress> strip_transfers;
@@ -6470,6 +6481,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
             if (att.is_image && !att.thumb_hash.empty()) {
                 uint32_t iw = 0, ih = 0;
+                const uint32_t gif_before = media_cache_.NextGifChangeMs();
                 ID3D11ShaderResourceView* psrv = ResolveChatPreviewSrv(att.thumb_hash, now_ms_chat, &iw, &ih);
                 bool known = psrv || media_cache_.ChatPreviewSize(att.thumb_hash, iw, ih);
                 if (!known && media_cache_.IsLoading(MediaKind::Preview, att.thumb_hash)) {
@@ -6481,6 +6493,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                     const float dw = std::max(S(64.0f), std::round(static_cast<float>(iw) * sc));
                     const float dh = std::max(S(48.0f), std::round(static_cast<float>(ih) * sc));
                     const ImVec2 ip = ImGui::GetCursorScreenPos();
+                    // As linhas logo acima e abaixo da tela também são montadas: GIF que ninguém vê não pede quadro
+                    if (!ImGui::IsRectVisible(ip, ImVec2(ip.x + dw, ip.y + dh))) media_cache_.SetNextGifChangeMs(gif_before);
                     const ImVec2 ip1(ip.x + dw, ip.y + dh);
                     ImGui::SetNextItemAllowOverlap();
                     if (ImGui::InvisibleButton("##img_prev", ImVec2(dw, dh))) {

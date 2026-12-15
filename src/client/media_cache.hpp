@@ -117,6 +117,7 @@ public:
     void Init(ID3D11Device* device);
     void Shutdown();
     void TrimChatPreviews();
+    void RetryNow() { retry_at_.clear(); } // chegou foto pela rede: quem esperava para tentar de novo tenta já
     // Solta tudo da placa e o que estava sendo aberto; volta do disco quando for desenhado de novo
     void ReleaseAll();
     // Solta da placa de vídeo as fotos do chat que não aparecem na tela há esse tempo (rolou para longe, trocou de
@@ -142,6 +143,7 @@ public:
     // GIFs pedidos desde o BeginFrame: quanto falta para o primeiro deles trocar de quadro (0xFFFFFFFF = nenhum)
     void BeginFrame() { next_gif_change_ms_ = 0xFFFFFFFFu; }
     uint32_t NextGifChangeMs() const { return next_gif_change_ms_; }
+    void SetNextGifChangeMs(uint32_t ms) { next_gif_change_ms_ = ms; }
 
     bool HasEntry(const std::string& hash, bool is_banner) const;
     bool UploadFromBytes(const std::string& hash, bool is_banner, const std::vector<uint8_t>& raw_bytes);

@@ -6,12 +6,38 @@
 #include "client/ui_icons.hpp"
 #include "common/app_paths.hpp"
 
+#include <imgui_internal.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 
 namespace velox {
+
+// ============================================================================
+// Ritmo do desenho
+// ============================================================================
+
+// O ImGui resolve algumas coisas só no quadro seguinte: a rolagem pedida agora, o tamanho de uma lista que cresceu,
+// uma janelinha que acabou de abrir. Com a janela parada esse quadro demorava de 0,5 a 1 s: a mensagem nova
+// entrava embaixo, fora da vista, e só depois a conversa descia.
+void AppUI::AskRedrawForPending() {
+    for (const ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
+        if (!w->Active || w->SkipItems) continue;
+        const float content_h = std::floor(w->DC.CursorMaxPos.y - w->DC.CursorStartPos.y);
+        if (w->ScrollTarget.x < FLT_MAX || w->ScrollTarget.y < FLT_MAX || w->Appearing || w->HiddenFramesCannotSkipItems > 0 ||
+            (w->ContentSizeExplicit.y == 0.0f && std::fabs(content_h - w->ContentSize.y) > 1.0f)) {
+            AskRedrawIn(0);
+            break;
+        }
+    }
+    const uint32_t now = NowSteadyMs();
+    if (any_rail_animating_) AskRedrawIn(0); // só entra em wants_active_anim_ no quadro que vem
+    if (const int32_t rem = static_cast<int32_t>(flash_msg_until_ms_ - now); flash_msg_id_ != 0 && rem > 0) {
+        AskRedrawIn(static_cast<uint32_t>(rem)); // a faixa da mensagem para onde você pulou
+    }
+}
 
 // ============================================================================
 // Confirmação "Tem certeza?"
