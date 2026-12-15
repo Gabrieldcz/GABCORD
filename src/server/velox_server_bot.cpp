@@ -267,8 +267,6 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
             const size_t pos = bot->queue.size();
             if (bot->has_current) {
                 reply("Adicionado à fila (#" + std::to_string(pos) + "): " + tr.label);
-                // Já resolve no YouTube enquanto a atual toca: quando chegar a vez, começa na hora
-                if (bot->backend.prefetch) bot->backend.prefetch(tr.target);
             }
             bot->cv.notify_all();
             return;
@@ -417,6 +415,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
     bool announced = false;
     bool eof = false;
     uint64_t frames_sent = 0;
+    std::string prefetched; // última música mandada resolver antes da hora
     uint32_t seq = 1;
     bool speaking = false;
     auto now = Clock::now();
@@ -637,6 +636,20 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
                 }
             }
             ++frames_sent;
+            // Depois de 5 s tocando, resolve no YouTube SÓ a próxima da fila (quando chegar a vez, começa na hora).
+            // Antes cada /play resolvia na hora: ~12 s de CPU por música, disputando com a atual, e tudo jogado fora
+            // com um /parar ou /pular
+            if (frames_sent >= 250 && frames_sent % 50 == 0 && bot->backend.prefetch) {
+                std::string next_target;
+                {
+                    std::lock_guard<std::mutex> lk(bot->mtx);
+                    if (!bot->queue.empty()) next_target = bot->queue.front().target;
+                }
+                if (!next_target.empty() && next_target != prefetched) {
+                    prefetched = next_target;
+                    bot->backend.prefetch(next_target);
+                }
+            }
             last_sent = Clock::now();
             next_tick += milliseconds(20);
             if (Clock::now() - next_tick > milliseconds(200)) next_tick = Clock::now();

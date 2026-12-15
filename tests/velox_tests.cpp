@@ -5162,6 +5162,12 @@ void TestMusicBotServer() {
         return MakeSineBotSource(440.0, 0.5f, dur, "Seno de teste 440 Hz");
     };
     be.idle_timeout_ms = 1500;
+    std::mutex pre_mtx;
+    std::vector<std::string> prefetched;
+    be.prefetch = [&](const std::string& t) {
+        std::lock_guard<std::mutex> lk(pre_mtx);
+        prefetched.push_back(t);
+    };
     server.SetMusicBotBackend(be);
     CHECK(server.Start(0, st_file, "BotTest"), "Bot: servidor de teste sobe");
     Endpoint srv;
@@ -5277,6 +5283,15 @@ void TestMusicBotServer() {
     CHECK(a.WaitBotChat("Adicionado à fila (#1)", 3000), "Bot: /play com música tocando entra na fila");
     say(a, "/fila");
     CHECK(a.WaitBotChat("segunda musica", 3000), "Bot: /fila mostra a música esperando");
+    say(a, "/play terceira musica");
+    say(a, "/play quarta musica");
+    CHECK(a.WaitBotChat("Adicionado à fila (#3)", 3000), "Bot: mais duas músicas na fila");
+    std::this_thread::sleep_for(std::chrono::milliseconds(4000));
+    {
+        std::lock_guard<std::mutex> lk(pre_mtx);
+        CHECK(prefetched.size() == 1 && prefetched[0] == "ytsearch1:segunda musica",
+              "Bot: só a próxima da fila é resolvida antes da hora (não a fila inteira)");
+    }
 
     a.DropBacklog();
     say(a, "/parar");
