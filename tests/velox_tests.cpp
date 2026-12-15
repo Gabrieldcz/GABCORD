@@ -4452,6 +4452,9 @@ void TestCameraCalls() {
         const uint32_t W = 640, H = 360;
         MfVideoEncoder enc;
         bool got_frame = false, got_burst = false;
+        int sent_frames = 0, sent_keys = 0;
+        size_t sent_packets = 0;
+        const uint64_t relayed0 = server.GetStats().udp_video_packets_relayed;
         uint32_t fw = 0, fh = 0;
         std::vector<std::pair<uint32_t, DecodedNv12Frame>> frames;
         const auto poll_bob = [&] {
@@ -4479,6 +4482,9 @@ void TestCameraCalls() {
                     if (ef.data.empty() || !VideoPacketizer::Packetize(A.id, A.tok, fid++, VideoCodec::H264, ef.keyframe, W, H, NowSteadyMs(),
                                                                        ef.data.data(), ef.data.size(), packets, kVideoKindCamera)) continue;
                     burst.insert(burst.end(), packets.begin(), packets.end());
+                    ++sent_frames;
+                    sent_keys += ef.keyframe ? 1 : 0;
+                    sent_packets += packets.size();
                 }
             }
             {
@@ -4504,13 +4510,24 @@ void TestCameraCalls() {
                     if (ef.data.empty()) continue;
                     if (!VideoPacketizer::Packetize(A.id, A.tok, fid++, VideoCodec::H264, ef.keyframe, W, H, NowSteadyMs(),
                                                     ef.data.data(), ef.data.size(), packets, kVideoKindCamera)) continue;
+                    ++sent_frames;
+                    sent_keys += ef.keyframe ? 1 : 0;
+                    sent_packets += packets.size();
                     for (const auto& pk : packets) A.udp.SendTo(pk.data(), pk.size(), srv_ep);
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(33));
                 poll_bob();
             }
         }
-        CHECK(got_frame && fw == W && fh == H && bob.ActiveCameraDecoders() == 1,
+        if (!got_burst || !got_frame) {
+            // Onde parou: no codificador do teste, no servidor ou no decodificador do app
+            std::printf("  câmera de A: codificador \"%s\", %d quadros (%d quadros-chave, %zu pacotes); o servidor repassou %llu pacotes; decodificadores abertos: %zu\n",
+                        enc.EncoderName().c_str(), sent_frames, sent_keys, sent_packets,
+                        static_cast<unsigned long long>(server.GetStats().udp_video_packets_relayed - relayed0), bob.ActiveCameraDecoders());
+        }
+        // A contagem sai no fim da volta que entregou o quadro: pode vir um instante depois dele
+        const bool one_decoder = wait_until([&] { return bob.ActiveCameraDecoders() == 1; }, 3000);
+        CHECK(got_frame && fw == W && fh == H && one_decoder,
               "Bob recebe e decodifica a câmera de A (um decodificador por pessoa com câmera)");
         CHECK(!bob.CameraThreadRunning() && !bob.IsCameraOn(), "Com a própria câmera desligada, Bob não tem thread de captura");
 
