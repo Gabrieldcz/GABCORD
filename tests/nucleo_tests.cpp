@@ -1,12 +1,16 @@
 // Testes das correções do núcleo do cliente e da rede (versões, protocolo, config, cache).
 // Rodam junto com a suíte toda ou sozinhos com --nucleo-only. Nenhum deles fala com a internet.
 
+#include "client/client_config.hpp"
 #include "common/app_version.hpp"
 #include "common/protocol.hpp"
 
 #include <nlohmann/json.hpp>
 
+#include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 using namespace velox;
@@ -73,6 +77,27 @@ void TestPeerInfoUtf8Cut() {
     NCHECK(dump_ok, "PeerInfo: texto cortado ainda vira JSON sem exceção");
 }
 
+void TestConfigLoadWithNulls() {
+    const std::filesystem::path f = std::filesystem::temp_directory_path() / "gabcord_nucleo_cfg_nulls.json";
+    {
+        // Volume NaN salvo vira null; um item torto na lista de servidores também não pode derrubar o resto
+        std::ofstream o(f, std::ios::binary | std::ios::trunc);
+        o << R"({"username":"gab","accent_color":null,"session_token":"tok","ui_scale":null,)"
+             R"("recent_servers":[5,{"name":"A","link":"gabcord://x"}],)"
+             R"("audio":{"master_output_volume":null,"voice_bitrate_kbps":64},)"
+             R"("camera":{"fps":15}})";
+    }
+    ClientConfig c;
+    const bool ok = c.Load(f.string());
+    NCHECK(ok && c.username == "gab" && c.session_token == "tok" && c.audio.voice_bitrate_kbps == 64 &&
+               c.camera.fps == 15u && c.recent_servers.size() == 1,
+           "Config: campo null não aborta o Load (sessão e o resto continuam carregados)");
+    NCHECK(std::isfinite(c.ui_scale) && std::isfinite(c.audio.master_output_volume),
+           "Config: campo null cai no valor padrão");
+    std::error_code ec;
+    std::filesystem::remove(f, ec);
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -82,5 +107,6 @@ int RunNucleoTests() {
     TestUpdateVersionString();
     TestCompareVersionsHuge();
     TestPeerInfoUtf8Cut();
+    TestConfigLoadWithNulls();
     return g_nuc_failures;
 }

@@ -133,6 +133,28 @@ void ClientConfig::RemoveSavedServer(const std::string& link) {
     }
 }
 
+namespace {
+
+// Tira os campos null de todos os objetos: um float NaN é salvo como null, e j.value() com null lança
+// exceção, o que abortava o Load inteiro no primeiro campo assim (o resto ficava no padrão e o próximo
+// Save apagava as preferências e a sessão). Sem o campo, value() usa o padrão só daquele item.
+void DropNullFields(nlohmann::json& j) {
+    if (j.is_object()) {
+        for (auto it = j.begin(); it != j.end();) {
+            if (it->is_null()) {
+                it = j.erase(it);
+            } else {
+                DropNullFields(*it);
+                ++it;
+            }
+        }
+    } else if (j.is_array()) {
+        for (auto& e : j) DropNullFields(e);
+    }
+}
+
+} // namespace
+
 bool ClientConfig::Load(const std::string& path) {
     const std::string resolved = path.empty() ? GetClientConfigPath() : path;
     std::ifstream f(PathFromUtf8(resolved), std::ios::binary);
@@ -147,6 +169,8 @@ bool ClientConfig::Load(const std::string& path) {
     try {
         nlohmann::json j;
         f >> j;
+        if (!j.is_object()) return false;
+        DropNullFields(j);
         username = j.value("username", username);
         accent_color = j.value("accent_color", accent_color) & 0xFFFFFFu;
         banner_color = j.value("banner_color", accent_color) & 0xFFFFFFu;
@@ -214,6 +238,7 @@ bool ClientConfig::Load(const std::string& path) {
         recent_servers.clear();
         if (j.contains("recent_servers") && j["recent_servers"].is_array()) {
             for (const auto& item : j["recent_servers"]) {
+                if (!item.is_object()) continue;
                 SavedServerBookmark bm;
                 bm.name = item.value("name", std::string{"Servidor GABCORD"});
                 bm.link = item.value("link", std::string{});
