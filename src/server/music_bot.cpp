@@ -590,7 +590,8 @@ public:
         }
     }
 
-    // Estado atual do alvo; se pronto, devolve o caminho do info.json (o dono passa a ser quem chamou)
+    // Estado atual do alvo; se pronto, devolve o caminho do info.json. Ele continua guardado (por até 3 h): tocar a
+    // mesma música de novo começa em ~2 s, sem os ~12 s de CPU do desafio do YouTube
     State Take(const std::string& target, std::string& out_path, std::string& out_error) {
         std::lock_guard<std::mutex> lk(mtx_);
         PruneLocked(); // link resolvido há horas já expirou: não entrega
@@ -599,12 +600,21 @@ public:
         const State st = it->second.state;
         if (st == State::Ready) {
             out_path = it->second.path;
-            entries_.erase(it);
+            it->second.last_used = std::chrono::steady_clock::now();
         } else if (st == State::Failed) {
             out_error = it->second.error;
             entries_.erase(it);
         }
         return st;
+    }
+
+    // O link guardado não serve mais (o YouTube recusou): da próxima vez resolve de novo
+    void Forget(const std::string& target) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = entries_.find(target);
+        if (it == entries_.end() || it->second.state == State::Pending) return;
+        if (!it->second.path.empty()) ::unlink(it->second.path.c_str());
+        entries_.erase(it);
     }
 
     // Desligamento: para a fila, mata o yt-dlp em andamento (grupo inteiro) e espera a thread
@@ -621,6 +631,11 @@ public:
             if (t.get_id() == std::this_thread::get_id()) t.detach();
             else t.join();
         }
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (auto& [target, e] : entries_) {
+            if (!e.path.empty()) ::unlink(e.path.c_str());
+        }
+        entries_.clear();
     }
 
     ~YtResolver() {
@@ -637,7 +652,9 @@ private:
         std::string path;
         std::string error;
         std::chrono::steady_clock::time_point created{};
+        std::chrono::steady_clock::time_point last_used{};
     };
+    static constexpr size_t kMaxResolved = 40; // cada info.json tem ~200 KB
 
     void PruneLocked() {
         // Link resolvido vale umas horas (as URLs do YouTube expiram); descarta os velhos
@@ -649,6 +666,16 @@ private:
             } else {
                 ++it;
             }
+        }
+        while (entries_.size() > kMaxResolved) {
+            auto oldest = entries_.end();
+            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+                if (it->second.state == State::Pending) continue;
+                if (oldest == entries_.end() || it->second.last_used < oldest->second.last_used) oldest = it;
+            }
+            if (oldest == entries_.end()) break;
+            if (!oldest->second.path.empty()) ::unlink(oldest->second.path.c_str());
+            entries_.erase(oldest);
         }
     }
 
@@ -677,6 +704,7 @@ private:
             it->second.path = ok ? path : std::string{};
             it->second.error = err;
             it->second.created = std::chrono::steady_clock::now();
+            it->second.last_used = it->second.created;
         }
     }
 
@@ -840,13 +868,16 @@ public:
         if (!src_) return -1;
         const int n = src_->ReadAvailable(out, max_frames);
         if (n > 0) got_audio_ = true;
-        if (n < 0 && !got_audio_ && !retried_ && info_path_.empty()) {
-            // O cliente de TV não deu (vídeo com restrição etc.): tenta uma vez pelo caminho padrão do yt-dlp
-            retried_ = true;
+        if (n < 0 && !got_audio_ && !retried_) {
+            // O link guardado não tocou (venceu antes da hora): abre do zero pelo cliente de TV. Se nem ele der (vídeo
+            // com restrição etc.), tenta uma vez pelo caminho padrão do yt-dlp
+            const bool was_saved_link = !info_path_.empty();
+            if (was_saved_link) resolver_->Forget(target_);
+            else retried_ = true;
             src_->Kill();
             src_.reset();
             std::string err;
-            if (!StartWith(std::string(), false, err)) { error_ = err; return -1; }
+            if (!StartWith(std::string(), was_saved_link, err)) { error_ = err; return -1; }
             return 0;
         }
         return n;
@@ -859,13 +890,11 @@ public:
     }
     void Kill() override {
         if (src_) src_->Kill();
-        if (!info_path_.empty()) { ::unlink(info_path_.c_str()); info_path_.clear(); }
     }
 
 private:
     bool StartWith(const std::string& info, bool fast, std::string& err) {
-        if (!info_path_.empty() && info_path_ != info) ::unlink(info_path_.c_str());
-        info_path_ = info;
+        info_path_ = info; // o arquivo é do YtResolver
         src_ = std::make_unique<YtDlpSource>();
         if (!src_->Start(cfg_, target_, err, info, fast)) {
             src_.reset();
