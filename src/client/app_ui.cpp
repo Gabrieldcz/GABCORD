@@ -2014,7 +2014,7 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
                         if (h) {
                             rdl->AddRectFilled(b0, ImVec2(b0.x + bsz.x, b0.y + bsz.y), kColHoverRow, S(5.0f));
                             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                            ImGui::SetTooltip(up ? "Subir cargo" : "Descer cargo");
+                            icons::ShowItemTooltip(up ? "Subir cargo" : "Descer cargo");
                         }
                         const ImU32 col = enabled ? (h ? kColTextPrimary : kColTextSecondary) : WithAlpha(kColTextMuted, 90);
                         const ImVec2 c(b0.x + bsz.x * 0.5f, b0.y + bsz.y * 0.5f);
@@ -2656,7 +2656,7 @@ void AppUI::RenderImageLightbox() {
             max_w - S(28.0f) - S(128.0f) - S(86.0f) - S(24.0f) - S(16.0f));
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextPrimary), "%s", lb_label.c_str());
         if (ImGui::IsItemHovered() && lb_label.size() >= 3 && lb_label.compare(lb_label.size() - 3, 3, "...") == 0) {
-            ImGui::SetTooltip("%s", lightbox_att_.filename.c_str());
+            icons::ShowItemTooltip(lightbox_att_.filename.c_str());
         }
         ImGui::SameLine(0, S(16.0f));
         PushPrimaryBtnStyle();
@@ -2987,7 +2987,7 @@ void AppUI::RenderAssignRoleMenu(const GuildInfo& guild, const ClientSnapshot& s
         } else {
             dl->AddRect(b0, b1, allowed ? kColTextSecondary : kColBorderPane, S(4.0f), 0, 1.5f);
         }
-        if (!allowed && hov) ImGui::SetTooltip("Só quem tem um cargo acima deste pode atribuí-lo.");
+        if (!allowed && hov) icons::ShowItemTooltip("Só quem tem um cargo acima deste pode atribuí-lo.");
         if (clicked && allowed) core_->AssignRole(guild.id, peer.account_id, r->id, !has_r);
         ImGui::PopID();
     }
@@ -4310,7 +4310,7 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                     rx -= S(12.0f);
                     DrawPhoneGlyph(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(13.0f), kColTextMuted, kColSidebarBg);
                     if (ImGui::IsMouseHoveringRect(ImVec2(rx - S(7.0f), pp.y), ImVec2(rx + S(7.0f), pp.y + peer_h))) {
-                        ImGui::SetTooltip("Na call pelo celular");
+                        icons::ShowTooltip("Na call pelo celular");
                     }
                     rx -= S(8.0f);
                 }
@@ -4321,7 +4321,7 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                         rx -= S(18.0f);
                         DrawSignalBars(ldl, ImVec2(rx, pp.y + peer_h * 0.5f - S(5.5f)), S(11.0f), pms, 0);
                         if (ImGui::IsMouseHoveringRect(ImVec2(rx - S(2.0f), pp.y), ImVec2(rx + S(20.0f), pp.y + peer_h))) {
-                            ImGui::SetTooltip("Ping: %u ms", pms);
+                            icons::ShowTooltip(("Ping: " + std::to_string(pms) + " ms").c_str());
                         }
                         rx -= S(6.0f);
                     }
@@ -6046,7 +6046,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "%s", rtrunc.c_str());
             if (ImGui::IsItemHovered()) {
                 ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                ImGui::SetTooltip("Ir até a mensagem respondida");
+                icons::ShowItemTooltip("Ir até a mensagem respondida");
             }
             if (ImGui::IsItemClicked()) jump_to_msg_id_ = m.reply_to_id;
             if (font_small_) ImGui::PopFont();
@@ -6218,7 +6218,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 if (!link.empty() && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) ctx_menu_link_ = link;
                 if (!revealed && link.empty() && ImGui::IsItemHovered()) {
                     ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                    ImGui::SetTooltip("Clique para ver o spoiler");
+                    icons::ShowItemTooltip("Clique para ver o spoiler");
                     if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                         if (revealed_spoilers_.size() > 500) revealed_spoilers_.clear();
                         revealed_spoilers_.insert(m.id);
@@ -8139,7 +8139,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             dl->AddCircleFilled(ic, S(13.0f), WithAlpha(kColRailBg, 230), 24);
             DrawPhoneGlyph(dl, ic, S(15.0f), kColTextSecondary, WithAlpha(kColRailBg, 255));
             if (ImGui::IsMouseHoveringRect(ImVec2(ic.x - S(13.0f), ic.y - S(13.0f)), ImVec2(ic.x + S(13.0f), ic.y + S(13.0f)))) {
-                ImGui::SetTooltip("Na call pelo celular");
+                icons::ShowTooltip("Na call pelo celular");
             }
         }
 

@@ -364,9 +364,9 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
             }
             if (hov) {
                 ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                const std::string hk_line = hk_vk > 0 ? ("\nAtalho: " + VirtualKeyName(hk_vk)) : std::string{};
-                ImGui::SetTooltip("%s%s%s%s\nClique direito: ouvir só pra você ou criar atalho", t.label.c_str(),
-                                  t.tooltip.empty() ? "" : "\n", t.tooltip.c_str(), hk_line.c_str());
+                const std::string sub = (t.tooltip.empty() ? std::string{} : t.tooltip + "\n") +
+                                        "Clique direito: ouvir só pra você ou criar atalho";
+                icons::ShowItemTooltip(t.label.c_str(), sub.c_str(), hk_vk > 0 ? VirtualKeyName(hk_vk).c_str() : nullptr);
             }
             if (clicked) {
                 const std::string why = core_->PlaySoundboard(gid, t.key);

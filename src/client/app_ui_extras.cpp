@@ -125,7 +125,7 @@ void AppUI::RenderBotNowPlayingCard(const PeerInfo& bot, const ClientSnapshot& s
     const std::string title = bot.np_title.empty() ? std::string("Carregando...") : bot.np_title;
     const float inner = w - S(16.0f);
     ImGui::TextUnformatted(TruncateToWidth(title, inner).c_str());
-    if (ImGui::IsItemHovered() && ImGui::CalcTextSize(title.c_str()).x > inner) ImGui::SetTooltip("%s", title.c_str());
+    if (ImGui::IsItemHovered() && ImGui::CalcTextSize(title.c_str()).x > inner) icons::ShowItemTooltip(title.c_str());
     if (font_small_) ImGui::PushFont(font_small_);
     std::string sub = bot.np_by.empty() ? std::string{} : ("pedido por " + bot.np_by);
     if (bot.np_queue > 0) sub += (sub.empty() ? "" : " · ") + std::to_string(bot.np_queue) + " na fila";
@@ -180,7 +180,7 @@ void AppUI::RenderCallPingButton() {
     ImGui::PopStyleColor(3);
     if (ImGui::IsItemHovered()) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        ImGui::SetTooltip("Avisa quem está online e fora da call (uma vez a cada 2 minutos)");
+        icons::ShowItemTooltip("Avisa quem está online e fora da call (uma vez a cada 2 minutos)");
     }
     if (font_small_) ImGui::PopFont();
 }
