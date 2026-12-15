@@ -2,6 +2,7 @@
 // Rodam junto com a suíte toda ou com --audio-only.
 
 #include "audio/audio_dsp.hpp"
+#include "audio/voice_note.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -47,11 +48,26 @@ void TestSoftClip() {
            "SoftClipSample: NaN/infinito viram silêncio");
 }
 
+void TestVoiceNoteLoudPeaks() {
+    // Mensagem de voz com picos de 0,95: o limitador não pode derrubar o pico para ~0,70
+    std::vector<float> pcm(static_cast<size_t>(kAudioSampleRate) / 2);
+    for (size_t i = 0; i < pcm.size(); ++i) {
+        pcm[i] = 0.95f * static_cast<float>(std::sin(2.0 * 3.14159265358979 * 100.0 * static_cast<double>(i) / kAudioSampleRate));
+    }
+    std::vector<uint8_t> wav;
+    DecodedVoiceNote dec;
+    const bool ok = EncodeVoiceNoteWav24k(pcm.data(), pcm.size(), wav) && DecodeVoiceNoteWav(wav.data(), wav.size(), dec);
+    float peak = 0.0f;
+    for (float v : dec.pcm_48k_mono) peak = std::fmax(peak, std::fabs(v));
+    MCHECK(ok && peak > 0.93f && peak < 1.0f, "Mensagem de voz: pico de 0,95 sai suave perto de 0,95, sem degrau");
+}
+
 } // namespace
 
 int RunMidiaTests() {
     std::printf("\n=== Mídia: áudio e vídeo sem hardware ===\n");
     g_midia_failures = 0;
     TestSoftClip();
+    TestVoiceNoteLoudPeaks();
     return g_midia_failures;
 }
