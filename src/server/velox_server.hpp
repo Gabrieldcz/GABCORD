@@ -432,6 +432,7 @@ private:
     SupabaseAuthResult VerifySupabaseTokenCached(const AuthServerConfig& cfg, const std::string& token);
     std::mutex sb_token_cache_mtx_;
     std::unordered_map<std::string, SbTokenCacheEntry> sb_token_cache_;
+    std::unordered_map<std::string, uint64_t> sb_refused_until_; // tokens que o Supabase acabou de recusar (1 min)
     std::string update_manifest_path_;
     // Cache do update.json (relido só quando o arquivo muda)
     nlohmann::json LoadUpdateManifest();

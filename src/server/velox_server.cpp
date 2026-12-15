@@ -3436,6 +3436,15 @@ SupabaseAuthResult VeloxServer::VerifySupabaseTokenCached(const AuthServerConfig
     uint64_t verified_at = 0, expires_at = 0;
     {
         std::lock_guard<std::mutex> lk(sb_token_cache_mtx_);
+        if (auto rit = sb_refused_until_.find(key); rit != sb_refused_until_.end()) {
+            if (now < rit->second) {
+                SupabaseAuthResult no{};
+                no.http_status = 401;
+                no.error = "Token recusado há pouco.";
+                return no;
+            }
+            sb_refused_until_.erase(rit);
+        }
         auto it = sb_token_cache_.find(key);
         if (it != sb_token_cache_.end()) {
             if (now >= it->second.expires_at_ms) {
@@ -3473,10 +3482,13 @@ SupabaseAuthResult VeloxServer::VerifySupabaseTokenCached(const AuthServerConfig
         }
         return cached;
     }
-    if (have) {
-        // O Supabase respondeu que o token não vale mais (ex.: sessão revogada): sai do cache
+    if (!outage) {
+        // O Supabase respondeu que o token não vale (ex.: sessão revogada): sai do cache, e as tentativas seguintes
+        // do app com o mesmo token são recusadas aqui por 1 min, sem outra chamada
         std::lock_guard<std::mutex> lk(sb_token_cache_mtx_);
         sb_token_cache_.erase(key);
+        if (sb_refused_until_.size() >= 1024) sb_refused_until_.clear();
+        sb_refused_until_[key] = now + 60u * 1000u;
     }
     return ver;
 }
