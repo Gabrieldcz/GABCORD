@@ -17,6 +17,11 @@ if(WIN32)
     )
 endif()
 
+# Cada função na sua seção: o ligador joga fora as que ninguém usa (Mbed TLS, Opus e ImGui vêm inteiros)
+if(MINGW)
+    add_compile_options(-ffunction-sections -fdata-sections)
+endif()
+
 include(FetchContent)
 
 # nlohmann/json (compartilhado entre o desktop Windows e o servidor dedicado Linux)
@@ -261,7 +266,8 @@ target_link_libraries(GABCORD PRIVATE
     comdlg32
 )
 if(MINGW)
-    target_link_options(GABCORD PRIVATE -static)
+    # -s tira do executável a tabela de símbolos; os endereços de um [CRASH] se resolvem pelo GABCORD.map
+    target_link_options(GABCORD PRIVATE -static -s -Wl,--gc-sections -Wl,-Map,GABCORD.map)
 endif()
 gabcord_apply_warnings(GABCORD)
 
