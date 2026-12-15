@@ -6978,6 +6978,202 @@ void TestServerLeveza() {
     cleanup();
 }
 
+// ---------------------------------------------------------------------------------------------
+// Quem ainda não atualizou: o app 1.8 do PC e o do Android, quadro por quadro como eles mandam (--server-compat-only)
+
+void TestServerCompat() {
+    std::printf("\n=== Compatibilidade: PC 1.8 e Android no servidor novo ===\n");
+    WinsockGuard wsa;
+    const std::string st_file = "velox_test_compat_state.json";
+    auto cleanup = [&]() {
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(".", ec)) {
+            if (e.path().filename().string().rfind(st_file, 0) == 0) std::filesystem::remove_all(e.path(), ec);
+        }
+    };
+    cleanup();
+    const std::string data_dir_before = GetAppDataDirUtf8();
+    SetAppDataDirForTests((std::filesystem::absolute(st_file + ".dados")).string()); // o arquivo enviado não vai para a pasta do app
+    VeloxServer server;
+    server.SetAuthConfig(AuthServerConfig{});
+    server.SetAllowGuestsForTesting(true);
+    server.SetSingleGuildMode(true);
+    CHECK(server.Start(0, st_file, "Compat"), "Compat: servidor sobe");
+    Endpoint srv;
+    ResolveEndpoint("127.0.0.1", server.UdpPort(), srv, AF_INET);
+
+    auto enter = [&](AudioTestClient& c, const nlohmann::json& hello) {
+        if (!ConnectTls(c.tcp, "127.0.0.1", server.TcpPort(), 3000)) return false;
+        c.tcp.SendJsonFrame(hello);
+        if (!c.WaitType("welcome", 5000, &c.welcome)) return false;
+        c.pid = c.welcome.value("peer_id", 0u);
+        c.tok = c.welcome.value("udp_token", 0u);
+        c.udp.Bind(0);
+        c.udp.SetKey(c.welcome);
+        return c.pid != 0 && UdpHelloBind(c, srv);
+    };
+    AudioTestClient pc, cel;
+    CHECK(enter(pc, {{"type", "hello"}, {"app_version", "1.8.1"}, {"session_token", ""}, {"supabase_access_token", ""}, {"handle", "ana"},
+                     {"username", "Ana"}, {"accent_color", 0x5865F2}, {"banner_color", 0x5865F2}, {"custom_status", ""}, {"bio", ""},
+                     {"avatar_hash", ""}, {"banner_hash", ""}, {"presence", 0}, {"protocol_version", 1}}),
+          "Compat: PC 1.8 entra e o UDP responde");
+    CHECK(enter(cel, {{"type", "hello"}, {"username", "Beto"}, {"handle", "beto"}, {"app_version", "1.0.1-android"},
+                      {"platform", "android"}, {"device_id", "aparelho-1"}, {"session_token", ""}, {"presence", 0}}),
+          "Compat: Android entra e o UDP responde");
+    uint64_t gid = 0, text = 0, voice = 0;
+    for (const auto& ch : cel.welcome["guilds"][0]["channels"]) {
+        (ch.value("type", 0) == 0 ? text : voice) = ch.value("id", uint64_t{0});
+    }
+    gid = cel.welcome["guilds"][0].value("id", uint64_t{0});
+
+    auto chat = [](const std::string& txt) {
+        return [txt](const nlohmann::json& m) {
+            return m.value("type", std::string{}) == "chat_message" && m["message"].value("content", std::string{}) == txt;
+        };
+    };
+    auto history = [&](AudioTestClient& c, int limit, uint64_t before, int want) { // lê todos os pedaços da resposta
+        c.tcp.SendJsonFrame({{"type", "fetch_history"}, {"guild_id", gid}, {"channel_id", text}, {"limit", limit}, {"before_id", before}, {"merge", false}});
+        std::vector<uint64_t> ids;
+        nlohmann::json h;
+        while (static_cast<int>(ids.size()) < want && c.WaitType("chat_history", 3000, &h)) {
+            for (const auto& m : h["messages"]) ids.push_back(m.value("id", uint64_t{0}));
+        }
+        return ids;
+    };
+
+    // Mensagens e histórico
+    {
+        bool all = true;
+        for (int i = 0; i < 30; ++i) {
+            AudioTestClient& from = i % 2 ? cel : pc;
+            AudioTestClient& to = i % 2 ? pc : cel;
+            from.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", text}, {"content", "msg " + std::to_string(i)}, {"reply_to_id", 0}});
+            all = to.WaitFor(chat("msg " + std::to_string(i)), 3000) && all;
+        }
+        CHECK(all, "Compat: mensagens nos dois sentidos");
+        const auto last = history(cel, 10, 0, 10);
+        const auto older = last.empty() ? std::vector<uint64_t>{} : history(pc, 10, *std::min_element(last.begin(), last.end()), 10);
+        CHECK(last.size() == 10 && older.size() == 10 &&
+                  *std::max_element(older.begin(), older.end()) < *std::min_element(last.begin(), last.end()),
+              "Compat: histórico novo e rolando para cima");
+    }
+
+    // Arquivo: o celular manda (client_req_id é número), o PC baixa
+    {
+        auto stream = [&](const std::string& token, uint8_t way, TcpSocket& s) {
+            uint8_t hdr[72]{};
+            const uint32_t magic = kTcpFileMagic;
+            std::memcpy(hdr, &magic, 4);
+            hdr[4] = way;
+            std::memcpy(hdr + 8, token.data(), std::min<size_t>(64, token.size()));
+            return token.size() == 64 && ConnectTls(s, "127.0.0.1", server.TcpPort(), 3000) && s.SendAll(hdr, sizeof(hdr));
+        };
+        std::string data(300000, '\0');
+        for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<char>((i * 31) >> 3);
+        cel.tcp.SendJsonFrame({{"type", "file_upload_init"}, {"client_req_id", 7}, {"guild_id", gid}, {"channel_id", text}, {"size_bytes", data.size()},
+                               {"filename", "foto.png"}, {"mime_type", "image/png"}, {"caption", "olha isso"}, {"is_image", true}, {"is_gif", false},
+                               {"thumb_hash", ""}, {"thumb_b64", ""}});
+        nlohmann::json r, m;
+        TcpSocket up, down;
+        uint8_t ack[65]{}, head[9]{};
+        const bool sent = cel.WaitType("file_upload_ready", 3000, &r) && r.value("ok", false) && r["client_req_id"] == "7" && stream(r.value("transfer_token", std::string{}), 1, up) &&
+                          up.SendAll(data.data(), data.size()) && up.RecvExact(ack, sizeof(ack), 5000) && ack[0] == 1;
+        const bool posted = pc.WaitFor(chat("olha isso"), 3000, &m) && m["message"]["attachments"].size() == 1 &&
+                            m["message"]["attachments"][0].value("is_image", false);
+        pc.tcp.SendJsonFrame({{"type", "file_download_init"}, {"client_req_id", "a"},
+                              {"file_id", posted ? m["message"]["attachments"][0].value("file_id", std::string{}) : std::string{}}});
+        std::string back(data.size(), '\0');
+        const bool got = pc.WaitType("file_download_ready", 3000, &r) && r.value("ok", false) && stream(r.value("transfer_token", std::string{}), 2, down) &&
+                         down.RecvExact(head, sizeof(head), 5000) && head[0] == 1 && down.RecvExact(back.data(), back.size(), 5000);
+        CHECK(sent && posted && got && back == data, "Compat: arquivo do celular chega igual no PC");
+    }
+
+    // Call: voz, tela e câmera
+    auto is_peer = [](uint32_t pid, const char* field) {
+        return [pid, field](const nlohmann::json& j) {
+            return j.value("type", std::string{}) == "peer_update" && j["peer"].value("id", 0u) == pid && j["peer"].contains(field) &&
+                   (j["peer"][field].is_boolean() ? j["peer"][field].get<bool>() : j["peer"][field].get<uint64_t>() != 0);
+        };
+    };
+    for (AudioTestClient* c : {&pc, &cel}) c->tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", voice}});
+    pc.tcp.SendJsonFrame({{"type", "voice_state"}, {"muted", false}, {"deafened", false}, {"speaking", false}});
+    CHECK(pc.WaitFor(is_peer(cel.pid, "voice_channel_id"), 3000) && cel.WaitFor(is_peer(pc.pid, "voice_channel_id"), 3000),
+          "Compat: os dois entram na call e se veem");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    auto count = [](AudioTestClient& c, const std::function<bool(const uint8_t*, size_t)>& ok, int want) {
+        uint8_t b[1600];
+        Endpoint from;
+        int n = 0;
+        for (const uint32_t t0 = NowSteadyMs(); n < want && NowSteadyMs() - t0 < 3000;) {
+            const int k = c.udp.RecvFrom(b, sizeof(b), from, 100);
+            if (k > 0 && ok(b, static_cast<size_t>(k))) ++n;
+        }
+        return n;
+    };
+    auto voice_ok = [&](AudioTestClient& from, AudioTestClient& to) {
+        const uint8_t opus[80] = {0x78, 1, 2, 3};
+        for (uint32_t i = 1; i <= 20; ++i) {
+            UdpAudioPacketHeader h;
+            h.flags = kAudioFlagSpeaking; h.payload_len = sizeof(opus); h.sender_id = from.pid; h.udp_token = from.tok; h.seq = i;
+            std::vector<uint8_t> p;
+            SerializeUdpAudio(h, opus, sizeof(opus), p);
+            from.udp.SendTo(p.data(), p.size(), srv);
+        }
+        return count(to, [&](const uint8_t* p, size_t n) {
+            UdpAudioPacketHeader h;
+            return p[0] == 4 && DeserializeUdpAudioHeader(p, n, h) && h.sender_id == from.pid && h.payload_len == 80 && p[kUdpAudioHeaderSize] == 0x78;
+        }, 20) == 20;
+    };
+    const bool v1 = voice_ok(pc, cel), v2 = voice_ok(cel, pc);
+    CHECK(v1 && v2, "Compat: voz do PC no celular e do celular no PC");
+
+    auto video_ok = [&](AudioTestClient& from, AudioTestClient& to, uint8_t kind, uint16_t w, uint16_t h) {
+        const std::vector<uint8_t> frame(5000, 0x67);
+        for (uint16_t i = 0; i < 5; ++i) {
+            UdpVideoFragmentHeader v;
+            v.flags = static_cast<uint8_t>(kVideoFlagKeyframe | (i == 4 ? kVideoFlagEndOfFrame : 0));
+            v.kind = kind; v.sender_id = from.pid; v.udp_token = from.tok; v.frame_id = 1; v.frag_index = i; v.frag_count = 5; v.width = w; v.height = h;
+            std::vector<uint8_t> p;
+            SerializeUdpVideoFragment(v, frame.data() + i * 1200, i == 4 ? 200 : 1200, p);
+            from.udp.SendTo(p.data(), p.size(), srv);
+        }
+        return count(to, [&](const uint8_t* p, size_t n) {
+            UdpVideoFragmentHeader v;
+            return p[0] == 6 && DeserializeUdpVideoFragmentHeader(p, n, v) && v.sender_id == from.pid && v.kind == kind && v.width == w && v.height == h;
+        }, 5) == 5;
+    };
+    auto pli_ok = [&](AudioTestClient& viewer, AudioTestClient& streamer, uint8_t flags) { // pedido de quadro-chave chega em quem transmite
+        UdpControlPacket c{UdpPacketType::VideoPli, viewer.pid, viewer.tok, streamer.pid, NowSteadyUs(), flags};
+        uint8_t b[kUdpControlPacketSize];
+        SerializeUdpControl(c, b);
+        viewer.udp.SendTo(b, sizeof(b), srv);
+        return count(streamer, [&](const uint8_t* p, size_t n) { return n >= kUdpControlPacketSize && p[0] == 7 && (p[1] & kPliFlagCamera) == flags; }, 1) == 1;
+    };
+    pc.tcp.SendJsonFrame({{"type", "start_stream"}, {"stream_info", {{"preset", 2}, {"width", 1280}, {"height", 720}, {"fps", 60}, {"bitrate_kbps", 6000},
+                          {"codec", 1}, {"capture_system_audio", false}, {"monitor_index", 0}, {"local_preview", false}}}});
+    const bool live = cel.WaitFor(is_peer(pc.pid, "streaming"), 3000);
+    cel.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", pc.pid}});
+    cel.tcp.SendJsonFrame({{"type", "request_keyframe"}, {"streamer_id", pc.pid}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const bool pli = pli_ok(cel, pc, 0);
+    CHECK(live && pli && video_ok(pc, cel, kVideoKindScreen, 1280, 720), "Compat: celular assiste a tela do PC e o pedido de quadro-chave chega");
+
+    cel.tcp.SendJsonFrame({{"type", "camera_state"}, {"on", true}});
+    const bool cam = pc.WaitFor(is_peer(cel.pid, "camera_on"), 3000);
+    pc.tcp.SendJsonFrame({{"type", "camera_view"}, {"enabled", true}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const bool cam_pli = pli_ok(pc, cel, kPliFlagCamera);
+    CHECK(cam && cam_pli && video_ok(cel, pc, kVideoKindCamera, 480, 640), "Compat: PC vê a câmera do celular e pede quadro-chave dela");
+
+    cel.tcp.SendJsonFrame({{"type", "leave_voice"}});
+    CHECK(pc.WaitFor([&](const nlohmann::json& j) { return j.value("type", std::string{}) == "peer_update" && j["peer"].value("id", 0u) == cel.pid &&
+                                                            j["peer"].value("voice_channel_id", uint64_t{1}) == 0; }, 3000),
+          "Compat: sair da call aparece para o outro");
+    server.Stop();
+    SetAppDataDirForTests(data_dir_before);
+    cleanup();
+}
+
 } // namespace
 
 int RunRecursosTests(); // tests/recursos_tests.cpp
@@ -7496,6 +7692,12 @@ int main(int argc, char** argv) {
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "SERVIDOR LEVE OK" : "SERVIDOR LEVE COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
     }
+    if (argc >= 2 && std::string(argv[1]) == "--server-compat-only") {
+        TestServerCompat();
+        CoUninitialize();
+        std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "SERVIDOR OK" : "SERVIDOR COM FALHAS", g_failures);
+        return (g_failures == 0) ? 0 : 1;
+    }
     if (argc >= 2 && std::string(argv[1]) == "--v2-only") {
         TestV2OptimizationsRosterAndChatFeatures();
         CoUninitialize();
@@ -7563,6 +7765,7 @@ int main(int argc, char** argv) {
     TestServerReviewHardening();
     TestServerRev2();
     TestServerLeveza();
+    TestServerCompat();
     TestMobileDualSession();
     TestScreenShareCursor();
     g_failures += RunRecursosTests();

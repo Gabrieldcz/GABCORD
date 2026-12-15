@@ -56,6 +56,14 @@ double ControlMessageCost(const std::string& type) {
     return 0.0;
 }
 
+// O PC manda o número do pedido de arquivo como texto; o app do Android, como número. Só o texto era aceito, e o pedido do
+// celular sumia sem resposta: não dava para mandar nem baixar arquivo. Volta sempre como texto (o Android entende os dois)
+std::string ClientReqId(const nlohmann::json& msg) {
+    const auto it = msg.find("client_req_id");
+    if (it == msg.end()) return {};
+    return it->is_string() ? it->get<std::string>() : it->is_number_integer() ? it->dump() : std::string{};
+}
+
 // Cada um destes vira aviso para todo mundo (ou quadro-chave no streamer) e eram de graça: alternar "falando" em loop
 // fazia a VM mandar milhares de avisos por segundo. Balde próprio: baixar histórico e imagens nunca atrapalha a call
 bool IsCallControlMessage(const std::string& type) {
@@ -4675,7 +4683,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     }
 
     if (type == "file_upload_init") {
-        std::string req_id = msg.value("client_req_id", std::string{});
+        std::string req_id = ClientReqId(msg);
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         uint64_t size_bytes = msg.value("size_bytes", uint64_t{0});
@@ -4776,7 +4784,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     }
 
     if (type == "file_download_init") {
-        std::string req_id = msg.value("client_req_id", std::string{});
+        std::string req_id = ClientReqId(msg);
         std::string file_id = SanitizeMediaHash(msg.value("file_id", std::string{}));
 
         auto fail = [&](const std::string& err) {
