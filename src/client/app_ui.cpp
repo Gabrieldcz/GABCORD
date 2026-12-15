@@ -3098,6 +3098,11 @@ void AppUI::Render() {
     // Sincroniza o congelamento de GIF em modo econômico e atualiza sozinho as listas de dispositivos de áudio no hot-plug USB/Bluetooth
     // Com o jogo aberto e o GABCORD na frente, tudo volta ao normal: GIF anda, sombras e anel de quem fala aparecem
     const bool em_uso = hwnd_ && GetForegroundWindow() == hwnd_;
+    if (hwnd_ && !em_uso) {
+        // Saiu do app gravando um atalho: sem isto, a primeira letra digitada na outra janela virava o atalho
+        capturing_ptt_key_ = capturing_mute_key_ = capturing_deafen_key_ = capturing_leave_key_ = false;
+        sb_capture_key_.clear();
+    }
     modo_leve_ui_ = core_->ModoLeveAtivo(em_uso);
     media_cache_.SetFreezeAnimations(modo_leve_ui_);
     g_sem_sombras = modo_leve_ui_;
