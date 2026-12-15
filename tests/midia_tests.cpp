@@ -202,6 +202,25 @@ void TestSoundCueBurstDoesNotStack() {
     MCHECK(frames_left + 4u * kAudioFrameSamples > total, "Sons da call: aviso repetido depois de 60 ms toca de novo");
 }
 
+void TestGainRamp() {
+    // Volume de 0,2 para 1,5 num quadro: sem degrau entre amostras vizinhas, termina no ganho novo
+    const size_t n = static_cast<size_t>(kAudioFrameSamples);
+    std::vector<float> src(n, 0.5f);
+    std::vector<float> dst(n * 2, 0.0f);
+    AddStereoWithGainRamp(dst.data(), src.data(), n, 1, 0.2f, 1.5f);
+    float max_step = 0.0f;
+    for (size_t i = 1; i < n; ++i) max_step = std::fmax(max_step, std::fabs(dst[i * 2] - dst[(i - 1) * 2]));
+    MCHECK(max_step < 0.01f && std::fabs(dst[(n - 1) * 2] - 0.75f) < 1e-3f && dst[1] == dst[0],
+           "Volume por pessoa: mudança vira rampa dentro do quadro e chega no valor novo");
+    // Estéreo mantém os canais separados
+    std::vector<float> st(n * 2);
+    for (size_t i = 0; i < n; ++i) { st[i * 2] = 0.4f; st[i * 2 + 1] = -0.4f; }
+    std::fill(dst.begin(), dst.end(), 0.0f);
+    AddStereoWithGainRamp(dst.data(), st.data(), n, 2, 1.0f, 1.0f);
+    MCHECK(std::fabs(dst[10] - 0.4f) < 1e-6f && std::fabs(dst[11] + 0.4f) < 1e-6f,
+           "Volume por pessoa: rampa em áudio estéreo preserva esquerda e direita");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -214,5 +233,6 @@ int RunMidiaTests() {
     TestEncoderReopenCycles();
     TestSoftwareEncoderKeyframes();
     TestSoundCueBurstDoesNotStack();
+    TestGainRamp();
     return g_midia_failures;
 }

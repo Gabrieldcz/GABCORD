@@ -162,6 +162,7 @@ private:
         int consecutive_missing = 0;
         uint32_t last_rx_ms = 0;
         float volume = 1.0f;
+        float applied_volume = 0.0f; // volume usado no último quadro (a mudança vira rampa, sem estalo)
         bool local_mute = false;
     };
 

@@ -18,6 +18,26 @@ constexpr int kAudioFrameSamples = 960; // 20 ms a 48 kHz (= 2 quadros RNNoise d
 // Saturação suave sem degrau: passa reto até 'knee' e, acima disso, uma curva tanh que encosta em 'ceiling'.
 // A curva começa com a mesma inclinação da reta, então não há salto nem "quina" no joelho
 // (o antigo knee * tanh(s / knee) pulava de 0,90 para 0,69 logo acima do limiar e distorcia os picos).
+// Soma 'src' (mono ou estéreo intercalado) no 'dst_stereo' com o ganho indo de g0 a g1 ao longo do quadro.
+// Mudar o volume de alguém de uma vez criava um degrau na onda (estalo/"zíper" ao arrastar o controle).
+inline void AddStereoWithGainRamp(float* dst_stereo, const float* src, size_t frames, int src_channels, float g0,
+                                  float g1) {
+    if (!dst_stereo || !src || frames == 0) return;
+    const float step = (g1 - g0) / static_cast<float>(frames);
+    float g = g0;
+    for (size_t i = 0; i < frames; ++i) {
+        g += step;
+        if (src_channels == 2) {
+            dst_stereo[i * 2] += src[i * 2] * g;
+            dst_stereo[i * 2 + 1] += src[i * 2 + 1] * g;
+        } else {
+            const float s = src[i] * g;
+            dst_stereo[i * 2] += s;
+            dst_stereo[i * 2 + 1] += s;
+        }
+    }
+}
+
 inline float SoftClipSample(float s, float knee, float ceiling) {
     if (!std::isfinite(s)) return 0.0f;
     const float a = std::fabs(s);

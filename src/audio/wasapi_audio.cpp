@@ -1783,7 +1783,10 @@ void AudioEngine::RenderLoop() {
                 // 1. Mixa todos os peers de voz ativos (com colchão adaptativo de jitter por talkspurt + lookahead do FEC in-band do Opus!)
                 for (auto& [pid, st] : peer_streams_) {
                     if (!st || st->local_mute || st->volume <= 0.001f) {
-                        if (st) st->jitter_buf.clear();
+                        if (st) {
+                            st->jitter_buf.clear();
+                            st->applied_volume = 0.0f; // ao desmutar a pessoa, a voz entra em rampa
+                        }
                         continue;
                     }
                     if (!st->seq_init) continue;
@@ -1817,20 +1820,16 @@ void AudioEngine::RenderLoop() {
 
                     if (decoded == kAudioFrameSamples) {
                         frame_had_audio = true;
+                        // Volume novo entra em rampa de 20 ms (arrastar o controle de volume da pessoa estalava)
                         const float v = st->volume;
-                        if (peer_stereo) {
-                            for (int i = 0; i < kAudioFrameSamples * 2; ++i) mix_stereo[i] += decode_stereo[i] * v;
-                        } else {
-                            for (int i = 0; i < kAudioFrameSamples; ++i) {
-                                float s = decode_mono[i] * v;
-                                mix_stereo[i * 2] += s;
-                                mix_stereo[i * 2 + 1] += s;
-                            }
-                        }
+                        AddStereoWithGainRamp(mix_stereo.data(), dec_buf, kAudioFrameSamples, peer_stereo ? 2 : 1,
+                                              st->applied_volume, v);
+                        st->applied_volume = v;
                     }
                 }
 
                 // 2. Mixa o áudio estéreo do compartilhamento de tela assistido (com prebuffer adaptativo + lookahead do FEC in-band do Opus!)
+                if (remote_stream_audio_ && stream_vol <= 0.001f) remote_stream_audio_->applied_volume = 0.0f;
                 if (remote_stream_audio_ && stream_vol > 0.001f && remote_stream_audio_->seq_init) {
                     auto& st = *remote_stream_audio_;
                     bool ready = true;
@@ -1848,9 +1847,9 @@ void AudioEngine::RenderLoop() {
                         const int decoded = DecodeJitterFrame(st, decode_stereo.data(), target_prebuf, 1500u, now_ms);
                         if (decoded == kAudioFrameSamples) {
                             frame_had_audio = true;
-                            for (int i = 0; i < kAudioFrameSamples * 2; ++i) {
-                                mix_stereo[i] += decode_stereo[i] * stream_vol;
-                            }
+                            AddStereoWithGainRamp(mix_stereo.data(), decode_stereo.data(), kAudioFrameSamples, 2,
+                                                  st.applied_volume, stream_vol);
+                            st.applied_volume = stream_vol;
                         }
                     }
                 }
