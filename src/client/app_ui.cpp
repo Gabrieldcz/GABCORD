@@ -9001,6 +9001,11 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             ImVec2 rp = ImGui::GetCursorScreenPos();
             ImVec2 rsz(nav_w - S(20.0f), S(40.0f));
             if (ImGui::InvisibleButton("##cfg_nav_row", rsz)) {
+                if (settings_section_ != i) {
+                    // Gravação de atalho só roda na própria aba: trocar de aba no meio deixava a gravação presa
+                    // (ESC não fechava mais as configurações e a primeira tecla na volta virava o atalho)
+                    capturing_ptt_key_ = capturing_mute_key_ = capturing_deafen_key_ = capturing_leave_key_ = false;
+                }
                 settings_section_ = i;
             }
             bool hov = ImGui::IsItemHovered();
