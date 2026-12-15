@@ -341,7 +341,8 @@ private:
     static constexpr size_t kMaxPendingDownloadsPerSession = 32;
     void LoadState();
     bool ApplyStateJson(const nlohmann::json& root);
-    std::string BuildStateJsonStringLocked() const;
+    nlohmann::json BuildStateJsonLocked() const;
+    static std::string DumpStateJson(const nlohmann::json& root);
     // Pede a gravação do estado logo (feita fora da trava pela thread de manutenção)
     void SaveStateLocked();
     void SaveStateNowLocked(); // síncrona: subida e desligamento

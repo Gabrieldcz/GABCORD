@@ -939,7 +939,7 @@ bool VeloxServer::ApplyStateJson(const nlohmann::json& root) {
     }
 }
 
-std::string VeloxServer::BuildStateJsonStringLocked() const {
+nlohmann::json VeloxServer::BuildStateJsonLocked() const {
     nlohmann::json root;
     root["next_guild_id"] = next_guild_id_;
     root["next_channel_id"] = next_channel_id_;
@@ -988,7 +988,10 @@ std::string VeloxServer::BuildStateJsonStringLocked() const {
         for (const auto& [code, rev] : guild_cloud_revs_) revs[code] = rev;
         root["guild_cloud_revs"] = std::move(revs);
     }
+    return root;
+}
 
+std::string VeloxServer::DumpStateJson(const nlohmann::json& root) {
     // JSON compacto corta ~40% do tamanho do arquivo de estado e da CPU de serialização em relação a dump(2).
     // UTF-8 inválido vira U+FFFD em vez de lançar exceção (senão o estado nunca mais seria salvo)
     return root.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
@@ -1006,7 +1009,7 @@ void VeloxServer::SaveStateNowLocked() {
     // Gravação síncrona: só na subida e no desligamento
     if (state_file_.empty()) return;
     try {
-        std::string payload = BuildStateJsonStringLocked();
+        std::string payload = DumpStateJson(BuildStateJsonLocked());
         state_dirty_ = false;
         state_flush_asap_ = false;
         if (!WriteStateFileToDisk(state_file_, payload)) {
@@ -1041,7 +1044,7 @@ void VeloxServer::MarkStateDirtyLocked() {
 
 void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
     if (state_file_.empty()) return;
-    std::string payload;
+    nlohmann::json root;
     std::string target_file;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
@@ -1049,7 +1052,7 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
         const uint32_t now_ms = NowSteadyMs();
         if (!force && !state_flush_asap_ && (now_ms - state_dirty_since_ms_) < 1500u) return;
         try {
-            payload = BuildStateJsonStringLocked();
+            root = BuildStateJsonLocked();
             target_file = state_file_;
             state_dirty_ = false;
             state_flush_asap_ = false;
@@ -1061,8 +1064,15 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
             return;
         }
     }
-    // Faz a gravação atômica em disco totalmente FORA de state_mtx_ para chat e controle nunca travarem!
-    if (!target_file.empty() && !payload.empty() && !WriteStateFileToDisk(target_file, payload)) {
+    // Vira texto e vai para o disco totalmente FORA de state_mtx_ para chat e controle nunca travarem!
+    std::string payload;
+    try {
+        payload = DumpStateJson(root);
+    } catch (const std::exception&) {
+        payload.clear(); // sem memória agora: continua sujo e tenta de novo, sem derrubar o servidor
+    }
+    root = nullptr; // a árvore ocupa várias vezes o tamanho do texto: solta antes de gravar
+    if (payload.empty() || !WriteStateFileToDisk(target_file, payload)) {
         std::lock_guard<std::mutex> lk(state_mtx_);
         MarkStateDirtyLocked(); // continua sujo: tenta de novo daqui a 1,5 s
         if (ShouldNotifyLegacyClient("log:state-write", 60u * 1000u)) {
