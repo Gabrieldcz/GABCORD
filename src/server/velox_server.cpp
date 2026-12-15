@@ -2160,7 +2160,10 @@ void VeloxServer::AcceptLoop() {
     while (running_.load()) {
         TcpSocket client_sock;
         Endpoint ep;
-        if (!tcp_listener_.Accept(client_sock, &ep, 100)) {
+        const bool accepted = tcp_listener_.Accept(client_sock, &ep, 100);
+        // Manutenção roda a cada volta, com ou sem conexão nova (antes só quando o Accept dava tempo esgotado:
+        // com conexões chegando sem parar, o estado nunca era gravado e as threads encerradas não eram recolhidas)
+        {
             const uint32_t now_ms = NowSteadyMs();
             if (now_ms - last_keepalive_ms >= 12u * 3600u * 1000u) {
                 last_keepalive_ms = now_ms;
@@ -2187,8 +2190,8 @@ void VeloxServer::AcceptLoop() {
             }
             // Gravação do estado fora da trava (pedidos "já" saem em até ~100 ms; o resto com 1,5 s de atraso)
             FlushDeferredStateIfNeeded(false);
-            continue;
         }
+        if (!accepted) continue;
         if (!running_.load()) break;
 
         auto cw = std::make_shared<ConnectionWorker>();

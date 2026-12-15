@@ -6247,10 +6247,39 @@ void TestServerRev2() {
                 return m.value("type", std::string{}) == "stream_viewers" && m.value("count", 99u) == 1;
             }, 3000);
             CHECK(two && one, "Rev2: espectador tirado da call pelo moderador sai da contagem do streamer");
+            c.tcp.SendJsonFrame({{"type", "leave_voice"}});
+            c.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", 0}});
             own.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", 0}});
             b.tcp.SendJsonFrame({{"type", "stop_stream"}});
             b.tcp.SendJsonFrame({{"type", "leave_voice"}});
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
+
+        // 9. Com conexões chegando sem parar, o estado continua sendo gravado no disco
+        {
+            std::atomic<bool> flood{true};
+            std::atomic<int> conns{0};
+            const uint16_t port = server.TcpPort();
+            std::thread th([&] {
+                while (flood.load()) {
+                    TcpSocket t;
+                    if (t.Connect("127.0.0.1", port, 500)) conns.fetch_add(1);
+                    t.Close();
+                }
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            own.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "gravado na enxurrada"}});
+            bool saved = false;
+            for (int i = 0; i < 40 && !saved; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                std::ifstream f(st_file, std::ios::binary);
+                const std::string body((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                saved = body.find("gravado na enxurrada") != std::string::npos;
+            }
+            flood.store(false);
+            th.join();
+            std::printf("  %d conexões durante o teste de gravação\n", conns.load());
+            CHECK(saved, "Rev2: estado é gravado mesmo com conexões chegando sem parar");
         }
 
         server.Stop();
