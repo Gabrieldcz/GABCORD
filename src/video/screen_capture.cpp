@@ -126,6 +126,13 @@ bool ScreenCapture::Init(int monitor_index) {
         mt->SetMultithreadProtected(TRUE);
         mt->Release();
     }
+    // Jogo com a GPU em 100%: copiar e converter a tela leva fração de ms, mas na fila comum esperava o quadro
+    // inteiro do jogo e a transmissão caía para poucos fps. Este dispositivo só faz isso, então pode passar na frente.
+    IDXGIDevice* gpu_dev = nullptr;
+    if (SUCCEEDED(device_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&gpu_dev))) && gpu_dev) {
+        gpu_dev->SetGPUThreadPriority(5);
+        gpu_dev->Release();
+    }
 
     if (!InitDuplicationOnly()) {
         Shutdown();
