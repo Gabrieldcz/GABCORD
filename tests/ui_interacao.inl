@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdarg>
+#include <set>
 
 namespace {
 
@@ -32,6 +33,7 @@ struct ItemVisto {
 };
 
 std::vector<ItemVisto> g_itens; // os do quadro atual
+std::set<std::string> g_erros_imgui; // uso errado do ImGui que ele mesmo denuncia (opção inválida, Begin sem End...)
 int g_falhas_ui = 0;
 
 #define UCHECK(cond, msg) do { \
@@ -109,6 +111,12 @@ struct UiVitrine::Sessao {
         if (conectado) Conecta();
         io.AddMousePosEvent(-1000.0f, -1000.0f);
         ig->TestEngineHookItems = true;
+        ig->ErrorCallback = [](ImGuiContext* ctx, void*, const char* msg) {
+            if (g_erros_imgui.insert((ctx->CurrentWindow ? ctx->CurrentWindow->Name : "") + std::string(": ") + msg).second) {
+                std::fprintf(stderr, "  erro do ImGui em %s: %s\n", ctx->CurrentWindow ? ctx->CurrentWindow->Name : "?", msg);
+            }
+        };
+        ig->IO.ConfigErrorRecoveryEnableAssert = false;
         Quadros(10);
         Recebe();
         recebidas.clear();
@@ -615,11 +623,21 @@ int UiVitrine::TestaInteracao(Alvo& a) {
             UCHECK(mudos.empty(), ("Dica em todo botão de ícone (" + nome + "):" + mudos).c_str());
         }
     }
+    // Todas as cenas com o mouse passando por cima de tudo: nada pode reclamar dentro do ImGui
+    for (const auto& c : Cenas()) {
+        Sessao s(a, c, 1.0f, std::strncmp(c.nome, "login", 5) != 0);
+        s.Quadros(5);
+        const std::vector<ItemVisto> itens = g_itens;
+        std::set<std::string> vistos;
+        for (const ItemVisto& it : itens) {
+            if (it.NaTela() && vistos.insert(it.janela + it.nome).second) s.VaiPara(Sessao::Centro(it));
+        }
+    }
+    UCHECK(g_erros_imgui.empty(), "Mouse por cima de tudo em todas as cenas: nenhum erro de uso do ImGui");
     return g_falhas_ui;
 }
 
 } // namespace velox
-
 // Chamado pelo main dos testes (e por --ui-testes); devolve quantas falhas teve
 int RunInterfaceTests() {
     using namespace velox;

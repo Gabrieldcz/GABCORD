@@ -155,8 +155,8 @@ void AppUI::RenderBotNowPlayingCard(const PeerInfo& bot, const ClientSnapshot& s
         bot_vol_drag_ = -1; // o servidor confirmou (ou não respondeu): volta a seguir o volume dele
     }
     ImGui::EndDisabled();
-    if (!can_ctl && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_ChildWindows)) {
-        ImGui::SetTooltip("Entre na call do GABBOT para controlar a música");
+    if (!can_ctl && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
+        icons::ShowTooltip("Entre na call do GABBOT para controlar a música");
     }
     ImGui::EndChild();
     ImGui::PopStyleVar(2);
