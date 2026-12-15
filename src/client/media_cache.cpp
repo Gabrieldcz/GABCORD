@@ -614,6 +614,73 @@ bool ExtractClipboardAttachments(HWND owner, std::vector<std::string>& out_utf8_
     return false;
 }
 
+std::vector<uint8_t> ImageBytesToDib(const uint8_t* bytes, size_t len) {
+    ComPtr<IWICImagingFactory> factory;
+    if (!bytes || len == 0 ||
+        FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.Put()))) || !factory) {
+        return {};
+    }
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICFormatConverter> conv;
+    UINT w = 0, h = 0;
+    if (FAILED(factory->CreateStream(stream.Put())) ||
+        FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(bytes), static_cast<DWORD>(len))) ||
+        FAILED(factory->CreateDecoderFromStream(stream.p, nullptr, WICDecodeMetadataCacheOnDemand, decoder.Put())) ||
+        FAILED(decoder->GetFrame(0, frame.Put())) || FAILED(factory->CreateFormatConverter(conv.Put())) ||
+        FAILED(conv->Initialize(frame.p, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)) ||
+        FAILED(conv->GetSize(&w, &h)) || w == 0 || h == 0 || w > 8192 || h > 8192) {
+        return {};
+    }
+    const size_t stride = static_cast<size_t>(w) * 4u;
+    std::vector<uint8_t> px(stride * h);
+    if (FAILED(conv->CopyPixels(nullptr, static_cast<UINT>(stride), static_cast<UINT>(px.size()), px.data()))) return {};
+
+    std::vector<uint8_t> dib(sizeof(BITMAPINFOHEADER) + px.size());
+    BITMAPINFOHEADER hdr{};
+    hdr.biSize = sizeof(hdr);
+    hdr.biWidth = static_cast<LONG>(w);
+    hdr.biHeight = static_cast<LONG>(h); // positivo: de baixo para cima, o que todo programa lê
+    hdr.biPlanes = 1;
+    hdr.biBitCount = 32;
+    hdr.biCompression = BI_RGB;
+    hdr.biSizeImage = static_cast<DWORD>(px.size());
+    std::memcpy(dib.data(), &hdr, sizeof(hdr));
+    for (UINT y = 0; y < h; ++y) {
+        const uint8_t* src = px.data() + stride * y;
+        uint8_t* dst = dib.data() + sizeof(hdr) + stride * (h - 1 - y);
+        for (UINT x = 0; x < w; ++x, src += 4, dst += 4) {
+            const uint32_t a = src[3];
+            for (int c = 0; c < 3; ++c) dst[c] = static_cast<uint8_t>((src[c] * a + 255u * (255u - a) + 127u) / 255u);
+            dst[3] = 255;
+        }
+    }
+    return dib;
+}
+
+bool CopyImageToClipboard(HWND owner, const std::string& utf8_path, const std::vector<uint8_t>& fallback_bytes) {
+    std::vector<uint8_t> raw, dib;
+    std::string err;
+    if (!utf8_path.empty() && ReadWholeFileWide(Utf8ToWide(utf8_path), 64u * 1024u * 1024u, raw, err)) {
+        dib = ImageBytesToDib(raw.data(), raw.size());
+    }
+    if (dib.empty()) dib = ImageBytesToDib(fallback_bytes.data(), fallback_bytes.size());
+    if (dib.empty() || !OpenClipboard(owner)) return false;
+    EmptyClipboard();
+    bool ok = false;
+    if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, dib.size())) {
+        if (void* p = GlobalLock(mem)) {
+            std::memcpy(p, dib.data(), dib.size());
+            GlobalUnlock(mem);
+            ok = SetClipboardData(CF_DIB, mem) != nullptr;
+        }
+        if (!ok) GlobalFree(mem);
+    }
+    CloseClipboard();
+    return ok;
+}
+
 bool PrepareChatPreviewForUpload(const std::string& utf8_path, std::vector<uint8_t>& out_bytes) {
     out_bytes.clear();
     std::wstring wpath = Utf8ToWide(utf8_path);

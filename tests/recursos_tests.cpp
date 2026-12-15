@@ -341,6 +341,20 @@ void TestEmojiNames() {
            "Emoji por nome: código, placar e nome que não existe ficam como estão");
 }
 
+void TestImageToDib() {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    // GIF 2x2 de uma cor (a 1ª da paleta, vermelho)
+    const std::vector<uint8_t> gif = {'G', 'I', 'F', '8', '9', 'a', 2, 0, 2, 0, 0x91, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0,
+                                      0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0, 2, 2, 0x84, 0x51, 0, 0x3B};
+    const auto dib = ImageBytesToDib(gif.data(), gif.size());
+    BITMAPINFOHEADER h{};
+    if (dib.size() >= sizeof(h)) std::memcpy(&h, dib.data(), sizeof(h));
+    RCHECK(dib.size() == sizeof(h) + 16 && h.biWidth == 2 && h.biHeight == 2 && h.biBitCount == 32, "Copiar foto: cabeçalho e tamanho");
+    RCHECK(dib.size() > sizeof(h) + 3 && dib[sizeof(h) + 3] == 255, "Copiar foto: sem transparência");
+    RCHECK(ImageBytesToDib(gif.data(), 5).empty() && ImageBytesToDib(nullptr, 0).empty(), "Copiar foto: arquivo estragado não copia nada");
+    if (SUCCEEDED(com)) CoUninitialize();
+}
+
 void TestFullDate() {
     std::tm lt{};
     lt.tm_year = 126; lt.tm_mon = 11; lt.tm_mday = 10; lt.tm_hour = 14; lt.tm_min = 5; lt.tm_isdst = -1;
@@ -737,6 +751,7 @@ int RunRecursosTests() {
     TestChatPreviewCache();
     TestChatTextSelection();
     TestEmojiNames();
+    TestImageToDib();
     TestFullDate();
     TestWrapSelection();
     TestChatTextParse();

@@ -59,6 +59,12 @@ bool SaveFileAsDialog(HWND owner, const std::string& default_filename, std::stri
 // Extrai o print da área de transferência (CF_DIB) ou os arquivos copiados (CF_HDROP) em caminhos prontos para enviar no chat
 bool ExtractClipboardAttachments(HWND owner, std::vector<std::string>& out_utf8_paths);
 
+// Imagem (PNG/JPG/GIF...) no formato que o Windows usa para colar (CF_DIB); de GIF vai o primeiro quadro.
+// Parte transparente vira branco: quase nenhum programa entende transparência nesse formato. Vazio se não abrir.
+std::vector<uint8_t> ImageBytesToDib(const uint8_t* bytes, size_t len);
+// Põe na área de transferência a imagem do arquivo; sem arquivo (ou se ele não abrir), a dos bytes dados
+bool CopyImageToClipboard(HWND owner, const std::string& utf8_path, const std::vector<uint8_t>& fallback_bytes);
+
 // Carrega uma imagem ou GIF animado do disco e prepara bytes compactos prontos para a rede:
 // - GIFs animados: validados e preservados intactos (<= 2.5 MiB)
 // - Imagens estáticas (PNG/JPG/BMP/etc.): recortadas no centro, redimensionadas e codificadas em PNG (~20-90 KB)

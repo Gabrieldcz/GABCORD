@@ -6051,6 +6051,19 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             // Menu do clique direito do anexo (o mesmo na foto e no cartão)
             const auto attachment_menu = [&]() {
                 if (!BeginMenuPopup("##att_ctx", 0)) return;
+                if (att.is_image && !att.thumb_hash.empty() && ImGui::MenuItem("Copiar foto")) {
+                    // Sem baixar, só existe a prévia neste PC; baixada, vai no tamanho original
+                    const std::string full = core_->GetDownloadedFilePath(att.file_id, true);
+                    std::vector<uint8_t> prev;
+                    core_->TryGetMediaBytes(att.thumb_hash, prev);
+                    if (!CopyImageToClipboard(hwnd_, full, prev)) {
+                        ShowToast("Não deu para copiar esta foto.", ToastKind::Error, 2600);
+                    } else if (full.empty()) {
+                        ShowToast("Prévia copiada. Baixe a foto para copiar no tamanho original.", ToastKind::Success, 3200);
+                    } else {
+                        ShowToast("Foto copiada!", ToastKind::Success, 1600);
+                    }
+                }
                 if (ImGui::MenuItem("Baixar (pasta GABCORD)")) {
                     core_->DownloadChatFile(att);
                     ShowToast("Iniciando download: " + att.filename, ToastKind::Info);
