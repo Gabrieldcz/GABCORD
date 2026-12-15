@@ -3,6 +3,7 @@
 
 #include "client/client_config.hpp"
 #include "common/app_version.hpp"
+#include "common/nat_traversal.hpp"
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"
 
@@ -160,6 +161,25 @@ void TestConfigLoadBrokenKeepsCopy() {
     std::filesystem::remove(bad, ec);
 }
 
+void TestInvitePortRange() {
+    InviteLinkData d;
+    NCHECK(DecodeInviteLink("meu.server.com:47890", d) && d.custom_host == "meu.server.com" && d.port == 47890 &&
+               DecodeInviteLink("[2001:db8::1]:5000", d) && d.public_ipv6 == "2001:db8::1" && d.port == 5000 &&
+               DecodeInviteLink("10.0.0.2", d) && d.port == kDefaultPort,
+           "Link: host:porta, [IPv6]:porta e host puro continuam valendo");
+    NCHECK(!DecodeInviteLink("meu.server.com:70000", d) && !DecodeInviteLink("meu.server.com:-1", d) &&
+               !DecodeInviteLink("meu.server.com:0", d) && !DecodeInviteLink("[2001:db8::1]:99999", d) &&
+               !DecodeInviteLink("meu.server.com:12ab", d),
+           "Link: porta fora de 1..65535 é recusada em vez de virar outra porta");
+    InviteLinkData in;
+    in.custom_host = "a.b";
+    in.port = 47999;
+    in.invite_code = "GAB-ABC123";
+    InviteLinkData out;
+    NCHECK(DecodeInviteLink(EncodeInviteLink(in), out) && out.port == 47999 && out.custom_host == "a.b",
+           "Link: gabcord://join/ codificado e lido de volta com a mesma porta");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -173,5 +193,6 @@ int RunNucleoTests() {
     TestSendFrameWithBadUtf8();
     TestConfigSaveWithBadUtf8();
     TestConfigLoadBrokenKeepsCopy();
+    TestInvitePortRange();
     return g_nuc_failures;
 }
