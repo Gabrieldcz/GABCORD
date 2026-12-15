@@ -492,7 +492,12 @@ std::string FormatFullDate(int64_t epoch_ms) {
                                     "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"};
     const std::time_t tt = static_cast<std::time_t>(epoch_ms / 1000);
     std::tm lt{};
-    if (epoch_ms <= 0 || localtime_s(&lt, &tt) != 0) return {};
+    if (epoch_ms <= 0) return {};
+#ifdef _WIN32
+    if (localtime_s(&lt, &tt) != 0) return {};
+#else
+    if (!localtime_r(&tt, &lt)) return {};
+#endif
     char hm[8];
     std::snprintf(hm, sizeof(hm), "%02d:%02d", lt.tm_hour, lt.tm_min);
     return std::string(kDays[lt.tm_wday]) + ", " + std::to_string(lt.tm_mday) + " de " + kMonths[lt.tm_mon] + " de " +

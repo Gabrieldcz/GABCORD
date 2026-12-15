@@ -1,7 +1,6 @@
 #pragma once
 
 #ifdef _WIN32
-#include <atomic>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
@@ -17,6 +16,7 @@ inline constexpr SOCKET INVALID_SOCKET = -1;
 inline constexpr int SOCKET_ERROR = -1;
 #endif
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
