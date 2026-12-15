@@ -1785,6 +1785,10 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
                     OpenProfilePopout(FriendAsPeer(row), false, ImVec2(rp.x + S(260.0f), rp.y), false);
                 }
                 bool hov = ImGui::IsItemHovered();
+                if (BeginMenuPopup("##fr_ctx", 0)) {
+                    RenderPeerContextMenu(FriendAsPeer(row), nullptr, snap, false);
+                    ImGui::EndPopup();
+                }
                 if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                 ImU32 rbg = hov ? kColHoverRow : kColCardBg;
                 dl->AddRectFilled(rp, ImVec2(rp.x + content_w, rp.y + card_h), rbg, S(10.0f));
@@ -8609,6 +8613,34 @@ void AppUI::RenderPeerContextMenu(const PeerInfo& peer, const GuildInfo* active_
     ImGui::Separator();
     if (ImGui::MenuItem("Ver perfil")) {
         OpenProfilePopout(peer, is_self, ImGui::GetIO().MousePos, false);
+    }
+    if (!peer.handle.empty()) {
+        if (!is_self && active_guild && !viewing_friends_ && !viewing_voice_stage_ && selected_text_channel_id_ != 0 &&
+            editing_msg_id_ == 0 && ImGui::MenuItem("Mencionar no chat")) {
+            InsertIntoComposer("@" + peer.handle + " ", true);
+            focus_chat_input_ = true;
+        }
+        if (ImGui::MenuItem("Copiar @usuário")) {
+            ImGui::SetClipboardText(("@" + peer.handle).c_str());
+            ShowToast("@" + peer.handle + " copiado", ToastKind::Success, 1600);
+        }
+    }
+    if (!is_self && peer.account_id != 0 && snap.authenticated) {
+        const auto same = [&](const auto& e) { return e.account_id == peer.account_id; };
+        const auto req = std::find_if(snap.friend_requests.begin(), snap.friend_requests.end(), same);
+        if (std::any_of(snap.friends.begin(), snap.friends.end(), same)) {
+            if (ImGui::MenuItem("Remover amigo")) {
+                const uint64_t fid = peer.account_id;
+                RequestConfirm("Remover amigo", "Remover " + peer.username + " da sua lista de amigos?", "Remover",
+                               [this, fid]() { core_->RemoveFriend(fid); });
+            }
+        } else if (req != snap.friend_requests.end()) {
+            if (req->incoming && ImGui::MenuItem("Aceitar pedido de amizade")) core_->RespondFriendRequest(peer.account_id, true);
+            if (ImGui::MenuItem(req->incoming ? "Recusar pedido de amizade" : "Cancelar pedido de amizade")) core_->RespondFriendRequest(peer.account_id, false);
+        } else if (!peer.handle.empty() && ImGui::MenuItem("Adicionar amigo")) {
+            core_->SendFriendRequest(peer.handle);
+            ShowToast("Enviando pedido de amizade...", ToastKind::Info, 1600);
+        }
     }
     if (!is_self) {
         if (peer.id != 0) {

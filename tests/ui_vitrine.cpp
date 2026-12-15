@@ -989,6 +989,11 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         if (q == 2) v.ui.sb_panel_open_ = true;
     }});
     cs.push_back({"amigos", logado, [](UiVitrine& v, int) { v.ui.viewing_friends_ = true; }});
+    cs.push_back({"amigos-menu", logado, [](UiVitrine& v, int q) { // clique direito num amigo
+        v.ui.viewing_friends_ = true;
+        Mouse(600.0f, 208.0f);
+        if (q == 2 || q == 3) ImGui::GetIO().AddMouseButtonEvent(1, q == 2);
+    }});
     cs.push_back({"amigos-pendentes", logado, [](UiVitrine& v, int) {
         v.ui.viewing_friends_ = true;
         v.ui.friends_tab_ = 2;
