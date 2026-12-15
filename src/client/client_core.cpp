@@ -1,4 +1,5 @@
 #include "client/client_core.hpp"
+#include "client/link_watchdog.hpp"
 #include "client/cloud_poll_policy.hpp"
 #include "client/media_cache.hpp"
 #include "common/app_paths.hpp"
@@ -5392,9 +5393,11 @@ void ClientCore::UdpRecvLoop() {
     uint32_t last_udp_ping_ms = NowSteadyMs();
     uint32_t last_tcp_ka_ms = NowSteadyMs();
     uint32_t last_watch_recovery_ms = 0;
+    LinkWatchdog watchdog;
 
     auto pump_keepalives = [&]() {
         const uint32_t now_ms = NowSteadyMs();
+        if (watchdog.Tick(now_ms)) last_tcp_ka_ms = now_ms - 8000u; // o PC travou: pergunta já se o servidor está aí
         const bool need_udp = (now_ms - last_udp_ping_ms) >= 1000u;
         const bool need_tcp = (now_ms - last_tcp_ka_ms) >= 8000u;
         if (!need_udp && !need_tcp) return;
@@ -5444,7 +5447,7 @@ void ClientCore::UdpRecvLoop() {
         const bool in_relay = relay_mode_.load(std::memory_order_relaxed);
         const uint32_t dead_link_ms = in_relay ? 36000u : 26000u;
         const uint32_t last_rx = last_tcp_rx_ms_.load();
-        if (last_rx != 0 && (now_ms - last_rx) > dead_link_ms) {
+        if (watchdog.Dead(now_ms, last_rx, dead_link_ms)) {
             AppendAppLog("[Client] Dead-link TCP detectado (>" + std::to_string(dead_link_ms / 1000u) +
                          "s sem keepalive_ack) — reiniciando túnel automaticamente.");
             tcp_.Close();

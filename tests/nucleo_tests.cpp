@@ -3,6 +3,7 @@
 
 #include "client/client_config.hpp"
 #include "client/cloud_poll_policy.hpp"
+#include "client/link_watchdog.hpp"
 #include "client/media_cache.hpp"
 #include "common/app_version.hpp"
 #include "common/nat_traversal.hpp"
@@ -361,6 +362,33 @@ void TestNewIncomingRequest() {
            "Amigos: aviso só para pedido recebido que é novo, mesmo quando outro saiu da lista");
 }
 
+void TestLinkWatchdog() {
+    LinkWatchdog w;
+    uint32_t t = 0xFFFFF000u; // passa pela volta do relógio de 32 bits no meio
+    const uint32_t rx = t;
+    bool dead = false;
+    uint32_t el = 0;
+    for (; el < 40000 && !dead; el += 500) {
+        w.Tick(t + el);
+        dead = w.Dead(t + el, rx, 26000);
+    }
+    NCHECK(dead && el > 26000 && el < 27500, "Conexão: silêncio de 26 s com o PC acordado derruba como antes");
+
+    LinkWatchdog s;
+    s.Tick(1000);
+    const bool stalled = s.Tick(41000); // 40 s congelado
+    NCHECK(stalled && !s.Dead(41000, 1000, 26000), "Conexão: PC congelado por 40 s não é conexão morta");
+    uint32_t now = 41000;
+    bool ok = true;
+    for (; now < 50500; now += 500) {
+        s.Tick(now);
+        ok = ok && !s.Dead(now, 1000, 26000);
+    }
+    s.Tick(51500);
+    NCHECK(ok && s.Dead(51500, 1000, 26000) && !s.Dead(51500, 45000, 26000),
+           "Conexão: depois da trava o servidor tem 10 s para responder; se respondeu, segue viva");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -383,5 +411,6 @@ int RunNucleoTests() {
     TestCloudFriendsExpiredToken();
     TestCloudRefreshWithoutProfile();
     TestNewIncomingRequest();
+    TestLinkWatchdog();
     return g_nuc_failures;
 }
