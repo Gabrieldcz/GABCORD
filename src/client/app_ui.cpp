@@ -5391,7 +5391,9 @@ void AppUI::FinishVoiceNote() {
     if (!tid.empty()) {
         ShowToast("Enviando mensagem de áudio...", ToastKind::Success, 2000);
     } else {
-        ShowToast("Falha ao enviar mensagem de áudio.", ToastKind::Error, 2800);
+        // Sem conexão: a gravação não se perde, espera na bandeja do canal em que foi feita
+        pending_files_.push_back({target_cid, out_path, fname, wav_bytes.size(), false});
+        ShowToast("Sem conexão agora. O áudio ficou guardado no canal para você mandar depois.", ToastKind::Error, 4000);
     }
 }
 
