@@ -65,6 +65,7 @@ private:
     IDXGIOutputDuplication* dupl_ = nullptr;
     ID3D11Texture2D* cached_tex_ = nullptr;
     bool has_cached_frame_ = false;
+    uint32_t last_dupl_retry_ms_ = 0; // última tentativa de recriar a duplicação (tela do UAC, bloqueio, troca de modo)
     std::string last_error_;
 };
 
