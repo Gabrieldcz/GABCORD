@@ -1001,6 +1001,27 @@ void TestReopenKeepsLevel() {
     MCHECK(std::fabs(reaberto - firme) < 1.5 && do_zero < firme - 3.0, "Reabrir o mesmo microfone mantém o volume automático");
 }
 
+void TestDecoderOpensWithBusyCore() {
+    // Só a primeira abertura de cada processo passa pelo passo lento: precisa de um processo novo
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --decoder-frio";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        MCHECK(false, "Vídeo: processo do teste do decoder");
+        return;
+    }
+    WaitForSingleObject(pi.hProcess, 30000);
+    DWORD ms = 99999;
+    GetExitCodeProcess(pi.hProcess, &ms);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    std::printf("  abrir o primeiro decoder com um núcleo tomado: %lu ms\n", static_cast<unsigned long>(ms));
+    MCHECK(ms < 1500, "Vídeo: a primeira transmissão abre na hora mesmo com um jogo ocupando um núcleo");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -1038,6 +1059,7 @@ int RunMidiaTests() {
     TestOneSidedMic();
     TestBusyDevice();
     TestReopenKeepsLevel();
+    TestDecoderOpensWithBusyCore();
     return g_midia_failures;
 }
 
@@ -1046,4 +1068,29 @@ int RunEncoderReopenStress(int ciclos) {
     g_midia_failures = 0;
     TestEncoderReopenCycles(ciclos);
     return g_midia_failures;
+}
+
+// Processo filho do TestDecoderOpensWithBusyCore: devolve quantos ms o primeiro decoder levou para abrir
+int RunDecoderFrio() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::atomic<bool> vivo{true};
+    std::thread jogo([&] { // um núcleo tomado por uma thread de prioridade maior, como um jogo em prioridade Alta
+        SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR{1} << (std::max(2u, std::thread::hardware_concurrency()) - 1));
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        const auto limite = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        volatile double x = 1.0;
+        while (vivo.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < limite) {
+            for (int k = 0; k < 2000; ++k) x = x * 1.0000001 + 0.1;
+        }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const int antes = GetThreadPriority(GetCurrentThread());
+    MfVideoDecoder d;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = d.Init(VideoCodec::H264, 640, 360, false);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    const bool voltou = GetThreadPriority(GetCurrentThread()) == antes;
+    vivo.store(false);
+    jogo.join();
+    return ok && voltou ? static_cast<int>(ms) : 50000;
 }

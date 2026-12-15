@@ -102,6 +102,22 @@ private:
     bool raised_ = false;
 };
 
+// Prioridade máxima por um instante, para uma chamada curta que não pode ficar na fila da CPU
+class BriefPriorityBoost {
+public:
+    BriefPriorityBoost() : before_(GetThreadPriority(GetCurrentThread())) {
+        if (before_ != THREAD_PRIORITY_ERROR_RETURN) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    }
+    ~BriefPriorityBoost() {
+        if (before_ != THREAD_PRIORITY_ERROR_RETURN) SetThreadPriority(GetCurrentThread(), before_);
+    }
+    BriefPriorityBoost(const BriefPriorityBoost&) = delete;
+    BriefPriorityBoost& operator=(const BriefPriorityBoost&) = delete;
+
+private:
+    int before_;
+};
+
 // Vídeo roda abaixo da prioridade normal para não tirar quadro do jogo. Mas com um jogo em prioridade Alta isso
 // vira zero: a imagem congela para quem assiste. Quando a thread prova que não está recebendo a CPU na hora,
 // sobe para a faixa de tempo real (o gasto dela é de poucos ms por quadro) até alguém chamar Release.

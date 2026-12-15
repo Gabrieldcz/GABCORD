@@ -1,4 +1,5 @@
 #include "video/mf_decoder.hpp"
+#include "audio/realtime_thread.hpp"
 
 #include <strmif.h>
 #include <codecapi.h>
@@ -183,7 +184,13 @@ bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t ini
             continue;
         }
 
-        mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        {
+            // Aqui o decoder da Microsoft fixa a thread em cada núcleo, um por um, para conhecer a CPU. Com um jogo em
+            // prioridade alta ocupando qualquer um deles, a thread ficava esperando a vez naquele núcleo: a
+            // primeira transmissão levava de 5 a 18 s para aparecer. O passo gasta ~1 ms de CPU.
+            const BriefPriorityBoost boost;
+            mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        }
         mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
         activate_ = activates[i];
         activate_->AddRef();

@@ -6064,6 +6064,7 @@ int RunRecursosTests(); // tests/recursos_tests.cpp
 int RunMidiaTests();    // tests/midia_tests.cpp
 int RunEncoderReopenStress(int ciclos);
 int RunChamadaTests(); // tests/chamada_tests.cpp
+int RunDecoderFrio(); // tests/midia_tests.cpp
 int RunResistenciaTests(int ciclos, bool camera); // tests/resistencia_tests.cpp
 int RunCargaTests(int ms);  // tests/carga_tests.cpp
 int RunCargaFilho(int ms);
@@ -6577,6 +6578,7 @@ int main(int argc, char** argv) {
         std::printf("\n%s (%d falha(s))\n", f == 0 ? "CARGA OK" : "CARGA COM FALHAS", f);
         return f == 0 ? 0 : 1;
     }
+    if (argc >= 2 && std::string(argv[1]) == "--decoder-frio") return RunDecoderFrio();
     if (argc >= 2 && std::string(argv[1]) == "--resistencia-only") {
         const int f = RunResistenciaTests(argc >= 3 ? std::stoi(argv[2]) : 200, argc >= 4 && std::string(argv[3]) == "camera");
         return f == 0 ? 0 : 1;
