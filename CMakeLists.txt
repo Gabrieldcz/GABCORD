@@ -299,6 +299,7 @@ target_include_directories(gabcord_tests PRIVATE
 )
 target_link_libraries(GABCORD PRIVATE version)
 
+target_compile_definitions(gabcord_tests PRIVATE GABCORD_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/dados")
 target_link_libraries(gabcord_tests PRIVATE
     velox_imgui
     velox_common

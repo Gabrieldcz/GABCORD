@@ -1,0 +1,82 @@
+{
+  "accounts": [
+    {
+      "accent_color": 14753096,
+      "avatar_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "banner_color": 2042167,
+      "banner_hash": "",
+      "bio": "linha 1\nlinha 2 😀",
+      "custom_status": "jogando CS",
+      "display_name": "Visita",
+      "email": "visita@exemplo.test",
+      "email_verified": false,
+      "failed_code_attempts": 2,
+      "friends": [],
+      "google_sub": "",
+      "handle": "visita",
+      "id": 7342189650124500,
+      "incoming_requests": [],
+      "last_code_sent_ms": 1790000000000,
+      "outgoing_requests": [
+        7342189650123999
+      ],
+      "password_hash": "pbkdf2$100000$c2FsZGV0ZXN0ZQ==$aGFzaGRldGVzdGU=",
+      "pending_code_expires_ms": 1790000600000,
+      "pending_code_hash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "session_token_hash": "abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "accent_color": 14753096,
+      "avatar_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "banner_color": 2042167,
+      "banner_hash": "",
+      "bio": "linha 1\nlinha 2 😀",
+      "custom_status": "jogando CS",
+      "display_name": "Joana",
+      "email": "joana_2@exemplo.test",
+      "email_verified": true,
+      "failed_code_attempts": 0,
+      "friends": [
+        7342189650123456
+      ],
+      "google_sub": "10987",
+      "handle": "joana_2",
+      "id": 7342189650123999,
+      "incoming_requests": [
+        7342189650124500
+      ],
+      "last_code_sent_ms": 1790000000000,
+      "outgoing_requests": [],
+      "password_hash": "pbkdf2$100000$c2FsZGV0ZXN0ZQ==$aGFzaGRldGVzdGU=",
+      "pending_code_expires_ms": 0,
+      "pending_code_hash": "",
+      "session_token_hash": "abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "accent_color": 14753096,
+      "avatar_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "banner_color": 2042167,
+      "banner_hash": "",
+      "bio": "linha 1\nlinha 2 😀",
+      "custom_status": "jogando CS",
+      "display_name": "Gabé Teste",
+      "email": "gab@exemplo.test",
+      "email_verified": true,
+      "failed_code_attempts": 0,
+      "friends": [
+        7342189650123999
+      ],
+      "google_sub": "",
+      "handle": "gab",
+      "id": 7342189650123456,
+      "incoming_requests": [],
+      "last_code_sent_ms": 1790000000000,
+      "outgoing_requests": [],
+      "password_hash": "pbkdf2$100000$c2FsZGV0ZXN0ZQ==$aGFzaGRldGVzdGU=",
+      "pending_code_expires_ms": 0,
+      "pending_code_hash": "",
+      "session_token_hash": "abababababababababababababababababababababababababababababababab"
+    }
+  ],
+  "next_account_id": 7342189650124501
+}

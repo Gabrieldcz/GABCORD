@@ -6979,6 +6979,181 @@ void TestServerLeveza() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Estado salvo: ida e volta com a 1.8.1 e arquivo estragado (--server-estado-only)
+
+static nlohmann::json LeJsonDoTeste(const std::string& path) {
+    std::ifstream f(PathFromUtf8(path), std::ios::binary);
+    nlohmann::json j = nlohmann::json::parse(f, nullptr, false);
+    // A ordem dos grupos, dos arquivos e de quem pode entrar varia no disco (mapa sem ordem); o que importa é o conteúdo
+    if (j.is_object() && j.contains("guilds")) for (auto& g : j["guilds"]) std::sort(g["allowed_accounts"].begin(), g["allowed_accounts"].end());
+    if (j.is_object()) for (const char* k : {"guilds", "stored_files", "accounts"}) {
+        if (j.contains(k) && j[k].is_array()) std::sort(j[k].begin(), j[k].end(), [](const auto& a, const auto& b) { return a.dump() < b.dump(); });
+    }
+    return j;
+}
+static std::string LeTextoDoTeste(const std::string& path) {
+    std::ifstream f(PathFromUtf8(path), std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+void TestServerEstado() {
+    std::printf("\n=== Estado salvo: volta para a 1.8.1 e arquivo estragado ===\n");
+    namespace fs = std::filesystem;
+    WinsockGuard wsa;
+    std::error_code ec;
+    const fs::path dir = fs::absolute("velox_test_srv_estado");
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    const std::string data_dir_before = GetAppDataDirUtf8();
+    SetAppDataDirForTests(dir.string()); // a pasta de arquivos do servidor também é de teste
+    const std::string st = (dir / "estado.json").string(), ac = st + ".accounts.json";
+    // Gravados por um servidor 1.8.1 de verdade (tag 08a02f2): 2 grupos, cargos, banido, resposta, reação, anexos, contas
+    const std::string good = LeTextoDoTeste(std::string(GABCORD_TEST_DATA) + "/estado_1_8_1.json");
+    const std::string good_acc = LeTextoDoTeste(std::string(GABCORD_TEST_DATA) + "/contas_1_8_1.json");
+    const nlohmann::json ref = LeJsonDoTeste(std::string(GABCORD_TEST_DATA) + "/estado_1_8_1.json");
+    const nlohmann::json ref_acc = LeJsonDoTeste(std::string(GABCORD_TEST_DATA) + "/contas_1_8_1.json");
+    CHECK(ref.is_object() && ref_acc.is_object(), "Estado: arquivos de exemplo da 1.8.1 encontrados");
+    if (!ref.is_object() || !ref_acc.is_object()) return;
+
+    auto put = [](const std::string& path, const std::string& data) {
+        std::ofstream f(PathFromUtf8(path), std::ios::binary | std::ios::trunc);
+        f << data;
+    };
+    auto clear = [&] { for (const auto& e : fs::directory_iterator(dir, ec)) if (e.path().filename().string().rfind("estado.json", 0) == 0) fs::remove(e.path(), ec); };
+    auto open_close = [&](bool own_files = false) {
+        VeloxServer s;
+        s.SetAuthConfig(AuthServerConfig{});
+        s.SetOwnFilesDirForTesting(own_files);
+        const bool ok = s.Start(0, st, "Estado");
+        s.Stop();
+        return ok;
+    };
+    auto kept = [&](const std::string& base, const std::string& content) { // o original estragado ficou guardado, igual?
+        for (const auto& e : fs::directory_iterator(dir, ec)) {
+            const std::string n = e.path().string();
+            if (n.rfind(base + ".corrupt-", 0) == 0 && LeTextoDoTeste(n) == content) return true;
+        }
+        return false;
+    };
+    auto messages = [](const nlohmann::json& j) {
+        size_t n = 0;
+        if (j.is_object() && j.contains("messages")) for (const auto& [c, v] : j["messages"].items()) n += v.size();
+        return n;
+    };
+
+    // 1. A versão nova abre o estado da 1.8.1 e grava exatamente o mesmo conteúdo: a 1.8.1 abre de volta sem perder nada
+    put(st, good);
+    put(ac, good_acc);
+    CHECK(open_close() && LeJsonDoTeste(st) == ref && LeJsonDoTeste(ac) == ref_acc,
+          "Estado: o que a 1.8.1 gravou volta idêntico depois de aberto pela versão nova");
+
+    // 2. Principal cortado: vale o .bak inteiro, e o arquivo cortado fica guardado
+    const std::string half = good.substr(0, good.size() * 6 / 10);
+    clear();
+    put(st, half);
+    put(st + ".bak", good);
+    put(ac, good_acc.substr(0, good_acc.size() / 2));
+    put(ac + ".bak", good_acc);
+    CHECK(open_close() && LeJsonDoTeste(st) == ref && LeJsonDoTeste(ac) == ref_acc && kept(st, half),
+          "Estado: arquivo cortado volta inteiro da cópia de segurança");
+
+    // 3. Os dois cortados: tudo que veio antes do corte é salvo e os dois originais ficam guardados
+    {
+        bool ok = true, all_kept = true;
+        for (const double p : {0.05, 0.35, 0.6, 0.8, 0.99}) {
+            const std::string cut = good.substr(0, static_cast<size_t>(static_cast<double>(good.size()) * p));
+            clear();
+            put(st, cut);
+            put(st + ".bak", cut);
+            ok = open_close() && ok;
+            all_kept = kept(st, cut) && kept(st + ".bak", cut) && all_kept;
+            const nlohmann::json now = LeJsonDoTeste(st);
+            const size_t full_msgs = [&] { // mensagens que estavam inteiras antes do corte
+                size_t n = 0;
+                for (size_t i = cut.find("\"messages\""); i != std::string::npos && (i = cut.find("\"timestamp_ms\":", i)) != std::string::npos; i += 10) {
+                    if (cut.find('}', i) != std::string::npos) ++n;
+                }
+                return n;
+            }();
+            if (cut.find("\"messages\"") != std::string::npos) ok = ok && now["guilds"] == ref["guilds"];
+            ok = ok && messages(now) >= full_msgs;
+        }
+        CHECK(ok, "Estado: sem cópia boa, tudo que veio antes do corte é recuperado");
+        CHECK(all_kept, "Estado: os originais cortados ficam guardados como .corrupt-*");
+    }
+    {
+        clear();
+        const std::string cut = good_acc.substr(0, good_acc.size() * 8 / 10);
+        put(st, good);
+        put(ac, cut);
+        const bool up = open_close();
+        const nlohmann::json now = LeJsonDoTeste(ac);
+        size_t whole = 0;
+        for (const auto& x : now["accounts"]) whole += std::count(ref_acc["accounts"].begin(), ref_acc["accounts"].end(), x);
+        CHECK(up && kept(ac, cut) && whole == 2,
+              "Estado: contas antes do corte continuam com senha e amigos");
+    }
+
+    // 4. Um item estragado (no principal e na cópia) não leva o resto junto
+    {
+        nlohmann::json bad = ref;
+        bad["messages"]["1"][1]["content"] = 5;
+        bad["messages"]["lixo"] = "texto";
+        bad["stored_files"][0]["size_bytes"] = "grande";
+        bad["next_message_id"] = "x";
+        clear();
+        put(st, bad.dump());
+        put(st + ".bak", bad.dump());
+        const bool up = open_close();
+        const nlohmann::json now = LeJsonDoTeste(st);
+        CHECK(up && now["guilds"] == ref["guilds"] && messages(now) == messages(ref) - 1 && now["stored_files"].size() == 1 &&
+                  now["next_message_id"].get<uint64_t>() == 51 && kept(st, bad.dump()),
+              "Estado: um item estragado é pulado e o resto abre");
+        // Objeto JSON válido, mas que não é um estado: antes abria "vazio" e a cópia boa era trocada por ele
+        clear();
+        put(st, "{}");
+        put(st + ".bak", good);
+        CHECK(open_close() && LeJsonDoTeste(st) == ref, "Estado: arquivo sem a lista de grupos não substitui a cópia boa");
+    }
+
+    // 5. Limpeza de arquivos abandonados: só com o estado inteiro e sem nada guardado para recuperar
+    {
+        const fs::path up_dir = PathFromUtf8(GetServerFilesDirUtf8());
+        auto bin = [&](char c, char d) { std::string id; for (int i = 0; i < 16; ++i) { id += c; id += d; } return up_dir / (id + ".bin"); };
+        const fs::path photo = bin('a', '1'), demo = bin('b', '2'), orphan = bin('c', '3');
+        auto fill = [&] {
+            for (const auto& p : {photo, demo, orphan}) {
+                put(p.string(), "conteudo...");
+                fs::last_write_time(p, fs::file_time_type::clock::now() - std::chrono::hours(24 * 60), ec);
+            }
+        };
+        auto all = [&] { return fs::exists(photo) && fs::exists(demo) && fs::exists(orphan); };
+        nlohmann::json older = ref; // cópia de segurança de antes de o replay.dem e a mensagem dele existirem
+        older["messages"]["1"].erase(2);
+        older["stored_files"].erase(0);
+        clear();
+        fill();
+        put(st, half);
+        put(st + ".bak", older.dump());
+        const bool r1 = open_close(true) && all(), r2 = open_close(true) && all();
+        CHECK(r1 && r2, "Estado: aberto pela cópia de segurança, nenhum arquivo é tratado como abandonado (nem no reinício seguinte)");
+        clear();
+        put(st, half);
+        CHECK(open_close(true) && all(), "Estado: salvo em parte, nenhum arquivo é apagado");
+        clear();
+        CHECK(open_close(true) && all(), "Estado: servidor sem estado nenhum não apaga arquivos");
+        nlohmann::json no_record = ref; // a mensagem tem o anexo, mas a lista de arquivos não
+        no_record["stored_files"].erase(0);
+        clear();
+        put(st, no_record.dump());
+        CHECK(open_close(true) && fs::exists(photo) && fs::exists(demo) && !fs::exists(orphan),
+              "Estado: com o estado inteiro só sai o arquivo que nenhuma mensagem usa");
+    }
+    SetAppDataDirForTests(data_dir_before);
+    fs::remove_all(dir, ec);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Quem ainda não atualizou: o app 1.8 do PC e o do Android, quadro por quadro como eles mandam (--server-compat-only)
 
 void TestServerCompat() {
@@ -7692,8 +7867,8 @@ int main(int argc, char** argv) {
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "SERVIDOR LEVE OK" : "SERVIDOR LEVE COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
     }
-    if (argc >= 2 && std::string(argv[1]) == "--server-compat-only") {
-        TestServerCompat();
+    if (argc >= 2 && (std::string(argv[1]) == "--server-estado-only" || std::string(argv[1]) == "--server-compat-only")) {
+        std::string(argv[1]) == "--server-estado-only" ? TestServerEstado() : TestServerCompat();
         CoUninitialize();
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "SERVIDOR OK" : "SERVIDOR COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
@@ -7765,6 +7940,7 @@ int main(int argc, char** argv) {
     TestServerReviewHardening();
     TestServerRev2();
     TestServerLeveza();
+    TestServerEstado();
     TestServerCompat();
     TestMobileDualSession();
     TestScreenShareCursor();

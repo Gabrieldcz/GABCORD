@@ -87,6 +87,7 @@ public:
     std::string TlsPin() const { return tls_pin_; }
     // SÓ para os testes automatizados: permite sessões sem login (em produção fica sempre desligado)
     void SetAllowGuestsForTesting(bool allow) { allow_guests_for_testing_ = allow; }
+    void SetOwnFilesDirForTesting(bool own) { own_files_dir_ = own; }
     // Apaga da pasta de arquivos os envios interrompidos (.part parado há 1 h) e, se known_ids vier, os .bin que nenhuma
     // mensagem usa há mais de 7 dias. Só mexe em nomes gerados pelo servidor. Devolve quantos apagou
     static size_t CleanupOrphanUploads(const std::string& dir_utf8, const std::unordered_set<std::string>* known_ids);
@@ -351,8 +352,16 @@ private:
     size_t CountPendingTransfersLocked(uint32_t peer_id, bool uploads);
     static constexpr size_t kMaxPendingUploadsPerSession = 16;
     static constexpr size_t kMaxPendingDownloadsPerSession = 32;
-    bool LoadState(); // true = carregou do arquivo (ou da cópia de segurança)
-    bool ApplyStateJson(const nlohmann::json& root);
+    // No PC a pasta de arquivos é dividida entre servidores com estados diferentes: lá só saem os .part
+#ifdef _WIN32
+    bool own_files_dir_ = false;
+#else
+    bool own_files_dir_ = true;
+#endif
+    bool LoadState(); // true = o arquivo principal abriu inteiro
+    bool ApplyStateJson(const nlohmann::json& root, bool salvage); // salvage = pula só os itens ruins
+    std::unordered_set<std::string> KnownUploadsLocked(bool state_intact); // vazio = não dá para saber o que é abandonado
+    static bool HasCorruptCopy(const std::string& state_file);
     nlohmann::json BuildStateJsonLocked() const;
     static std::string DumpStateJson(const nlohmann::json& root);
     // Pede a gravação do estado logo (feita fora da trava pela thread de manutenção)
@@ -363,7 +372,7 @@ private:
     void FlushDeferredStateIfNeeded(bool force = false);
     void StoreMediaBlobLocked(const std::string& hash, std::string data_b64);
     void LoadAccounts();
-    bool ApplyAccountsJson(const nlohmann::json& root);
+    bool ApplyAccountsJson(const nlohmann::json& root, bool salvage);
     void SaveAccountsLocked();
     void FlushAccountsIfNeeded();
     std::string BuildAccountsJsonLocked();

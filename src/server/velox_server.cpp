@@ -81,49 +81,127 @@ constexpr size_t kMergeFramesUpTo = 16u * 1024u; // quadros de controle na fila 
 constexpr uint32_t kStateSyncMinGapMs = 150; // intervalo mínimo entre dois state_sync para todos
 constexpr uint32_t kBackupEveryMs = 10u * 60u * 1000u; // cópia .bak do último estado bom a cada 10 min
 
-// Lê um JSON do disco com cuidado: se o arquivo estiver corrompido, ele é renomeado para .corrupt-<ms>
-// (nunca é sobrescrito) e tenta-se o .bak (última cópia boa). Carregou o principal: ele vira o novo .bak.
-bool LoadJsonFileWithBackup(const std::string& path, const std::string& what,
-                            const std::function<bool(const nlohmann::json&)>& apply,
-                            const std::function<void(const std::string&)>& log) {
-    // 0 = não existe, 1 = carregou, -1 = inválido
-    auto try_file = [&](const std::string& p) -> int {
-        nlohmann::json root;
-        {
-            std::ifstream f(PathFromUtf8(p), std::ios::binary);
-            if (!f.is_open()) return 0;
-            try {
-                f >> root;
-            } catch (const std::exception& e) {
-                log("[Server] " + what + " ilegível (" + p + "): " + e.what());
-                return -1;
-            }
-        }
-        return apply(root) ? 1 : -1;
-    };
-    const std::string bak = path + ".bak";
-    const int main_r = try_file(path);
+// Monta o JSON até onde o arquivo estiver bom: o que veio antes do corte (ou do byte estragado) fica em raiz
+struct JsonSalvage : nlohmann::json_sax<nlohmann::json> {
+    using json = nlohmann::json;
+    json root;
+    std::vector<json*> open; // só o recipiente de cima cresce, então os ponteiros de baixo continuam valendo
+    std::string next_key;
+
+    json* Put(json v) {
+        if (open.empty()) { root = std::move(v); return &root; }
+        json& top = *open.back();
+        if (top.is_array()) { top.push_back(std::move(v)); return &top.back(); }
+        return &(top[next_key] = std::move(v));
+    }
+    bool null() override { Put(nullptr); return true; }
+    bool boolean(bool v) override { Put(v); return true; }
+    bool number_integer(number_integer_t v) override { Put(v); return true; }
+    bool number_unsigned(number_unsigned_t v) override { Put(v); return true; }
+    bool number_float(number_float_t v, const string_t&) override { Put(v); return true; }
+    bool string(string_t& v) override { Put(std::move(v)); return true; }
+    bool binary(binary_t&) override { return true; }
+    bool start_object(std::size_t) override { open.push_back(Put(json::object())); return true; }
+    bool key(string_t& v) override { next_key = std::move(v); return true; }
+    bool end_object() override { open.pop_back(); return true; }
+    bool start_array(std::size_t) override { open.push_back(Put(json::array())); return true; }
+    bool end_array() override { open.pop_back(); return true; }
+    bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception&) override { return false; }
+};
+
+// A cópia é feita ao lado e trocada no fim: disco cheio no meio não estraga a cópia boa que já existia
+void RefreshBackupCopy(const std::string& path) {
+    const auto bak = PathFromUtf8(path + ".bak"), tmp = PathFromUtf8(path + ".bak.tmp");
     std::error_code ec;
-    if (main_r == 1) {
-        std::filesystem::copy_file(PathFromUtf8(path), PathFromUtf8(bak),
-                                   std::filesystem::copy_options::overwrite_existing, ec);
-        return true;
+    if (std::filesystem::copy_file(PathFromUtf8(path), tmp, std::filesystem::copy_options::overwrite_existing, ec)) {
+        std::filesystem::rename(tmp, bak, ec);
     }
-    if (main_r < 0) {
-        const std::string dst = path + ".corrupt-" + std::to_string(NowEpochMs());
-        std::filesystem::rename(PathFromUtf8(path), PathFromUtf8(dst), ec);
-        if (ec) {
-            std::error_code ec2;
-            std::filesystem::copy_file(PathFromUtf8(path), PathFromUtf8(dst), ec2);
+    if (ec) std::filesystem::remove(tmp, ec);
+}
+
+// Contador salvo (próximo id). Os ids carregados corrigem o valor se ele faltar ou vier estragado
+uint64_t SavedCounter(const nlohmann::json& root, const char* key, bool salvage) {
+    const auto it = root.find(key);
+    if (it == root.end() || (salvage && !it->is_number_unsigned())) return 1;
+    return std::max<uint64_t>(1, it->get<uint64_t>());
+}
+
+enum class JsonLoad {
+    None,      // não havia nada que desse para usar
+    Intact,    // o arquivo principal abriu inteiro
+    Recovered, // veio da cópia de segurança ou foi salvo em parte: pode faltar coisa
+};
+
+// Lê um JSON do disco com cuidado. Arquivo inteiro: vira o novo .bak. Estragado: os dois arquivos são guardados como
+// .corrupt-<ms> (nunca são sobrescritos) e vale, nesta ordem, o .bak inteiro, o que der para salvar do principal e o que
+// der para salvar do .bak. apply(root, true) pula só os itens ruins e devolve false se não sobrou nada
+JsonLoad LoadJsonFileWithBackup(const std::string& path, const std::string& what,
+                                const std::function<bool(const nlohmann::json&, bool)>& apply,
+                                const std::function<void(const std::string&)>& log) {
+    const std::string bak = path + ".bak";
+    auto exists = [](const std::string& p) {
+        std::error_code ec;
+        return std::filesystem::exists(PathFromUtf8(p), ec) || ec;
+    };
+    auto load_whole = [&](const std::string& p) {
+        std::ifstream f(PathFromUtf8(p), std::ios::binary);
+        // Antivírus ou uma cópia em andamento pode segurar o arquivo por instantes
+        for (int i = 0; i < 10 && !f.is_open(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            f.clear();
+            f.open(PathFromUtf8(p), std::ios::binary);
         }
-        log("[Server] ATENÇÃO: " + what + " corrompido. O arquivo original foi guardado em " + dst);
+        if (!f.is_open()) {
+            log("[Server] " + what + ": o arquivo existe, mas não abre (dono ou permissão?): " + p);
+            return false;
+        }
+        nlohmann::json root;
+        try {
+            f >> root;
+        } catch (const std::exception& e) {
+            log("[Server] " + what + " ilegível (" + p + "): " + e.what());
+            return false;
+        }
+        return apply(root, false);
+    };
+    auto load_part = [&](const std::string& p) {
+        std::ifstream f(PathFromUtf8(p), std::ios::binary);
+        if (!f.is_open()) return false;
+        JsonSalvage s;
+        nlohmann::json::sax_parse(f, &s);
+        return apply(s.root, true);
+    };
+
+    const bool has_main = exists(path), has_bak = exists(bak);
+    if (has_main && load_whole(path)) {
+        RefreshBackupCopy(path);
+        return JsonLoad::Intact;
     }
-    if (try_file(bak) == 1) {
-        log("[Server] " + what + " restaurado da cópia de segurança " + bak);
-        return true;
+    if (!has_main && !has_bak) return JsonLoad::None;
+
+    const std::string stamp = ".corrupt-" + std::to_string(NowEpochMs());
+    std::string kept = path;
+    std::error_code ec;
+    if (has_main) {
+        std::filesystem::rename(PathFromUtf8(path), PathFromUtf8(path + stamp), ec);
+        if (!ec) kept = path + stamp;
+        else std::filesystem::copy_file(PathFromUtf8(path), PathFromUtf8(path + stamp), ec);
+        log("[Server] ATENÇÃO: " + what + " corrompido. O arquivo original foi guardado em " + path + stamp);
     }
-    if (main_r < 0) log("[Server] Sem cópia de segurança válida de " + what + "; começando vazio.");
-    return false;
+    if (has_bak) {
+        if (load_whole(bak)) {
+            log("[Server] " + what + " restaurado da cópia de segurança " + bak);
+            return JsonLoad::Recovered;
+        }
+        std::filesystem::copy_file(PathFromUtf8(bak), PathFromUtf8(bak + stamp), ec); // o .bak será renovado daqui a pouco
+    }
+    for (const std::string& p : {kept, bak}) {
+        if (!load_part(p)) continue;
+        log("[Server] ATENÇÃO: " + what + " recuperado só em parte de " + p);
+        return JsonLoad::Recovered;
+    }
+    log("[Server] Sem cópia de segurança válida de " + what + "; começando vazio.");
+    return JsonLoad::None;
 }
 
 // max_len é em bytes; o corte nunca parte um caractere UTF-8 no meio (JSON com UTF-8 inválido derruba o dump)
@@ -413,18 +491,19 @@ std::string VeloxServer::MakeUniqueHandleLocked(const std::string& base) const {
 void VeloxServer::LoadAccounts() {
     if (accounts_file_.empty()) return;
     LoadJsonFileWithBackup(accounts_file_, "Arquivo de contas",
-                           [this](const nlohmann::json& root) { return ApplyAccountsJson(root); },
+                           [this](const nlohmann::json& root, bool salvage) { return ApplyAccountsJson(root, salvage); },
                            [this](const std::string& m) { Log(m); });
 }
 
-bool VeloxServer::ApplyAccountsJson(const nlohmann::json& root) {
+bool VeloxServer::ApplyAccountsJson(const nlohmann::json& root, bool salvage) {
     std::lock_guard<std::mutex> lk(state_mtx_);
     try {
         if (!root.is_object()) throw std::runtime_error("o conteúdo não é um objeto JSON");
-        next_account_id_ = std::max<uint64_t>(1, root.value("next_account_id", uint64_t{1}));
+        if (!root.contains("accounts") || !root["accounts"].is_array()) throw std::runtime_error("sem a lista de contas");
+        next_account_id_ = SavedCounter(root, "next_account_id", salvage);
         accounts_.clear();
-        if (root.contains("accounts") && root["accounts"].is_array()) {
-            for (const auto& aj : root["accounts"]) {
+        {
+            for (const auto& aj : root["accounts"]) try {
                 StoredAccount a;
                 a.id = aj.value("id", uint64_t{0});
                 if (a.id == 0) continue;
@@ -456,9 +535,11 @@ bool VeloxServer::ApplyAccountsJson(const nlohmann::json& root) {
                 }
                 next_account_id_ = std::max(next_account_id_, a.id + 1);
                 accounts_[a.id] = std::move(a);
+            } catch (const std::exception&) {
+                if (!salvage) throw;
             }
         }
-        return true;
+        return !salvage || !accounts_.empty();
     } catch (const std::exception& e) {
         accounts_.clear();
         next_account_id_ = 1;
@@ -541,9 +622,7 @@ bool VeloxServer::WriteAccountsFileToDisk(const std::string& payload) {
     if (now_ms - last_accounts_backup_ms_ >= kBackupEveryMs) {
         // O arquivo atual foi gravado por nós (é bom): vira a cópia de segurança antes de ser trocado
         last_accounts_backup_ms_ = now_ms;
-        std::error_code ec;
-        std::filesystem::copy_file(PathFromUtf8(accounts_file_), PathFromUtf8(accounts_file_ + ".bak"),
-                                   std::filesystem::copy_options::overwrite_existing, ec);
+        RefreshBackupCopy(accounts_file_);
     }
     if (WriteFileAtomicUtf8(accounts_file_, payload)) {
         saved_accounts_ = {payload.size(), std::hash<std::string>{}(payload)};
@@ -838,8 +917,20 @@ void VeloxServer::CreateDefaultGuildIfEmptyLocked(uint32_t accent_color, bool en
 bool VeloxServer::LoadState() {
     if (state_file_.empty()) return false;
     return LoadJsonFileWithBackup(state_file_, "Estado do servidor",
-                                  [this](const nlohmann::json& root) { return ApplyStateJson(root); },
-                                  [this](const std::string& m) { Log(m); });
+                                  [this](const nlohmann::json& root, bool salvage) { return ApplyStateJson(root, salvage); },
+                                  [this](const std::string& m) { Log(m); }) == JsonLoad::Intact;
+}
+
+bool VeloxServer::HasCorruptCopy(const std::string& state_file) {
+    const std::filesystem::path p = PathFromUtf8(state_file);
+    const std::string prefix = p.filename().string();
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(p.has_parent_path() ? p.parent_path() : std::filesystem::path("."), ec), end;
+         !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.rfind(prefix + ".corrupt-", 0) == 0 || name.rfind(prefix + ".bak.corrupt-", 0) == 0) return true;
+    }
+    return static_cast<bool>(ec); // pasta que não abre: na dúvida, é como se houvesse
 }
 
 size_t VeloxServer::CleanupOrphanUploads(const std::string& dir_utf8, const std::unordered_set<std::string>* known_ids) {
@@ -862,18 +953,35 @@ size_t VeloxServer::CleanupOrphanUploads(const std::string& dir_utf8, const std:
     return removed;
 }
 
-bool VeloxServer::ApplyStateJson(const nlohmann::json& root) {
+std::unordered_set<std::string> VeloxServer::KnownUploadsLocked(bool state_intact) {
+    std::unordered_set<std::string> ids;
+    // Estado que veio da cópia ou foi salvo em parte pode não conhecer arquivos que ainda serão recuperados à mão a
+    // partir do .corrupt-*: enquanto ele existir, nenhum arquivo é tratado como abandonado
+    if (!state_intact || HasCorruptCopy(state_file_)) return ids;
+    for (const auto& [fid, rec] : stored_files_) {
+        ids.insert(fid);
+        ids.insert(PathFromUtf8(rec.disk_path).stem().string());
+    }
+    for (const auto& [cid, dq] : channel_messages_) {
+        for (const auto& m : dq) for (const auto& att : m.attachments) ids.insert(att.file_id);
+    }
+    return ids;
+}
+
+bool VeloxServer::ApplyStateJson(const nlohmann::json& root, bool salvage) {
     std::lock_guard<std::mutex> lk(state_mtx_);
     try {
         if (!root.is_object()) throw std::runtime_error("o conteúdo não é um objeto JSON");
-        next_guild_id_ = std::max<uint64_t>(1, root.value("next_guild_id", uint64_t{1}));
-        next_channel_id_ = std::max<uint64_t>(1, root.value("next_channel_id", uint64_t{1}));
-        next_role_id_ = std::max<uint64_t>(1, root.value("next_role_id", uint64_t{1}));
-        next_message_id_ = std::max<uint64_t>(1, root.value("next_message_id", uint64_t{1}));
+        // Um estado de verdade sempre tem a lista de grupos: sem ela, aceitar o arquivo apagaria tudo na próxima gravação
+        if (!root.contains("guilds") || !root["guilds"].is_array()) throw std::runtime_error("sem a lista de grupos");
+        next_guild_id_ = SavedCounter(root, "next_guild_id", salvage);
+        next_channel_id_ = SavedCounter(root, "next_channel_id", salvage);
+        next_role_id_ = SavedCounter(root, "next_role_id", salvage);
+        next_message_id_ = SavedCounter(root, "next_message_id", salvage);
 
         guilds_.clear();
-        if (root.contains("guilds") && root["guilds"].is_array()) {
-            for (const auto& gj : root["guilds"]) {
+        {
+            for (const auto& gj : root["guilds"]) try {
                 StoredGuild sg;
                 sg.info = gj.at("info").get<GuildInfo>();
                 sg.open_to_all = gj.value("open_to_all", true);
@@ -888,6 +996,7 @@ bool VeloxServer::ApplyStateJson(const nlohmann::json& root) {
                     }
                 }
                 PruneAllowedUsernames(sg);
+                if (salvage && sg.info.id == 0) continue; // cortado antes do número do grupo
                 next_guild_id_ = std::max(next_guild_id_, sg.info.id + 1);
                 for (const auto& ch : sg.info.channels) {
                     next_channel_id_ = std::max(next_channel_id_, ch.id + 1);
@@ -929,25 +1038,32 @@ bool VeloxServer::ApplyStateJson(const nlohmann::json& root) {
                     }
                 }
                 guilds_[sg.info.id] = std::move(sg);
+            } catch (const std::exception&) {
+                if (!salvage) throw;
             }
         }
 
         channel_messages_.clear();
         if (root.contains("messages") && root["messages"].is_object()) {
-            for (auto it = root["messages"].begin(); it != root["messages"].end(); ++it) {
+            for (auto it = root["messages"].begin(); it != root["messages"].end(); ++it) try {
                 uint64_t cid = std::stoull(it.key());
                 auto& dq = channel_messages_[cid];
-                for (const auto& mj : it.value()) {
+                for (const auto& mj : it.value()) try {
                     ChatMessage m = mj.get<ChatMessage>();
+                    if (salvage && m.id == 0) continue;
                     next_message_id_ = std::max(next_message_id_, m.id + 1);
                     dq.push_back(std::move(m));
+                } catch (const std::exception&) {
+                    if (!salvage) throw;
                 }
+            } catch (const std::exception&) {
+                if (!salvage) throw;
             }
         }
 
         stored_files_.clear();
         if (root.contains("stored_files") && root["stored_files"].is_array()) {
-            for (const auto& fj : root["stored_files"]) {
+            for (const auto& fj : root["stored_files"]) try {
                 StoredFileRecord rec{};
                 rec.file_id = fj.value("file_id", std::string{});
                 rec.guild_id = fj.value("guild_id", uint64_t{0});
@@ -963,6 +1079,8 @@ bool VeloxServer::ApplyStateJson(const nlohmann::json& root) {
                 if (!rec.file_id.empty() && !rec.disk_path.empty()) {
                     stored_files_[rec.file_id] = std::move(rec);
                 }
+            } catch (const std::exception&) {
+                if (!salvage) throw;
             }
         }
 
@@ -978,7 +1096,7 @@ bool VeloxServer::ApplyStateJson(const nlohmann::json& root) {
         for (auto& [cid, dq] : channel_messages_) {
             if (dq.size() > kMaxMessagesPerChannel) EvictOverflowMessagesLocked(cid);
         }
-        return true;
+        return !salvage || !guilds_.empty();
     } catch (const std::exception& e) {
         guilds_.clear();
         channel_messages_.clear();
@@ -1078,9 +1196,7 @@ bool VeloxServer::WriteStateFileToDisk(const std::string& path, const std::strin
     if (now_ms - last_state_backup_ms_ >= kBackupEveryMs) {
         // O arquivo atual foi gravado por nós (é bom): vira a cópia de segurança antes de ser trocado
         last_state_backup_ms_ = now_ms;
-        std::error_code ec;
-        std::filesystem::copy_file(PathFromUtf8(path), PathFromUtf8(path + ".bak"),
-                                   std::filesystem::copy_options::overwrite_existing, ec);
+        RefreshBackupCopy(path);
     }
     const bool ok = WriteFileAtomicUtf8(path, payload);
     saved_state_ = ok ? SavedFileMark{payload.size(), std::hash<std::string>{}(payload)} : SavedFileMark{};
@@ -1589,16 +1705,11 @@ bool VeloxServer::Start(uint16_t port, const std::string& state_file, const std:
     }
     if (!start_empty) {
         LoadAccounts();
-        const bool loaded = LoadState();
+        const bool intact = LoadState();
         std::lock_guard<std::mutex> lk(state_mtx_);
         {
-            // No PC a pasta de arquivos é dividida entre servidores com estados diferentes: lá só saem os .part
-            std::unordered_set<std::string> ids;
-#ifndef _WIN32
-            if (loaded) for (const auto& [fid, rec] : stored_files_) ids.insert(fid);
-#endif
-            (void)loaded;
-            const size_t n = CleanupOrphanUploads(GetServerFilesDirUtf8(), ids.empty() ? nullptr : &ids);
+            const auto ids = KnownUploadsLocked(intact);
+            const size_t n = CleanupOrphanUploads(GetServerFilesDirUtf8(), own_files_dir_ && !ids.empty() ? &ids : nullptr);
             if (n > 0) Log("[Server] " + std::to_string(n) + " arquivo(s) abandonado(s) apagado(s) do disco.");
         }
         CreateDefaultGuildIfEmptyLocked(default_accent_color, ensure_named_guild);
