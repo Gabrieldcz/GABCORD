@@ -921,6 +921,35 @@ void TestCaptureConverter() {
     MCHECK(tudo.size() > 143900 && tudo.size() <= 144000 && salto < 0.02f, "Silêncio marcado pelo aparelho não atrasa nem estala a 44,1 kHz");
 }
 
+void TestOneSidedMic() {
+    WAVEFORMATEX f{};
+    f.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+    f.nChannels = 2;
+    f.nSamplesPerSec = 48000;
+    f.wBitsPerSample = 32;
+    f.nBlockAlign = 8;
+    f.nAvgBytesPerSec = 48000 * 8;
+    const auto roda = [&](bool direito_vivo, int segunda_frase) { // amplitude do miolo e do começo da segunda frase
+        CaptureConverter c;
+        std::vector<float> in(960), out;
+        for (int k = 0; k < 400; ++k) {
+            const bool fala = (k % 200) < 100;
+            for (size_t i = 0; i < 480; ++i) {
+                const float s = static_cast<float>(std::sin(static_cast<double>(i) * 6.283185307179586 / 48.0));
+                in[i * 2] = fala ? 0.3f * s : 0.0005f * s;
+                in[i * 2 + 1] = direito_vivo ? in[i * 2] : 0.0004f * s;
+            }
+            c.Convert(reinterpret_cast<const uint8_t*>(in.data()), 480, &f, 1, out);
+        }
+        float pico = 0.0f;
+        const size_t de = static_cast<size_t>(segunda_frase) * 480;
+        for (size_t i = de; i < de + 480; ++i) pico = std::fmax(pico, std::fabs(out[i]));
+        return pico;
+    };
+    MCHECK(roda(false, 50) > 0.29f && roda(false, 200) > 0.29f && std::fabs(roda(true, 50) - 0.3f) < 0.01f,
+           "Microfone em interface com um canal mudo não perde 6 dB, nem no começo da frase");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -955,6 +984,7 @@ int RunMidiaTests() {
     TestQuietFrames();
     TestEchoCanceller();
     TestCaptureConverter();
+    TestOneSidedMic();
     return g_midia_failures;
 }
 

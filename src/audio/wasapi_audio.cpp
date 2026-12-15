@@ -1022,7 +1022,17 @@ void AudioEngine::CaptureLoop() {
         SetOpenedDevice(true, EndpointIdOf(device.ptr), cap_fell_back);
         ApplyCaptureCategory(client.ptr, echo_cancel);
 
-        WAVEFORMATEXTENSIBLE desired = MakeFloatFormat(kAudioSampleRate, 1);
+        // Aparelho de 2 canais é lido em 2 canais mesmo para voz: em mono quem faz a média é o Windows, e numa
+        // interface com um canal mudo (Focusrite, Behringer) o microfone já chegava 6 dB mais baixo, sem como descobrir
+        int capture_channels = 1;
+        {
+            WAVEFORMATEX* native = nullptr;
+            if (SUCCEEDED(client->GetMixFormat(&native)) && native) {
+                if (native->nChannels == 2) capture_channels = 2;
+                CoTaskMemFree(native);
+            }
+        }
+        WAVEFORMATEXTENSIBLE desired = MakeFloatFormat(kAudioSampleRate, capture_channels);
         WAVEFORMATEX* actual_fmt = nullptr;
         bool own_fmt = false;
         bool use_event = false;

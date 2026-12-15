@@ -103,6 +103,7 @@ public:
     void Reset() {
         rate_ = 0;
         ch0_rms_ = ch1_rms_ = 0.01f;
+        pick_ = -1;
     }
 
     // src = nullptr: o aparelho marcou o pacote como silêncio. Passa pelo mesmo caminho, para não perder a conta da
@@ -163,7 +164,6 @@ private:
         const bool fl = IsFloat(f);
         const int ch = f.nChannels;
         // Interface USB que anuncia 2 canais com um mudo (Focusrite, Behringer): a média tiraria 6 dB do microfone
-        int pick = -1;
         if (ch == 2) {
             double s0 = 0.0, s1 = 0.0;
             for (uint32_t i = 0; i < n; ++i) {
@@ -173,12 +173,17 @@ private:
             }
             ch0_rms_ = 0.92f * ch0_rms_ + 0.08f * static_cast<float>(std::sqrt(s0 / n));
             ch1_rms_ = 0.92f * ch1_rms_ + 0.08f * static_cast<float>(std::sqrt(s1 / n));
-            if (ch0_rms_ > 0.002f && ch1_rms_ < ch0_rms_ * 0.05f) pick = 0;
-            else if (ch1_rms_ > 0.002f && ch0_rms_ < ch1_rms_ * 0.05f) pick = 1;
+            if (ch0_rms_ > 0.002f && ch1_rms_ < ch0_rms_ * 0.05f) pick_ = 0;
+            else if (ch1_rms_ > 0.002f && ch0_rms_ < ch1_rms_ * 0.05f) pick_ = 1;
+            // Só volta à média se o canal mudo der som de verdade. Nas pausas os dois são ruído; voltar ali fazia o
+            // começo de cada frase sair 6 dB mais baixo.
+            else if (pick_ >= 0 && (pick_ == 0 ? ch1_rms_ : ch0_rms_) > std::max(0.002f, 0.2f * (pick_ == 0 ? ch0_rms_ : ch1_rms_))) pick_ = -1;
+        } else {
+            pick_ = -1;
         }
         for (uint32_t i = 0; i < n; ++i) {
-            if (pick >= 0) {
-                tmp_[i] = Sample(src, f, fl, i, pick);
+            if (pick_ >= 0) {
+                tmp_[i] = Sample(src, f, fl, i, pick_);
             } else {
                 float sum = 0.0f;
                 for (int c = 0; c < ch; ++c) sum += Sample(src, f, fl, i, c);
@@ -231,6 +236,7 @@ private:
     uint32_t rate_ = 0;
     size_t out_ch_ = 0;
     float ch0_rms_ = 0.01f, ch1_rms_ = 0.01f;
+    int pick_ = -1; // canal usado quando o outro está mudo; -1 = média de todos
     std::vector<float> tmp_;
     StreamResampler resampler_;
 };
