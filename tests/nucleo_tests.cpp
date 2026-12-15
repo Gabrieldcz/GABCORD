@@ -589,6 +589,15 @@ void TestConfigEditOrder() {
            "Config: token renovado logo antes de sair da conta não volta depois da limpeza");
 }
 
+void TestLogoutForgetsFailedSend() {
+    ClientCore c;
+    c.SendChatMessage(1, 2, "texto da Ana"); // sem conexão: vai para a fila de reenvio
+    ClientCore::FailedSend f;
+    const bool had = c.PeekFailedSend(f);
+    c.AuthLogout();
+    NCHECK(had && !c.PeekFailedSend(f), "Conta: mensagem que falhou não fica para a próxima conta reenviar");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -619,5 +628,6 @@ int RunNucleoTests() {
     TestLogoutWithDeadNetwork();
     TestShutdownDuringLogin();
     TestConfigEditOrder();
+    TestLogoutForgetsFailedSend();
     return g_nuc_failures;
 }

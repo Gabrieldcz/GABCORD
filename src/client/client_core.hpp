@@ -436,6 +436,7 @@ private:
     std::string NotificationBodyFor(const ChatMessage& cm) const;
     // Roda a cada quadro no TickUi, mas só trabalha de tempos em tempos (jogo aberto, ping, ausente...)
     void TickExtras(uint32_t now_ms);
+    void ForgetAccountLeftovers(); // saiu da conta: nada dela fica para a próxima
     void NoteFailedSend(uint64_t guild_id, uint64_t channel_id, const std::string& content, uint64_t reply_to_id);
     // Mensagens novas do servidor (call_invite, call_ping_result); true = tratou
     bool HandleExtrasMessage(const std::string& type, const nlohmann::json& msg);

@@ -475,6 +475,19 @@ void ClientCore::NoteFailedSend(uint64_t guild_id, uint64_t channel_id, const st
     extras_failed_sends_.push_back({guild_id, channel_id, reply_to_id, content});
 }
 
+void ClientCore::ForgetAccountLeftovers() {
+    {
+        std::lock_guard<std::mutex> lk(extras_rt_mtx_);
+        extras_failed_sends_.clear(); // "Reenviar" mandaria o texto de uma conta com o nome da outra
+        extras_call_invite_ = CallInvite{};
+    }
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    pending_notifications_.clear();
+    pending_flash_title_.clear();
+    pending_flash_body_.clear();
+    has_pending_flash_ = false;
+}
+
 bool ClientCore::PeekFailedSend(FailedSend& out) const {
     std::lock_guard<std::mutex> lk(extras_rt_mtx_);
     if (extras_failed_sends_.empty()) return false;

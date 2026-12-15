@@ -3176,6 +3176,7 @@ void ClientCore::AuthLogout() {
     }
     Disconnect();
     StopLocalHost(false);
+    ForgetAccountLeftovers();
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         auto_resume_pending_.store(false);
