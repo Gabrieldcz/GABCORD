@@ -4743,7 +4743,7 @@ void AppUI::RenderCenterArea(const ClientSnapshot& snap, const GuildInfo* active
                         ImVec2(topic_x - S(10.0f), hp.y + hdr_h - S(16.0f)), kColBorderPane, 1.0f);
             std::string sub = !active_text_ch->topic.empty()
                                   ? active_text_ch->topic
-                                  : ("Arquivos sem limite · Chat em tempo real");
+                                  : ("Arquivos de até 100 MB · Chat em tempo real");
             if (font_small_) ImGui::PushFont(font_small_);
             sub = TruncateToWidth(sub, topic_max_w);
             dl->AddText(ImVec2(topic_x, std::round(hp.y + (hdr_h - ImGui::GetTextLineHeight()) * 0.5f)),
@@ -5698,7 +5698,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                                "Bem-vindo a #%s", active_text_ch->name.c_str());
             if (font_title_) ImGui::PopFont();
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextSecondary),
-                               "Este é o início do canal #%s em %s. Converse, mencione com @ ou arraste arquivos sem limite de tamanho.",
+                               "Este é o início do canal #%s em %s. Converse, mencione com @ ou arraste arquivos de até 100 MB.",
                                active_text_ch->name.c_str(), active_guild->name.c_str());
             ImGui::PopTextWrapPos();
             ImGui::EndGroup();
@@ -7381,7 +7381,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     if (icons::IconButton("##attach_file", ImVec2(btn_sz, btn_sz), kColCardBg, kColHoverRow,
                           [this](ImDrawList* d, ImVec2 c, bool h) {
                               icons::DrawPaperclip(d, c, S(20.0f), h ? kColTextPrimary : kColTextSecondary);
-                          }, "Enviar arquivo sem limite", S(11.0f), kColInputBorder, kColActiveRow)) {
+                          }, "Enviar arquivo (até 100 MB)", S(11.0f), kColInputBorder, kColActiveRow)) {
         std::vector<std::string> picked;
         bool ok = OpenAnyFilesDialog(hwnd_, picked);
         modal_ignore_outside_until_ms_ = NowSteadyMs() + 300;
