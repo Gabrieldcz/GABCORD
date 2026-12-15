@@ -5700,6 +5700,10 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     auto msg_snap = core_->GetChannelMessagesPtr(active_text_ch->id);
     const auto& msgs = msg_snap->messages;
     auto all_transfers = core_->GetFileTransfers();
+    // Os bytes andam na thread do envio, sem mudar o estado: sem este pedido a barra dava um pulo a cada 0,5 a 1 s
+    for (const auto& tr : all_transfers) {
+        if (tr.active && !tr.queued) { AskRedrawIn(modo_leve_ui_ ? 250u : 100u); break; }
+    }
 
     // Filtra os cards de transferência visíveis para a faixa de transferências de baixo (uploads ativos neste canal ou downloads ativos/com falha)
     std::vector<FileTransferProgress> strip_transfers;
