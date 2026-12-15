@@ -236,6 +236,7 @@ private:
     ImVec2 hovered_msg_bar_max_{0.0f, 0.0f};
     uint64_t ctx_menu_msg_id_ = 0;
     bool any_rail_animating_ = false;
+    bool modo_leve_ui_ = false; // ClientCore::ModoLeveAtivo() lido uma vez por quadro
     uint32_t copied_code_until_ms_ = 0;
     bool chat_at_bottom_ = true;
     int chat_unread_below_ = 0;

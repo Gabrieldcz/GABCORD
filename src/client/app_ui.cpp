@@ -2962,7 +2962,8 @@ void AppUI::Render() {
     core_->TickUi();
 
     // Sincroniza o congelamento de GIF em modo econômico e atualiza sozinho as listas de dispositivos de áudio no hot-plug USB/Bluetooth
-    media_cache_.SetFreezeAnimations(core_->ModoLeveAtivo());
+    modo_leve_ui_ = core_->ModoLeveAtivo();
+    media_cache_.SetFreezeAnimations(modo_leve_ui_);
     if (core_->Config().ui_theme != applied_theme_) {
         ApplyThemeColors(core_->Config().ui_theme);
     }
@@ -3067,7 +3068,7 @@ void AppUI::Render() {
         auto tit = snap.typing_users.find(selected_text_channel_id_);
         if (tit != snap.typing_users.end() && !tit->second.empty()) any_typing = true;
     }
-    wants_active_anim_ = any_speaking ||
+    wants_active_anim_ = (any_speaking && !modo_leve_ui_) || // no modo leve o anel de quem fala fica parado
                          any_camera_on_screen ||
                          any_typing ||
                          any_rail_animating_ ||
@@ -4076,7 +4077,8 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
 
                 ImVec2 av_c(pp.x + S(16.0f), pp.y + peer_h * 0.5f);
                 if (speaking) {
-                    float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(now_ms_vc % 100000u) * 0.0085f + static_cast<float>(peer.id));
+                    const float pulse = modo_leve_ui_ ? 0.4f
+                        : 0.5f + 0.5f * std::sin(static_cast<float>(now_ms_vc % 100000u) * 0.0085f + static_cast<float>(peer.id));
                     ldl->AddCircle(av_c, S(14.5f) + pulse * S(2.6f),
                                    IM_COL32(35, 165, 90, static_cast<int>(125 - pulse * 75.0f)), 28, 1.5f);
                     ldl->AddCircleFilled(av_c, S(13.8f), kColGreen, 28);
@@ -4115,12 +4117,12 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                 } else if (!IsBotPeerId(peer.id)) {
                     rx -= S(8.0f);
                     if (speaking) {
-                        icons::DrawVoiceWave(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(14.0f), kColGreen, now_ms_vc, peer.id);
+                        icons::DrawVoiceWave(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(14.0f), kColGreen, modo_leve_ui_ ? 0u : now_ms_vc, peer.id);
                     }
                     rx -= S(8.0f) + S(10.0f);
                 } else if (speaking) {
                     rx -= S(8.0f);
-                    icons::DrawVoiceWave(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(14.0f), kColGreen, now_ms_vc, peer.id);
+                    icons::DrawVoiceWave(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(14.0f), kColGreen, modo_leve_ui_ ? 0u : now_ms_vc, peer.id);
                     rx -= S(8.0f) + S(6.0f);
                 }
 
@@ -7831,7 +7833,8 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
         float r = showing_video ? S(24.0f) : S(42.0f);
         ImVec2 center(std::round(wp.x + card_w * 0.5f), std::round(wp.y + (showing_video ? S(39.0f) : S(78.0f))));
         if (speaking) {
-            float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(now_ms_stage % 100000u) * 0.0085f + static_cast<float>(peer->id));
+            const float pulse = modo_leve_ui_ ? 0.4f
+                : 0.5f + 0.5f * std::sin(static_cast<float>(now_ms_stage % 100000u) * 0.0085f + static_cast<float>(peer->id));
             dl->AddCircle(center, r + S(7.0f) + pulse * S(6.5f),
                           IM_COL32(35, 165, 90, static_cast<int>(135 - pulse * 95.0f)), 44, 2.0f);
             dl->AddCircleFilled(center, r + S(7.0f) + pulse * S(2.0f), IM_COL32(35, 165, 90, 56), 40);
@@ -7858,7 +7861,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                     speaking ? IM_COL32(35, 165, 90, 140) : kColBorderPane, S(8.0f), 0, 1.0f);
         if (speaking) {
             icons::DrawVoiceWave(dl, ImVec2(pill_x0 + S(15.0f), pill_y0 + pill_h * 0.5f),
-                                 S(13.0f), kColGreen, now_ms_stage, peer->id);
+                                 S(13.0f), kColGreen, modo_leve_ui_ ? 0u : now_ms_stage, peer->id);
         }
         dl->AddText(ImVec2(pill_x0 + S(9.0f) + wave_w, pill_y0 + S(5.0f)),
                     peer->is_app_owner ? kColGold : kColTextPrimary, tname.c_str());
