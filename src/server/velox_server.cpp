@@ -4702,6 +4702,9 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             });
             return;
         }
+        // Página grande custa mais no balde de fichas (1 ficha a cada 50 mensagens além da do pedido): 500 mensagens
+        // por pedido em loop faziam a VM serializar megabytes por segundo para um cliente só
+        session->rate_tokens -= static_cast<double>(total) / 50.0;
 
         // Quadros de até 250 mensagens (longe do teto de kMaxTcpFrameBytes). Página mais antiga (before_id) só
         // acrescenta; "has_more" diz se ainda há mensagens antes de "oldest_id"

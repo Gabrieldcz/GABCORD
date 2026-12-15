@@ -6282,6 +6282,31 @@ void TestServerRev2() {
             CHECK(saved, "Rev2: estado é gravado mesmo com conexões chegando sem parar");
         }
 
+        // 10. Histórico grande em loop esbarra no limite de pedidos (página cheia custa mais que página vazia)
+        {
+            for (int i = 0; i < 150; ++i) {
+                AudioTestClient& who = (i % 2 == 0) ? own : b;
+                who.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid},
+                                       {"content", "historico " + std::to_string(i)}});
+            }
+            CHECK(c.WaitFor(chat_with("historico 149"), 5000), "Rev2: 150 mensagens no canal");
+            c.DropBacklog();
+            for (int i = 0; i < 250; ++i) {
+                c.tcp.SendJsonFrame({{"type", "fetch_history"}, {"guild_id", gid}, {"channel_id", tcid}, {"all", true}});
+            }
+            const bool calma = c.WaitFor([](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "error" &&
+                       m.value("message", std::string{}).find("rápido demais") != std::string::npos;
+            }, 8000);
+            CHECK(calma, "Rev2: pedir o histórico inteiro em loop é barrado pelo limite de pedidos");
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            c.DropBacklog();
+            c.tcp.SendJsonFrame({{"type", "fetch_history"}, {"guild_id", gid}, {"channel_id", tcid}, {"limit", 5}});
+            nlohmann::json h;
+            CHECK(c.WaitType("chat_history", 3000, &h) && h["messages"].size() == 5,
+                  "Rev2: página pequena do histórico continua saindo logo depois");
+        }
+
         server.Stop();
     }
     cleanup();
