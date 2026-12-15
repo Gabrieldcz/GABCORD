@@ -7715,7 +7715,12 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             // Linha nova com o mesmo respiro da distância entre colunas (antes colava com só 8 px)
             col = 0;
             ++grid_row;
-            ImGui::SetCursorPos(ImVec2(start_x, start_y + grid_row * (card_h + gap)));
+            // Última linha incompleta fica centralizada (5 pessoas em 3 colunas: os 2 de baixo no meio)
+            const int left = static_cast<int>(vpeers.size()) - grid_row * used_cols;
+            const int in_row = std::clamp(left, 1, used_cols);
+            const float this_row_w = in_row * card_w + (in_row - 1) * gap;
+            const float row_x = std::max(S(20.0f), std::round((avail_w - this_row_w) * 0.5f));
+            ImGui::SetCursorPos(ImVec2(row_x, start_y + grid_row * (card_h + gap)));
         }
     }
 
