@@ -98,7 +98,12 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
     if (icons::IconButton("##vc_soundboard", ImVec2(size, size), open ? kSbBtnHov : kSbBtnIdle, kSbBtnHov,
                           [this](ImDrawList* d, ImVec2 c, bool) { DrawSpeakerIcon(d, c, S(22.0f), kSbText); },
                           "Soundboard (efeitos sonoros)", size * 0.5f)) {
-        sb_panel_open_ = !sb_panel_open_;
+        // Com o painel aberto, apertar o botão é um clique fora do painel: o ImGui fecha o painel no aperto
+        // e o soltar do botão o abria de novo. Clique logo depois do fechamento conta como "fechar".
+        const uint32_t now_ms = static_cast<uint32_t>(ImGui::GetTime() * 1000.0);
+        const bool just_closed = !sb_panel_open_ && sb_panel_closed_ms_ != 0 && now_ms - sb_panel_closed_ms_ < 400u;
+        sb_panel_open_ = just_closed ? false : !sb_panel_open_;
+        sb_panel_closed_ms_ = 0;
         sb_add_mode_ = false;
         if (sb_panel_open_) {
             ImGui::OpenPopup("##soundboard_panel");
@@ -130,6 +135,8 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
     if (!visible) {
         sb_panel_open_ = false;
         sb_add_mode_ = false;
+        sb_panel_closed_ms_ = static_cast<uint32_t>(ImGui::GetTime() * 1000.0);
+        if (sb_panel_closed_ms_ == 0) sb_panel_closed_ms_ = 1;
         return;
     }
 
