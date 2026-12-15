@@ -4378,11 +4378,15 @@ void AppUI::RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h) 
         }
         ImGui::SetCursorPos(ImVec2(inner_w - S(84.0f), vby));
         bool live = snap.local_streaming;
+        char live_tip[64];
+        const uint32_t live_viewers = core_->RemoteStreamViewers();
+        if (live_viewers == 0) std::snprintf(live_tip, sizeof(live_tip), "Parar transmissão · ninguém assistindo");
+        else std::snprintf(live_tip, sizeof(live_tip), "Parar transmissão · %u assistindo", live_viewers);
         if (icons::IconButton("##dock_share", ImVec2(vbsz, vbsz),
                               live ? IM_COL32(218, 55, 60, 56) : kColActiveRow, kColHoverRow,
                               [this, live](ImDrawList* d, ImVec2 c, bool h) {
                                   icons::DrawScreenShare(d, c, S(20.0f), live ? kColRed : (h ? kColTextPrimary : kColTextSecondary));
-                              }, live ? "Parar transmissão" : "Compartilhar tela", S(8.0f),
+                              }, live ? live_tip : "Compartilhar tela", S(8.0f),
                               live ? IM_COL32(239, 71, 76, 150) : kColBorderPane)) {
             if (live) {
                 core_->StopScreenShare();
@@ -7567,6 +7571,13 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                               streamer_label.c_str(), telem.width, telem.height, cur_fps);
             } else {
                 std::snprintf(badge, sizeof(badge), "AO VIVO  •  %s", streamer_label.c_str());
+            }
+            if (snap.local_streaming && snap.local_preview) {
+                // Quem transmite vê quanta gente está assistindo (o servidor já avisava, só não aparecia em lugar nenhum)
+                const uint32_t vw = core_->RemoteStreamViewers();
+                const size_t bl = std::strlen(badge);
+                if (vw == 0) std::snprintf(badge + bl, sizeof(badge) - bl, "  •  ninguém assistindo");
+                else std::snprintf(badge + bl, sizeof(badge) - bl, "  •  %u assistindo", vw);
             }
             if (font_small_) ImGui::PushFont(font_small_);
             const float dot_w = S(14.0f);
