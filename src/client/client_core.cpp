@@ -423,6 +423,7 @@ void ClientCore::StartCloudFriendsLoop() {
             if (can_poll && (poll_now || last_poll_ms == 0 || (now_ms - last_poll_ms) >= poll_interval_ms)) {
                 AuthServerConfig cfg_copy;
                 std::string tok, uuid;
+                bool invisible = false;
                 std::vector<std::string> saved_codes;
                 {
                     std::lock_guard<std::mutex> lk(state_mtx_);
@@ -434,6 +435,7 @@ void ClientCore::StartCloudFriendsLoop() {
                     uuid = self_account_.cloud_uuid;
                     // No modo de servidor oficial único a barra não mostra servidores salvos: nem pergunta por eles
                     std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+                    invisible = (config_.presence_status == PresenceStatus::Invisible);
                     if (!kSingleOfficialServerMode) for (const auto& bm : config_.recent_servers) {
                         InviteLinkData d{};
                         if (DecodeInviteLink(bm.link, d) && !d.invite_code.empty()) {
@@ -443,7 +445,9 @@ void ClientCore::StartCloudFriendsLoop() {
                         }
                     }
                 }
-                if (last_hb_ms == 0 || (now_ms - last_hb_ms) >= 40000u) {
+                if (invisible) {
+                    last_hb_ms = 0; // sem sinal de vida; ao sair do invisível o primeiro vai na hora
+                } else if (last_hb_ms == 0 || (now_ms - last_hb_ms) >= 40000u) {
                     SupabaseSendPresenceHeartbeat(cfg_copy, tok, uuid);
                     last_hb_ms = now_ms;
                 }
@@ -1098,8 +1102,9 @@ void ClientCore::UpdateProfile(const std::string& username, uint32_t accent_colo
         uint32_t bc_copy = config_.banner_color;
         std::string cs_copy = config_.custom_status;
         std::string bio_copy = config_.bio;
-        std::thread([sb_cfg, sb_tok, sb_uuid, u_copy, ac_copy, bc_copy, cs_copy, bio_copy]() {
-            SupabaseUpdateCloudProfile(sb_cfg, sb_tok, sb_uuid, u_copy, ac_copy, bc_copy, cs_copy, bio_copy);
+        const bool mark_seen = config_.presence_status != PresenceStatus::Invisible;
+        std::thread([sb_cfg, sb_tok, sb_uuid, u_copy, ac_copy, bc_copy, cs_copy, bio_copy, mark_seen]() {
+            SupabaseUpdateCloudProfile(sb_cfg, sb_tok, sb_uuid, u_copy, ac_copy, bc_copy, cs_copy, bio_copy, mark_seen);
         }).detach();
     }
 
@@ -1335,8 +1340,13 @@ void ClientCore::OnSystemResume() {
 }
 
 void ClientCore::SetPresenceStatus(PresenceStatus status) {
+    bool left_invisible = false;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
+        {
+            std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+            left_invisible = config_.presence_status == PresenceStatus::Invisible && status != PresenceStatus::Invisible;
+        }
         EditConfig([status](ClientConfig& c) { c.presence_status = status; });
         for (auto& p : peers_) {
             if (p.id == self_peer_id_) {
@@ -1352,6 +1362,7 @@ void ClientCore::SetPresenceStatus(PresenceStatus status) {
             {"presence", static_cast<int>(status)}
         });
     }
+    if (left_invisible) RefreshCloudFriendsAsync();
 }
 
 void ClientCore::SetPeerVolumePersistent(uint32_t peer_id, uint64_t account_id, float volume) {

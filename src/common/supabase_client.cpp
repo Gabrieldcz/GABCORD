@@ -1004,16 +1004,17 @@ bool SupabaseUpdateCloudProfile(const AuthServerConfig& cfg,
                                 uint32_t accent_color,
                                 uint32_t banner_color,
                                 const std::string& custom_status,
-                                const std::string& bio) {
+                                const std::string& bio,
+                                bool mark_seen) {
     if (access_token.empty() || user_uuid.empty()) return false;
     nlohmann::json body{
         {"display_name", display_name},
         {"accent_color", static_cast<int>(accent_color & 0xFFFFFFu)},
         {"banner_color", static_cast<int>(banner_color & 0xFFFFFFu)},
         {"custom_status", custom_status},
-        {"bio", bio},
-        {"last_seen_at", NowIso8601Utc()}
+        {"bio", bio}
     };
+    if (mark_seen) body["last_seen_at"] = NowIso8601Utc();
     SbHttpResp hr = SupabaseHttp(cfg, "PATCH",
                                  "/rest/v1/profiles?id=eq." + UrlEnc(user_uuid),
                                  body.dump(), access_token, "Prefer: return=minimal\r\n");

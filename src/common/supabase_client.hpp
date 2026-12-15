@@ -116,7 +116,8 @@ bool SupabaseUpdateCloudProfile(const AuthServerConfig& cfg,
                                 uint32_t accent_color,
                                 uint32_t banner_color,
                                 const std::string& custom_status,
-                                const std::string& bio);
+                                const std::string& bio,
+                                bool mark_seen = true);
 
 bool SupabaseSendPresenceHeartbeat(const AuthServerConfig& cfg,
                                    const std::string& access_token,
