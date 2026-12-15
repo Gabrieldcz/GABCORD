@@ -9140,9 +9140,16 @@ void AppUI::RenderScreenShareModal(const ClientSnapshot& snap) {
                               ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
                               ImGuiWindowFlags_NoScrollbar);
             int cidx = (draft_stream_.codec == VideoCodec::HEVC) ? 1 : 0;
+            const VideoCodec codec_before = draft_stream_.codec;
+            const uint32_t suggested_before = RecommendedBitrateKbps(draft_stream_.preset, draft_stream_.fps, codec_before);
             if (ImGui::RadioButton("H.264 (Compatibilidade máxima)", &cidx, 0)) draft_stream_.codec = VideoCodec::H264;
             ImGui::SameLine(0.0f, S(16.0f));
             if (ImGui::RadioButton("HEVC (H.265 / 4K)", &cidx, 1)) draft_stream_.codec = VideoCodec::HEVC;
+            // O HEVC precisa de menos internet para a mesma imagem: troca o valor sugerido junto, mas respeita
+            // quem escolheu o próprio bitrate
+            if (draft_stream_.codec != codec_before && draft_stream_.bitrate_kbps == suggested_before) {
+                draft_stream_.bitrate_kbps = RecommendedBitrateKbps(draft_stream_.preset, draft_stream_.fps, draft_stream_.codec);
+            }
             ImGui::Dummy(ImVec2(0, S(6.0f)));
             float mbps = static_cast<float>(draft_stream_.bitrate_kbps) / 1000.0f;
             {
