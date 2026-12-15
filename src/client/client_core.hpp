@@ -426,6 +426,8 @@ public:
         uint64_t channel_id = 0;
         uint64_t reply_to_id = 0;
         std::string content;
+        uint64_t after_id = 0;  // última mensagem do canal quando esta foi mandada
+        bool unsure = false;    // saiu daqui, mas a conexão caiu antes de o servidor confirmar: pode ter chegado
     };
     bool PeekFailedSend(FailedSend& out) const;
     void DropFailedSend();
@@ -470,6 +472,12 @@ private:
     std::string extras_activity_;
     CallInvite extras_call_invite_;
     std::deque<FailedSend> extras_failed_sends_;
+    // Mandadas que o servidor ainda não devolveu. Conexão morta demora até 26 s para ser percebida, e o que era
+    // escrito nesse tempo sumia sem aviso
+    std::deque<std::pair<FailedSend, uint32_t>> extras_unconfirmed_; // a segunda parte é quando saiu
+    void NoteSent(FailedSend m);
+    void NoteArrived(uint64_t channel_id, const std::vector<ChatMessage>& msgs); // não chamar com state_mtx_ preso
+    void UnconfirmedToFailed(); // a conexão caiu
     void TickSoundboardHotkeys(bool authed);
     std::array<bool, 256> extras_sb_prev_{};
     mutable std::mutex extras_mtx_;

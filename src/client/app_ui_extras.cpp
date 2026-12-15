@@ -659,7 +659,7 @@ void AppUI::RenderUnsentBanner(ImVec2 input_min, float max_w) {
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
                          ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.red), "Mensagem não enviada (sem conexão)");
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.red), f.unsure ? "A conexão caiu: esta mensagem pode não ter ido" : "Mensagem não enviada (sem conexão)");
         if (font_small_) ImGui::PushFont(font_small_);
         std::string prev = f.content;
         for (char& c : prev) if (c == '\n' || c == '\r') c = ' ';

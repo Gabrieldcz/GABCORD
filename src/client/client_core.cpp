@@ -3543,6 +3543,13 @@ void ClientCore::SendChatMessage(uint64_t guild_id, uint64_t channel_id, const s
     if (reply_to_id != 0) {
         payload["reply_to_id"] = reply_to_id;
     }
+    FailedSend sent{guild_id, channel_id, reply_to_id, content};
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        const auto it = messages_.find(channel_id);
+        if (it != messages_.end() && !it->second.empty()) sent.after_id = it->second.back().id;
+    }
+    NoteSent(std::move(sent)); // antes de mandar: a resposta pode chegar primeiro
     if (!SendControl(payload)) NoteFailedSend(guild_id, channel_id, content, reply_to_id); // client_core_extras.cpp
     std::lock_guard<std::mutex> lk(state_mtx_);
     last_typing_channel_ = 0; // a mensagem apaga o "digitando" nos outros; a próxima tecla avisa de novo
@@ -4795,6 +4802,7 @@ void ClientCore::TcpRecvLoop() {
 
     if (net_running_.load()) {
         RequeueWaitingTransfers();
+        UnconfirmedToFailed();
         // Lembra o que estava ligado para religar quando a reconexão devolver o usuário à call
         const bool had_stream = streaming_active_.load();
         const bool had_camera = (camera_mode_.load() == kCameraModeCall);
@@ -5296,6 +5304,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
     if (type == "chat_message") {
         if (!msg.contains("message") || !msg["message"].is_object()) return;
         ChatMessage cm = msg["message"].get<ChatMessage>();
+        NoteArrived(cm.channel_id, {cm});
         bool play_msg_snd = false;
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
@@ -5424,6 +5433,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         if (cid == 0 || !msg.contains("messages") || !msg["messages"].is_array()) return;
         auto incoming = msg["messages"].get<std::vector<ChatMessage>>();
         const bool append = msg.value("append", false);
+        NoteArrived(cid, incoming);
         std::lock_guard<std::mutex> lk(state_mtx_);
         auto& dst = messages_[cid];
         // Servidor com paginação manda has_more; respostas de página antiga (before_id) chegam com append

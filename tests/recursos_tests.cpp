@@ -633,6 +633,117 @@ void TestClipboard() {
     if (SUCCEEDED(com)) CoUninitialize();
 }
 
+// Fio entre o cliente e o servidor que pode engasgar: engole um dos sentidos, ou corta
+class BadWire {
+public:
+    explicit BadWire(uint16_t server_port) : to_(server_port) {
+        door_.Listen(0, "127.0.0.1");
+        th_ = std::thread([this] { Run(); });
+    }
+    ~BadWire() {
+        stop_ = true;
+        th_.join();
+    }
+    uint16_t Port() const { return door_.BoundPort(); }
+    std::atomic<bool> eat_up{false}, eat_down{false}, cut{false};
+
+private:
+    void Run() {
+        while (!stop_) {
+            TcpSocket a, b;
+            if (!door_.Accept(a, nullptr, 50)) continue;
+            if (!b.Connect("127.0.0.1", to_, 2000)) continue;
+            char buf[16384];
+            while (!stop_ && !cut) {
+                fd_set r;
+                FD_ZERO(&r);
+                FD_SET(a.Raw(), &r);
+                FD_SET(b.Raw(), &r);
+                timeval tv{0, 20000};
+                if (select(0, &r, nullptr, nullptr, &tv) <= 0) continue;
+                const auto pass = [&](TcpSocket& from, TcpSocket& to, bool eat) {
+                    if (!FD_ISSET(from.Raw(), &r)) return true;
+                    const int n = recv(from.Raw(), buf, sizeof(buf), 0);
+                    return n > 0 && (eat || to.SendAll(buf, static_cast<size_t>(n)));
+                };
+                if (!pass(a, b, eat_up) || !pass(b, a, eat_down)) break;
+            }
+            cut = false;
+        }
+    }
+    uint16_t to_;
+    TcpSocket door_;
+    std::atomic<bool> stop_{false};
+    std::thread th_;
+};
+
+// Conexão que morre em silêncio: nada do que foi escrito some sem aviso
+void TestUnconfirmedMessages() {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("gabcord-semeco-" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::create_directories(dir);
+    const std::string real_data = GetAppDataDirUtf8();
+    SetAppDataDirForTests((dir / "dados").string());
+    const auto until = [](auto pred, int ms) {
+        for (int t = 0; t < ms && !pred(); t += 10) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return static_cast<bool>(pred());
+    };
+    {
+        VeloxServer srv;
+        srv.SetAllowGuestsForTesting(true);
+        srv.Start(0, (dir / "estado.json").string(), "Sem eco", 0x5865F2, true);
+        BadWire wire(srv.TcpPort());
+        ClientCore cli;
+        uint64_t gid = 0, cid = 0;
+        const auto online = [&] {
+            const auto s = cli.GetSnapshotPtr();
+            if (s->conn_state != ConnectionState::Connected || s->guilds.empty()) return false;
+            gid = s->guilds[0].id;
+            for (const auto& ch : s->guilds[0].channels) if (ch.type == ChannelType::Text && cid == 0) cid = ch.id;
+            return cid != 0;
+        };
+        const auto has = [&](const std::string& t) {
+            const auto m = cli.GetChannelMessagesPtr(cid)->messages;
+            return std::any_of(m.begin(), m.end(), [&](const ChatMessage& x) { return x.content == t; });
+        };
+        const auto offline = [&] { return cli.GetSnapshotPtr()->conn_state != ConnectionState::Connected; };
+        ClientCore::FailedSend f;
+        cli.ConnectAsync("127.0.0.1", wire.Port(), "");
+        RCHECK(until(online, 5000), "Sem confirmação: cliente conectado pelo fio ruim");
+        cli.SendChatMessage(gid, cid, "normal");
+        RCHECK(until([&] { return has("normal"); }, 4000) && !cli.PeekFailedSend(f), "Sem confirmação: a que chegou não vira aviso");
+        // 1. A mensagem não chega ao servidor
+        wire.eat_up = true;
+        cli.SendChatMessage(gid, cid, "perdida no caminho");
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        RCHECK(!cli.PeekFailedSend(f), "Sem confirmação: com a conexão viva ainda espera");
+        wire.cut = true;
+        RCHECK(until([&] { return offline() && cli.PeekFailedSend(f); }, 4000) && f.content == "perdida no caminho" && f.unsure,
+               "Sem confirmação: a conexão caiu, a mensagem aparece para mandar de novo");
+        wire.eat_up = false;
+        cli.ConnectAsync("127.0.0.1", wire.Port(), "");
+        RCHECK(until(online, 6000) && until([&] { return has("normal"); }, 4000), "Sem confirmação: voltou");
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        RCHECK(cli.PeekFailedSend(f) && !has("perdida no caminho"), "Sem confirmação: quem não chegou continua no aviso");
+        cli.RetryFailedSend();
+        RCHECK(until([&] { return has("perdida no caminho"); }, 4000) && !cli.PeekFailedSend(f), "Sem confirmação: mandar de novo resolve");
+        // 2. Chegou, mas a resposta não voltou
+        wire.eat_down = true;
+        cli.SendChatMessage(gid, cid, "chegou sem eco");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        wire.cut = true;
+        RCHECK(until([&] { return offline() && cli.PeekFailedSend(f); }, 4000) && f.unsure, "Sem confirmação: sem resposta, avisa que pode não ter ido");
+        wire.eat_down = false;
+        cli.ConnectAsync("127.0.0.1", wire.Port(), "");
+        RCHECK(until([&] { return online() && has("chegou sem eco") && !cli.PeekFailedSend(f); }, 8000),
+               "Sem confirmação: ao voltar vê que tinha chegado e tira o aviso (não manda em dobro)");
+        cli.Shutdown();
+        srv.Stop();
+    }
+    SetAppDataDirForTests(real_data);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 // Anexos de ponta a ponta, com servidor e cliente de verdade neste PC
 void TestAttachments() {
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("gabcord-anexos-" + std::to_string(GetCurrentProcessId()));
@@ -1342,6 +1453,7 @@ int RunRecursosTests() {
     TestPreviewWorker();
     TestClipboard();
     TestAttachments();
+    TestUnconfirmedMessages();
     TestImageToDib();
     TestFullDate();
     TestWrapSelection();
