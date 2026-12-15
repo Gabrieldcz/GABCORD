@@ -1877,6 +1877,25 @@ std::shared_ptr<const std::string> VeloxServer::MakeWireFrame(const nlohmann::js
     return wire;
 }
 
+// Resposta do get_peer_media montada direto: a imagem (até 3 MB) era copiada três vezes e escapada caractere a
+// caractere com a trava do servidor na mão. hash já vem só com hexadecimal; nullptr = não é base64 puro (vai pelo JSON)
+static std::shared_ptr<const std::string> MakePeerMediaWire(const std::string& hash, const std::string& b64) {
+    const bool plain = std::all_of(b64.begin(), b64.end(), [](char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=';
+    });
+    if (!plain) return nullptr;
+    const std::string head = "{\"type\":\"peer_media\",\"hash\":\"" + hash + "\",\"data_b64\":\"";
+    const uint32_t payload = static_cast<uint32_t>(head.size() + b64.size() + 2);
+    const uint32_t hdr[2] = {kTcpFrameMagic, payload};
+    auto wire = std::make_shared<std::string>();
+    wire->reserve(sizeof(hdr) + payload);
+    wire->append(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    wire->append(head);
+    wire->append(b64);
+    wire->append("\"}");
+    return wire;
+}
+
 bool VeloxServer::SendToClient(const std::shared_ptr<ClientSession>& session, const nlohmann::json& j) {
     if (!session || !session->alive.load()) return false;
     return SendWireToClient(session, MakeWireFrame(j));
@@ -3759,19 +3778,19 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     if (type == "get_peer_media") {
         std::string hash = SanitizeMediaHash(msg.value("hash", std::string{}));
         if (hash.empty()) return;
-        std::string blob;
+        static const std::string kNoBlob;
         auto it = media_blobs_.find(hash);
+        const std::string& blob = (it != media_blobs_.end()) ? it->second : kNoBlob;
         if (it != media_blobs_.end()) {
-            blob = it->second;
             // Imagem grande custa mais no balde de fichas (1 ficha a cada 256 KB): até 3 MB por pedido em loop
             // ocupavam a CPU e a banda da VM com um cliente só
             session->rate_tokens -= static_cast<double>(blob.size()) / (256.0 * 1024.0);
         }
-        SendToClient(session, nlohmann::json{
-            {"type", "peer_media"},
-            {"hash", hash},
-            {"data_b64", blob}
-        });
+        if (const auto wire = MakePeerMediaWire(hash, blob)) {
+            SendWireToClient(session, wire);
+        } else {
+            SendToClient(session, nlohmann::json{{"type", "peer_media"}, {"hash", hash}, {"data_b64", blob}});
+        }
         return;
     }
 
