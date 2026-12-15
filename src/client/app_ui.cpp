@@ -1279,7 +1279,8 @@ void AppUI::RenderAuthScreen(const ClientSnapshot& snap) {
         ImGui::Dummy(ImVec2(0, S(10.0f)));
         ImGui::BeginDisabled(snap.auth_busy);
         PushPrimaryBtnStyle();
-        if (ImGui::Button(snap.auth_busy ? "Verificando..." : "Verificar código", ImVec2(-1, S(40.0f))) || enter_code) {
+        if (ImGui::Button(snap.auth_busy ? "Verificando..." : "Verificar código", ImVec2(-1, S(40.0f))) ||
+            (enter_code && !snap.auth_busy)) {
             core_->AuthVerifyCode(snap.auth_pending_email, buf_auth_code_);
         }
         if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -1329,7 +1330,8 @@ void AppUI::RenderAuthScreen(const ClientSnapshot& snap) {
         ImGui::Dummy(ImVec2(0, S(10.0f)));
         ImGui::BeginDisabled(snap.auth_busy);
         PushPrimaryBtnStyle();
-        if (ImGui::Button(snap.auth_busy ? "Entrando..." : "Entrar", ImVec2(-1, S(40.0f))) || enter_pw) {
+        // Enter de novo com um pedido no ar congelava a janela até a resposta: o pedido novo espera o anterior terminar
+        if (ImGui::Button(snap.auth_busy ? "Entrando..." : "Entrar", ImVec2(-1, S(40.0f))) || (enter_pw && !snap.auth_busy)) {
             core_->AuthLogin(buf_auth_email_, buf_auth_password_);
         }
         if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -1427,7 +1429,8 @@ void AppUI::RenderAuthScreen(const ClientSnapshot& snap) {
         ImGui::Dummy(ImVec2(0, S(8.0f)));
         ImGui::BeginDisabled(snap.auth_busy || pw_mismatch);
         PushPrimaryBtnStyle();
-        if (ImGui::Button(snap.auth_busy ? "Enviando código..." : "Criar conta e enviar código", ImVec2(-1, S(40.0f))) || (enter_reg && !pw_mismatch)) {
+        if (ImGui::Button(snap.auth_busy ? "Enviando código..." : "Criar conta e enviar código", ImVec2(-1, S(40.0f))) ||
+            (enter_reg && !pw_mismatch && !snap.auth_busy)) {
             if (std::strcmp(buf_auth_password_, buf_auth_password2_) != 0) {
                 ShowToast("As senhas não coincidem.", ToastKind::Error);
             } else {
