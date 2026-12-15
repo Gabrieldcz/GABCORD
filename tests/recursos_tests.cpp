@@ -53,6 +53,12 @@ void TestMentionToken() {
     RCHECK(MentionTokenLength("@gab.silva oi", 0) == 10, "Pílula de menção: @gab.silva é um nome só");
     RCHECK(MentionTokenLength("email@gab.com", 5) == 0, "Pílula de menção: e-mail não vira menção");
     RCHECK(MentionTokenLength("@ sozinho", 0) == 0, "Pílula de menção: @ sozinho não vira menção");
+    size_t at = 99;
+    RCHECK(FindTrailingMentionQuery("oi\n@ga", at) && at == 3, "Autocompletar @: abre depois de quebra de linha");
+    RCHECK(FindTrailingMentionQuery("@", at) && at == 0, "Autocompletar @: abre com @ no começo");
+    RCHECK(!FindTrailingMentionQuery("@gab oi", at) && !FindTrailingMentionQuery("a@b", at) &&
+               !FindTrailingMentionQuery("@gab\n", at),
+           "Autocompletar @: fecha depois do espaço e não abre em e-mail");
 }
 
 void TestPollParser() {

@@ -114,6 +114,17 @@ size_t MentionTokenLength(const std::string& text, size_t at) {
     return e > at + 1 ? e - at : 0;
 }
 
+bool FindTrailingMentionQuery(const std::string& text, size_t& out_at) {
+    const size_t at = text.rfind('@');
+    if (at == std::string::npos) return false;
+    if (at > 0 && !std::isspace(static_cast<unsigned char>(text[at - 1]))) return false;
+    for (size_t i = at + 1; i < text.size(); ++i) {
+        if (std::isspace(static_cast<unsigned char>(text[i]))) return false;
+    }
+    out_at = at;
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Enquete
 // ---------------------------------------------------------------------------

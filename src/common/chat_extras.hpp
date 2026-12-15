@@ -24,6 +24,9 @@ bool MessageMentionsSelf(const std::string& content, const std::string& handle, 
 // Tamanho do @menção que começa em text[at] (0 se não for menção), com as mesmas regras de ContainsMentionWord:
 // "@gab." -> 4 (o ponto é do fim da frase), "(@gab)" -> 4, "email@gab.com" -> 0
 size_t MentionTokenLength(const std::string& text, size_t at);
+// Autocompletar: o texto termina em "@algo" (com espaço ou quebra de linha antes do @ e nenhum depois)?
+// Devolve a posição do @ em out_at.
+bool FindTrailingMentionQuery(const std::string& text, size_t& out_at);
 
 // ---------------------------------------------------------------------------
 // Enquete: "/enquete Pergunta | opção 1 | opção 2 ..."

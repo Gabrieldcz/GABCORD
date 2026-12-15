@@ -7129,10 +7129,9 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     // Popover flutuante de autocompletar @menção acima do campo de mensagem
     {
         std::string cur_txt(buf_chat_input_);
-        size_t at_pos = cur_txt.rfind('@');
-        if (at_pos != std::string::npos &&
-            (at_pos == 0 || cur_txt[at_pos - 1] == ' ') &&
-            cur_txt.find(' ', at_pos) == std::string::npos) {
+        size_t at_pos = 0;
+        // Também depois de Shift+Enter (antes só abria com espaço antes do @)
+        if (FindTrailingMentionQuery(cur_txt, at_pos)) {
             std::string q = cur_txt.substr(at_pos + 1);
             std::string qlow = q;
             for (char& c : qlow) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
