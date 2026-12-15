@@ -3635,6 +3635,12 @@ void ClientCore::CancelFileTransfer(const std::string& transfer_id) {
         if (t->info.transfer_id == transfer_id) {
             t->cancel.store(true);
             t->info.cancelled = true;
+            // Ainda esperando a resposta do servidor (sem thread): ninguém mais marcaria como terminada, e a
+            // transferência cancelada ficava na lista sem poder ser dispensada
+            if (!t->worker.joinable() && !t->done.load()) {
+                t->info.active = false;
+                t->done.store(true);
+            }
             break;
         }
     }
