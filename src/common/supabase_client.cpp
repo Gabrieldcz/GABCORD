@@ -76,6 +76,17 @@ std::string UrlDec(const std::string& s) {
     return out;
 }
 
+// Diferença entre o relógio da nuvem e o deste PC, aprendida no cabeçalho Date de cada resposta
+std::atomic<int64_t> g_cloud_clock_offset_s{0};
+
+std::time_t CloudNow() {
+    return std::time(nullptr) + static_cast<std::time_t>(g_cloud_clock_offset_s.load(std::memory_order_relaxed));
+}
+
+void LearnCloudClock(std::time_t server_utc) {
+    if (server_utc > 0) g_cloud_clock_offset_s.store(static_cast<int64_t>(server_utc) - static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
+}
+
 std::string Iso8601Utc(std::time_t now) {
     std::tm gmt{};
     gmtime_s(&gmt, &now);
@@ -87,7 +98,7 @@ std::string Iso8601Utc(std::time_t now) {
 }
 
 std::string NowIso8601Utc() {
-    return Iso8601Utc(std::time(nullptr));
+    return Iso8601Utc(CloudNow());
 }
 
 // Amigo sem sinal de vida há mais que isto aparece offline
@@ -108,7 +119,7 @@ bool IsIsoTimestampRecent(const std::string& iso, int max_age_seconds, std::time
     tm_utc.tm_sec = sc;
     std::time_t ts = _mkgmtime(&tm_utc);
     if (ts <= 0) return false;
-    std::time_t now = (reference_utc > 0) ? reference_utc : std::time(nullptr);
+    std::time_t now = (reference_utc > 0) ? reference_utc : CloudNow();
     double diff = std::difftime(now, ts);
     return diff >= -120.0 && diff <= static_cast<double>(max_age_seconds);
 }
@@ -158,6 +169,7 @@ SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
         res.status = r.status;
         res.body = std::move(r.body);
         res.server_utc = r.server_utc;
+        LearnCloudClock(res.server_utc);
         return res;
     }
     std::string base_url = cfg.EffectiveSupabaseUrl();
@@ -234,6 +246,7 @@ SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
         tm_srv.tm_min = srv_st.wMinute;
         tm_srv.tm_sec = srv_st.wSecond;
         res.server_utc = _mkgmtime(&tm_srv);
+        LearnCloudClock(res.server_utc);
     }
 
     for (;;) {
@@ -1073,7 +1086,7 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
             if (!friends_list.empty()) {
                 SbHttpResp ohr = SupabaseHttp(cfg, "GET",
                                               "/rest/v1/profiles?id=in.(" + UrlEnc(friends_list) +
-                                                  ")&last_seen_at=gte." + UrlEnc(Iso8601Utc(std::time(nullptr) - kFriendOnlineSeconds)) +
+                                                  ")&last_seen_at=gte." + UrlEnc(Iso8601Utc(CloudNow() - kFriendOnlineSeconds)) +
                                                   "&select=id",
                                               "", access_token);
                 if (!ohr.ok || ohr.status != 200) {

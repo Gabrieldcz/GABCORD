@@ -282,6 +282,32 @@ void TestCloudFriendsCache() {
     NCHECK(!r.ok && cache.valid && cache.profiles.size() == 2, "Nuvem: erro do servidor não apaga os perfis guardados");
 }
 
+void TestCloudClockOffset() {
+    FakeCloud cloud;
+    AuthServerConfig cfg;
+    const std::time_t srv = std::time(nullptr) + 3600; // relógio deste PC uma hora atrasado
+    cloud.server_utc = srv;
+    cloud.last_seen = IsoUtcText(srv - 10);
+    SupabaseFriendsCache cache;
+    SupabaseFriendsResult r = SupabaseFetchFriends(cfg, "tok", "eu", &cache);
+    NCHECK(r.ok && r.friends.size() == 1 && r.friends[0].online,
+           "Nuvem: com o relógio do PC errado, amigo com sinal recente aparece online");
+    SupabaseFetchFriends(cfg, "tok", "eu", &cache);
+    const std::string want = "gte." + IsoUtcText(srv - 100).substr(0, 10);
+    NCHECK(cloud.paths.back().find(want) != std::string::npos, "Nuvem: o corte de 'online' usa a hora do servidor");
+    std::string body;
+    SetSupabaseMockForTests([&](const std::string&, const std::string&, const std::string& b) {
+        body = b;
+        SupabaseMockReply rep;
+        rep.status = 204;
+        rep.server_utc = std::time(nullptr); // e já devolve o acerto a zero para os próximos testes
+        return rep;
+    });
+    SupabaseSendPresenceHeartbeat(cfg, "tok", "eu");
+    NCHECK(body.find(IsoUtcText(srv).substr(0, 13)) != std::string::npos,
+           "Nuvem: o sinal de presença é gravado com a hora do servidor");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -299,5 +325,6 @@ int RunNucleoTests() {
     TestBase64RoundTrip();
     TestCloudFriendsColumns();
     TestCloudFriendsCache();
+    TestCloudClockOffset();
     return g_nuc_failures;
 }
