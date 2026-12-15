@@ -24,6 +24,9 @@ void PushDangerBtn();
 void PopDangerBtn();
 void PushSuccessBtn();
 void PopSuccessBtn();
+// Título à esquerda e valor à direita, na linha acima de um slider sem texto: escrito dentro do trilho, o valor some
+// atrás da bolinha
+void SliderHeader(const char* title, const char* value, float width, ImFont* small_font);
 inline ImU32 Alpha(ImU32 col, unsigned a) { return (col & 0x00FFFFFFu) | (static_cast<ImU32>(a & 0xFFu) << 24); }
 
 } // namespace velox::ui

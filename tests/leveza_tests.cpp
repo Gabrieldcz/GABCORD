@@ -82,6 +82,12 @@ void TestFramePacing() {
            "ronda do TickUi: curta em call, longa com tudo parado");
     const int away_idle = FramesPerMinute([](FramePace& p, uint32_t) { p.focused = false; });
     LCHECK(away_idle <= 60, "parada e sem foco: %d quadros por minuto", away_idle);
+    const int fluid = FramesPerMinute([](FramePace& p, uint32_t) { p.fluid = true; });
+    LCHECK(fluid >= 8500 && fluid <= 8700, "arrastar, rolar e abrir janela seguem os 144 Hz do monitor: %d quadros por minuto", fluid);
+    const int fluid_game = FramesPerMinute([](FramePace& p, uint32_t) { p.fluid = true; p.hover = true; p.game_open = true; });
+    LCHECK(fluid_game <= 4100 && fluid_game >= 3000, "com jogo aberto o mesmo movimento fica em 60: %d quadros por minuto", fluid_game);
+    const int passeio = FramesPerMinute([](FramePace& p, uint32_t) { p.hover = true; });
+    LCHECK(passeio <= 4100, "só passear o mouse continua em 60: %d quadros por minuto", passeio);
     FramePace touch;
     touch.input = true;
     touch.focused = false;
