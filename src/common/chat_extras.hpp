@@ -58,6 +58,8 @@ std::string MaskSpoilers(const std::string& text);
 // ---------------------------------------------------------------------------
 // Corta em até max_bytes sem partir um caractere UTF-8 no meio; se cortou, termina com "..."
 std::string EllipsizeUtf8(const std::string& s, size_t max_bytes);
+// Prévia de uma linha só: esconde ||spoiler||, troca quebras de linha por espaço e corta com EllipsizeUtf8
+std::string ChatPreviewLine(const std::string& text, size_t max_bytes);
 
 // ---------------------------------------------------------------------------
 // Emojis: tira seletor de variação, união de largura zero e tons de pele (a fonte não junta esses)

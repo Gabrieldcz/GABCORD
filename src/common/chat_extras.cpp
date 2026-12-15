@@ -205,6 +205,11 @@ std::string EllipsizeUtf8(const std::string& s, size_t max_bytes) {
     return CutUtf8(s, max_bytes - 3) + "...";
 }
 
+std::string ChatPreviewLine(const std::string& text, size_t max_bytes) {
+    std::string t = OneLine(MaskSpoilers(text));
+    return EllipsizeUtf8(TrimSpaces(t), max_bytes);
+}
+
 // ---------------------------------------------------------------------------
 // Emojis
 // ---------------------------------------------------------------------------

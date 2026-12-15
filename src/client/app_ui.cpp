@@ -6387,11 +6387,11 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     auto begin_reply_to = [&](const ChatMessage& tm) {
         replying_to_msg_id_ = tm.id;
         replying_to_author_ = tm.author_name;
-        replying_to_preview_ = tm.content;
+        // Uma linha só, sem revelar spoiler e sem partir acento ao cortar
+        replying_to_preview_ = ChatPreviewLine(tm.content, 80);
         if (replying_to_preview_.empty() && !tm.attachments.empty()) {
-            replying_to_preview_ = "[Anexo: " + tm.attachments[0].filename + "]";
+            replying_to_preview_ = ChatPreviewLine("[Anexo: " + tm.attachments[0].filename + "]", 80);
         }
-        if (replying_to_preview_.size() > 80) replying_to_preview_ = replying_to_preview_.substr(0, 77) + "...";
         focus_chat_input_ = true;
     };
 
@@ -6412,10 +6412,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             do_delete();
             return;
         }
-        std::string prev = dm.content;
-        if (prev.empty() && !dm.attachments.empty()) prev = "[Anexo: " + dm.attachments[0].filename + "]";
-        for (char& ch : prev) if (ch == '\n' || ch == '\r') ch = ' ';
-        if (prev.size() > 120) prev = prev.substr(0, 117) + "...";
+        std::string prev = ChatPreviewLine(dm.content, 120);
+        if (prev.empty() && !dm.attachments.empty()) prev = ChatPreviewLine("[Anexo: " + dm.attachments[0].filename + "]", 120);
         RequestConfirm("Apagar mensagem", "Apagar esta mensagem de " + dm.author_name + "?\n\n\"" + prev +
                        "\"\n\nDica: segure Shift ao clicar para apagar sem esta pergunta.",
                        "Apagar", std::move(do_delete));

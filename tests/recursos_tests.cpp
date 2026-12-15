@@ -90,6 +90,8 @@ void TestEllipsize() {
     const std::string cut = EllipsizeUtf8(acento + "zzzz", 10);
     RCHECK(cut == "aaaaaa...", "Prévia: não parte o 'é' no meio ao cortar");
     RCHECK(EllipsizeUtf8(std::string(300, 'x'), 140).size() <= 140, "Prévia: respeita o limite de bytes");
+    RCHECK(ChatPreviewLine("o ||Bruno|| ganhou\nde novo", 80) == "o [spoiler] ganhou de novo",
+           "Prévia de resposta: esconde spoiler e vira uma linha só");
 }
 
 void TestEmojiAndActivity() {
