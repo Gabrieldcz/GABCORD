@@ -1022,6 +1022,31 @@ void TestDecoderOpensWithBusyCore() {
     MCHECK(ms < 1500, "Vídeo: a primeira transmissão abre na hora mesmo com um jogo ocupando um núcleo");
 }
 
+void TestOnsetBurstLatency() {
+    // Frase que começa com 4 quadros guardados + o atual de uma vez; pausa curta entre palavras a cada 500 ms
+    const auto roda = [](bool tudo_alto, uint32_t& descartes) {
+        JitterDrainPolicy p;
+        const size_t alvo = 2;
+        size_t fila = 5;
+        uint32_t t = 1000;
+        for (int k = 0; k < 100; ++k, t += 20) {
+            const bool quieto = !tudo_alto && (k % 25) >= 21;
+            const auto a = p.Check(fila, alvo, t, 4000);
+            if (a == JitterDrainPolicy::kDropNow || (a == JitterDrainPolicy::kDropIfQuiet && quieto)) {
+                p.OnDropped(t);
+                --fila;
+            }
+            --fila; // toca um
+            ++fila; // chega um
+        }
+        descartes = p.dropped_total;
+        return fila;
+    };
+    uint32_t d1 = 0, d2 = 0;
+    const size_t com_pausa = roda(false, d1), sem_pausa = roda(true, d2);
+    MCHECK(com_pausa == 3 && d1 == 2 && d2 == 0 && sem_pausa == 5, "Fila de voz: o atraso do começo da frase é devolvido nas pausas, sem cortar fala");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -1060,6 +1085,7 @@ int RunMidiaTests() {
     TestBusyDevice();
     TestReopenKeepsLevel();
     TestDecoderOpensWithBusyCore();
+    TestOnsetBurstLatency();
     return g_midia_failures;
 }
 
