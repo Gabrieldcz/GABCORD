@@ -168,6 +168,7 @@ public:
     ClientCore& operator=(const ClientCore&) = delete;
 
     void Initialize();
+    void StartVideoDecodeThread(); // Initialize já chama; sozinho serve aos testes, que não carregam a conta do PC
     void Shutdown();
 
     // Acesso à configuração.
@@ -307,6 +308,7 @@ public:
     void SetFriendsViewOpen(bool open);
     // O vídeo da transmissão está aparecendo agora? Fora da tela ele chega, mas não é decodificado (o som continua)
     void SetStreamVideoVisible(bool visible);
+    uint32_t StreamKeyframeRequests() const { return pli_rx_count_.load(std::memory_order_relaxed); } // recebidos de quem assiste
     uint32_t RemoteStreamViewers() const { return remote_stream_viewers_.load(std::memory_order_relaxed); }
 
     // Câmera na call (webcam ou qualquer câmera). Só liga dentro de um canal de voz; pode ficar junto com a tela.
@@ -767,10 +769,10 @@ private:
     std::atomic<bool> force_keyframe_{false};
     std::atomic<bool> fallback_h264_requested_{false};
     std::atomic<uint32_t> pli_rx_count_{0};
-    std::atomic<uint32_t> watching_started_ms_{0};
-    std::atomic<uint32_t> last_video_rx_ms_{0};
     KeyframeRequestMerger kf_request_merger_;
     void OnStreamKeyframeRequested();
+    std::atomic<uint32_t> watching_started_ms_{0};
+    std::atomic<uint32_t> last_video_rx_ms_{0};
     std::atomic<uint32_t> last_video_decoded_ms_{0};
     std::thread stream_thread_;
     std::mutex stream_ctl_mtx_;
