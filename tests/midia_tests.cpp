@@ -591,6 +591,19 @@ void TestShareGuardReal() {
     MCHECK(abertos == 2, "Tela: quem assiste abre a imagem depois da troca de resolução");
 }
 
+void TestKeyframeRequestMerger() {
+    KeyframeRequestMerger m;
+    int kfs = 0;
+    // 3 pessoas pedindo a cada 1 s, cada pedido por UDP e, 15 ms depois, por TCP
+    for (uint32_t s = 0; s < 4; ++s) {
+        for (uint32_t p = 0; p < 3; ++p) {
+            kfs += m.OnRequest(5000 + s * 1000 + p * 30) ? 1 : 0;
+            kfs += m.OnRequest(5000 + s * 1000 + p * 30 + 15) ? 1 : 0;
+        }
+    }
+    MCHECK(kfs == 4, "Quadro-chave: pedido repetido por UDP e TCP vale um só, e várias pessoas juntas também");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -618,6 +631,7 @@ int RunMidiaTests() {
     TestKeyframePacer();
     TestSoundResample();
     TestShareGuardReal();
+    TestKeyframeRequestMerger();
     return g_midia_failures;
 }
 

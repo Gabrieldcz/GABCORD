@@ -5231,8 +5231,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
     }
 
     if (type == "keyframe_requested") {
-        force_keyframe_.store(true);
-        pli_rx_count_.fetch_add(1, std::memory_order_relaxed);
+        OnStreamKeyframeRequested();
         return;
     }
 
@@ -5417,8 +5416,7 @@ void ClientCore::UdpRecvLoop() {
                 HandleCameraPli();
                 return;
             }
-            force_keyframe_.store(true);
-            pli_rx_count_.fetch_add(1, std::memory_order_relaxed);
+            OnStreamKeyframeRequested();
             return;
         }
 
@@ -5636,6 +5634,12 @@ void ClientCore::RequestStreamKeyframeThrottled() {
     const uint32_t now = NowSteadyMs();
     const uint32_t last = last_decode_pli_ms_.load(std::memory_order_relaxed);
     if (last != 0 && (now - last) < 600u) return;
+void ClientCore::OnStreamKeyframeRequested() {
+    if (!kf_request_merger_.OnRequest(NowSteadyMs())) return;
+    force_keyframe_.store(true);
+    pli_rx_count_.fetch_add(1, std::memory_order_relaxed);
+}
+
     last_decode_pli_ms_.store(now == 0 ? 1u : now, std::memory_order_relaxed);
     const uint32_t sid = watching_streamer_id_.load(std::memory_order_relaxed);
     if (sid != 0) SendVideoPli(sid);

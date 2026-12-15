@@ -769,6 +769,8 @@ private:
     std::atomic<uint32_t> pli_rx_count_{0};
     std::atomic<uint32_t> watching_started_ms_{0};
     std::atomic<uint32_t> last_video_rx_ms_{0};
+    KeyframeRequestMerger kf_request_merger_;
+    void OnStreamKeyframeRequested();
     std::atomic<uint32_t> last_video_decoded_ms_{0};
     std::thread stream_thread_;
     std::mutex stream_ctl_mtx_;
