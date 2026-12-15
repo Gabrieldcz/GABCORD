@@ -776,6 +776,9 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         v.ui.show_chat_search_ = true;
         std::snprintf(v.ui.buf_chat_search_, sizeof(v.ui.buf_chat_search_), "patch");
     }});
+    cs.push_back({"chat-topo", longo, [](UiVitrine& v, int q) {
+        if (q == 3) v.ui.jump_to_msg_id_ = v.core.messages_[kCanalGeral].front().id;
+    }});
     cs.push_back({"canal-vazio", [logado](UiVitrine& v) {
         logado(v);
         v.core.messages_[kCanalGeral].clear();
