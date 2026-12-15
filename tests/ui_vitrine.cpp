@@ -847,6 +847,30 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         Mouse(442.0f, 742.0f);
         if (q == 4 || q == 5) ImGui::GetIO().AddMouseButtonEvent(0, q == 4);
     }});
+    cs.push_back({"chat-envios", [](UiVitrine& v) {
+                      v.MontaLogado();
+                      const auto tr = [&v](const char* nome, const char* erro, bool fila, uint64_t feito, uint64_t total) {
+                          auto t = std::make_shared<ClientCore::ActiveTransfer>();
+                          t->info.transfer_id = nome;
+                          t->info.filename = nome;
+                          t->info.channel_id = kCanalGeral;
+                          t->info.failed = erro[0] != 0;
+                          t->info.error = erro;
+                          t->info.active = !t->info.failed;
+                          t->info.queued = fila;
+                          t->info.bytes_done = feito;
+                          t->info.total_bytes = total;
+                          t->info.speed_mbps = 3.4f;
+                          t->done.store(t->info.failed);
+                          v.core.file_transfers_.push_back(t);
+                      };
+                      tr("planilha.xlsx", "planilha.xlsx está aberto em outro programa. Feche e tente de novo.", false, 0, 80000);
+                      tr("clipe da final.mp4", "", false, 31000000, 72000000);
+                      tr("print (12).png", "", true, 0, 1800000);
+                      tr("print (13).png", "", true, 0, 1800000);
+                      tr("print (14).png", "", true, 0, 1800000);
+                      v.core.has_file_transfers_.store(true);
+                  }});
     cs.push_back({"chat-foto-mouse", logado, [](UiVitrine& v, int q) {
         if (q == 3) v.ui.jump_to_msg_id_ = v.core.messages_[kCanalGeral].back().id - 5; // a da foto
         Mouse(600.0f, 420.0f);

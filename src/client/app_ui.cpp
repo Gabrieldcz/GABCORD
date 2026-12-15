@@ -5468,7 +5468,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     const float transfer_row_h = S(48.0f);
     const float transfer_strip_h = strip_transfers.empty()
                                        ? 0.0f
-                                       : (std::min<size_t>(strip_transfers.size(), 3u) * transfer_row_h + S(8.0f));
+                                       : (std::min<size_t>(strip_transfers.size(), 3u) * transfer_row_h + S(8.0f)) +
+                                             (strip_transfers.size() > 3 ? S(26.0f) : 0.0f);
     const float search_bar_h = show_chat_search_ ? S(50.0f) : 0.0f;
     const float reply_bar_h = (replying_to_msg_id_ != 0) ? S(38.0f) : 0.0f;
 
@@ -7206,8 +7207,14 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                             : 0.0f;
             char stxt[192];
             if (tr.failed) {
-                std::snprintf(stxt, sizeof(stxt), "%s — %s", tr.filename.c_str(),
-                              tr.error.empty() ? "Falha na transferência" : tr.error.c_str());
+                // O motivo quase sempre já começa com o nome do arquivo
+                if (tr.error.rfind(tr.filename, 0) == 0) std::snprintf(stxt, sizeof(stxt), "%s", tr.error.c_str());
+                else std::snprintf(stxt, sizeof(stxt), "%s — %s", tr.filename.c_str(),
+                                   tr.error.empty() ? "Falha na transferência" : tr.error.c_str());
+            } else if (tr.queued) {
+                std::snprintf(stxt, sizeof(stxt), "%s %s  •  %s",
+                              snap.conn_state == ConnectionState::Connected ? "Na fila:" : "Esperando a conexão:", tr.filename.c_str(),
+                              FormatHumanBytes(tr.total_bytes).c_str());
             } else {
                 std::snprintf(stxt, sizeof(stxt), "%s %s  •  %s / %s  •  %.1f MB/s (%.0f%%)",
                               tr.is_upload ? "Enviando:" : "Baixando:",
@@ -7217,16 +7224,25 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                               tr.speed_mbps, pct * 100.0f);
             }
             if (font_small_) ImGui::PushFont(font_small_);
-            std::string strunc = TruncateToWidth(stxt, cw - S(46.0f));
+            std::string strunc = TruncateToWidth(stxt, cw - S(tr.failed ? 76.0f : 46.0f));
             tdl->AddText(ImVec2(tp.x + S(12.0f), tp.y + S(6.0f)), tr.failed ? kColRed : kColTextPrimary, strunc.c_str());
             if (font_small_) ImGui::PopFont();
 
             ImVec2 pb0(tp.x + S(12.0f), tp.y + ch - S(9.0f));
             ImVec2 pb1(tp.x + cw - S(40.0f), tp.y + ch - S(4.0f));
             tdl->AddRectFilled(pb0, pb1, kColInputBg, S(2.5f));
-            tdl->AddRectFilled(pb0, ImVec2(pb0.x + (pb1.x - pb0.x) * pct, pb1.y),
+            if (pct > 0.0f) tdl->AddRectFilled(pb0, ImVec2(pb0.x + (pb1.x - pb0.x) * pct, pb1.y),
                                tr.failed ? kColRed : (tr.is_upload ? kColBlurple : kColGreen), S(2.5f));
 
+            if (tr.failed) {
+                ImGui::SetCursorScreenPos(ImVec2(tp.x + cw - S(62.0f), tp.y + (ch - S(24.0f)) * 0.5f));
+                if (icons::IconButton("##tr_retry", ImVec2(S(24.0f), S(24.0f)), 0, kColHoverRow,
+                                      [this](ImDrawList* d, ImVec2 c, bool h) {
+                                          icons::DrawRetry(d, c, S(13.0f), h ? kColTextPrimary : kColTextSecondary);
+                                      }, "Tentar de novo", S(5.0f))) {
+                    core_->RetryFileTransfer(tr.transfer_id);
+                }
+            }
             ImGui::SetCursorScreenPos(ImVec2(tp.x + cw - S(32.0f), tp.y + (ch - S(24.0f)) * 0.5f));
             if (icons::IconButton("##tr_x", ImVec2(S(24.0f), S(24.0f)), 0, kColHoverRow,
                                   [this](ImDrawList* d, ImVec2 c, bool h) {
@@ -7236,6 +7252,21 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 else core_->DismissFileTransfer(tr.transfer_id);
             }
             ImGui::PopID();
+        }
+        if (strip_transfers.size() > show_n) {
+            const size_t more = strip_transfers.size() - show_n;
+            if (font_small_) ImGui::PushFont(font_small_);
+            ImGui::SetCursorPos(ImVec2(S(28.0f), S(5.0f) + static_cast<float>(show_n) * transfer_row_h));
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), more == 1 ? "e mais 1 arquivo" : "e mais %zu arquivos", more);
+            ImGui::SameLine(0.0f, S(10.0f));
+            if (ImGui::Button("Cancelar todos", ImVec2(0.0f, S(22.0f)))) {
+                for (const auto& tr : strip_transfers) {
+                    if (tr.active) core_->CancelFileTransfer(tr.transfer_id);
+                    else core_->DismissFileTransfer(tr.transfer_id);
+                }
+            }
+            if (font_small_) ImGui::PopFont();
         }
         ImGui::EndChild();
         cur_pane_y += transfer_strip_h;
