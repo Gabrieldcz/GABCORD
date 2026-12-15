@@ -2600,10 +2600,10 @@ void AppUI::RenderUpdateCard(const ClientSnapshot& snap, const ImGuiViewport* vp
                 ImGui::TextUnformatted(snap.update_error.empty() ? "Falha ao baixar a atualização." : snap.update_error.c_str());
                 ImGui::PopTextWrapPos();
                 ImGui::PopStyleColor();
-                ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(kColBlurple));
-                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IM_COL32(255, 255, 255, 255)));
+                // Estilo primário completo: só com a cor base, o botão ficava cinza ao passar o mouse
+                PushPrimaryBtnStyle();
                 if (ImGui::Button("Tentar de novo", ImVec2(S(150.0f), S(32.0f)))) core_->StartAppUpdate();
-                ImGui::PopStyleColor(2);
+                PopPrimaryBtnStyle();
                 ImGui::SameLine();
                 if (ImGui::Button("Baixar pelo site", ImVec2(S(140.0f), S(32.0f)))) {
                     OpenExternalUrl("https://github.com/Gabrieldcz/GABCORD/releases/latest");
@@ -2658,15 +2658,13 @@ void AppUI::RenderUpdateCard(const ClientSnapshot& snap, const ImGuiViewport* vp
             ImGui::ProgressBar(static_cast<float>(snap.update_progress) / 100.0f, ImVec2(-1.0f, S(22.0f)), lbl);
             ImGui::PopStyleColor();
         } else {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(kColBlurple));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::ColorConvertU32ToFloat4(WithAlpha(kColBlurple, 220)));
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IM_COL32(255, 255, 255, 255)));
+            PushPrimaryBtnStyle();
             ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, S(6.0f));
             if (ImGui::Button(snap.update_state == 3 ? "Tentar de novo" : "Atualizar agora", ImVec2(S(150.0f), S(32.0f)))) {
                 core_->StartAppUpdate();
             }
             ImGui::PopStyleVar();
-            ImGui::PopStyleColor(3);
+            PopPrimaryBtnStyle();
             ImGui::SameLine();
             if (snap.update_state == 3) {
                 if (ImGui::Button("Baixar pelo site", ImVec2(S(140.0f), S(32.0f)))) {
