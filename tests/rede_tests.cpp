@@ -952,6 +952,21 @@ int RunResistencia(int voltas) {
     return g_rede_failures;
 }
 
+// --snapshot-custo: quanto custa refazer o retrato do estado que a interface lê, a cada pessoa que começa a falar
+int RunSnapshotCusto() {
+    ClientCore c;
+    RedeTeste::EncheEstado(c);
+    c.GetSnapshotPtr();
+    constexpr int kVezes = 20000;
+    const uint64_t t0 = NowSteadyUs();
+    for (int i = 0; i < kVezes; ++i) {
+        RedeTeste::Fala(c, static_cast<size_t>(i % 12), i & 1);
+        c.GetSnapshotPtr();
+    }
+    std::printf("Retrato do estado: %.2f us cada\n", static_cast<double>(NowSteadyUs() - t0) / kVezes);
+    return 0;
+}
+
 } // namespace
 
 // Devolve -1 quando o argumento não é deste arquivo
@@ -959,6 +974,7 @@ int RunRedeArgs(int argc, char** argv) {
     const std::string a = argc >= 2 ? argv[1] : "";
     if (a == "--rede-ruim") return RunRedeRuim() == 0 ? 0 : 1;
     if (a == "--resistencia") return RunResistencia(argc >= 3 ? std::max(1, std::atoi(argv[2])) : 300) == 0 ? 0 : 1;
+    if (a == "--snapshot-custo") return RunSnapshotCusto();
     if (a == "--rede-clientes" && argc >= 3) {
         WinsockGuard wsa;
         return RunClientes(static_cast<uint16_t>(std::atoi(argv[2])));
