@@ -5504,10 +5504,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         }
         ImGui::InputTextWithHint("##srch_in", "Filtrar mensagens por palavra, autor ou arquivo...",
                                  buf_chat_search_, sizeof(buf_chat_search_));
-        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-            show_chat_search_ = false;
-            buf_chat_search_[0] = '\0';
-        }
+        chat_search_active_ = ImGui::IsItemActive();
         if (badge_reserve > 0.0f) {
             ImGui::SameLine(0, S(8.0f));
             if (font_small_) ImGui::PushFont(font_small_);
@@ -5927,8 +5924,11 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                                                        ComposerInputCallback, &edit_input_);
             eio.KeyCtrl = edit_saved_ctrl;
             DrawItemFocusBorder(S(7.0f));
-            if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            // Só se não há janela por cima (o Esc dela cancelava a edição junto); o foco volta para o campo de mensagem
+            if (ImGui::IsKeyPressed(ImGuiKey_Escape) &&
+                !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
                 editing_msg_id_ = 0;
+                focus_chat_input_ = true;
             }
             ImGui::SetCursorPosX(S(68.0f));
             if (font_small_) ImGui::PushFont(font_small_);

@@ -219,6 +219,7 @@ private:
     bool focus_edit_input_ = false;
     bool show_chat_search_ = false;
     bool focus_chat_search_ = false;
+    bool chat_search_active_ = false; // o campo da busca estava com o foco no quadro anterior
     char buf_chat_search_[128]{};
     int last_search_match_count_ = 0;
     bool show_pinned_popup_ = false;

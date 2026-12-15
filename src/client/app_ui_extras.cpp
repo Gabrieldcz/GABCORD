@@ -507,6 +507,18 @@ void AppUI::HandleExtraShortcuts(const ClientSnapshot& snap) {
             break;
         }
     }
+    // Esc com a busca aberta: fecha a busca (uma coisa de cada vez: não mexe numa janela por cima, não cancela a
+    // edição e não marca o canal como lido). Respondendo com o foco no campo, o primeiro Esc cancela a resposta.
+    if (show_chat_search_ && !viewing_voice_stage_ && !viewing_friends_ && ImGui::IsKeyPressed(ImGuiKey_Escape, false) &&
+        editing_msg_id_ == 0 && (chat_search_active_ || replying_to_msg_id_ == 0) &&
+        !core_->Audio().IsVoiceNoteRecording() &&
+        !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+        show_chat_search_ = false;
+        chat_search_active_ = false;
+        buf_chat_search_[0] = '\0';
+        focus_chat_input_ = true;
+        return;
+    }
     // Esc respondendo uma mensagem: cancela a resposta primeiro (como no Discord); antes só dava pelo X
     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && replying_to_msg_id_ != 0 && editing_msg_id_ == 0 &&
         !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
