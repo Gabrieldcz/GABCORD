@@ -7545,6 +7545,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
 
     ImGui::SetCursorPos(ImVec2(start_x, start_y));
     int col = 0;
+    int grid_row = 0;
     const uint32_t now_ms_stage = NowSteadyMs();
 
     for (const PeerInfo* peer : vpeers) {
@@ -7710,7 +7711,12 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
         ImGui::PopStyleColor(2);
         ImGui::PopID();
 
-        if (++col >= cols) { col = 0; ImGui::SetCursorPosX(start_x); }
+        if (++col >= cols) {
+            // Linha nova com o mesmo respiro da distância entre colunas (antes colava com só 8 px)
+            col = 0;
+            ++grid_row;
+            ImGui::SetCursorPos(ImVec2(start_x, start_y + grid_row * (card_h + gap)));
+        }
     }
 
     ImGui::EndChild();
