@@ -118,6 +118,10 @@ bool GpuVideoProcessor::Init(ID3D11Device* device, ID3D11DeviceContext* ctx,
     out_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
     video_ctx_->VideoProcessorSetOutputColorSpace(vp_, &out_cs);
 
+    // Desliga o "realce automático" do driver (redução de ruído, nitidez, ajuste de cor/contraste da NVIDIA,
+    // Intel e AMD), que vem ligado por padrão em alguns drivers: gasta GPU a cada quadro e borra texto da tela
+    video_ctx_->VideoProcessorSetStreamAutoProcessingMode(vp_, 0, FALSE);
+
     RECT src_rect = { 0, 0, static_cast<LONG>(src_w_), static_cast<LONG>(src_h_) };
     RECT dst_rect = { 0, 0, static_cast<LONG>(dst_w_), static_cast<LONG>(dst_h_) };
     video_ctx_->VideoProcessorSetStreamSourceRect(vp_, 0, TRUE, &src_rect);
@@ -452,6 +456,10 @@ bool GpuNv12Renderer::UploadAndConvert(const uint8_t* y_data, uint32_t y_stride,
     ID3D11DepthStencilState* old_ds = nullptr;
     UINT old_stencil_ref = 0;
     ctx_->OMGetDepthStencilState(&old_ds, &old_stencil_ref);
+    // O viewport também: sem devolver, o próximo desenho da interface sairia no tamanho do vídeo
+    D3D11_VIEWPORT old_vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+    UINT old_vp_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    ctx_->RSGetViewports(&old_vp_count, old_vps);
 
     D3D11_VIEWPORT vp{};
     vp.Width = static_cast<float>(width);
@@ -482,6 +490,7 @@ bool GpuNv12Renderer::UploadAndConvert(const uint8_t* y_data, uint32_t y_stride,
     ctx_->OMSetBlendState(old_blend, old_blend_factor, old_sample_mask);
     ctx_->OMSetDepthStencilState(old_ds, old_stencil_ref);
     ctx_->RSSetState(old_rs);
+    ctx_->RSSetViewports(old_vp_count, old_vp_count > 0 ? old_vps : nullptr);
     if (old_rtv) old_rtv->Release();
     if (old_dsv) old_dsv->Release();
     if (old_rs) old_rs->Release();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -13,6 +14,38 @@ namespace velox {
 
 constexpr int kAudioSampleRate = 48000;
 constexpr int kAudioFrameSamples = 960; // 20 ms a 48 kHz (= 2 quadros RNNoise de 480 amostras)
+
+// Saturação suave sem degrau: passa reto até 'knee' e, acima disso, uma curva tanh que encosta em 'ceiling'.
+// A curva começa com a mesma inclinação da reta, então não há salto nem "quina" no joelho
+// (o antigo knee * tanh(s / knee) pulava de 0,90 para 0,69 logo acima do limiar e distorcia os picos).
+// Soma 'src' (mono ou estéreo intercalado) no 'dst_stereo' com o ganho indo de g0 a g1 ao longo do quadro.
+// Mudar o volume de alguém de uma vez criava um degrau na onda (estalo/"zíper" ao arrastar o controle).
+inline void AddStereoWithGainRamp(float* dst_stereo, const float* src, size_t frames, int src_channels, float g0,
+                                  float g1) {
+    if (!dst_stereo || !src || frames == 0) return;
+    const float step = (g1 - g0) / static_cast<float>(frames);
+    float g = g0;
+    for (size_t i = 0; i < frames; ++i) {
+        g += step;
+        if (src_channels == 2) {
+            dst_stereo[i * 2] += src[i * 2] * g;
+            dst_stereo[i * 2 + 1] += src[i * 2 + 1] * g;
+        } else {
+            const float s = src[i] * g;
+            dst_stereo[i * 2] += s;
+            dst_stereo[i * 2 + 1] += s;
+        }
+    }
+}
+
+inline float SoftClipSample(float s, float knee, float ceiling) {
+    if (!std::isfinite(s)) return 0.0f;
+    const float a = std::fabs(s);
+    if (a <= knee) return s;
+    const float room = ceiling - knee;
+    if (room <= 0.0f) return std::copysign(knee, s);
+    return std::copysign(knee + room * std::tanh((a - knee) / room), s);
+}
 
 struct VoiceDspConfig {
     float input_gain = 1.0f;                 // 0.0 .. 3.0
@@ -36,6 +69,9 @@ public:
     VoiceDsp& operator=(const VoiceDsp&) = delete;
 
     void Reset();
+    // Ao sair do mudo: esquece os 10 ms de pre-roll, o gate e o estado dos filtros de antes do mudo (senão o pedaço da fala
+    // de quando você mutou sai no primeiro quadro). Mantém o RNNoise, o AGC e o piso de ruído já adaptados.
+    void ResumeAfterMute();
 
     // Processa in-place um quadro mono de 48kHz (960 amostras = 20ms).
     // Devolve o nível RMS pós-denoise em dBFS e se o gate de voz está aberto.
@@ -77,6 +113,8 @@ private:
     // linha de atraso de pre-roll de 10ms (gate de voz com lookahead)
     std::array<float, kPreRollSamples> preroll_{};
     std::vector<float> work_buf_;
+    // Ligar/desligar o RNNoise no meio da fala: -1 = começo (vale na hora), 0 = fora, 1..2 = aquecendo, 3 = ligado
+    int ns_stage_ = -1;
 
     // Estado do VAD híbrido (neural + energia) e do gate suave
     float gate_gain_ = 0.0f;
@@ -103,6 +141,7 @@ public:
     bool InitEncoder(int channels, int bitrate_bps, bool music_mode);
     bool InitDecoder(int channels);
     void SetBitrate(int bitrate_bps);
+    void SetComplexity(int complexity); // 0..10: mais baixo = menos CPU
     void SetExpectedPacketLoss(int loss_pct);
     int ExpectedPacketLoss() const { return expected_loss_pct_; }
 
@@ -117,6 +156,7 @@ private:
     OpusDecoder* dec_ = nullptr;
     int channels_ = 1;
     int expected_loss_pct_ = 0;
+    int complexity_ = 5;
 };
 
 } // namespace velox

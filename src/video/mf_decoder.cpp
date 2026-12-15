@@ -97,6 +97,15 @@ bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t ini
 
     bool ok = false;
     for (UINT32 i = 0; i < count && !ok; ++i) {
+        // Esta classe usa o MFT no modo síncrono (ProcessInput/ProcessOutput direto). Os decodificadores de
+        // hardware assíncronos (ex.: Intel Quick Sync, que o SORTANDFILTER põe primeiro) só aceitam entrada
+        // depois do evento METransformNeedInput: aqui recusariam todo quadro e a imagem nunca apareceria.
+        // O decodificador síncrono da Microsoft continua usando a GPU pelo DXVA.
+        UINT32 mft_flags = 0;
+        if (SUCCEEDED(activates[i]->GetUINT32(MF_TRANSFORM_FLAGS_Attribute, &mft_flags)) &&
+            (mft_flags & MFT_ENUM_FLAG_ASYNCMFT) != 0) {
+            continue;
+        }
         IMFTransform* cand = nullptr;
         if (FAILED(activates[i]->ActivateObject(__uuidof(IMFTransform), reinterpret_cast<void**>(&cand))) || !cand) {
             continue;
@@ -112,13 +121,17 @@ bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t ini
 
         IMFAttributes* attrs = nullptr;
         bool d3d11_aware = false;
+        bool async_mft = false;
         if (SUCCEEDED(cand->GetAttributes(&attrs)) && attrs) {
-            if (MFGetAttributeUINT32(attrs, MF_TRANSFORM_ASYNC, 0) != 0) {
-                attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
-            }
+            async_mft = (MFGetAttributeUINT32(attrs, MF_TRANSFORM_ASYNC, 0) != 0);
             attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
             d3d11_aware = (MFGetAttributeUINT32(attrs, MF_SA_D3D11_AWARE, 0) != 0);
             attrs->Release();
+        }
+        if (async_mft) { // registrado sem a flag, mas assíncrono de fato: mesmo motivo acima
+            cand->Release();
+            activates[i]->ShutdownObject();
+            continue;
         }
 
         // Ativa a baixa latência sem buffer via ICodecAPI
@@ -140,7 +153,12 @@ bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t ini
         }
 
         IMFMediaType* in_type = nullptr;
-        MFCreateMediaType(&in_type);
+        if (FAILED(MFCreateMediaType(&in_type)) || !in_type) {
+            last_error_ = "Sem memória para configurar o decodificador de vídeo.";
+            cand->Release();
+            activates[i]->ShutdownObject();
+            continue;
+        }
         in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         in_type->SetGUID(MF_MT_SUBTYPE, (codec_ == VideoCodec::HEVC) ? MFVideoFormat_HEVC : MFVideoFormat_H264);
         in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
@@ -150,6 +168,7 @@ bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t ini
         in_type->Release();
         if (FAILED(hr)) {
             cand->Release();
+            activates[i]->ShutdownObject(); // fecha o candidato recusado de verdade, não só o ponteiro
             continue;
         }
 
@@ -160,11 +179,14 @@ bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t ini
         if (!ConfigureOutputType()) {
             mft_->Release();
             mft_ = nullptr;
+            activates[i]->ShutdownObject();
             continue;
         }
 
         mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
         mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        activate_ = activates[i];
+        activate_->AddRef();
         ok = true;
     }
 
@@ -231,6 +253,12 @@ void MfVideoDecoder::Shutdown() {
         mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         mft_->Release();
         mft_ = nullptr;
+    }
+    if (activate_) {
+        // Libera o MFT e os recursos dele (superfícies DXVA, threads) na hora, não quando o COM resolver
+        activate_->ShutdownObject();
+        activate_->Release();
+        activate_ = nullptr;
     }
     if (staging_tex_) { staging_tex_->Release(); staging_tex_ = nullptr; }
     staging_w_ = staging_h_ = 0;
@@ -309,19 +337,46 @@ bool MfVideoDecoder::DecodeInto(const uint8_t* annexb_data, size_t len, uint64_t
     buf->Release();
     sample->SetSampleTime(static_cast<LONGLONG>(pts_100ns));
 
-    HRESULT hr = mft_->ProcessInput(0, sample, 0);
-    if (hr == MF_E_NOTACCEPTING) {
-        // Esvazia primeiro e depois tenta de novo
-        std::vector<DecodedNv12Frame> dummy;
-        MFT_OUTPUT_DATA_BUFFER odb{};
-        DWORD status = 0;
-        if (SUCCEEDED(mft_->ProcessOutput(0, 1, &odb, &status))) {
+    // Esvazia todos os quadros decodificados já prontos
+    auto drain_outputs = [&]() {
+        while (true) {
+            MFT_OUTPUT_DATA_BUFFER odb{};
+            odb.dwStreamID = 0;
+            IMFSample* alloc_sample = nullptr;
+
+            if (!output_provides_samples_) {
+                // Decodificador de CPU: a mesma amostra de saída serve para todos os quadros (antes ~3 MB novos por quadro)
+                MFT_OUTPUT_STREAM_INFO osi{};
+                mft_->GetOutputStreamInfo(0, &osi);
+                DWORD need_bytes = std::max<DWORD>(osi.cbSize, coded_w_ * coded_h_ * 3 / 2 + 4096);
+                alloc_sample = GetSoftwareOutputSample(need_bytes);
+                odb.pSample = alloc_sample;
+            }
+
+            DWORD status = 0;
+            const HRESULT ohr = mft_->ProcessOutput(0, 1, &odb, &status);
+            if (odb.pEvents) odb.pEvents->Release();
+
+            if (ohr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                if (!ConfigureOutputType()) break;
+                continue;
+            }
+            if (ohr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(ohr)) {
+                break;
+            }
+
             if (odb.pSample) {
                 if (ExtractNv12Sample(odb.pSample, next_slot())) ++out_count;
-                odb.pSample->Release();
+                if (odb.pSample != alloc_sample) odb.pSample->Release(); // a amostra reaproveitada continua nossa
             }
-            if (odb.pEvents) odb.pEvents->Release();
         }
+    };
+
+    HRESULT hr = mft_->ProcessInput(0, sample, 0);
+    if (hr == MF_E_NOTACCEPTING) {
+        // Esvazia primeiro e depois tenta de novo. Antes o esvaziamento ia sem amostra de saída, o que o
+        // decodificador de CPU recusa: o quadro novo era perdido e a imagem quebrava até o próximo quadro-chave.
+        drain_outputs();
         hr = mft_->ProcessInput(0, sample, 0);
     }
     sample->Release();
@@ -329,39 +384,7 @@ bool MfVideoDecoder::DecodeInto(const uint8_t* annexb_data, size_t len, uint64_t
         return false;
     }
 
-    // Esvazia todos os quadros decodificados já prontos
-    while (true) {
-        MFT_OUTPUT_DATA_BUFFER odb{};
-        odb.dwStreamID = 0;
-        IMFSample* alloc_sample = nullptr;
-
-        if (!output_provides_samples_) {
-            // Decodificador de CPU: a mesma amostra de saída serve para todos os quadros (antes ~3 MB novos por quadro)
-            MFT_OUTPUT_STREAM_INFO osi{};
-            mft_->GetOutputStreamInfo(0, &osi);
-            DWORD need_bytes = std::max<DWORD>(osi.cbSize, coded_w_ * coded_h_ * 3 / 2 + 4096);
-            alloc_sample = GetSoftwareOutputSample(need_bytes);
-            odb.pSample = alloc_sample;
-        }
-
-        DWORD status = 0;
-        hr = mft_->ProcessOutput(0, 1, &odb, &status);
-        if (odb.pEvents) odb.pEvents->Release();
-
-        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-            if (!ConfigureOutputType()) break;
-            continue;
-        }
-        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(hr)) {
-            break;
-        }
-
-        if (odb.pSample) {
-            if (ExtractNv12Sample(odb.pSample, next_slot())) ++out_count;
-            if (odb.pSample != alloc_sample) odb.pSample->Release(); // a amostra reaproveitada continua nossa
-        }
-    }
-
+    drain_outputs();
     return true;
 }
 

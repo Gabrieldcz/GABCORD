@@ -272,6 +272,9 @@ gabcord_apply_warnings(GABCORD)
 add_executable(gabcord_tests
     tests/velox_tests.cpp
     tests/recursos_tests.cpp
+    tests/midia_tests.cpp
+    tests/queda.cpp
+    tests/carga_tests.cpp
     tests/nucleo_tests.cpp
     tests/ui_vitrine.cpp
     src/client/app_ui.cpp

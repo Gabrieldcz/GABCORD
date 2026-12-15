@@ -89,12 +89,8 @@ bool EncodeVoiceNoteWav24k(const float* pcm_48k_mono, size_t sample_count, std::
         const float s0 = (idx > 0) ? pcm_48k_mono[idx - 1] : pcm_48k_mono[idx];
         const float s1 = pcm_48k_mono[idx];
         const float s2 = (idx + 1 < capped) ? pcm_48k_mono[idx + 1] : s1;
-        float filt = 0.25f * s0 + 0.50f * s1 + 0.25f * s2;
-        if (!std::isfinite(filt)) filt = 0.0f;
-        if (std::fabs(filt) > 0.92f) {
-            filt = 0.92f * std::tanh(filt / 0.92f);
-        }
-        filt = std::clamp(filt, -0.999f, 0.999f);
+        // Satura suave acima de 0,92 sem o degrau do tanh antigo (que jogava os picos para 0,70)
+        const float filt = SoftClipSample(0.25f * s0 + 0.50f * s1 + 0.25f * s2, 0.92f, 0.999f);
         const int32_t q = std::clamp<int32_t>(static_cast<int32_t>(std::lround(filt * 32767.0f)), -32768, 32767);
         const auto u16 = static_cast<uint16_t>(static_cast<int16_t>(q));
         WriteU16LE(dst + i * 2u, u16);
