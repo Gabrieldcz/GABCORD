@@ -4,6 +4,7 @@
 #include "audio/audio_dsp.hpp"
 #include "audio/soundboard.hpp"
 #include "audio/voice_note.hpp"
+#include "video/mf_encoder.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -107,6 +108,31 @@ void TestDspResumeAfterMute() {
     MCHECK(was_open && peak < 1e-4f && !active, "VoiceDsp: ao sair do mudo não vaza o pre-roll de antes do mudo");
 }
 
+void TestEncoderReopenCycles() {
+    // Abrir e fechar o encoder várias vezes (cada transmissão/câmera abre um) não pode esgotar as sessões
+    // de hardware da GPU: o NVENC dos drivers comuns aceita poucas sessões ao mesmo tempo
+    if (!MfVideoEncoder::IsHardwareEncoderAvailable(VideoCodec::H264)) {
+        std::printf("  (sem encoder H.264 de hardware: ciclo de reabertura pulado)\n");
+        return;
+    }
+    const uint32_t w = 320, h = 240;
+    std::vector<uint8_t> nv12(static_cast<size_t>(w) * h * 3 / 2, 128);
+    bool all_hw = true;
+    bool all_ok = true;
+    for (int i = 0; i < 14; ++i) {
+        MfVideoEncoder enc;
+        if (!enc.Init(VideoCodec::H264, w, h, 30, 800, nullptr)) {
+            all_ok = false;
+            break;
+        }
+        if (!enc.IsHardware()) all_hw = false;
+        std::vector<EncodedVideoFrame> out;
+        enc.EncodeCpuNv12(nv12.data(), w, 0, 333333, true, out);
+        enc.Shutdown();
+    }
+    MCHECK(all_ok && all_hw, "Encoder: 14 aberturas seguidas continuam no hardware (sessões da GPU são devolvidas)");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -116,5 +142,6 @@ int RunMidiaTests() {
     TestVoiceNoteLoudPeaks();
     TestSoundboardMixSaturation();
     TestDspResumeAfterMute();
+    TestEncoderReopenCycles();
     return g_midia_failures;
 }

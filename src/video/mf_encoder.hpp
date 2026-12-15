@@ -76,6 +76,7 @@ private:
     uint32_t bitrate_kbps_ = 8000;
 
     IMFTransform* mft_ = nullptr;
+    IMFActivate* activate_ = nullptr; // ativação do MFT escolhido: o ShutdownObject fecha a sessão do NVENC/AMF/QSV
     ICodecAPI* codec_api_ = nullptr;
     IMFMediaEventGenerator* event_gen_ = nullptr;
     IMFDXGIDeviceManager* dxgi_mgr_ = nullptr;

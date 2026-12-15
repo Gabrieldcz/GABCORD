@@ -135,6 +135,12 @@ bool MfVideoEncoder::TryActivateAndConfigure(bool hardware, VideoCodec codec, ID
         IMFTransform* cand_mft = nullptr;
         hr = activates[idx]->ActivateObject(__uuidof(IMFTransform), reinterpret_cast<void**>(&cand_mft));
         if (FAILED(hr) || !cand_mft) continue;
+        // Candidato recusado: solta o MFT e fecha o objeto ativado. Só o Release deixava a sessão de
+        // hardware (NVENC/AMF/QSV, que têm limite de sessões por GPU) e a fila de eventos do MFT assíncrono vivas.
+        auto discard_candidate = [&]() {
+            cand_mft->Release();
+            activates[idx]->ShutdownObject();
+        };
 
         WCHAR* fname = nullptr;
         UINT32 flen = 0;
@@ -160,7 +166,7 @@ bool MfVideoEncoder::TryActivateAndConfigure(bool hardware, VideoCodec codec, ID
         IMFMediaEventGenerator* ev_gen = nullptr;
         if (async_mft) {
             if (FAILED(cand_mft->QueryInterface(__uuidof(IMFMediaEventGenerator), reinterpret_cast<void**>(&ev_gen))) || !ev_gen) {
-                cand_mft->Release();
+                discard_candidate();
                 continue;
             }
         }
@@ -216,7 +222,7 @@ bool MfVideoEncoder::TryActivateAndConfigure(bool hardware, VideoCodec codec, ID
             last_error_ = errb;
             if (mgr) mgr->Release();
             if (ev_gen) ev_gen->Release();
-            cand_mft->Release();
+            discard_candidate();
             continue;
         }
 
@@ -239,7 +245,7 @@ bool MfVideoEncoder::TryActivateAndConfigure(bool hardware, VideoCodec codec, ID
             last_error_ = errb;
             if (mgr) mgr->Release();
             if (ev_gen) ev_gen->Release();
-            cand_mft->Release();
+            discard_candidate();
             continue;
         }
 
@@ -265,6 +271,8 @@ bool MfVideoEncoder::TryActivateAndConfigure(bool hardware, VideoCodec codec, ID
         cand_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
         mft_ = cand_mft;
+        activate_ = activates[idx];
+        activate_->AddRef();
         codec_api_ = capi;
         event_gen_ = ev_gen;
         dxgi_mgr_ = mgr;
@@ -297,6 +305,13 @@ void MfVideoEncoder::Shutdown() {
     if (event_gen_) {
         event_gen_->Release();
         event_gen_ = nullptr;
+    }
+    if (activate_) {
+        // Fecha o MFT de verdade: sem isso o MFT assíncrono de hardware (que segura referências a si mesmo
+        // pela fila de eventos) e a sessão do encoder da GPU ficavam vivos a cada transmissão encerrada
+        activate_->ShutdownObject();
+        activate_->Release();
+        activate_ = nullptr;
     }
     if (dxgi_mgr_) {
         dxgi_mgr_->Release();
