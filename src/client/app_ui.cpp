@@ -9014,6 +9014,7 @@ void AppUI::RenderCreateChannelModal(const GuildInfo* active_guild) {
                                                   buf_channel_name_, sizeof(buf_channel_name_),
                                                   ImGuiInputTextFlags_EnterReturnsTrue);
             DrawItemFocusBorder(S(7.0f));
+            if (enter) ImGui::SetKeyboardFocusHere(-1); // Enter sem nome não cria; o cursor continua no campo
 
             const float pad_y = ImGui::GetStyle().WindowPadding.y;
             ImGui::SetCursorPosY(ImGui::GetWindowHeight() - pad_y - S(52.0f));
