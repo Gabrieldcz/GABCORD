@@ -9525,6 +9525,12 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         ImGui::Dummy(ImVec2(0, S(6.0f)));
         PushSuccessBtnStyle();
         if (ImGui::Button("Salvar alterações", ImVec2(-1, S(38.0f))) || enter_nick || enter_status) {
+            // Apelido só com espaços virava um nome invisível na lista e na call; espaços nas pontas também saem
+            std::string nick = buf_username_;
+            const size_t nb = nick.find_first_not_of(" \t");
+            nick = (nb == std::string::npos) ? std::string() : nick.substr(nb, nick.find_last_not_of(" \t") - nb + 1);
+            if (nick.empty()) nick = cfg.username;
+            std::snprintf(buf_username_, sizeof(buf_username_), "%s", nick.c_str());
             core_->UpdateProfile(buf_username_, cfg.accent_color, cfg.banner_color, buf_custom_status_, buf_bio_);
             ShowToast("Perfil salvo!", ToastKind::Success, 2400);
         }
