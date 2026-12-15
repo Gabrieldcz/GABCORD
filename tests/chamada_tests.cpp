@@ -4,9 +4,13 @@
 #include "client/client_core.hpp"
 #include "server/velox_server.hpp"
 
+#include <windows.h>
+#include <psapi.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <thread>
@@ -149,6 +153,67 @@ void TestVoltarParaAJanela(Chamada& c) {
     c.alice.StopScreenShare();
 }
 
+// Compartilhar e parar muitas vezes com alguém assistindo: nada pode sobrar nos dois lados
+void TestCompartilharMuitasVezes(Chamada& c) {
+    const char* pedido = std::getenv("GABCORD_CICLOS"); // rodada longa à mão; na suíte são poucos
+    const int ciclos = pedido ? std::clamp(std::atoi(pedido), 4, 2000) : 12;
+    StreamSettings s;
+    s.preset = ResolutionPreset::HD_720p;
+    s.fps = 30;
+    s.local_preview = false;
+    s.capture_system_audio = true;
+    const auto uso = [](long& handles, double& mb) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        DWORD h = 0;
+        GetProcessHandleCount(GetCurrentProcess(), &h);
+        PROCESS_MEMORY_COUNTERS_EX m{};
+        GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&m), sizeof(m));
+        handles = static_cast<long>(h);
+        mb = static_cast<double>(m.PrivateUsage) / 1048576.0;
+    };
+    long h0 = 0, h1 = 0;
+    double m0 = 0.0, m1 = 0.0;
+    int abriu = 0, pior_ms = 0;
+    const int aquece = std::max(3, ciclos / 4);
+    for (int i = 0; i < aquece + ciclos; ++i) {
+        if (i == aquece) uso(h0, m0);
+        if (!c.alice.StartScreenShare(s)) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        Espera([&] {
+            for (const auto& p : c.bob.GetSnapshotPtr()->peers) {
+                if (p.id == c.alice_id && p.streaming) return true;
+            }
+            return false;
+        }, 3000);
+        c.bob.SetStreamVideoVisible(true);
+        c.bob.WatchStream(c.alice_id);
+        DecodedNv12Frame f;
+        const uint32_t pedidos = c.alice.StreamKeyframeRequests();
+        if (Espera([&] { return c.bob.ConsumeLatestVideoFrame(f); }, 5000)) {
+            ++abriu;
+        } else {
+            const auto ta = c.alice.GetVideoTelemetry(), tb = c.bob.GetVideoTelemetry();
+            std::printf("  sem imagem na volta %d: %u assistindo, %u pedidos, envio %.1f fps %.2f Mbps '%s', chegada %.2f Mbps %.1f fps '%s'\n", i,
+                        c.alice.RemoteStreamViewers(), c.alice.StreamKeyframeRequests() - pedidos, ta.encode_fps,
+                        ta.tx_bitrate_mbps, ta.stream_error.c_str(), tb.rx_bitrate_mbps, tb.decode_fps, tb.stream_error.c_str());
+        }
+        pior_ms = std::max(pior_ms, static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()));
+        c.alice.StopScreenShare();
+        Espera([&] {
+            for (const auto& p : c.bob.GetSnapshotPtr()->peers) {
+                if (p.id == c.alice_id && p.streaming) return false;
+            }
+            return true;
+        }, 3000);
+        while (c.bob.ConsumeLatestVideoFrame(f)) {}
+    }
+    uso(h1, m1);
+    std::printf("  compartilhar e parar %d vezes: imagem em %d de %d (pior %d ms), handles %+ld, memória %+.1f MB\n", ciclos, abriu,
+                aquece + ciclos, pior_ms, h1 - h0, m1 - m0);
+    HCHECK(abriu == aquece + ciclos && h1 - h0 < ciclos / 8 + 12 && m1 - m0 < 40.0 + ciclos * 0.05,
+           "Compartilhar e parar a tela várias vezes não deixa nada para trás");
+}
+
 } // namespace
 
 int RunChamadaTests() {
@@ -158,6 +223,8 @@ int RunChamadaTests() {
         Chamada c;
         HCHECK(c.ok, "Duas pessoas no mesmo canal de voz");
         if (c.ok) TestVoltarParaAJanela(c);
+        c.alice.StopScreenShare();
+        TestCompartilharMuitasVezes(c);
     }
     return g_chamada_failures;
 }
