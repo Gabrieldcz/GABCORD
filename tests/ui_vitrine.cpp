@@ -766,6 +766,18 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
     cs.push_back({"chat-tres-linhas", logado, escreve("primeira linha\nsegunda linha\nterceira linha")});
     cs.push_back({"chat-mencao", logado, escreve("fala aí @n")});
     cs.push_back({"chat-comandos", logado, escreve("/p")});
+    // Seta para baixo duas vezes e Enter: o nome escolhido entra no texto e nada é enviado
+    cs.push_back({"chat-mencao-teclado", logado, [](UiVitrine& v, int q) {
+        if (q == 3) {
+            v.ui.SetComposerText("fala aí @n");
+            v.ui.focus_chat_input_ = true;
+        }
+        ImGuiIO& io = ImGui::GetIO();
+        if (q == 8 || q == 10) io.AddKeyEvent(ImGuiKey_DownArrow, true);
+        if (q == 9 || q == 11) io.AddKeyEvent(ImGuiKey_DownArrow, false);
+        if (q == 12) io.AddKeyEvent(ImGuiKey_Enter, true);
+        if (q == 13) io.AddKeyEvent(ImGuiKey_Enter, false);
+    }});
     // No fim do canal: a foto da última mensagem chega depois e alguém começa a digitar. O fim tem de continuar à vista
     cs.push_back({"chat-fim-cresce", [](UiVitrine& v) {
         v.MontaLogado();
