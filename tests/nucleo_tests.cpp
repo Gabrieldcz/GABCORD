@@ -126,6 +126,22 @@ void TestSendFrameWithBadUtf8() {
            "Quadro TCP: texto com UTF-8 quebrado é enviado (caractere trocado) em vez de derrubar o app");
 }
 
+void TestConfigSaveWithBadUtf8() {
+    const std::filesystem::path f = std::filesystem::temp_directory_path() / "gabcord_nucleo_cfg_utf8.json";
+    std::error_code ec;
+    std::filesystem::remove(f, ec);
+    ClientConfig c;
+    c.username = "gab";
+    c.custom_status = std::string("jogando CS\xE2\x80"); // travessão partido no meio
+    c.session_token = "tok";
+    const bool saved = c.Save(f.string());
+    ClientConfig back;
+    const bool loaded = back.Load(f.string());
+    NCHECK(saved && loaded && back.username == "gab" && back.session_token == "tok" && IsValidUtf8(back.custom_status),
+           "Config: status com UTF-8 quebrado não impede gravar o client.json");
+    std::filesystem::remove(f, ec);
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -137,5 +153,6 @@ int RunNucleoTests() {
     TestPeerInfoUtf8Cut();
     TestConfigLoadWithNulls();
     TestSendFrameWithBadUtf8();
+    TestConfigSaveWithBadUtf8();
     return g_nuc_failures;
 }

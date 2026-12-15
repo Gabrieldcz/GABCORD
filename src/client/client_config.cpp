@@ -395,7 +395,8 @@ bool ClientConfig::Save(const std::string& path) const {
         };
 
         const std::string resolved = path.empty() ? GetClientConfigPath() : path;
-        return WriteFileAtomicUtf8(resolved, j.dump(2));
+        // replace: um texto com UTF-8 quebrado fazia o dump lançar e o client.json nunca mais era gravado
+        return WriteFileAtomicUtf8(resolved, j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace));
     } catch (...) {
         return false;
     }
