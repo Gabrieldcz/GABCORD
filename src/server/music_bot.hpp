@@ -25,7 +25,8 @@ enum class BotCmd : uint8_t {
     Stop,
     Volume,
     Queue,
-    Help
+    Help,
+    NowPlaying
 };
 
 struct ParsedBotCommand {

@@ -36,6 +36,7 @@ struct VeloxServer::MusicBot {
     bool has_current = false;
     std::string current_title;
     std::string current_by; // quem pediu a música atual (card "Tocando agora")
+    uint32_t position_s = 0; // quanto já tocou da música atual
     bool paused = false;
     bool skip = false;
     bool stop = false;
@@ -191,6 +192,22 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
     }
     const bool in_voice = session->info.voice_guild_id == gid && session->info.voice_channel_id != 0;
     const std::string who = session->info.username;
+
+    if (cmd.cmd == BotCmd::NowPlaying) {
+        std::string txt = "Nada tocando agora. Use /play <música>.";
+        if (bot) {
+            std::lock_guard<std::mutex> lk(bot->mtx);
+            if (bot->has_current) {
+                const std::string ss = std::to_string(bot->position_s % 60);
+                txt = (bot->paused ? "Pausado: " : "Tocando: ") +
+                      (bot->current_title.empty() ? std::string("(carregando...)") : bot->current_title) + "\nTempo: " +
+                      std::to_string(bot->position_s / 60) + (ss.size() < 2 ? ":0" : ":") + ss +
+                      "   Pedido por " + bot->current_by + "   Volume: " + std::to_string(bot->volume_pct) + "%";
+            }
+        }
+        reply(txt);
+        return;
+    }
 
     if (cmd.cmd == BotCmd::Queue) {
         if (!bot) { reply("A fila está vazia. Use /play <música>."); return; }
@@ -477,6 +494,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
                 bot->has_current = true;
                 bot->current_title.clear();
                 bot->current_by = next.requested_by;
+                bot->position_s = 0;
                 bot->paused = false;
                 paused = false;
                 got_next = true;
@@ -638,6 +656,10 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
                 }
             }
             ++frames_sent;
+            if (frames_sent % 50 == 0) {
+                std::lock_guard<std::mutex> lk(bot->mtx);
+                bot->position_s = static_cast<uint32_t>(frames_sent / 50);
+            }
             // Depois de 5 s tocando, resolve no YouTube SÓ a próxima da fila (quando chegar a vez, começa na hora).
             // Antes cada /play resolvia na hora: ~12 s de CPU por música, disputando com a atual, e tudo jogado fora
             // com um /parar ou /pular

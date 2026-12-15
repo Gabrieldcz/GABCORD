@@ -95,6 +95,7 @@ ParsedBotCommand ParseBotCommand(const std::string& content) {
     else if (name == "parar" || name == "stop" || name == "sair") out.cmd = BotCmd::Stop;
     else if (name == "volume" || name == "vol") out.cmd = BotCmd::Volume;
     else if (name == "fila" || name == "queue") out.cmd = BotCmd::Queue;
+    else if (name == "tocando" || name == "np" || name == "agora") out.cmd = BotCmd::NowPlaying;
     else if (name == "ajuda" || name == "help" || name == "comandos") out.cmd = BotCmd::Help;
     else return ParsedBotCommand{}; // "/qualquercoisa" é só uma mensagem normal
 
@@ -182,7 +183,8 @@ std::string MusicBotHelpText() {
            "/play <link do YouTube ou nome> - toca ou põe na fila\n"
            "/pause - pausa   /continuar - volta a tocar\n"
            "/pular - próxima música   /parar - para tudo e o bot sai\n"
-           "/volume <0-200> - volume do bot para todos   /fila - mostra a fila";
+           "/volume <0-200> - volume do bot para todos   /fila - mostra a fila\n"
+           "/tocando - que música é essa e em que ponto está";
 }
 
 std::string FriendlyYtDlpError(const std::string& err) {

@@ -5283,6 +5283,11 @@ void TestMusicBotServer() {
     CHECK(a.WaitBotChat("Adicionado à fila (#1)", 3000), "Bot: /play com música tocando entra na fila");
     say(a, "/fila");
     CHECK(a.WaitBotChat("segunda musica", 3000), "Bot: /fila mostra a música esperando");
+    std::string np;
+    say(c, "/tocando");
+    CHECK(a.WaitBotChat("Tempo: 0:0", 3000, &np) && np.find("Tempo: 0:00") == std::string::npos &&
+              np.find("Seno de teste 440 Hz") != std::string::npos && np.find("Pedido por Ana") != std::string::npos,
+          "Bot: /tocando mostra a música, o tempo e quem pediu (de qualquer canal)");
     say(a, "/play terceira musica");
     say(a, "/play quarta musica");
     CHECK(a.WaitBotChat("Adicionado à fila (#3)", 3000), "Bot: mais duas músicas na fila");
