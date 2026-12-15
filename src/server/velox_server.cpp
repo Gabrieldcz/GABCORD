@@ -18,6 +18,7 @@
 #include <fstream>
 #include <random>
 #include <stdexcept>
+#include <tuple>
 
 namespace velox {
 
@@ -3757,6 +3758,10 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     if (HandleExtrasMessageLocked(session, type, msg)) return;
 
     if (type == "update_profile") {
+        const auto look = [](const PeerInfo& p) {
+            return std::make_tuple(p.username, p.accent_color, p.banner_color, p.custom_status, p.bio);
+        };
+        const auto before = look(session->info);
         session->info.username = SanitizeName(msg.value("username", session->info.username), 32, "Jogador");
         session->info.accent_color = msg.value("accent_color", session->info.accent_color) & 0xFFFFFFu;
         if (msg.contains("banner_color")) {
@@ -3767,6 +3772,11 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         }
         if (msg.contains("bio")) {
             session->info.bio = SanitizeMultiline(msg.value("bio", std::string{}), 240);
+        }
+        if (look(session->info) == before) {
+            // Perfil igual (o app reenvia ao abrir e ao fechar a tela de perfil): não grava nem avisa todo mundo
+            SendToClient(session, nlohmann::json{{"type", "peer_update"}, {"peer", session->info}});
+            return;
         }
         if (session->authenticated && session->account_id != 0) {
             auto ait = accounts_.find(session->account_id);

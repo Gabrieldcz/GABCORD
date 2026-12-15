@@ -6859,6 +6859,14 @@ void TestServerLeveza() {
             CHECK(sent && same.first && !same.second && diff.first && diff.second,
                   "Leve: salvar a mensagem sem mudar não avisa o grupo");
             CHECK(pin1.second && pin2.first && !pin2.second, "Leve: fixar o que já está fixado não avisa o grupo");
+            auto profile_seen = [&](const std::string& bio) {
+                b.DropBacklog();
+                a.tcp.SendJsonFrame({{"type", "update_profile"}, {"username", "Ana"}, {"bio", bio}});
+                return b.WaitFor([&](const nlohmann::json& m) { return m.value("type", std::string{}) == "peer_update" &&
+                                                                       m["peer"].value("id", 0u) == a.pid; }, 600);
+            };
+            const bool p1 = profile_seen("oi"), p2 = profile_seen("oi"), p3 = profile_seen("tchau");
+            CHECK(p1 && !p2 && p3, "Leve: reenviar o mesmo perfil não avisa todo mundo");
         }
 
         server.Stop();
