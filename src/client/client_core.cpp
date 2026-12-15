@@ -4418,7 +4418,17 @@ void ClientCore::SendVideoPli(uint32_t streamer_id) {
 
 void ClientCore::TcpRecvLoop() {
     last_tcp_rx_ms_.store(NowSteadyMs());
+    // O keepalive sai daqui, e não da thread de UDP: com a rede engasgada o envio TCP pode esperar segundos,
+    // e lá isso calava a voz de todo mundo
+    uint32_t last_ka_ms = NowSteadyMs();
+    LinkWatchdog stall;
     while (net_running_.load()) {
+        const uint32_t now_ms = NowSteadyMs();
+        if (stall.Tick(now_ms)) last_ka_ms = now_ms - 8000u; // o PC travou: pergunta já se o servidor está aí
+        if ((now_ms - last_ka_ms) >= 8000u) {
+            last_ka_ms = now_ms;
+            SendControl({{"type", "keepalive"}});
+        }
         nlohmann::json msg;
         int r = tcp_.RecvJsonFrame(msg, 120);
         if (r == 0) continue;
@@ -5391,16 +5401,14 @@ void ClientCore::UdpRecvLoop() {
     };
 
     uint32_t last_udp_ping_ms = NowSteadyMs();
-    uint32_t last_tcp_ka_ms = NowSteadyMs();
     uint32_t last_watch_recovery_ms = 0;
     LinkWatchdog watchdog;
 
     auto pump_keepalives = [&]() {
         const uint32_t now_ms = NowSteadyMs();
-        if (watchdog.Tick(now_ms)) last_tcp_ka_ms = now_ms - 8000u; // o PC travou: pergunta já se o servidor está aí
+        watchdog.Tick(now_ms);
         const bool need_udp = (now_ms - last_udp_ping_ms) >= 1000u;
-        const bool need_tcp = (now_ms - last_tcp_ka_ms) >= 8000u;
-        if (!need_udp && !need_tcp) return;
+        if (!need_udp) return;
 
         bool connected = false;
         uint32_t pid = 0, tok = 0, watch_id = 0;
@@ -5454,7 +5462,7 @@ void ClientCore::UdpRecvLoop() {
             return;
         }
 
-        if (need_udp && ep.valid) {
+        if (ep.valid) {
             last_udp_ping_ms = now_ms;
             // Recalcula a % de perda de pacotes móvel a partir das sondagens de ping concluídas (com mais de 1.2s)
             uint32_t completed = 0, lost = 0;
@@ -5485,10 +5493,6 @@ void ClientCore::UdpRecvLoop() {
             uint8_t out[kUdpControlPacketSize];
             SerializeUdpControl(ping, out);
             SendUdpSafe(out, sizeof(out), ep);
-        }
-        if (need_tcp) {
-            last_tcp_ka_ms = now_ms;
-            SendControl({{"type", "keepalive"}});
         }
     };
 
