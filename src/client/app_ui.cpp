@@ -5750,8 +5750,23 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 ImGui::SetKeyboardFocusHere();
                 focus_edit_input_ = false;
             }
-            bool save_edit = ImGui::InputText("##edit_msg_in", buf_edit_msg_, sizeof(buf_edit_msg_),
-                                              ImGuiInputTextFlags_EnterReturnsTrue);
+            // Multilinha como o campo de mensagem: Enter salva, Shift+Enter quebra a linha. Antes era uma linha
+            // só e uma mensagem com quebras aparecia cortada no campo (dava para editar só a primeira linha)
+            int edit_extra_lines = 0;
+            for (const char* ep = buf_edit_msg_; *ep && edit_extra_lines < 6; ++ep) if (*ep == '\n') ++edit_extra_lines;
+            const float edit_h = ImGui::GetFrameHeight() + static_cast<float>(edit_extra_lines) * ImGui::GetTextLineHeight();
+            ImGuiIO& eio = ImGui::GetIO();
+            const bool edit_saved_ctrl = eio.KeyCtrl;
+            if (eio.KeyShift && !eio.KeyCtrl &&
+                (ImGui::IsKeyDown(ImGuiKey_Enter) || ImGui::IsKeyDown(ImGuiKey_KeypadEnter))) {
+                eio.KeyCtrl = true;
+            }
+            bool save_edit = ImGui::InputTextMultiline("##edit_msg_in", buf_edit_msg_, sizeof(buf_edit_msg_),
+                                                       ImVec2(std::max(S(140.0f), feed_avail_w - S(94.0f)), edit_h),
+                                                       ImGuiInputTextFlags_EnterReturnsTrue |
+                                                           ImGuiInputTextFlags_CtrlEnterForNewLine |
+                                                           ImGuiInputTextFlags_NoHorizontalScroll);
+            eio.KeyCtrl = edit_saved_ctrl;
             DrawItemFocusBorder(S(7.0f));
             if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                 editing_msg_id_ = 0;
