@@ -309,7 +309,10 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
                                       (rms > 0.004f);
         if (confirmed_speech) {
             constexpr float kTargetRms = 0.126f; // loudness de broadcast encorpado em -18 dBFS
-            float desired = std::clamp(kTargetRms / rms, 0.40f, 2.80f);
+            // Com a supressão ligada o ruído já saiu e a rede neural confirma que é fala: dá para subir até 15 dB e
+            // microfone baixo deixa de soar longe. Sem ela, subir tanto traria o chiado junto.
+            const float max_gain = (ns_mode > 0) ? 5.60f : 2.80f;
+            float desired = std::clamp(kTargetRms / rms, 0.40f, max_gain);
             float coeff = (desired < agc_gain_) ? 0.16f : 0.025f;
             agc_gain_ += coeff * (desired - agc_gain_);
         }
