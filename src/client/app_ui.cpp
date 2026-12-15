@@ -1683,6 +1683,11 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
             if (friends_tab_ == 0 && !f.online) continue;
             list.push_back(&f);
         }
+        // Online primeiro e depois por nome (sem diferenciar maiúsculas): antes vinha na ordem do servidor
+        std::stable_sort(list.begin(), list.end(), [](const FriendEntry* a, const FriendEntry* b) {
+            if (a->online != b->online) return a->online;
+            return FoldSearchText(a->display_name) < FoldSearchText(b->display_name);
+        });
         if (list.empty()) {
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColCardBg));
             ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(kColBorderPane));
