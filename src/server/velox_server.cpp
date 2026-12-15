@@ -4808,6 +4808,12 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                 SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para editar mensagens neste servidor."}});
                 return;
             }
+            if (m.content == content) {
+                // Salvou sem mudar nada: só confirma para quem pediu (nem "(editado)", nem disco, nem aviso ao grupo)
+                SendToClient(session, nlohmann::json{
+                    {"type", "message_updated"}, {"guild_id", gid}, {"channel_id", cid}, {"message", m}});
+                return;
+            }
             m.content = content;
             m.edited = true;
             QueueCloudMessageDirtyLocked(gid, cid, m, false);
@@ -4841,6 +4847,12 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         }
         for (auto& m : cit->second) {
             if (m.id != mid) continue;
+            if (msg.contains("pinned") && msg["pinned"].is_boolean() && msg["pinned"].get<bool>() == m.pinned) {
+                // Já estava assim (dois cliques, dois moderadores): só confirma para quem pediu
+                SendToClient(session, nlohmann::json{
+                    {"type", "message_updated"}, {"guild_id", gid}, {"channel_id", cid}, {"message", m}});
+                return;
+            }
             if (msg.contains("pinned") && msg["pinned"].is_boolean()) {
                 m.pinned = msg["pinned"].get<bool>();
             } else {

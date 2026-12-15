@@ -6836,6 +6836,31 @@ void TestServerLeveza() {
             CHECK(h1 && has(used) && !has(unused), "Leve: imagem em uso não é descartada do cache");
         }
 
+        // 12. Pedidos que não mudam nada não viram aviso para o grupo inteiro
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500)); // repõe as fichas
+            nlohmann::json cm;
+            a.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "igualzinha"}});
+            const bool sent = a.WaitFor(chat_with("igualzinha"), 3000, &cm) && b.WaitFor(chat_with("igualzinha"), 3000);
+            const uint64_t mid = sent ? cm["message"].value("id", uint64_t{0}) : 0;
+            auto updates = [&](const nlohmann::json& req) { // (quem pediu, os outros)
+                a.DropBacklog();
+                b.DropBacklog();
+                a.tcp.SendJsonFrame(req);
+                const bool self = a.WaitType("message_updated", 500);
+                return std::make_pair(self, b.WaitType("message_updated", 200));
+            };
+            const nlohmann::json base = {{"guild_id", gid}, {"channel_id", tcid}, {"message_id", mid}};
+            auto with = [&](nlohmann::json extra) { extra.update(base); return extra; };
+            const auto same = updates(with({{"type", "edit_message"}, {"content", "igualzinha"}}));
+            const auto diff = updates(with({{"type", "edit_message"}, {"content", "mudou"}}));
+            const auto pin1 = updates(with({{"type", "pin_message"}, {"pinned", true}}));
+            const auto pin2 = updates(with({{"type", "pin_message"}, {"pinned", true}}));
+            CHECK(sent && same.first && !same.second && diff.first && diff.second,
+                  "Leve: salvar a mensagem sem mudar não avisa o grupo");
+            CHECK(pin1.second && pin2.first && !pin2.second, "Leve: fixar o que já está fixado não avisa o grupo");
+        }
+
         server.Stop();
     }
     cleanup();
