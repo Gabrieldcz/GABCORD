@@ -221,6 +221,29 @@ void TestGainRamp() {
            "Volume por pessoa: rampa em áudio estéreo preserva esquerda e direita");
 }
 
+void TestSoundboardVoiceStealFades() {
+    // Um som alto e 3 silenciosos tocando; o 5º (silencioso) entra e o alto, mais antigo, tem que sair.
+    // Antes ele sumia de uma amostra para a outra (degrau de 0,3 = clique); agora sai em rampa de 10 ms.
+    auto loud = std::make_shared<const std::vector<float>>(48000, 0.3f);
+    auto quiet = std::make_shared<const std::vector<float>>(48000, 0.0f);
+    PcmOneShotMixer mix;
+    mix.Play(loud, 1.0f);
+    for (int i = 0; i < 3; ++i) mix.Play(quiet, 1.0f);
+    std::vector<float> out(static_cast<size_t>(kAudioFrameSamples), 0.0f);
+    mix.MixMono(out.data(), out.size());
+    std::vector<float> seq(1, out.back());
+    mix.Play(quiet, 1.0f);
+    for (int f = 0; f < 3; ++f) {
+        std::fill(out.begin(), out.end(), 0.0f);
+        mix.MixMono(out.data(), out.size());
+        seq.insert(seq.end(), out.begin(), out.end());
+    }
+    float max_step = 0.0f;
+    for (size_t i = 1; i < seq.size(); ++i) max_step = std::fmax(max_step, std::fabs(seq[i] - seq[i - 1]));
+    MCHECK(std::fabs(seq[0] - 0.3f) < 1e-4f && max_step < 0.01f && std::fabs(seq.back()) < 1e-6f,
+           "Soundboard: 5º som substitui o mais antigo em rampa (sem clique)");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -234,5 +257,6 @@ int RunMidiaTests() {
     TestSoftwareEncoderKeyframes();
     TestSoundCueBurstDoesNotStack();
     TestGainRamp();
+    TestSoundboardVoiceStealFades();
     return g_midia_failures;
 }

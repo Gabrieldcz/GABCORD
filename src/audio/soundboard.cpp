@@ -508,11 +508,34 @@ bool DecodeAudioFileToMono48k(const std::string& utf8_path, uint32_t max_ms, std
 // ------------------------------------------------------------------------------------------------
 // Mixer e anti-spam
 // ------------------------------------------------------------------------------------------------
+namespace {
+constexpr size_t kVoiceStealFade = 480; // 10 ms
+}
+
+float PcmOneShotMixer::GainAt(const Voice& v, size_t p) {
+    if (p < v.fade_from) return v.gain;
+    return v.gain * static_cast<float>(v.end - p) / static_cast<float>(kVoiceStealFade);
+}
+
 void PcmOneShotMixer::Play(SoundPcm pcm, float gain) {
     if (!pcm || pcm->empty()) return;
     std::lock_guard<std::mutex> lk(mtx_);
-    if (voices_.size() >= 4) voices_.erase(voices_.begin());
-    voices_.push_back(Voice{std::move(pcm), 0, std::clamp(gain, 0.0f, 2.0f)});
+    // Limite de 4 sons ao mesmo tempo. O mais antigo era apagado no meio da onda (clique na call e no
+    // seu fone); agora ele sai numa rampa de 10 ms enquanto o novo já começa.
+    size_t playing = 0;
+    for (const auto& v : voices_) playing += (v.fade_from == static_cast<size_t>(-1)) ? 1u : 0u;
+    if (playing >= 4) {
+        for (auto& v : voices_) {
+            if (v.fade_from != static_cast<size_t>(-1)) continue;
+            v.end = std::min(v.end, v.pos + kVoiceStealFade);
+            v.fade_from = v.end - std::min(v.end, kVoiceStealFade);
+            break;
+        }
+    }
+    if (voices_.size() >= 8) voices_.erase(voices_.begin()); // trava de segurança (só com rajada absurda)
+    Voice nv{std::move(pcm), 0, std::clamp(gain, 0.0f, 2.0f)};
+    nv.end = nv.pcm->size();
+    voices_.push_back(std::move(nv));
     active_.store(true, std::memory_order_release);
 }
 
@@ -521,13 +544,13 @@ bool PcmOneShotMixer::MixMono(float* out, size_t frames) {
     std::lock_guard<std::mutex> lk(mtx_);
     bool any = false;
     for (auto& v : voices_) {
-        const size_t n = std::min(frames, v.pcm->size() - v.pos);
+        const size_t n = std::min(frames, v.end - v.pos);
         const float* src = v.pcm->data() + v.pos;
-        for (size_t i = 0; i < n; ++i) out[i] += src[i] * v.gain;
+        for (size_t i = 0; i < n; ++i) out[i] += src[i] * GainAt(v, v.pos + i);
         v.pos += n;
         any = any || n > 0;
     }
-    voices_.erase(std::remove_if(voices_.begin(), voices_.end(), [](const Voice& v) { return v.pos >= v.pcm->size(); }),
+    voices_.erase(std::remove_if(voices_.begin(), voices_.end(), [](const Voice& v) { return v.pos >= v.end; }),
                   voices_.end());
     active_.store(!voices_.empty(), std::memory_order_release);
     return any;
@@ -538,17 +561,17 @@ bool PcmOneShotMixer::MixStereo(float* out_lr, size_t frames) {
     std::lock_guard<std::mutex> lk(mtx_);
     bool any = false;
     for (auto& v : voices_) {
-        const size_t n = std::min(frames, v.pcm->size() - v.pos);
+        const size_t n = std::min(frames, v.end - v.pos);
         const float* src = v.pcm->data() + v.pos;
         for (size_t i = 0; i < n; ++i) {
-            const float s = src[i] * v.gain;
+            const float s = src[i] * GainAt(v, v.pos + i);
             out_lr[i * 2] += s;
             out_lr[i * 2 + 1] += s;
         }
         v.pos += n;
         any = any || n > 0;
     }
-    voices_.erase(std::remove_if(voices_.begin(), voices_.end(), [](const Voice& v) { return v.pos >= v.pcm->size(); }),
+    voices_.erase(std::remove_if(voices_.begin(), voices_.end(), [](const Voice& v) { return v.pos >= v.end; }),
                   voices_.end());
     active_.store(!voices_.empty(), std::memory_order_release);
     return any;

@@ -54,7 +54,10 @@ private:
         SoundPcm pcm;
         size_t pos = 0;
         float gain = 1.0f;
+        size_t end = 0;                     // onde a voz para (fim do som, ou fim da rampa se foi substituída)
+        size_t fade_from = static_cast<size_t>(-1); // início da rampa de saída (voz substituída por uma nova)
     };
+    static float GainAt(const Voice& v, size_t p);
     mutable std::mutex mtx_;
     std::vector<Voice> voices_;
     std::atomic<bool> active_{false};
