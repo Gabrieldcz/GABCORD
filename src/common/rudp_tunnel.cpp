@@ -633,7 +633,9 @@ void RudpPeer::PumpLoop() {
                 uint32_t rto = std::min<uint32_t>(max_rto, base_rto + tp.retransmits * step_rto);
                 if (now_ms - tp.last_sent_ms >= rto) {
                     if (now_ms - tp.first_sent_ms >= max_life) {
-                        // Stream estourou o tempo sem ACK
+                        // Stream estourou o tempo sem ACK: avisa o outro lado com RST, senão a ponta dele
+                        // (servidor ou app) ficava com a conexão TCP local aberta esperando dados para sempre
+                        SendRudpFrame(kRudpFlagRst, s.id, 0, 0, 0, nullptr, 0);
                         CloseStreamSocket(s);
                         s.rst_or_dead = true;
                         break;
