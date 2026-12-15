@@ -2962,7 +2962,7 @@ void AppUI::Render() {
     core_->TickUi();
 
     // Sincroniza o congelamento de GIF em modo econômico e atualiza sozinho as listas de dispositivos de áudio no hot-plug USB/Bluetooth
-    media_cache_.SetFreezeAnimations(core_->Config().low_power_mode);
+    media_cache_.SetFreezeAnimations(core_->ModoLeveAtivo());
     if (core_->Config().ui_theme != applied_theme_) {
         ApplyThemeColors(core_->Config().ui_theme);
     }

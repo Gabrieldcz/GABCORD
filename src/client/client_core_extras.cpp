@@ -76,6 +76,11 @@ bool ClientCore::IsMatchModeActive() const {
     return extras_.match_mode;
 }
 
+bool ClientCore::ModoLeveAtivo() const {
+    return config_.modo_leve ||
+           (config_.modo_leve_com_jogo && !game_name_cache_empty_.load(std::memory_order_relaxed));
+}
+
 bool ClientCore::IsStreamerMode() const {
     std::lock_guard<std::mutex> lk(extras_mtx_);
     return extras_.streamer_mode;
@@ -159,11 +164,12 @@ void ClientCore::TickExtras(uint32_t now_ms) {
         away_min = extras_.auto_away_minutes;
     }
 
-    // 1) Jogo aberto: a cada 15 s olha a lista de processos (só se a detecção ou o modo partida estiverem ligados)
+    // 1) Jogo aberto: a cada 15 s olha a lista de processos (só se a detecção, o modo partida ou o modo leve
+    //    automático estiverem ligados)
     if (static_cast<int32_t>(now_ms - extras_next_game_check_ms_) >= 0) {
         extras_next_game_check_ms_ = now_ms + 15000;
         std::string game;
-        if (game_detect || match_mode) game = DetectGameFromProcesses(ListProcessNamesLower(), DefaultGameList());
+        if (game_detect || match_mode || config_.modo_leve_com_jogo) game = DetectGameFromProcesses(ListProcessNamesLower(), DefaultGameList());
         std::string activity = (game_detect && !game.empty()) ? ("Jogando " + game) : std::string{};
         bool changed = false;
         {

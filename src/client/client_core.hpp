@@ -369,6 +369,8 @@ public:
     // Canal de texto aberto na tela (0 = nenhum): mensagem dele com a janela em foco não toca som
     void SetViewedChannel(uint64_t channel_id);
     bool IsMatchModeActive() const;
+    // Modo leve valendo agora: ligado nas configurações ou, se a pessoa deixou, com um jogo aberto
+    bool ModoLeveAtivo() const;
     bool IsStreamerMode() const;
     // Jogo aberto agora ("" = nenhum) e o texto de atividade mandado para os outros
     std::string CurrentGameName() const;
