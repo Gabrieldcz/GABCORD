@@ -858,7 +858,8 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
 
                 float line_x = 0.0f;
                 for (const RoleInfo* r : roles) {
-                    ImVec2 ts = ImGui::CalcTextSize(r->name.c_str());
+                    const std::string rname = TruncateToWidth(r->name, inner_w - S(22.0f)); // cargo comprido não sai do cartão
+                    ImVec2 ts = ImGui::CalcTextSize(rname.c_str());
                     float pw = ts.x + S(22.0f);
                     float ph = ts.y + S(6.0f);
                     if (line_x > 0.0f && line_x + pw > inner_w) {
@@ -870,8 +871,9 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
                     dl->AddRectFilled(rp, ImVec2(rp.x + pw, rp.y + ph), kColCardBg, S(5.0f));
                     dl->AddRect(rp, ImVec2(rp.x + pw, rp.y + ph), kColDockBorder, S(5.0f), 0, 1.0f);
                     dl->AddCircleFilled(ImVec2(rp.x + S(9.0f), rp.y + ph * 0.5f), S(4.2f), RgbToImU32(r->color));
-                    dl->AddText(ImVec2(rp.x + S(17.0f), rp.y + S(3.0f)), kColTextPrimary, r->name.c_str());
+                    dl->AddText(ImVec2(rp.x + S(17.0f), rp.y + S(3.0f)), kColTextPrimary, rname.c_str());
                     ImGui::Dummy(ImVec2(pw, ph));
+                    if (rname.size() != r->name.size() && ImGui::IsItemHovered()) icons::ShowItemTooltip(r->name.c_str());
                     line_x += pw + S(5.0f);
                 }
 
