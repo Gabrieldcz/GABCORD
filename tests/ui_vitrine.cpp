@@ -7,6 +7,7 @@
 //   gabcord_tests.exe --ui-diff <pastaA> <pastaB>        compara PNGs de mesmo nome e diz quanto mudou
 //   gabcord_tests.exe --ui-cenas                         lista as cenas
 //   gabcord_tests.exe --ui-testes                        mouse e teclado de mentira em cada tela (roda na suíte)
+//   gabcord_tests.exe --ui-layout [cena]                 botão ou texto cortado ou sobreposto (roda na suíte)
 //   gabcord_tests.exe --ui-itens <cena> [escala]         nome e posição de cada botão e campo da cena
 //
 // [cena] aceita um pedaço do nome ("chat" pega chat, chat-call...). Para criar uma cena nova, acrescente em Cenas().
@@ -33,6 +34,7 @@
 #include <functional>
 #include <memory>
 #include <new>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -744,6 +746,9 @@ struct UiVitrine {
     struct Sessao;
     static int TestaInteracao(Alvo& a);
     static int ListaItens(Alvo& a, const Cena& c, float escala);
+    void Estica();
+    static void ConfereLayout(Alvo& a, const Cena& c, float escala, std::vector<std::string>& achados);
+    static void ConfereQuadro(Sessao& s, Alvo& a, float escala, std::vector<std::string>& achados, std::set<std::string>& ja);
 };
 
 float UiVitrine::s_escala = 1.0f;
@@ -1004,7 +1009,13 @@ bool CenaPedida(const char* nome, const std::string& filtro) {
     return filtro.empty() || filtro == "todas" || std::string(nome).find(filtro) != std::string::npos;
 }
 
-int SalvaTudo(const std::string& pasta, const std::string& filtro, const std::string& so_escala) {
+// `filtro` aceita no fim "+" (nomes no tamanho máximo) e "-" (menor janela do app): "chat+", "chat-", "chat+-"
+int SalvaTudo(const std::string& pasta, std::string filtro, const std::string& so_escala) {
+    std::string extra;
+    while (!filtro.empty() && (filtro.back() == '+' || filtro.back() == '-')) {
+        extra.insert(0, 1, filtro.back());
+        filtro.pop_back();
+    }
     UiVitrine::Alvo alvo;
     if (!alvo.Cria()) {
         std::fprintf(stderr, "Sem D3D11.\n");
@@ -1014,11 +1025,13 @@ int SalvaTudo(const std::string& pasta, const std::string& filtro, const std::st
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     int falhas = 0, feitas = 0;
-    for (const auto& c : UiVitrine::Cenas()) {
+    for (auto c : UiVitrine::Cenas()) {
         if (!CenaPedida(c.nome, filtro)) continue;
+        if (extra.find('-') != std::string::npos) { c.w = 840; c.h = 560; }
+        if (extra.find('+') != std::string::npos) c.monta = [m = c.monta](UiVitrine& v) { if (m) m(v); v.Estica(); };
         for (int e : {100, 125, 150}) {
             if (!so_escala.empty() && std::to_string(e) != so_escala) continue;
-            const std::filesystem::path arq = dir / (std::string(c.nome) + "_" + std::to_string(e) + ".png");
+            const std::filesystem::path arq = dir / (c.nome + extra + "_" + std::to_string(e) + ".png");
             const bool ok = UiVitrine::Roda(alvo, c, static_cast<float>(e) / 100.0f, 0, nullptr, &arq);
             std::printf("  %s %s_%d.png\n", ok ? "[ok]   " : "[FALHA]", c.nome, e);
             ++feitas;
@@ -1097,7 +1110,39 @@ int Compara(const std::string& a, const std::string& b) {
 
 } // namespace velox
 
+static int ConfereLayoutDasCenas(const std::string& so_esta);
 #include "ui_interacao.inl"
+#include "ui_layout.inl"
+
+// Todas as cenas em 100, 125 e 150%, no tamanho normal e na menor janela que o app aceita, com os nomes de exemplo e
+// com tudo no tamanho máximo
+static int ConfereLayoutDasCenas(const std::string& so_esta) {
+    using namespace velox;
+    UiVitrine::Alvo alvo;
+    if (!alvo.Cria()) return 1;
+    size_t total = 0;
+    for (const auto& cena : UiVitrine::Cenas()) {
+        if (!so_esta.empty() && so_esta != cena.nome) continue;
+        for (const bool comprido : {false, true}) {
+            for (const bool pequena : {false, true}) {
+                auto c = cena;
+                if (pequena) { c.w = 840; c.h = 560; }
+                if (comprido) c.monta = [m = cena.monta](UiVitrine& v) { if (m) m(v); v.Estica(); };
+                for (const int pct : {100, 125, 150}) {
+                    std::vector<std::string> achados;
+                    UiVitrine::ConfereLayout(alvo, c, static_cast<float>(pct) / 100.0f, achados);
+                    total += achados.size();
+                    for (const auto& x : achados) {
+                        std::printf("%s%s %.0fx%.0f %d%%: %s\n", c.nome, comprido ? " (nomes compridos)" : "", static_cast<double>(c.w),
+                                    static_cast<double>(c.h), pct, x.c_str());
+                    }
+                }
+            }
+        }
+    }
+    std::printf("%zu problema(s) de layout\n", total);
+    return static_cast<int>(total);
+}
 
 int RunUiVitrine(int argc, char** argv) {
     using namespace velox;
@@ -1126,6 +1171,8 @@ int RunUiVitrine(int argc, char** argv) {
         rc = SalvaTudo(p1, p2, p3);
     } else if (modo == "--ui-testes") {
         rc = RunInterfaceTests() == 0 ? 0 : 1;
+    } else if (modo == "--ui-layout") {
+        rc = ConfereLayoutDasCenas(p1) == 0 ? 0 : 1;
     } else if (modo == "--ui-itens") {
         rc = ListaItensDaCena(p1, p2);
     } else if (modo == "--ui-bench") {

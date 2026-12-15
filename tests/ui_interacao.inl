@@ -24,6 +24,7 @@ struct ItemVisto {
     ImGuiWindow* win = nullptr;
     int opcoes = 0;     // ImGuiItemFlags
     int estado = 0;     // ImGuiItemStatusFlags
+    float largura_do_nome = 0.0f; // na fonte em que foi desenhado
     bool Ativo() const { return (opcoes & ImGuiItemFlags_Disabled) == 0; }
     bool NaTela() const {
         ImRect r = area;
@@ -62,7 +63,10 @@ void ImGuiTestEngineHook_ItemAdd(ImGuiContext* ctx, ImGuiID id, const ImRect& bb
 void ImGuiTestEngineHook_ItemInfo(ImGuiContext*, ImGuiID id, const char* label, ImGuiItemStatusFlags flags) {
     for (size_t i = g_itens.size(); i-- > 0;) {
         if (g_itens[i].id != id) continue;
-        if (g_itens[i].nome.empty() && label) g_itens[i].nome = label;
+        if (g_itens[i].nome.empty() && label) {
+            g_itens[i].nome = label;
+            g_itens[i].largura_do_nome = ImGui::CalcTextSize(label, nullptr, true).x;
+        }
         g_itens[i].estado = flags;
         return;
     }
@@ -647,7 +651,9 @@ int RunInterfaceTests() {
         std::fprintf(stderr, "  [FAIL] Interface: sem D3D11 para desenhar\n");
         return 1;
     }
-    return UiVitrine::TestaInteracao(alvo);
+    UiVitrine::TestaInteracao(alvo);
+    UCHECK(ConfereLayoutDasCenas("") == 0, "Layout: nada cortado nem sobreposto em 100, 125 e 150%, na menor janela e com nomes compridos");
+    return g_falhas_ui;
 }
 
 int ListaItensDaCena(const std::string& cena, const std::string& escala) {
