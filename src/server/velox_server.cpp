@@ -5352,9 +5352,12 @@ void VeloxServer::UdpLoop() {
         slots[i].cap = kSlotCap;
     }
     uint32_t last_maint_ms = NowSteadyMs();
+    bool punching = false;
 
     while (running_.load()) {
-        int got = udp_socket_.RecvBatch(slots, kBatch, 20);
+        // Pacote que chega acorda a thread na hora; o tempo só vale para a manutenção (abrir NAT pede rajadas rápidas).
+        // Sem ninguém falando eram 50 voltas por segundo à toa
+        int got = udp_socket_.RecvBatch(slots, kBatch, punching ? 20 : 150);
 
         const uint32_t now_ms = NowSteadyMs();
         if (now_ms - last_maint_ms >= 150u) {
@@ -5381,6 +5384,7 @@ void VeloxServer::UdpLoop() {
                         ++it;
                     }
                 }
+                punching = !pending_punches_.empty();
                 for (auto it = rudp_peers_.begin(); it != rudp_peers_.end(); ) {
                     if (!it->second->IsAlive(60000u)) {
                         dead_bridges.push_back(it->second);
