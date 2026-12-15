@@ -2731,7 +2731,8 @@ void AppUI::RenderUpdateCard(const ClientSnapshot& snap, const ImGuiViewport* vp
     }
 
     const float w = S(340.0f);
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - w - S(18.0f), vp->WorkPos.y + vp->WorkSize.y - S(18.0f)),
+    // Acima da barra de escrever: no canto de baixo o aviso tapava os botões de áudio e de enviar até ser fechado
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - w - S(18.0f), vp->WorkPos.y + vp->WorkSize.y - S(88.0f)),
                             ImGuiCond_Always, ImVec2(0.0f, 1.0f));
     ImGui::SetNextWindowSize(ImVec2(w, 0.0f));
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::ColorConvertU32ToFloat4(kColCardBg));
