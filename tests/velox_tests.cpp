@@ -6410,6 +6410,28 @@ void TestServerRev2() {
             CHECK(mid != 0 && everyone_id != 0 && denied && edited, "Rev2: silenciado pelo cargo não edita mensagens antigas");
         }
 
+        // 15. Teto de canais por grupo
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+            for (int i = 0; i < 110; ++i) {
+                own.tcp.SendJsonFrame({{"type", "create_channel"}, {"guild_id", gid}, {"name", "c" + std::to_string(i)}});
+                std::this_thread::sleep_for(std::chrono::milliseconds(80)); // abaixo do limite de pedidos
+            }
+            const bool capped = own.WaitFor([](const nlohmann::json& x) {
+                return x.value("type", std::string{}) == "error" &&
+                       x.value("message", std::string{}).find("canais por grupo") != std::string::npos;
+            }, 5000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            own.DropBacklog();
+            own.tcp.SendJsonFrame({{"type", "create_role"}, {"guild_id", gid}, {"name", "conta-canais"}});
+            nlohmann::json ss;
+            size_t nch = 0;
+            if (own.WaitType("state_sync", 3000, &ss)) {
+                for (const auto& g : ss["guilds"]) if (g.value("id", uint64_t{0}) == gid) nch = g["channels"].size();
+            }
+            CHECK(capped && nch == 100, "Rev2: no máximo 100 canais por grupo");
+        }
+
         // 12. Arquivo enviado por quem já fechou o app (ou reconectou) sai com o nome certo, não "Jogador"
         {
             AudioTestClient d;

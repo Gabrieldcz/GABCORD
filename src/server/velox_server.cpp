@@ -3858,6 +3858,13 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             return;
         }
 
+        // Teto de canais: cada um vai no state_sync de todo mundo e no arquivo; sem teto, um moderador (ou cliente
+        // modificado) enchia o grupo até o state_sync ficar grande demais para os celulares
+        if (it->second.info.channels.size() >= kMaxChannelsPerGuild) {
+            SendToClient(session, {{"type", "error"}, {"message", "Limite de " + std::to_string(kMaxChannelsPerGuild) +
+                                                                  " canais por grupo atingido."}});
+            return;
+        }
         ChannelType ctype = (msg.value("channel_type", 0) == 1) ? ChannelType::Voice : ChannelType::Text;
         std::string cname = SanitizeName(msg.value("name", std::string{}), 36,
                                          ctype == ChannelType::Voice ? "Nova Call" : "novo-chat");
