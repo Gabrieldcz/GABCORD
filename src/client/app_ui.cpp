@@ -562,6 +562,10 @@ ID3D11ShaderResourceView* AppUI::ResolveChatPreviewSrv(const std::string& hash, 
 void AppUI::DrawUserAvatar(ImDrawList* dl, ImVec2 center, float radius, uint32_t accent_rgb,
                            const std::string& username, const std::string& avatar_hash,
                            ImFont* initials_font, uint32_t now_ms) {
+    // Rolou para fora da área visível: nem vértices nem GIF tocando escondido
+    const ImVec2 clip0 = dl->GetClipRectMin(), clip1 = dl->GetClipRectMax();
+    if (center.x + radius < clip0.x || center.x - radius > clip1.x ||
+        center.y + radius < clip0.y || center.y - radius > clip1.y) return;
     ID3D11ShaderResourceView* srv = ResolveMediaSrv(avatar_hash, false, now_ms);
     if (srv) {
         dl->AddImage(reinterpret_cast<ImTextureID>(srv),
