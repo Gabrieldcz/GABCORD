@@ -455,6 +455,7 @@ bool SupabaseFetchOwnProfile(const AuthServerConfig& cfg,
         inout_auth.bio = p.value("bio", inout_auth.bio);
         // Dono oficial: campo is_app_owner do perfil, calculado pelo banco (o cliente não consegue alterar)
         inout_auth.is_app_owner = inout_auth.email_verified && p.value("is_app_owner", false);
+        inout_auth.profile_loaded = true;
         return true;
     } catch (...) {
         return false;

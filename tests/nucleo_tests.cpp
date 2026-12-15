@@ -9,6 +9,8 @@
 #include "client/control_sender.hpp"
 #include "client/link_watchdog.hpp"
 #include "client/media_cache.hpp"
+#include "client/profile_merge.hpp"
+#include "common/app_paths.hpp"
 #include "common/app_version.hpp"
 #include "common/nat_traversal.hpp"
 #include "common/net_socket.hpp"
@@ -598,6 +600,60 @@ void TestLogoutForgetsFailedSend() {
     NCHECK(had && !c.PeekFailedSend(f), "Conta: mensagem que falhou não fica para a próxima conta reenviar");
 }
 
+void TestProfileMerge() {
+    ClientConfig c;
+    c.username = "Ana";
+    c.accent_color = 0x112233;
+    c.bio = "bio da Ana";
+    c.profile_uuid = "a1";
+    c.cached_cloud_uuid = "a1";
+    c.cached_is_app_owner = true;
+    SupabaseAuthResult r = ContaDeTeste("a1", "Ana nova");
+    ProfileMerge m = MergeCloudProfile(c, r); // perfil não veio
+    NCHECK(!m.other_account && m.username == "Ana" && m.accent_color == 0x112233 && m.bio == "bio da Ana" && m.is_app_owner,
+           "Perfil: login sem o perfil da nuvem não troca o nome e as cores pelos de fábrica");
+    r.profile_loaded = true;
+    r.accent_color = 0x445566;
+    m = MergeCloudProfile(c, r);
+    NCHECK(m.username == "Ana nova" && m.accent_color == 0x445566 && m.bio.empty() && !m.is_app_owner,
+           "Perfil: o que a nuvem mandou vale, inclusive a bio apagada em outro aparelho");
+    c.profile_uuid.clear();
+    NCHECK(MergeCloudProfile(c, r).bio == "bio da Ana", "Perfil: config de versão antiga não perde a bio que só estava no PC");
+    r = ContaDeTeste("b2", "Beto");
+    m = MergeCloudProfile(c, r);
+    NCHECK(m.other_account && m.previous_owner == "a1" && m.username == "Beto" && m.bio.empty() &&
+               m.accent_color == ClientConfig{}.accent_color,
+           "Perfil: outra conta começa sem nada da anterior");
+}
+
+void TestProfileMediaPerAccount() {
+    std::error_code ec;
+    const auto dir = std::filesystem::temp_directory_path(ec) / ("gabcord_contas_" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::create_directories(dir, ec);
+    const std::string antes = GetAppDataDirUtf8();
+    SetAppDataDirForTests(dir.string());
+    SetSupabaseMockForTests([](const std::string&, const std::string&, const std::string&) { return SupabaseMockReply{200, "[]", 0}; });
+    {
+        ClientCore c;
+        RedeTeste::Entra(c, ContaDeTeste("a1", "Ana"));
+        c.UpdateProfile("Ana", 0x112233, 0x112233, "jogando", "bio da Ana");
+        c.SetLocalAvatar({'G', 'I', 'F', 1, 2, 3});
+        const std::string foto_ana = c.GetSelfAvatarHash();
+        c.AuthLogout();
+        RedeTeste::Entra(c, ContaDeTeste("b2", "Beto"));
+        const ClientConfig b = c.ConfigCopy();
+        NCHECK(b.username == "Beto" && b.bio.empty() && b.custom_status.empty() && c.GetSelfAvatarHash().empty() &&
+                   !std::filesystem::exists(PathFromUtf8(GetAvatarCachePath())),
+               "Conta: a segunda conta não herda nome, bio, status nem foto da primeira");
+        c.AuthLogout();
+        RedeTeste::Entra(c, ContaDeTeste("a1", "Ana"));
+        NCHECK(!foto_ana.empty() && c.GetSelfAvatarHash() == foto_ana, "Conta: voltando para a primeira, a foto dela volta");
+    }
+    SetSupabaseMockForTests({});
+    SetAppDataDirForTests(antes);
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -629,5 +685,7 @@ int RunNucleoTests() {
     TestShutdownDuringLogin();
     TestConfigEditOrder();
     TestLogoutForgetsFailedSend();
+    TestProfileMerge();
+    TestProfileMediaPerAccount();
     return g_nuc_failures;
 }

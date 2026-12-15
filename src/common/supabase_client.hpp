@@ -37,6 +37,7 @@ struct SupabaseAuthResult {
     std::string bio;
     bool is_app_owner = false;
     bool has_google = false;
+    bool profile_loaded = false; // nome, cores, status e bio vieram da nuvem (false = são os valores de fábrica)
 };
 
 struct SupabaseFriendsResult {

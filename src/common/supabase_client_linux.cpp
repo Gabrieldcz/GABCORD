@@ -212,6 +212,7 @@ bool SupabaseFetchOwnProfile(const AuthServerConfig& cfg,
         inout_auth.custom_status = p.value("custom_status", inout_auth.custom_status);
         inout_auth.bio = p.value("bio", inout_auth.bio);
         inout_auth.is_app_owner = inout_auth.email_verified && p.value("is_app_owner", false);
+        inout_auth.profile_loaded = true;
         return true;
     } catch (...) {
         return false;

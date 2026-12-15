@@ -515,6 +515,7 @@ private:
     void StartDownloadStreamWorker(const std::string& req_id, const std::string& token,
                                    const std::string& file_id, uint64_t expected_size, const std::string& expected_sha);
     void ApplySupabaseAuthResult(const SupabaseAuthResult& r, bool silent_refresh = false);
+    void SwapProfileMedia(const std::string& from_uuid, const std::string& to_uuid);
     void RefreshCloudFriendsAsync();
     void RecheckCloudFriendsPace();
     // Último perfil que a nuvem confirmou; salvar sem mudar nada não gera pedido

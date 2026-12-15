@@ -1,4 +1,5 @@
 #include "client/client_core.hpp"
+#include "client/profile_merge.hpp"
 #include "client/link_watchdog.hpp"
 #include "client/cloud_poll_policy.hpp"
 #include "client/media_cache.hpp"
@@ -1013,7 +1014,37 @@ void ClientCore::StartCloudHostRendezvousLoop() {
     });
 }
 
+// Guarda a foto e o banner da conta que saiu e põe os da que entrou (nenhum, se ela nunca usou este PC)
+void ClientCore::SwapProfileMedia(const std::string& from_uuid, const std::string& to_uuid) {
+    auto file = [](const std::string& uuid, const char* kind) {
+        std::string safe;
+        for (char c : uuid) if (std::isalnum(static_cast<unsigned char>(c)) || c == '-') safe.push_back(c);
+        return safe.empty() ? std::string{} : GetAccountMediaDirUtf8() + "/" + safe + "_" + kind + ".dat";
+    };
+    std::lock_guard<std::mutex> lk(media_mtx_);
+    auto swap = [&](const char* kind, const std::string& live_path, std::string& hash, std::vector<uint8_t>& bytes) {
+        if (const std::string out = file(from_uuid, kind); !out.empty()) WriteOrDeleteBinaryFile(out, bytes);
+        bytes.clear();
+        if (const std::string in = file(to_uuid, kind); !in.empty()) ReadBinaryFile(in, kMaxProfileGifBytes, bytes);
+        WriteOrDeleteBinaryFile(live_path, bytes);
+        hash = bytes.empty() ? std::string{} : ComputeMediaHashHex(bytes.data(), bytes.size());
+    };
+    swap("avatar", GetAvatarCachePath(), self_avatar_hash_, self_avatar_bytes_);
+    swap("banner", GetBannerCachePath(), self_banner_hash_, self_banner_bytes_);
+}
+
 void ClientCore::ApplySupabaseAuthResult(const SupabaseAuthResult& r, bool silent_refresh) {
+    ProfileMerge merge;
+    if (r.ok && !r.needs_verification) {
+        {
+            std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+            merge = MergeCloudProfile(config_, r);
+        }
+        if (merge.other_account) {
+            ForgetAccountLeftovers();
+            SwapProfileMedia(merge.previous_owner, r.user_uuid); // antes de "logado": a conexão já manda a foto certa
+        }
+    }
     bool start_friends = false;
     bool start_email_listener = false;
     bool stop_email_listener = false;
@@ -1030,6 +1061,7 @@ void ClientCore::ApplySupabaseAuthResult(const SupabaseAuthResult& r, bool silen
                     cloud_token_refresh_at_ms_ = 0;
                     self_account_ = AccountProfile{};
                     EditConfig([](ClientConfig& c) {
+                        if (c.profile_uuid.empty()) c.profile_uuid = c.cached_cloud_uuid;
                         c.supabase_refresh_token.clear();
                         c.cached_account_id = 0;
                         c.cached_cloud_uuid.clear();
@@ -1081,17 +1113,18 @@ void ClientCore::ApplySupabaseAuthResult(const SupabaseAuthResult& r, bool silen
         self_account_.cloud_uuid = r.user_uuid;
         self_account_.email = r.email;
         self_account_.handle = r.handle;
-        self_account_.display_name = r.display_name.empty() ? r.handle : r.display_name;
+        self_account_.display_name = merge.username;
         self_account_.email_verified = r.email_verified;
-        self_account_.is_app_owner = r.is_app_owner; // vem do perfil no banco
+        self_account_.is_app_owner = merge.is_app_owner; // vem do perfil no banco
         self_account_.has_google = r.has_google;
 
-        EditConfig([r, acc = self_account_](ClientConfig& c) {
-            if (!acc.display_name.empty()) c.username = acc.display_name;
-            if (r.accent_color != 0) c.accent_color = r.accent_color & 0xFFFFFFu;
-            if (r.banner_color != 0) c.banner_color = r.banner_color & 0xFFFFFFu;
-            if (!r.custom_status.empty()) c.custom_status = r.custom_status;
-            if (!r.bio.empty()) c.bio = r.bio;
+        EditConfig([r, merge, acc = self_account_](ClientConfig& c) {
+            c.username = merge.username;
+            c.accent_color = merge.accent_color;
+            c.banner_color = merge.banner_color;
+            c.custom_status = merge.custom_status;
+            c.bio = merge.bio;
+            c.profile_uuid = acc.cloud_uuid;
             c.saved_email = r.email;
             if (!r.refresh_token.empty()) c.supabase_refresh_token = r.refresh_token;
             c.cached_account_id = acc.account_id;
@@ -3196,6 +3229,7 @@ void ClientCore::AuthLogout() {
         friends_.clear();
         friend_requests_.clear();
         EditConfig([](ClientConfig& c) {
+            if (c.profile_uuid.empty()) c.profile_uuid = c.cached_cloud_uuid; // config de versão antiga
             c.session_token.clear();
             c.supabase_refresh_token.clear();
             c.cached_account_id = 0;

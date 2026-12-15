@@ -22,6 +22,7 @@ std::string GetServerStatePath();    // %LOCALAPPDATA%\GABCORD\server_state.json
 std::string GetAccountsPath();       // %LOCALAPPDATA%\GABCORD\accounts.json
 std::string GetAvatarCachePath();    // %LOCALAPPDATA%\GABCORD\media\avatar.dat
 std::string GetBannerCachePath();    // %LOCALAPPDATA%\GABCORD\media\banner.dat
+std::string GetAccountMediaDirUtf8(); // %LOCALAPPDATA%\GABCORD\media\contas (fotos das contas fora de uso)
 std::string GetServerFilesDirUtf8(); // %LOCALAPPDATA%\GABCORD\server_files
 std::string GetDownloadsDirUtf8();   // %LOCALAPPDATA%\GABCORD\downloads
 std::string GetAppLogPath();         // %LOCALAPPDATA%\GABCORD\gabcord.log
