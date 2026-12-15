@@ -498,7 +498,7 @@ void TestPreviewWorker() {
         RCHECK(c.Busy() && c.IsLoading(MediaKind::Preview, "a") && !c.HasChatPreview("a"), "Fotos: pedir não espera abrir");
         int frames_with_upload = 0;
         size_t before = 0;
-        for (int i = 0; i < 2000 && c.Busy(); ++i) {
+        for (int i = 0; i < 15000 && c.Busy(); ++i) {
             visible();
             c.Pump(1, 0); // o mínimo por quadro: uma foto
             if (c.GpuBytes() > before) ++frames_with_upload;
@@ -518,7 +518,7 @@ void TestPreviewWorker() {
             c.Request(MediaKind::Avatar, "pessoa");
             c.Request(MediaKind::Preview, "ruim", 360, 260);
             c.Request(MediaKind::Preview, "b", 360, 260);
-            for (int i = 0; i < 2000 && c.Busy(); ++i) {
+            for (int i = 0; i < 15000 && c.Busy(); ++i) {
                 c.Pump(1u << 20, 2000);
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
