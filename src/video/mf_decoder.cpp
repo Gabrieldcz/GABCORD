@@ -97,6 +97,15 @@ bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t ini
 
     bool ok = false;
     for (UINT32 i = 0; i < count && !ok; ++i) {
+        // Esta classe usa o MFT no modo síncrono (ProcessInput/ProcessOutput direto). Os decodificadores de
+        // hardware assíncronos (ex.: Intel Quick Sync, que o SORTANDFILTER põe primeiro) só aceitam entrada
+        // depois do evento METransformNeedInput: aqui recusariam todo quadro e a imagem nunca apareceria.
+        // O decodificador síncrono da Microsoft continua usando a GPU pelo DXVA.
+        UINT32 mft_flags = 0;
+        if (SUCCEEDED(activates[i]->GetUINT32(MF_TRANSFORM_FLAGS_Attribute, &mft_flags)) &&
+            (mft_flags & MFT_ENUM_FLAG_ASYNCMFT) != 0) {
+            continue;
+        }
         IMFTransform* cand = nullptr;
         if (FAILED(activates[i]->ActivateObject(__uuidof(IMFTransform), reinterpret_cast<void**>(&cand))) || !cand) {
             continue;
@@ -112,13 +121,17 @@ bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t ini
 
         IMFAttributes* attrs = nullptr;
         bool d3d11_aware = false;
+        bool async_mft = false;
         if (SUCCEEDED(cand->GetAttributes(&attrs)) && attrs) {
-            if (MFGetAttributeUINT32(attrs, MF_TRANSFORM_ASYNC, 0) != 0) {
-                attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
-            }
+            async_mft = (MFGetAttributeUINT32(attrs, MF_TRANSFORM_ASYNC, 0) != 0);
             attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
             d3d11_aware = (MFGetAttributeUINT32(attrs, MF_SA_D3D11_AWARE, 0) != 0);
             attrs->Release();
+        }
+        if (async_mft) { // registrado sem a flag, mas assíncrono de fato: mesmo motivo acima
+            cand->Release();
+            activates[i]->ShutdownObject();
+            continue;
         }
 
         // Ativa a baixa latência sem buffer via ICodecAPI
