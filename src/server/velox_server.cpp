@@ -118,6 +118,19 @@ bool LoadJsonFileWithBackup(const std::string& path, const std::string& what,
     return false;
 }
 
+bool SameFileContent(const std::filesystem::path& a, const std::filesystem::path& b) {
+    std::ifstream fa(a, std::ios::binary), fb(b, std::ios::binary);
+    if (!fa.is_open() || !fb.is_open()) return false;
+    std::vector<char> ba(64 * 1024), bb(64 * 1024);
+    for (;;) {
+        fa.read(ba.data(), static_cast<std::streamsize>(ba.size()));
+        fb.read(bb.data(), static_cast<std::streamsize>(bb.size()));
+        const std::streamsize n = fa.gcount();
+        if (n != fb.gcount() || !std::equal(ba.begin(), ba.begin() + n, bb.begin())) return false;
+        if (n == 0) return fa.eof() && fb.eof();
+    }
+}
+
 // max_len é em bytes; o corte nunca parte um caractere UTF-8 no meio (JSON com UTF-8 inválido derruba o dump)
 std::string SanitizeName(const std::string& s, size_t max_len, const std::string& fallback) {
     std::string out;
@@ -2750,10 +2763,16 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
                 }
             }
             std::error_code ec;
-            if (!twin.empty() && std::filesystem::file_size(PathFromUtf8(twin), ec) == xfer.size_bytes && !ec) {
+            // Confere o conteúdo: a cópia guardada pode ter estragado (queda de energia, disco com defeito), e aí mandar
+            // o arquivo de novo é justamente o conserto
+            if (!twin.empty() && SameFileContent(PathFromUtf8(twin), part_p)) {
                 std::filesystem::create_hard_link(PathFromUtf8(twin), final_p, ec);
                 linked = !ec;
-                if (linked) std::filesystem::remove(part_p, ec);
+                if (linked) {
+                    std::filesystem::remove(part_p, ec);
+                    // A data é do primeiro envio; a limpeza da subida usa ela para saber o que é recente
+                    std::filesystem::last_write_time(final_p, std::filesystem::file_time_type::clock::now(), ec);
+                }
             }
         }
 

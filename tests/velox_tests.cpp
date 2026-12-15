@@ -6888,6 +6888,35 @@ void TestServerLeveza() {
                   "Leve: arquivo repetido ocupa o disco uma vez e sobrevive a apagar a primeira mensagem");
         }
 
+        // 9b. A cópia que está no disco estragou (queda de energia): mandar o arquivo de novo não aponta para ela
+        {
+            const std::string data = "conteudo bom " + std::string(3000, 'z');
+            const std::string f1 = upload(data);
+            const auto bin1 = PathFromUtf8(GetServerFilesDirUtf8()) / (f1 + ".bin");
+            { std::ofstream f(bin1, std::ios::binary); f << std::string(data.size(), '\0'); }
+            const std::string f2 = upload(data);
+            CHECK(!f1.empty() && !f2.empty() && download(f2, nullptr) == data, "Leve: reenviar um arquivo que estragou no disco guarda o bom");
+        }
+
+        // 9c. Muitos envios de uma vez: o que passa do limite recebe resposta, senão fica "enviando" para sempre no app
+        {
+            AudioTestClient m;
+            CHECK(ConnectAudioTestClient(m, server.TcpPort(), "Muitos"), "Leve: cliente dos muitos envios conecta");
+            for (int i = 0; i < 260; ++i) {
+                m.tcp.SendJsonFrame({{"type", i % 2 ? "file_upload_init" : "file_download_init"}, {"client_req_id", "m" + std::to_string(i)},
+                                     {"guild_id", gid}, {"channel_id", tcid}, {"filename", "a.txt"}, {"size_bytes", 5}, {"file_id", big_id}});
+            }
+            int replies = 0, refused = 0;
+            nlohmann::json r;
+            while (replies < 260 && m.WaitFor([](const nlohmann::json& x) { const std::string t = x.value("type", std::string{});
+                                                                          return t == "file_upload_ready" || t == "file_download_ready"; }, 2000, &r)) {
+                ++replies;
+                if (!r.value("ok", false)) ++refused;
+            }
+            std::printf("    260 pedidos de arquivo: %d respostas, %d recusas\n", replies, refused);
+            CHECK(replies == 260 && refused > 0, "Leve: pedido de arquivo acima do limite é recusado com resposta");
+        }
+
         // 10. Download não engole a rede enquanto há call; sem call, vai na velocidade toda
         {
             Endpoint srv;
