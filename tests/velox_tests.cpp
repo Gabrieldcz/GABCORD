@@ -6474,6 +6474,58 @@ void TestServerRev2() {
     cleanup();
 }
 
+// Servidor leve: memória, CPU, banda, disco e chamadas ao Supabase na VM Micro (--server-leve-only)
+
+void TestServerLeveza() {
+    std::printf("\n=== Servidor leve (memória, CPU, banda e disco) ===\n");
+    WinsockGuard wsa;
+    const std::string st_file = "velox_test_leve_state.json";
+    auto cleanup = [&]() {
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(".", ec)) {
+            const std::string n = e.path().filename().string();
+            if (n.rfind(st_file, 0) == 0) std::filesystem::remove_all(e.path(), ec);
+        }
+    };
+    cleanup();
+    {
+        VeloxServer server;
+        server.SetAllowGuestsForTesting(true);
+        server.SetSingleGuildMode(true);
+        CHECK(server.Start(0, st_file, "LeveHub"), "Leve: servidor de teste sobe");
+        AudioTestClient a, b;
+        CHECK(ConnectAudioTestClient(a, server.TcpPort(), "Ana") && ConnectAudioTestClient(b, server.TcpPort(), "Beto"),
+              "Leve: dois clientes conectados");
+        uint64_t gid = 0, tcid = 0, vcid = 0;
+        for (const auto& g : a.welcome.value("guilds", nlohmann::json::array())) {
+            const GuildInfo gi = g.get<GuildInfo>();
+            gid = gi.id;
+            for (const auto& ch : gi.channels) {
+                if (ch.type == ChannelType::Text && tcid == 0) tcid = ch.id;
+                if (ch.type == ChannelType::Voice && vcid == 0) vcid = ch.id;
+            }
+            break;
+        }
+        CHECK(gid != 0 && tcid != 0 && vcid != 0, "Leve: grupo, canal de texto e de voz encontrados");
+        auto chat_with = [](const std::string& txt) {
+            return [txt](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "chat_message" && m.contains("message") &&
+                       m["message"].value("content", std::string{}) == txt;
+            };
+        };
+
+        // 1. Servidor dedicado não junta mensagens na fila da nuvem (só o app do PC esvazia essa fila)
+        {
+            a.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "fila"}});
+            CHECK(b.WaitFor(chat_with("fila"), 3000) && !server.HasDirtyCloudWork(),
+                  "Leve: servidor dedicado não guarda fila da nuvem que ninguém esvazia");
+        }
+
+        server.Stop();
+    }
+    cleanup();
+}
+
 } // namespace
 
 int RunRecursosTests(); // tests/recursos_tests.cpp
@@ -6965,6 +7017,12 @@ int main(int argc, char** argv) {
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "REVISÃO 2 DO SERVIDOR OK" : "REVISÃO 2 DO SERVIDOR COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
     }
+    if (argc >= 2 && std::string(argv[1]) == "--server-leve-only") {
+        TestServerLeveza();
+        CoUninitialize();
+        std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "SERVIDOR LEVE OK" : "SERVIDOR LEVE COM FALHAS", g_failures);
+        return (g_failures == 0) ? 0 : 1;
+    }
     if (argc >= 2 && std::string(argv[1]) == "--v2-only") {
         TestV2OptimizationsRosterAndChatFeatures();
         CoUninitialize();
@@ -7017,6 +7075,7 @@ int main(int argc, char** argv) {
     TestSoundboard();
     TestServerReviewHardening();
     TestServerRev2();
+    TestServerLeveza();
     TestMobileDualSession();
     TestScreenShareCursor();
     g_failures += RunRecursosTests();

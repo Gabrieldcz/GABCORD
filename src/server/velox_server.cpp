@@ -1155,6 +1155,7 @@ void VeloxServer::SyncSfuRoutesLocked() {
 }
 
 void VeloxServer::MarkGuildCloudDirtyLocked(uint64_t guild_id) {
+    if (single_guild_mode_) return; // idem QueueCloudMessageDirtyLocked: ninguém esvazia esta fila na VM
     auto it = guilds_.find(guild_id);
     if (it == guilds_.end() || it->second.info.invite_code.empty()) return;
     const std::string& code = it->second.info.invite_code;
@@ -1164,6 +1165,9 @@ void VeloxServer::MarkGuildCloudDirtyLocked(uint64_t guild_id) {
 
 void VeloxServer::QueueCloudMessageDirtyLocked(uint64_t guild_id, uint64_t channel_id,
                                                const ChatMessage& msg, bool deleted) {
+    // A fila da nuvem é esvaziada pelo app do PC que hospeda o grupo (PopDirtyCloudWork). O servidor dedicado
+    // (modo de grupo único) não tem quem esvazie: cada mensagem ficava na memória para sempre
+    if (single_guild_mode_) return;
     auto it = guilds_.find(guild_id);
     if (it == guilds_.end() || it->second.info.invite_code.empty() || channel_id == 0 || msg.id == 0) return;
     const std::string& code = it->second.info.invite_code;
