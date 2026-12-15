@@ -54,6 +54,12 @@ bool HasSpoiler(const std::string& text);
 std::string MaskSpoilers(const std::string& text);
 
 // ---------------------------------------------------------------------------
+// Prévias curtas (resposta, notificação, confirmação)
+// ---------------------------------------------------------------------------
+// Corta em até max_bytes sem partir um caractere UTF-8 no meio; se cortou, termina com "..."
+std::string EllipsizeUtf8(const std::string& s, size_t max_bytes);
+
+// ---------------------------------------------------------------------------
 // Emojis: tira seletor de variação, união de largura zero e tons de pele (a fonte não junta esses)
 // ---------------------------------------------------------------------------
 // Emojis do seletor do chat (os glifos destes entram na fonte; o resto do Segoe UI Emoji não é carregado)

@@ -196,6 +196,16 @@ std::string MaskSpoilers(const std::string& text) {
 }
 
 // ---------------------------------------------------------------------------
+// Prévias curtas
+// ---------------------------------------------------------------------------
+
+std::string EllipsizeUtf8(const std::string& s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return s;
+    if (max_bytes <= 3) return CutUtf8(s, max_bytes);
+    return CutUtf8(s, max_bytes - 3) + "...";
+}
+
+// ---------------------------------------------------------------------------
 // Emojis
 // ---------------------------------------------------------------------------
 

@@ -84,6 +84,14 @@ void TestSpoilers() {
            "Spoiler: detecção e texto escondido para balões");
 }
 
+void TestEllipsize() {
+    RCHECK(EllipsizeUtf8("curto", 10) == "curto", "Prévia: texto curto não muda");
+    const std::string acento = "aaaaaaé"; // 'é' ocupa os bytes 7 e 8
+    const std::string cut = EllipsizeUtf8(acento + "zzzz", 10);
+    RCHECK(cut == "aaaaaa...", "Prévia: não parte o 'é' no meio ao cortar");
+    RCHECK(EllipsizeUtf8(std::string(300, 'x'), 140).size() <= 140, "Prévia: respeita o limite de bytes");
+}
+
 void TestEmojiAndActivity() {
     const std::string heart_vs = "\xE2\x9D\xA4\xEF\xB8\x8F";             // ❤️
     const std::string thumbs_tone = "\xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD";  // 👍🏽
@@ -254,6 +262,7 @@ int RunRecursosTests() {
     TestMentions();
     TestPollParser();
     TestSpoilers();
+    TestEllipsize();
     TestEmojiAndActivity();
     TestGameDetection();
     TestCs2Gsi();
