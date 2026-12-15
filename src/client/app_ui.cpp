@@ -2291,7 +2291,7 @@ bool AppUI::ConsumePendingThemeIcon(int& out_theme_id) {
 }
 
 ImVec4 AppUI::GetClearColor() const {
-    return ImGui::ColorConvertU32ToFloat4(kColRailBg);
+    return ImGui::ColorConvertU32ToFloat4(kColMainBg);
 }
 
 bool AppUI::ConsumePendingFontRebuild() {
@@ -3227,7 +3227,8 @@ void AppUI::Render() {
 
     ImGuiWindowFlags root_flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                                   ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
-                                  ImGuiWindowFlags_NoBringToFrontOnFocus;
+                                  ImGuiWindowFlags_NoBringToFrontOnFocus |
+                                  ImGuiWindowFlags_NoBackground; // o laço já limpou a janela com esta mesma cor
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
@@ -3259,8 +3260,18 @@ void AppUI::Render() {
                                    ? mem_base_w : 0.0f;
         const float center_w = std::max(S(360.0f), vp->WorkSize.x - rail_w - side_w - member_w);
 
+        // Fundo das colunas pintado uma vez só, lado a lado. A do meio já tem a cor da janela, e as áreas de rolagem
+        // ficam transparentes: antes janela, coluna e rolagem pintavam o mesmo lugar três vezes por quadro.
+        {
+            ImDrawList* bg = ImGui::GetWindowDrawList();
+            const ImVec2 o = vp->WorkPos;
+            const float members_x = o.x + rail_w + side_w + center_w;
+            bg->AddRectFilled(o, ImVec2(o.x + rail_w, o.y + body_h), kColRailBg);
+            bg->AddRectFilled(ImVec2(o.x + rail_w, o.y), ImVec2(o.x + rail_w + side_w, o.y + body_h), kColSidebarBg);
+            if (member_w > 0.0f) bg->AddRectFilled(ImVec2(members_x, o.y), ImVec2(members_x + member_w, o.y + body_h), kColSidebarBg);
+        }
+
         // 1. Barra de servidores (rolagem vertical pela roda ativada, barra de rolagem escondida para o '+' nunca ficar cortado!)
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColRailBg));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 0.0f);
@@ -3268,24 +3279,20 @@ void AppUI::Render() {
         RenderServerRail(snap);
         ImGui::EndChild();
         ImGui::PopStyleVar(3);
-        ImGui::PopStyleColor();
 
         ImGui::SameLine(0, 0);
 
         // 2. Barra lateral esquerda
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColSidebarBg));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
         ImGui::BeginChild("##Sidebar", ImVec2(side_w, body_h), false, ImGuiWindowFlags_NoScrollbar);
         RenderLeftSidebar(snap, has_guild ? active_guild : nullptr);
         ImGui::EndChild();
         ImGui::PopStyleVar(2);
-        ImGui::PopStyleColor();
 
         ImGui::SameLine(0, 0);
 
         // 3. Área principal central
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColMainBg));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
         ImGui::BeginChild("##Center", ImVec2(center_w, body_h), false, ImGuiWindowFlags_NoScrollbar);
@@ -3298,19 +3305,16 @@ void AppUI::Render() {
         }
         ImGui::EndChild();
         ImGui::PopStyleVar(2);
-        ImGui::PopStyleColor();
 
         // 4. Lista de membros à direita
         if (member_w > 0.0f) {
             ImGui::SameLine(0, 0);
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColSidebarBg));
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
             ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
             ImGui::BeginChild("##Members", ImVec2(member_w, body_h), false);
             RenderMemberList(snap, active_guild);
             ImGui::EndChild();
             ImGui::PopStyleVar(2);
-            ImGui::PopStyleColor();
         }
 
         // Divisores estruturais verticais nítidos de 1px (kColBorderPane bem visível)
