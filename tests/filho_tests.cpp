@@ -226,5 +226,6 @@ int RunFilhoTests() {
     TestShutdownSavesEverything();
     TestUpdateReachesDiskFirst();
     FCHECK(RodaFilho(EsteExe(), L"--ui-testes", 150000) == 0, "Interface: testes da tela (--ui-testes)");
+    FCHECK(RodaFilho(EsteExe(), L"--ui-dia 10", 240000) == 0, "Dia de uso: 3 voltas com servidor, dois clientes e a janela (--ui-dia)");
     return g_filho_failures;
 }
