@@ -41,6 +41,11 @@ void EnableAudioThreadFlushToZero() {
 #endif
 }
 
+// Buffer de captura (microfone e som da tela) de 200 ms: o Windows entrega cada 10 ms assim que chegam, então o
+// tamanho não atrasa nada; é só quanto a thread pode ficar sem rodar antes de perder um pedaço da fala.
+// Com os 40 ms de antes, qualquer parada um pouco maior cortava sílabas.
+constexpr REFERENCE_TIME kCaptureBufferHns = 2000000;
+
 template <typename T>
 struct ComPtr {
     T* ptr = nullptr;
@@ -1140,7 +1145,7 @@ void AudioEngine::CaptureLoop() {
         HRESULT hr = E_FAIL;
         if (cap_event) {
             hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                    400000, 0, &desired.Format, nullptr);
+                                    kCaptureBufferHns, 0, &desired.Format, nullptr);
             if (SUCCEEDED(hr) && SUCCEEDED(client->SetEventHandle(cap_event))) {
                 actual_fmt = &desired.Format;
                 use_event = true;
@@ -1157,14 +1162,14 @@ void AudioEngine::CaptureLoop() {
             }
         }
         if (FAILED(hr)) {
-            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 400000, 0, &desired.Format, nullptr);
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, kCaptureBufferHns, 0, &desired.Format, nullptr);
             if (SUCCEEDED(hr)) {
                 actual_fmt = &desired.Format;
             } else {
                 if (SUCCEEDED(client->GetMixFormat(&actual_fmt)) && actual_fmt) {
                     own_fmt = true;
                     if (cap_event && SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                                                  400000, 0, actual_fmt, nullptr)) &&
+                                                                  kCaptureBufferHns, 0, actual_fmt, nullptr)) &&
                         SUCCEEDED(client->SetEventHandle(cap_event))) {
                         hr = S_OK;
                         use_event = true;
@@ -1172,7 +1177,7 @@ void AudioEngine::CaptureLoop() {
                         client.Reset();
                         if (SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.Addr())))) {
                             ApplyCaptureCategory(client.ptr, echo_cancel);
-                            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 400000, 0, actual_fmt, nullptr);
+                            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, kCaptureBufferHns, 0, actual_fmt, nullptr);
                         }
                     }
                 }
@@ -1443,7 +1448,7 @@ void AudioEngine::LoopbackLoop() {
             DWORD base_flags = AUDCLNT_STREAMFLAGS_LOOPBACK;
             if (loop_event) {
                 hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, base_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                        0, 0, &float_fmt.Format, nullptr);
+                                        kCaptureBufferHns, 0, &float_fmt.Format, nullptr);
                 if (SUCCEEDED(hr) && SUCCEEDED(client->SetEventHandle(loop_event))) {
                     mix_fmt = &float_fmt.Format;
                     use_event = true;
@@ -1464,7 +1469,7 @@ void AudioEngine::LoopbackLoop() {
             if (!proc_excluded) {
                 client.Reset();
                 if (ActivateProcessExcludedLoopbackClient(client.Addr())) {
-                    hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, base_flags, 400000, 0, &pcm16_fmt, nullptr);
+                    hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, base_flags, kCaptureBufferHns, 0, &pcm16_fmt, nullptr);
                     if (SUCCEEDED(hr)) {
                         mix_fmt = &pcm16_fmt;
                         proc_excluded = true;
@@ -1489,7 +1494,7 @@ void AudioEngine::LoopbackLoop() {
             }
             own_mix_fmt = true;
             hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-                                    400000, 0, mix_fmt, nullptr);
+                                    kCaptureBufferHns, 0, mix_fmt, nullptr);
         }
 
         if (FAILED(hr) || FAILED(client->GetService(__uuidof(IAudioCaptureClient),
