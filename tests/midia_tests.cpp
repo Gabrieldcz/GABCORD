@@ -10,7 +10,10 @@
 #include "audio/render_queue.hpp"
 #include "audio/jitter_buffer.hpp"
 #include "audio/dsp_guard.hpp"
+#include "d3d11.h"
+#include "d3d10.h"
 #include "video/mf_decoder.hpp"
+#include "video/video_processor.hpp"
 #include "video/keyframe_pacer.hpp"
 #include "video/video_load_guard.hpp"
 #include "video/mf_encoder.hpp"
@@ -514,6 +517,80 @@ void TestSoundResample() {
            "Soundboard: volume, agudos de CD e duração continuam iguais");
 }
 
+// Caminho de verdade da tela (conversão na GPU + encoder da máquina): folgado não pode baixar de degrau, e a troca
+// de resolução no meio da transmissão tem que continuar abrindo em quem assiste
+void TestShareGuardReal() {
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0,
+                                 D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
+        std::printf("  [PULADO] sem GPU para testar a tela\n");
+        return;
+    }
+    ID3D10Multithread* mt = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D10Multithread), reinterpret_cast<void**>(&mt))) && mt) {
+        mt->SetMultithreadProtected(TRUE);
+        mt->Release();
+    }
+    const uint32_t W = 1920, H = 1080;
+    std::vector<uint32_t> px(static_cast<size_t>(W) * H, 0xFF22CC44u);
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    D3D11_SUBRESOURCE_DATA sd{px.data(), W * 4, 0};
+    ID3D11Texture2D* src = nullptr;
+    dev->CreateTexture2D(&td, &sd, &src);
+    int maior = 0;
+    int abertos = 0;
+    float pior = 0.0f;
+    GpuVideoProcessor vp;
+    MfVideoEncoder enc;
+    const uint32_t tam[2][2] = {{1920, 1080}, {1440, 810}};
+    for (const auto& t : tam) {
+        enc.Shutdown();
+        if (!src || !vp.Init(dev, ctx, W, H, t[0], t[1]) || !enc.Init(VideoCodec::H264, t[0], t[1], 60, 6000, dev)) break;
+        VideoLoadGuard g;
+        std::vector<EncodedVideoFrame> out;
+        std::vector<uint8_t> nv12;
+        std::vector<DecodedNv12Frame> got;
+        MfVideoDecoder dec;
+        dec.Init(VideoCodec::H264, t[0], t[1]);
+        auto tick = std::chrono::steady_clock::now();
+        for (int i = 0; i < 180; ++i) {
+            std::this_thread::sleep_until(tick);
+            tick += std::chrono::microseconds(16666);
+            const auto t0 = std::chrono::steady_clock::now();
+            ID3D11Texture2D* tex = vp.ProcessBgraToNv12(src);
+            out.clear();
+            bool ok = false;
+            const uint64_t pts = static_cast<uint64_t>(i) * 166666ULL;
+            if (enc.UsesD3D11Input()) {
+                ok = enc.EncodeD3D11Texture(tex, pts, 166666ULL, i == 0, out);
+            } else {
+                uint32_t st = 0;
+                if (vp.ReadbackNv12ToCpu(tex, nv12, st)) ok = enc.EncodeCpuNv12(nv12.data(), st, pts, 166666ULL, i == 0, out);
+            }
+            const float ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (i > 10) pior = std::fmax(pior, ms);
+            g.OnFrame(ms, 0.0f, !ok, 16.67f);
+            g.Evaluate(GetTickCount());
+            maior = std::max(maior, g.level());
+            for (const auto& f : out) dec.Decode(f.data.data(), f.data.size(), pts, got);
+        }
+        if (!got.empty() && got.back().width == t[0] && got.back().height == t[1]) ++abertos;
+    }
+    enc.Shutdown();
+    vp.Shutdown();
+    if (src) src->Release();
+    ctx->Release();
+    dev->Release();
+    std::printf("  tela 1080p60 de verdade: pior quadro %.1f ms, degrau máximo %d, tamanhos abertos %d de 2\n", pior, maior, abertos);
+    MCHECK(maior == 0, "Tela: PC folgado não perde fps nem resolução por causa da proteção");
+    MCHECK(abertos == 2, "Tela: quem assiste abre a imagem depois da troca de resolução");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -540,6 +617,7 @@ int RunMidiaTests() {
     TestCaptureLag();
     TestKeyframePacer();
     TestSoundResample();
+    TestShareGuardReal();
     return g_midia_failures;
 }
 
