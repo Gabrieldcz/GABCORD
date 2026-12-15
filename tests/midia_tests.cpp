@@ -455,6 +455,31 @@ void TestVideoLoadGuard() {
     MCHECK(VideoLoadGuard().FpsCap(15) == 15 && VideoLoadGuard().FpsCap(120) == 120, "Tela: sem sobrecarga o fps escolhido não muda");
 }
 
+void TestVideoLoadGuardIdle() {
+    VideoLoadGuard g;
+    uint32_t t = 1000;
+    for (int i = 0; i < 60; ++i, t += 33) {
+        g.OnFrame(3.0f, 60.0f, false, 33.0f); // jogo em prioridade Alta: a thread acorda 60 ms atrasada
+        g.Evaluate(t);
+    }
+    const bool afogado = g.CpuStarved();
+    StarvationBoost boost;
+    boost.Update(afogado);
+    // Todo mundo parou de assistir: uma volta por segundo, sem quadro, como no laço da captura
+    int subidas = 0;
+    for (int i = 0; i < 20; ++i, t += 1000) {
+        g.Evaluate(t);
+        if (g.CpuStarved() && !boost.Active()) {
+            boost.Update(true);
+            ++subidas;
+        }
+        boost.Release();
+        g.Pause();
+    }
+    MCHECK(afogado && subidas <= 1 && !g.CpuStarved() && !boost.Active(),
+           "Tela: sem ninguém assistindo a captura não volta para a prioridade alta");
+}
+
 void TestCaptureLag() {
     CaptureLag l;
     float escuro = 0.0f, preso = 0.0f;
@@ -614,6 +639,7 @@ int RunMidiaTests() {
     TestDenoiseToggleNoClick();
     TestDspGuard();
     TestVideoLoadGuard();
+    TestVideoLoadGuardIdle();
     TestCaptureLag();
     TestKeyframePacer();
     TestSoundResample();

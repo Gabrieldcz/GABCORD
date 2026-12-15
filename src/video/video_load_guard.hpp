@@ -82,6 +82,16 @@ public:
         return true;
     }
 
+    // Parou de processar quadros (ninguém assistindo): sem isto o último veredito valia para sempre, e a thread ociosa
+    // voltava para a prioridade alta a cada volta, no meio do jogo
+    void Pause() {
+        started_ = cpu_starved_ = false;
+        n_ = busy_ = 0;
+        work_sum_ = interval_sum_ = late_sum_ = 0.0f;
+        bad_windows_ = 0;
+        calm_since_ms_ = 0;
+    }
+
     // A thread não está conseguindo a CPU na hora marcada (jogo em prioridade alta)
     bool CpuStarved() const { return cpu_starved_; }
 

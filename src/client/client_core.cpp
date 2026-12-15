@@ -5952,6 +5952,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
             // Sem ninguém assistindo: dorme até alguém chegar (antes acordava ~28x/s)
             period_off();
             cpu_boost.Release();
+            load_guard.Pause();
             {
                 std::unique_lock<std::mutex> wlk(stream_wake_mtx_);
                 stream_wake_cv_.wait_for(wlk, std::chrono::milliseconds(1000), [&] {

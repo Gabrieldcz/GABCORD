@@ -278,6 +278,7 @@ void ClientCore::CameraCaptureLoop(int mode, CameraSettings settings) {
                 enc.Shutdown();
                 enc_ready = false;
                 cpu_boost.Release();
+                load_guard.Pause();
             }
             continue;
         }
