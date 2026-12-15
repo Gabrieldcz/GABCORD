@@ -4946,8 +4946,12 @@ void AppUI::RenderCenterArea(const ClientSnapshot& snap, const GuildInfo* active
                         if (font_semibold_) ImGui::PopFont();
                         ImGui::SameLine(0, S(8.0f));
                         if (font_small_) ImGui::PushFont(font_small_);
-                        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "%s",
-                                           FormatTimeHHMM(it->timestamp_ms).c_str());
+                        // Fixada costuma ser antiga: com o dia junto ("Ontem 14:32", "03/12/2026 14:32")
+                        const int64_t pin_now = NowEpochMs();
+                        const std::string pin_when =
+                            FormatDateDayLabel(it->timestamp_ms, LocalDayKey(pin_now), LocalDayKey(pin_now - 86400000LL)) +
+                            " " + FormatTimeHHMM(it->timestamp_ms);
+                        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "%s", pin_when.c_str());
                         if (font_small_) ImGui::PopFont();
                         if (!it->content.empty()) {
                             // Sem abrir ||spoiler|| e com teto de tamanho (uma fixada de 2000 caracteres tomava o popover todo)
