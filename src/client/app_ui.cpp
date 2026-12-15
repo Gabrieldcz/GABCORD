@@ -5704,8 +5704,6 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     const float view_top = ImGui::GetScrollY();
     const float view_bottom = view_top + feed_h;
     const float view_margin = feed_h * 0.5f;
-    const float row_spacing = ImGui::GetStyle().ItemSpacing.y;
-    bool last_row_skipped = false;
 
     ImGui::PushID("##msg_rows");
     for (size_t mi = 0; mi < msgs.size(); ++mi) {
@@ -5759,12 +5757,10 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                                (!pending_autoplay_voice_file_id_.empty() && !m.attachments.empty());
         if (!must_draw && CanSkipChatRow(row, grouped, row_y0, view_top, view_bottom, view_margin)) {
             ImGui::SetCursorPosY(row_y0 + row.height);
-            last_row_skipped = true;
             prev_author = row.author_key;
             prev_ts = m.timestamp_ms;
             continue;
         }
-        last_row_skipped = false;
         if (!grouped) ImGui::Dummy(ImVec2(0, S(8.0f)));
 
         ImGui::PushID(static_cast<int>(m.id & 0x7FFFFFFFu));
@@ -6510,11 +6506,9 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         prev_author = row.author_key;
         prev_ts = m.timestamp_ms;
     }
-    if (last_row_skipped) {
-        // O ImGui só conta a altura do que foi desenhado: marca o fim do feed (sem isso a rolagem encolheria)
-        ImGui::SetCursorPosY(std::max(0.0f, ImGui::GetCursorPosY() - row_spacing));
-        ImGui::Dummy(ImVec2(0.0f, 0.0f));
-    }
+    // Marca o fim do feed: o ImGui só conta a altura do que foi desenhado, e a rolagem até o fim mira o último item
+    // (o cartão de arquivo termina fora de um item, e a borda de baixo dele ficava cortada)
+    if (!msgs.empty()) ImGui::Dummy(ImVec2(0.0f, S(4.0f)));
     ImGui::PopID(); // "##msg_rows"
 
     if (!search_filter_low.empty() && chat_rows_.matches() == 0) {
