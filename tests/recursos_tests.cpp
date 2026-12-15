@@ -85,6 +85,12 @@ void TestPollParser() {
            "Enquete: chave do voto ida e volta e chaves inválidas");
 }
 
+void TestPollQuickCheck() {
+    RCHECK(IsPollMessage("  /enquete Bora? | Sim | Não") && !IsPollMessage("bom dia /enquete a | b | c") &&
+               !IsPollMessage("") && !IsPollMessage("   "),
+           "Enquete: reconhece só mensagem que começa com /enquete (com espaço antes também)");
+}
+
 void TestSpoilers() {
     auto parts = SplitSpoilers("o ||Bruno|| ganhou ||de novo||!");
     RCHECK(parts.size() == 5 && !parts[0].spoiler && parts[1].spoiler && parts[1].text == "Bruno" &&
@@ -294,6 +300,7 @@ int RunRecursosTests() {
     TestPollParser();
     TestSpoilers();
     TestEllipsize();
+    TestPollQuickCheck();
     TestMentionToken();
     TestChatLinks();
     TestEmojiAndActivity();

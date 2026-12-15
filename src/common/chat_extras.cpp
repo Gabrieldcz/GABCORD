@@ -162,6 +162,10 @@ bool ParsePollCommand(const std::string& content, PollSpec& out, std::string& ou
 }
 
 bool IsPollMessage(const std::string& content) {
+    // Chamada para cada mensagem a cada quadro: sai sem alocar nada quando não começa com "/"
+    size_t i = 0;
+    while (i < content.size() && std::isspace(static_cast<unsigned char>(content[i]))) ++i;
+    if (i >= content.size() || content[i] != '/') return false;
     PollSpec ps;
     std::string err;
     return ParsePollCommand(content, ps, err) && err.empty();
