@@ -90,6 +90,8 @@ public:
     // Apaga da pasta de arquivos os envios interrompidos (.part parado há 1 h) e, se known_ids vier, os .bin que nenhuma
     // mensagem usa há mais de 7 dias. Só mexe em nomes gerados pelo servidor. Devolve quantos apagou
     static size_t CleanupOrphanUploads(const std::string& dir_utf8, const std::unordered_set<std::string>* known_ids);
+    // Token do Supabase que nem vale a pena consultar: não tem o formato de um JWT ou já venceu (2 min de tolerância)
+    static bool IsHopelessSupabaseToken(const std::string& token, uint64_t now_ms);
     void SetUdpSilenceForTesting(uint32_t ms) { udp_silence_ms_.store(ms); }
     ServerStats GetStats() const;
     size_t MediaBlobsBytes() const;

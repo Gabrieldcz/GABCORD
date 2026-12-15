@@ -6879,6 +6879,24 @@ void TestServerLeveza() {
             CHECK(j1 && !j2 && !s0 && l1 && !l2, "Leve: entrar/sair da call repetido não avisa todo mundo");
         }
 
+        // 13. Token do Supabase vencido ou sem formato de JWT é recusado sem gastar chamada
+        {
+            auto jwt = [](const std::string& payload) {
+                std::string p = SoundClipBase64Encode(reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+                for (char& ch : p) { if (ch == '+') ch = '-'; else if (ch == '/') ch = '_'; }
+                while (!p.empty() && p.back() == '=') p.pop_back();
+                return "eyJhbGciOiJIUzI1NiJ9." + p + ".assinatura_de_teste";
+            };
+            const uint64_t now = 1800000000000ull;
+            CHECK(!VeloxServer::IsHopelessSupabaseToken(jwt("{\"exp\":1800003600}"), now) &&
+                      !VeloxServer::IsHopelessSupabaseToken(jwt("{\"exp\":1799999950}"), now) && // relógio um pouco adiantado
+                      !VeloxServer::IsHopelessSupabaseToken(jwt("{\"sub\":\"x\"}"), now) &&
+                      VeloxServer::IsHopelessSupabaseToken(jwt("{\"exp\":1799990000}"), now) &&
+                      VeloxServer::IsHopelessSupabaseToken("token qualquer que nao e um jwt", now) &&
+                      VeloxServer::IsHopelessSupabaseToken("", now),
+                  "Leve: só token vencido ou malformado é recusado sem consultar o Supabase");
+        }
+
         server.Stop();
     }
     cleanup();

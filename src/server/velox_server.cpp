@@ -3404,6 +3404,19 @@ void VeloxServer::SendUpdateOfferLocked(const std::shared_ptr<ClientSession>& se
     });
 }
 
+bool VeloxServer::IsHopelessSupabaseToken(const std::string& token, uint64_t now_ms) {
+    if (token.size() < 20 || token.size() > 16384) return true;
+    size_t dots = 0;
+    for (char c : token) {
+        const bool b64url = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+        if (c == '.') ++dots;
+        else if (!b64url && c != '=') return true;
+    }
+    if (dots != 2) return true;
+    const uint64_t exp_ms = JwtExpiryEpochMs(token); // 0 = sem "exp" legível: deixa o Supabase decidir
+    return exp_ms != 0 && now_ms > exp_ms + 120000u;
+}
+
 SupabaseAuthResult VeloxServer::VerifySupabaseTokenCached(const AuthServerConfig& cfg, const std::string& token) {
     // Cache por sha256(token): reconexões não consultam o Supabase de novo por até 10 min (ou até o token vencer).
     // Se o Supabase estiver fora do ar, aceita o token que já foi validado e ainda não venceu
@@ -3411,6 +3424,13 @@ SupabaseAuthResult VeloxServer::VerifySupabaseTokenCached(const AuthServerConfig
     constexpr uint64_t kFallbackLifeMs = 60ull * 60ull * 1000ull; // sem "exp" legível: vale 1 h desde a validação
     const std::string key = Sha256Hex(token);
     const uint64_t now = NowEpochMs();
+    if (IsHopelessSupabaseToken(token, now)) {
+        // App com a sessão vencida fica tentando reconectar: cada tentativa gastava uma chamada só para ouvir "não"
+        SupabaseAuthResult no{};
+        no.http_status = 401;
+        no.error = "Token vencido ou inválido.";
+        return no;
+    }
     SupabaseAuthResult cached{};
     bool have = false;
     uint64_t verified_at = 0, expires_at = 0;
