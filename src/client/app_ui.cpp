@@ -1271,8 +1271,16 @@ void AppUI::RenderAuthScreen(const ClientSnapshot& snap) {
         if (font_small_) ImGui::PopFont();
         if (font_title_) ImGui::PushFont(font_title_);
         ImGui::SetNextItemWidth(-1);
-        bool enter_code = ImGui::InputTextWithHint("##vcode", "000000", buf_auth_code_, sizeof(buf_auth_code_),
-                                                   ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_EnterReturnsTrue);
+        const size_t code_len_before = std::strlen(buf_auth_code_);
+        if (auth_focus_view_ != 2) {
+            ImGui::SetKeyboardFocusHere();
+            auth_focus_view_ = 2;
+        }
+        bool enter_code = ImGui::InputTextWithHint("##vcode", "000000", buf_auth_code_, 7,
+                                                   ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_CharsNoBlank |
+                                                   ImGuiInputTextFlags_EnterReturnsTrue);
+        // Sexto dígito (digitado ou colado): verifica sozinho
+        if (code_len_before < 6 && std::strlen(buf_auth_code_) == 6) enter_code = true;
         DrawItemFocusBorder(S(8.0f));
         if (font_title_) ImGui::PopFont();
 
@@ -1317,13 +1325,20 @@ void AppUI::RenderAuthScreen(const ClientSnapshot& snap) {
                            snap.has_supabase ? "E-MAIL" : "E-MAIL OU @USUÁRIO");
         if (font_small_) ImGui::PopFont();
         ImGui::SetNextItemWidth(-1);
-        ImGui::InputTextWithHint("##login_email", "seu@email.com", buf_auth_email_, sizeof(buf_auth_email_));
+        if (auth_focus_view_ != 0) {
+            ImGui::SetKeyboardFocusHere();
+            auth_focus_view_ = 0;
+        }
+        // Enter no e-mail passa para a senha (antes não fazia nada)
+        const bool enter_email = ImGui::InputTextWithHint("##login_email", "seu@email.com", buf_auth_email_, sizeof(buf_auth_email_),
+                                                          ImGuiInputTextFlags_EnterReturnsTrue);
         DrawItemFocusBorder(S(8.0f));
 
         ImGui::Dummy(ImVec2(0, S(4.0f)));
         if (font_small_) ImGui::PushFont(font_small_);
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "SENHA");
         if (font_small_) ImGui::PopFont();
+        if (enter_email) ImGui::SetKeyboardFocusHere();
         bool enter_pw = draw_password_field("##login_pw", "Digite sua senha", buf_auth_password_,
                                             sizeof(buf_auth_password_), auth_show_pw_, true);
 
@@ -1386,6 +1401,10 @@ void AppUI::RenderAuthScreen(const ClientSnapshot& snap) {
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "NOME DA CONTA");
         if (font_small_) ImGui::PopFont();
         ImGui::SetNextItemWidth(-1);
+        if (auth_focus_view_ != 1) {
+            ImGui::SetKeyboardFocusHere();
+            auth_focus_view_ = 1;
+        }
         ImGui::InputTextWithHint("##reg_name", "Como seus amigos te veem", buf_auth_name_, sizeof(buf_auth_name_));
         DrawItemFocusBorder(S(8.0f));
 
