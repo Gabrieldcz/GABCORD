@@ -388,7 +388,7 @@ void ClientCore::StartCloudFriendsLoop() {
                     }
                 }
                 if (need_refresh) {
-                    SupabaseAuthResult rr = SupabaseRefreshSession(ref_cfg, ref_tok);
+                    SupabaseAuthResult rr = SupabaseRefreshSession(ref_cfg, ref_tok, false); // só o token interessa aqui
                     bool refreshed_ok = false;
                     {
                         std::lock_guard<std::mutex> lk(state_mtx_);

@@ -330,6 +330,21 @@ void TestCloudFriendsExpiredToken() {
            "Nuvem: token vencido é avisado como 401 e não gera outros pedidos");
 }
 
+void TestCloudRefreshWithoutProfile() {
+    size_t calls = 0;
+    SetSupabaseMockForTests([&](const std::string&, const std::string&, const std::string&) {
+        ++calls;
+        SupabaseMockReply r;
+        r.body = R"({"access_token":"novo","refresh_token":"r2","expires_in":3600,"user":{"id":"eu","email":"a@b.c"}})";
+        return r;
+    });
+    AuthServerConfig cfg;
+    const SupabaseAuthResult r = SupabaseRefreshSession(cfg, "r1", false);
+    SetSupabaseMockForTests({});
+    NCHECK(r.ok && r.access_token == "novo" && r.refresh_token == "r2" && calls == 1,
+           "Nuvem: renovar o token no meio do uso faz um pedido só");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -350,5 +365,6 @@ int RunNucleoTests() {
     TestCloudClockOffset();
     TestCloudPollPolicy();
     TestCloudFriendsExpiredToken();
+    TestCloudRefreshWithoutProfile();
     return g_nuc_failures;
 }

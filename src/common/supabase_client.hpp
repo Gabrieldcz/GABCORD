@@ -84,8 +84,10 @@ SupabaseAuthResult SupabaseSignInPassword(const AuthServerConfig& cfg,
                                           const std::string& email,
                                           const std::string& password);
 
+// fetch_profile = false troca só o token, sem baixar o perfil de novo
 SupabaseAuthResult SupabaseRefreshSession(const AuthServerConfig& cfg,
-                                          const std::string& refresh_token);
+                                          const std::string& refresh_token,
+                                          bool fetch_profile = true);
 
 // Login com Google em 1 clique via OAuth do Supabase (abre o navegador padrão do usuário no seletor de contas do Google)
 SupabaseAuthResult SupabaseSignInWithGoogle(const AuthServerConfig& cfg,

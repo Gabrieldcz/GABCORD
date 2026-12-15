@@ -586,7 +586,8 @@ SupabaseAuthResult SupabaseSignInPassword(const AuthServerConfig& cfg,
     }
 }
 
-SupabaseAuthResult SupabaseRefreshSession(const AuthServerConfig& cfg, const std::string& refresh_token) {
+SupabaseAuthResult SupabaseRefreshSession(const AuthServerConfig& cfg, const std::string& refresh_token,
+                                          bool fetch_profile) {
     SupabaseAuthResult out{};
     if (refresh_token.empty()) { out.error = "Sessão vazia."; return out; }
 
@@ -606,7 +607,7 @@ SupabaseAuthResult SupabaseRefreshSession(const AuthServerConfig& cfg, const std
         if (j.contains("user") && j["user"].is_object()) {
             ParseSupabaseUserObject(cfg, j["user"], out);
         }
-        SupabaseFetchOwnProfile(cfg, out.access_token, out);
+        if (fetch_profile) SupabaseFetchOwnProfile(cfg, out.access_token, out);
         out.ok = !out.access_token.empty();
         return out;
     } catch (...) {
