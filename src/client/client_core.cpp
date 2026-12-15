@@ -774,7 +774,8 @@ void ClientCore::StartCloudHostRendezvousLoop() {
                         }
 
                         CloudGuildRecord remote_cg{};
-                        if (SupabaseFetchCloudGuild(cfg_copy, tok, code, remote_cg)) {
+                        bool remote_missing = false;
+                        if (SupabaseFetchCloudGuild(cfg_copy, tok, code, remote_cg, &remote_missing)) {
                             std::vector<CloudMessageRow> remote_rows;
                             if (SupabaseFetchCloudMessages(cfg_copy, tok, code, remote_rows)) {
                                 std::vector<std::pair<ChatMessage, bool>> pairs;
@@ -815,7 +816,10 @@ void ClientCore::StartCloudHostRendezvousLoop() {
                                     cloud_bootstrapped_codes.insert(code);
                                 }
                             }
-                        } else {
+                        } else if (remote_missing) {
+                            // Só semeia quando o Supabase confirmou que a guild não existe lá. Numa falha de rede
+                            // a semeadura gravava o estado local por cima do da nuvem (que pode ser mais novo,
+                            // vindo de um host de failover): agora espera a próxima volta e tenta buscar de novo
                             // Guild local nova ou anterior à v2.4 -> semeia agora cloud_guilds + todas as mensagens existentes!
                             std::string sj, sn; uint32_t ac = 0x5865F2; int64_t rv = 1;
                             std::vector<ChatMessage> all_msgs;
