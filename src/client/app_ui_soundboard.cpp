@@ -62,6 +62,14 @@ void DrawSpeakerIcon(ImDrawList* d, ImVec2 c, float sz, ImU32 col) {
     d->PathStroke(col, 0, th);
 }
 
+// Corta em no máximo max_bytes sem partir um caractere UTF-8 no meio (acentos ocupam 2 bytes)
+std::string Utf8PrefixBytes(const std::string& s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return s;
+    size_t n = max_bytes;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0u) == 0x80u) --n;
+    return s.substr(0, n);
+}
+
 struct SbTile {
     std::string key;
     std::string label;
@@ -181,7 +189,8 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
                     std::string base = path.substr(path.find_last_of("\\/") + 1);
                     const size_t dot = base.find_last_of('.');
                     if (dot != std::string::npos) base.resize(dot);
-                    std::strncpy(sb_add_name_, base.substr(0, 24).c_str(), sizeof(sb_add_name_) - 1);
+                    // O campo aceita 24 bytes: cortar no byte 24 podia partir um "ç"/"ã" e gravar um nome inválido
+                    std::snprintf(sb_add_name_, sizeof(sb_add_name_), "%s", Utf8PrefixBytes(base, 24).c_str());
                 }
             }
         }
