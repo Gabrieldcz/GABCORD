@@ -5812,41 +5812,34 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 if (font_small_) ImGui::PopFont();
             }
 
-            // Detecta links clicáveis https://, http:// ou gabcord:// dentro da mensagem
-            size_t url_pos = m.content.find("https://");
-            if (url_pos == std::string::npos) url_pos = m.content.find("http://");
-            if (url_pos == std::string::npos) url_pos = m.content.find("gabcord://");
-            if (url_pos != std::string::npos) {
-                size_t url_end = url_pos;
-                while (url_end < m.content.size() &&
-                       !std::isspace(static_cast<unsigned char>(m.content[url_end])) &&
-                       m.content[url_end] != '"' && m.content[url_end] != '<' && m.content[url_end] != '>') {
-                    ++url_end;
+            // Links clicáveis https://, http:// ou gabcord:// (até 3, na ordem); link dentro de spoiler fechado não aparece
+            const bool spoiler_closed = HasSpoiler(m.content) && revealed_spoilers_.count(m.id) == 0;
+            const std::vector<std::string> links =
+                (m.content.find("://") == std::string::npos)
+                    ? std::vector<std::string>{}
+                    : ExtractChatLinks(spoiler_closed ? MaskSpoilers(m.content) : m.content, 3);
+            for (size_t li = 0; li < links.size(); ++li) {
+                const std::string& found_url = links[li];
+                ImGui::PushID(static_cast<int>(li) + 5300);
+                ImGui::SetCursorPosX(S(68.0f));
+                if (font_small_) ImGui::PushFont(font_small_);
+                const bool is_gab = (found_url.rfind("gabcord://", 0) == 0);
+                std::string ulbl = (is_gab ? "Entrar no convite: " : "Abrir link: ") +
+                                   TruncateToWidth(found_url, std::max(S(100.0f), feed_avail_w - S(170.0f)));
+                ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(kColSidebarBg));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::ColorConvertU32ToFloat4(kColHoverRow));
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kColBlurpleHov));
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, S(6.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(S(8.0f), S(3.0f)));
+                if (ImGui::Button((ulbl + "##open_url").c_str())) {
+                    if (is_gab) HandleExternalInviteLink(found_url);
+                    else OpenExternalUrl(found_url);
                 }
-                std::string found_url = m.content.substr(url_pos, url_end - url_pos);
-                while (!found_url.empty() && (found_url.back() == '.' || found_url.back() == ',' || found_url.back() == ')')) {
-                    found_url.pop_back();
-                }
-                if (found_url.size() > 10) {
-                    ImGui::SetCursorPosX(S(68.0f));
-                    if (font_small_) ImGui::PushFont(font_small_);
-                    const bool is_gab = (found_url.rfind("gabcord://", 0) == 0);
-                    std::string ulbl = (is_gab ? "Entrar no convite: " : "Abrir link: ") +
-                                       TruncateToWidth(found_url, std::max(S(100.0f), feed_avail_w - S(170.0f)));
-                    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(kColSidebarBg));
-                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::ColorConvertU32ToFloat4(kColHoverRow));
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kColBlurpleHov));
-                    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, S(6.0f));
-                    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(S(8.0f), S(3.0f)));
-                    if (ImGui::Button((ulbl + "##open_url").c_str())) {
-                        if (is_gab) HandleExternalInviteLink(found_url);
-                        else OpenExternalUrl(found_url);
-                    }
-                    if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                    ImGui::PopStyleVar(2);
-                    ImGui::PopStyleColor(3);
-                    if (font_small_) ImGui::PopFont();
-                }
+                if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                ImGui::PopStyleVar(2);
+                ImGui::PopStyleColor(3);
+                if (font_small_) ImGui::PopFont();
+                ImGui::PopID();
             }
         }
 

@@ -54,6 +54,13 @@ bool HasSpoiler(const std::string& text);
 std::string MaskSpoilers(const std::string& text);
 
 // ---------------------------------------------------------------------------
+// Links clicáveis (https://, http:// e convites gabcord://)
+// ---------------------------------------------------------------------------
+// Links na ordem em que aparecem, sem repetir, sem a pontuação do fim da frase ("veja https://x.com.")
+// e sem o "||" de um spoiler colado. Para no máximo max_links.
+std::vector<std::string> ExtractChatLinks(const std::string& text, size_t max_links = 3);
+
+// ---------------------------------------------------------------------------
 // Prévias curtas (resposta, notificação, confirmação)
 // ---------------------------------------------------------------------------
 // Corta em até max_bytes sem partir um caractere UTF-8 no meio; se cortou, termina com "..."

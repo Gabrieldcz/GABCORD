@@ -94,6 +94,21 @@ void TestEllipsize() {
            "Prévia de resposta: esconde spoiler e vira uma linha só");
 }
 
+void TestChatLinks() {
+    auto l = ExtractChatLinks("veja http://a.com/x e https://b.com/y.");
+    RCHECK(l.size() == 2 && l[0] == "http://a.com/x" && l[1] == "https://b.com/y",
+           "Links: na ordem em que aparecem e sem o ponto final");
+    l = ExtractChatLinks("(https://pt.wikipedia.org/wiki/Teste_(desambiguação)) ok");
+    RCHECK(l.size() == 1 && l[0] == "https://pt.wikipedia.org/wiki/Teste_(desambiguação)",
+           "Links: parêntese do próprio link fica, o de fora sai");
+    l = ExtractChatLinks("||https://segredo.com|| e https://a.com https://a.com");
+    RCHECK(l.size() == 2 && l[0] == "https://segredo.com" && l[1] == "https://a.com",
+           "Links: para no || do spoiler e não repete");
+    RCHECK(ExtractChatLinks("só https:// e nada").empty(), "Links: esquema sozinho não vira botão");
+    l = ExtractChatLinks("https://1.com https://2.com https://3.com https://4.com");
+    RCHECK(l.size() == 3, "Links: no máximo 3 botões");
+}
+
 void TestEmojiAndActivity() {
     const std::string heart_vs = "\xE2\x9D\xA4\xEF\xB8\x8F";             // ❤️
     const std::string thumbs_tone = "\xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD";  // 👍🏽
@@ -265,6 +280,7 @@ int RunRecursosTests() {
     TestPollParser();
     TestSpoilers();
     TestEllipsize();
+    TestChatLinks();
     TestEmojiAndActivity();
     TestGameDetection();
     TestCs2Gsi();
