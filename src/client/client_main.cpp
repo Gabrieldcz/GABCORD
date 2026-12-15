@@ -315,6 +315,18 @@ void TrimDxgiDriverMemory(ID3D11Device* dev) {
     }
 }
 
+// Na bandeja as duas imagens do tamanho da janela não servem para nada: 8 MB da placa no tamanho padrão, 66 MB em
+// 4K, justo quando o jogo precisa. Ficam com 8x8 até a janela voltar. Minimizada não: a miniatura do Alt+Tab as usa.
+bool g_buffers_parked = false;
+void ParkBackBuffers() {
+    if (g_buffers_parked || !g_swap_chain) return;
+    g_d3d_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    CleanupRenderTarget();
+    g_buffers_parked = true;
+    g_swap_chain->ResizeBuffers(0, 8, 8, DXGI_FORMAT_UNKNOWN, g_swapchain_flags);
+    g_d3d_ctx->Flush(); // a placa só solta a memória depois de atender o que estava na fila
+}
+
 void TrimProcessMemory() {
     SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0);
 }
@@ -325,6 +337,7 @@ void CleanupDeviceD3D() {
     if (g_swap_chain) { g_swap_chain->Release(); g_swap_chain = nullptr; }
     if (g_d3d_ctx) { g_d3d_ctx->Release(); g_d3d_ctx = nullptr; }
     if (g_d3d_device) { g_d3d_device->Release(); g_d3d_device = nullptr; }
+    g_buffers_parked = false;
     g_gpu_priority = 0; // o próximo device nasce com a normal
 }
 
@@ -833,6 +846,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
                 ui.OnEnterBackground();
                 TrimDxgiDriverMemory(g_d3d_device);
             }
+            if (!IsWindowVisible(hwnd)) ParkBackBuffers();
             trim_process_once();
             set_power(velox::PowerMode::Economy);
             core.SetWindowVisible(false);
@@ -933,6 +947,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             }
         }
 
+        if (g_buffers_parked) {
+            g_buffers_parked = false;
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            g_resize_w = static_cast<UINT>(std::max<LONG>(rc.right, 1));
+            g_resize_h = static_cast<UINT>(std::max<LONG>(rc.bottom, 1));
+        }
         if (g_resize_w != 0 && g_resize_h != 0) {
             CleanupRenderTarget();
             HRESULT rhr = g_swap_chain ? g_swap_chain->ResizeBuffers(0, g_resize_w, g_resize_h, DXGI_FORMAT_UNKNOWN, g_swapchain_flags) : E_FAIL;
