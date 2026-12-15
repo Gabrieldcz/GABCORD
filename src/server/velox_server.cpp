@@ -2996,6 +2996,7 @@ void VeloxServer::HandleDisconnect(const std::shared_ptr<ClientSession>& session
             for (auto& m : git->second.info.members) {
                 if (m.account_id == aid) {
                     m.last_seen_ms = now_ms;
+                    MarkStateDirtyLocked(); // sem isto o "visto por último" voltava no tempo ao reiniciar o servidor
                     break;
                 }
             }
