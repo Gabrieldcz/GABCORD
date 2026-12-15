@@ -2346,6 +2346,9 @@ void VeloxServer::AcceptLoop() {
             const uint32_t now_ms = NowSteadyMs();
             // Pulso que falhou (rede da VM ainda subindo, Supabase fora) tenta de novo em 30 min, não em 12 h
             const uint32_t pulse_every_ms = pulse_failed_.load() ? 30u * 60u * 1000u : 12u * 3600u * 1000u;
+            if (const uint32_t used = sb_last_profile_ms_.load(); used != 0 && now_ms - used < now_ms - last_keepalive_ms) {
+                last_keepalive_ms = used; // alguém entrou e o banco já foi usado: o pulso seria uma chamada à toa
+            }
             if (now_ms - last_keepalive_ms >= pulse_every_ms) {
                 last_keepalive_ms = now_ms;
                 AuthServerConfig cfg_copy;
@@ -3465,7 +3468,9 @@ SupabaseAuthResult VeloxServer::VerifySupabaseTokenCached(const AuthServerConfig
     SupabaseAuthResult ver = SupabaseVerifyAccessToken(cfg, token);
     if (ver.ok) {
         uint64_t checked_at = now;
-        if (!SupabaseFetchOwnProfile(cfg, token, ver)) {
+        if (SupabaseFetchOwnProfile(cfg, token, ver)) {
+            sb_last_profile_ms_.store(std::max(1u, NowSteadyMs()));
+        } else {
             // Token bom, mas o perfil não veio (rede, 5xx): ia para o cache sem o @ e sem a marca de dono, e a pessoa
             // ficava 10 min sem elas. Usa o último perfil conhecido dela e consulta de novo na próxima conexão após 30 s
             checked_at = now - kFreshMs + 30u * 1000u;

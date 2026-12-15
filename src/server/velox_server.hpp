@@ -481,6 +481,7 @@ private:
     std::thread accept_thread_;
     std::thread pulse_thread_; // pulso de atividade no Supabase (o Stop espera)
     std::atomic<bool> pulse_failed_{false};
+    std::atomic<uint32_t> sb_last_profile_ms_{0}; // último perfil lido do banco do Supabase (0 = nunca)
     std::thread udp_thread_;
 
     mutable std::mutex state_mtx_;
