@@ -9977,7 +9977,7 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         if (font_small_) ImGui::PopFont();
         uint32_t bn_col = cfg.banner_color;
         if (DrawAccentSwatchRow("prof_bn_c", bn_col, dpi_scale_)) {
-            core_->UpdateProfile(buf_username_, cfg.accent_color, bn_col, buf_custom_status_, buf_bio_);
+            core_->UpdateProfile(cfg.username, cfg.accent_color, bn_col, cfg.custom_status, cfg.bio); // só a cor; o texto espera o Salvar
         }
 
         ImGui::Dummy(ImVec2(0, S(4.0f)));
@@ -9986,7 +9986,7 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         if (font_small_) ImGui::PopFont();
         uint32_t av_col = cfg.accent_color;
         if (DrawAccentSwatchRow("prof_av_c", av_col, dpi_scale_)) {
-            core_->UpdateProfile(buf_username_, av_col, cfg.banner_color, buf_custom_status_, buf_bio_);
+            core_->UpdateProfile(cfg.username, av_col, cfg.banner_color, cfg.custom_status, cfg.bio);
         }
 
         ImGui::Dummy(ImVec2(0, S(6.0f)));
