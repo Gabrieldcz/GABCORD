@@ -1834,7 +1834,7 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
         ImGui::Separator();
         ImGui::Dummy(ImVec2(0, S(4.0f)));
 
-        const float footer_h = S(58.0f);
+        const float footer_h = S(72.0f);
         const float body_h = std::max(S(140.0f), ImGui::GetContentRegionAvail().y - footer_h);
 
         if (roles_modal_tab_ == 0) {
@@ -8911,10 +8911,10 @@ void AppUI::RenderScreenShareModal(const ClientSnapshot& snap) {
     }
 
     bool should_close = false;
-    const float modal_h = show_share_advanced_ ? 708.0f : 534.0f;
+    const float modal_h = show_share_advanced_ ? 714.0f : 540.0f;
     if (BeginCleanModal("Compartilhar tela", ImVec2(560.0f, modal_h), should_close, true, true)) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        const float footer_h = S(62.0f);
+        const float footer_h = S(68.0f);
         const float body_h = std::max(S(140.0f), ImGui::GetContentRegionAvail().y - footer_h);
 
         // 1. Área de conteúdo rolável — alinhada à esquerda/direita com o rodapé, sem padding interno sobrando!
@@ -9173,7 +9173,7 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
 
     const float modal_avail_w = ImGui::GetContentRegionAvail().x;
     const float nav_w = S(212.0f);
-    const float footer_h = S(60.0f);
+    const float footer_h = S(74.0f);
     const float body_h = std::max(S(180.0f), ImGui::GetContentRegionAvail().y - footer_h);
 
     // Navegação de configurações à esquerda, L1 Obsidian distinta (#151821 + borda #2E3548 + barra ativa Blurple)
