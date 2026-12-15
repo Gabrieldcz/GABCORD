@@ -3475,7 +3475,9 @@ SupabaseAuthResult VeloxServer::VerifySupabaseTokenCached(const AuthServerConfig
         sb_token_cache_[key] = SbTokenCacheEntry{ver, now, exp_ms};
         return ver;
     }
-    const bool outage = ver.http_status == 0 || ver.http_status >= 500;
+    // 429 (limite de chamadas do plano grátis) não diz nada sobre o token: contava como recusa e derrubava quem já
+    // estava validado justo quando havia muita gente reconectando
+    const bool outage = ver.http_status == 0 || ver.http_status == 429 || ver.http_status >= 500;
     if (have && outage && now < expires_at) {
         if (ShouldNotifyLegacyClient("log:sb-outage", 60u * 1000u)) {
             Log("[Supabase] Fora do ar (" + ver.error + "): aceitando tokens validados recentemente.");
