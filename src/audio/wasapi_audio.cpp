@@ -1032,6 +1032,28 @@ bool AudioEngine::IsPeerSpeaking(uint32_t peer_id) const {
     return (NowSteadyMs() - it->second->last_rx_ms) < 250;
 }
 
+AudioEngine::Health AudioEngine::GetHealth() const {
+    Health h;
+    h.render_frames = health_.render_frames.load(std::memory_order_relaxed);
+    h.render_underruns = health_.render_underruns.load(std::memory_order_relaxed);
+    h.render_max_gap_ms = health_.render_max_gap_ms.load(std::memory_order_relaxed);
+    h.voice_ok = health_.voice_ok.load(std::memory_order_relaxed);
+    h.voice_concealed = health_.voice_concealed.load(std::memory_order_relaxed);
+    h.voice_missing = health_.voice_missing.load(std::memory_order_relaxed);
+    h.voice_backlog_max = health_.voice_backlog_max.load(std::memory_order_relaxed);
+    h.capture_frames = health_.capture_frames.load(std::memory_order_relaxed);
+    h.capture_glitches = health_.capture_glitches.load(std::memory_order_relaxed);
+    return h;
+}
+
+void AudioEngine::ResetHealth() {
+    for (auto* c : {&health_.render_frames, &health_.render_underruns, &health_.render_max_gap_ms, &health_.voice_ok,
+                    &health_.voice_concealed, &health_.voice_missing, &health_.voice_backlog_max, &health_.capture_frames,
+                    &health_.capture_glitches}) {
+        c->store(0, std::memory_order_relaxed);
+    }
+}
+
 void AudioEngine::CaptureLoop() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     EnableAudioThreadFlushToZero();
@@ -1174,6 +1196,7 @@ void AudioEngine::CaptureLoop() {
         int trailing_silence = 0;
         int muted_speech_frames = 0;
         bool was_muted = false;
+        bool first_packet = true; // o primeiro pacote depois do Start sempre vem marcado como descontínuo
         bool dev_failed = false; // o aparelho deu erro (desconectado, driver travou): reabre com uma pausa curta
 
         while (!dev_failed && running_.load() && !restart_capture_.load() &&
@@ -1203,6 +1226,11 @@ void AudioEngine::CaptureLoop() {
                     dev_failed = true;
                     break;
                 }
+
+                if ((buf_flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) && !first_packet) {
+                    health_.capture_glitches.fetch_add(1, std::memory_order_relaxed);
+                }
+                first_packet = false;
 
                 if ((buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
                     size_t target_frames = static_cast<size_t>(
@@ -1347,6 +1375,7 @@ void AudioEngine::CaptureLoop() {
                         }
                     }
 
+                    health_.capture_frames.fetch_add(1, std::memory_order_relaxed);
                     rd += static_cast<size_t>(kAudioFrameSamples);
                 }
                 if (rd > 0) pcm_accum.erase(pcm_accum.begin(), pcm_accum.begin() + static_cast<ptrdiff_t>(rd));
@@ -1598,6 +1627,7 @@ int AudioEngine::DecodeJitterFrame(PeerPlaybackState& st, float* out, size_t tar
     }
 
     int decoded = 0;
+    st.last_concealed = !pkt;
     if (pkt) {
         decoded = st.decoder.Decode(pkt, static_cast<int>(len), out, kAudioFrameSamples, false);
         if (decoded != kAudioFrameSamples) {
@@ -1747,6 +1777,8 @@ void AudioEngine::RenderLoop() {
         HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
         uint32_t last_active_audio_ms = NowSteadyMs();
         bool dev_failed = false; // a saída deu erro (fone desconectado, driver travou): reabre com uma pausa curta
+        bool wrote_any = false;
+        uint32_t last_write_ms = 0;
         float applied_master_vol = -1.0f; // volume geral do último quadro (mudança vira rampa); < 0 = ainda nenhum
 
         while (running_.load() && !restart_render_.load()) {
@@ -1756,6 +1788,7 @@ void AudioEngine::RenderLoop() {
                 break;
             }
             UINT32 avail = (buf_frames > padding) ? (buf_frames - padding) : 0;
+            if (wrote_any && padding == 0) health_.render_underruns.fetch_add(1, std::memory_order_relaxed);
 
             if (avail < static_cast<UINT32>(kAudioFrameSamples)) {
                 if (use_event && ren_event) {
@@ -1803,6 +1836,9 @@ void AudioEngine::RenderLoop() {
                         continue;
                     }
                     if (!st->seq_init) continue;
+                    if (st->jitter_buf.size() > health_.voice_backlog_max.load(std::memory_order_relaxed)) {
+                        health_.voice_backlog_max.store(static_cast<uint32_t>(st->jitter_buf.size()), std::memory_order_relaxed);
+                    }
                     if ((now_ms - st->last_rx_ms) > 400 && st->jitter_buf.empty()) continue;
 
                     // Música do bot (estéreo): colchão de ~160 ms em vez de 40 ms. Atraso não importa para
@@ -1819,6 +1855,7 @@ void AudioEngine::RenderLoop() {
                     if (st->prebuffering) {
                         if (st->jitter_buf.size() < peer_prebuf && (now_ms - st->prebuf_start_ms) < peer_prebuf_ms) {
                             frame_had_audio = true;
+                            health_.voice_missing.fetch_add(1, std::memory_order_relaxed);
                             continue;
                         }
                         st->prebuffering = false;
@@ -1831,6 +1868,10 @@ void AudioEngine::RenderLoop() {
                     // Drena até o alvo do peer: música (alvo 8) espera mais por um trecho baixo antes de forçar
                     const int decoded = DecodeJitterFrame(*st, dec_buf, peer_prebuf, music_peer ? 3000u : 1000u, now_ms);
 
+                    auto& contador = (decoded != kAudioFrameSamples) ? health_.voice_missing
+                                     : st->last_concealed            ? health_.voice_concealed
+                                                                     : health_.voice_ok;
+                    contador.fetch_add(1, std::memory_order_relaxed);
                     if (decoded == kAudioFrameSamples) {
                         frame_had_audio = true;
                         // Volume novo entra em rampa de 20 ms (arrastar o controle de volume da pessoa estalava)
@@ -1924,6 +1965,14 @@ void AudioEngine::RenderLoop() {
                 // Fora de call e em silêncio por 2s -> libera o cliente de renderização WASAPI de forma limpa e volta ao standby com 0% de CPU!
                 break;
             }
+
+            const uint32_t write_ms = NowSteadyMs();
+            if (wrote_any && (write_ms - last_write_ms) > health_.render_max_gap_ms.load(std::memory_order_relaxed)) {
+                health_.render_max_gap_ms.store(write_ms - last_write_ms, std::memory_order_relaxed);
+            }
+            wrote_any = true;
+            last_write_ms = write_ms;
+            health_.render_frames.fetch_add(1, std::memory_order_relaxed);
 
             BYTE* out_buf = nullptr;
             if (FAILED(render_client->GetBuffer(kAudioFrameSamples, &out_buf))) {

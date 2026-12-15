@@ -144,6 +144,21 @@ public:
     bool IsRenderDeviceMissing() const { return render_device_missing_.load(std::memory_order_relaxed); }
     bool IsPeerSpeaking(uint32_t peer_id) const;
 
+    // Saúde do caminho de voz (contadores desde o Start ou o último ResetHealth): mostra se o PC está dando conta
+    struct Health {
+        uint32_t render_frames = 0;     // quadros de 20 ms entregues à saída
+        uint32_t render_underruns = 0;  // vezes em que a fila da saída secou (buraco audível)
+        uint32_t render_max_gap_ms = 0; // maior espera entre dois quadros entregues
+        uint32_t voice_ok = 0;          // quadros de voz tocados do pacote de verdade
+        uint32_t voice_concealed = 0;   // quadros inventados (PLC/FEC) por falta do pacote
+        uint32_t voice_missing = 0;     // quadros em que a pessoa falava e não saiu nada
+        uint32_t voice_backlog_max = 0; // maior fila de pacotes de uma pessoa (atraso = 20 ms cada)
+        uint32_t capture_frames = 0;    // quadros do microfone processados
+        uint32_t capture_glitches = 0;  // trechos do microfone perdidos porque a captura não acordou a tempo
+    };
+    Health GetHealth() const;
+    void ResetHealth();
+
     // Hooks de callback de hot-plug chamados pelo IMMNotificationClient COM
     void NotifyDefaultDeviceChanged(bool is_capture, const std::string& new_default_id = std::string());
     void NotifyDeviceStateChanged(const std::string& device_id);
@@ -164,6 +179,7 @@ private:
         float volume = 1.0f;
         float applied_volume = 0.0f; // volume usado no último quadro (a mudança vira rampa, sem estalo)
         bool local_mute = false;
+        bool last_concealed = false; // o último quadro saiu do PLC/FEC, não do pacote
     };
 
     void CaptureLoop();
@@ -206,6 +222,12 @@ private:
     std::string opened_render_id_;
     std::atomic<bool> capture_device_missing_{false};
     std::atomic<bool> render_device_missing_{false};
+
+    struct HealthCounters {
+        std::atomic<uint32_t> render_frames{0}, render_underruns{0}, render_max_gap_ms{0}, voice_ok{0}, voice_concealed{0},
+            voice_missing{0}, voice_backlog_max{0}, capture_frames{0}, capture_glitches{0};
+    };
+    HealthCounters health_;
 
     std::thread capture_thread_;
     std::thread render_thread_;
