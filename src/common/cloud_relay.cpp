@@ -639,7 +639,8 @@ bool SupabaseRelaySession::SendPacket(const uint8_t* data, size_t len) {
 
 bool SupabaseRelaySession::IsAlive(uint32_t timeout_ms) const {
     if (!running_.load() || permanently_dead_.load()) return false;
-    return (NowSteadyMs() - last_rx_ms_.load()) < timeout_ms;
+    const uint32_t last = last_rx_ms_.load(); // antes do relógio: um pacote chegando no meio daria "49 dias parado"
+    return (NowSteadyMs() - last) < timeout_ms;
 }
 
 void SupabaseRelaySession::RxLoop() {

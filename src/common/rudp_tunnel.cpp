@@ -233,9 +233,8 @@ void RudpPeer::OnUdpPacket(const uint8_t* data, size_t len, const Endpoint& from
 
 bool RudpPeer::IsAlive(uint32_t timeout_ms) const {
     if (!running_.load()) return false;
-    uint32_t now = NowSteadyMs();
-    uint32_t last = last_rx_ms_.load();
-    return (now - last) < timeout_ms;
+    const uint32_t last = last_rx_ms_.load(); // antes do relógio: um pacote chegando no meio daria "49 dias parado"
+    return (NowSteadyMs() - last) < timeout_ms;
 }
 
 Endpoint RudpPeer::RemoteEndpoint() const {
