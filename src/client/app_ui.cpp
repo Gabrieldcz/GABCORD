@@ -780,7 +780,9 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
     }
     ImGui::SetCursorScreenPos(ImVec2(p0.x + pad_x, ImGui::GetCursorScreenPos().y));
     if (font_small_) ImGui::PushFont(font_small_);
-    ImGui::PushTextWrapPos(p0.x + card_w - pad_x);
+    // A quebra de linha é contada dentro da janela, não na tela: com a posição da tela o texto seguia reto e era cortado
+    const float win_x = ImGui::GetWindowPos().x;
+    ImGui::PushTextWrapPos(p0.x - win_x + card_w - pad_x);
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "%s", sub_line.c_str());
     ImGui::PopTextWrapPos();
     if (font_small_) ImGui::PopFont();
@@ -827,7 +829,7 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "SOBRE MIM");
             if (font_small_) ImGui::PopFont();
 
-            ImGui::PushTextWrapPos(box_min.x + box_w - inner_pad);
+            ImGui::PushTextWrapPos(box_min.x - win_x + box_w - inner_pad);
             if (has_bio) {
                 ImGui::TextColored(ImVec4(0.88f, 0.89f, 0.92f, 1.0f), "%s", peer.bio.c_str());
             } else {
