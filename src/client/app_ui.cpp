@@ -5760,8 +5760,13 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             if (font_small_) ImGui::PushFont(font_small_);
             PushPrimaryBtnStyle();
             if (ImGui::SmallButton("Salvar") || save_edit) {
-                if (buf_edit_msg_[0] != '\0') {
-                    core_->EditChatMessage(active_guild->id, active_text_ch->id, m.id, buf_edit_msg_);
+                // Sem mudança (ou só espaço no fim) não manda nada: senão a mensagem ganhava "(editada)" à toa
+                std::string new_txt = buf_edit_msg_;
+                while (!new_txt.empty() && (new_txt.back() == '\n' || new_txt.back() == '\r' || new_txt.back() == ' ')) {
+                    new_txt.pop_back();
+                }
+                if (!new_txt.empty() && new_txt != m.content) {
+                    core_->EditChatMessage(active_guild->id, active_text_ch->id, m.id, new_txt);
                     ShowToast("Mensagem editada!", ToastKind::Success, 1800);
                 }
                 editing_msg_id_ = 0;
