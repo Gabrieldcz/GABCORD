@@ -2660,8 +2660,27 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
             return;
         }
 
+        // O mesmo arquivo de novo (meme repostado, vídeo mandado em dois canais): aponta para a cópia que já está no
+        // disco em vez de guardar outra. Cada mensagem tem o próprio nome, então apagar uma não afeta a outra
+        bool linked = false;
+        if (xfer.size_bytes > 0) {
+            std::string twin;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                for (const auto& [fid, rec] : stored_files_) {
+                    if (rec.size_bytes == xfer.size_bytes && rec.sha256 == sha_hex) { twin = rec.disk_path; break; }
+                }
+            }
+            std::error_code ec;
+            if (!twin.empty() && std::filesystem::file_size(PathFromUtf8(twin), ec) == xfer.size_bytes && !ec) {
+                std::filesystem::create_hard_link(PathFromUtf8(twin), final_p, ec);
+                linked = !ec;
+                if (linked) std::filesystem::remove(part_p, ec);
+            }
+        }
+
 #ifdef _WIN32
-        if (!MoveFileExW(part_p.c_str(), final_p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (!linked && !MoveFileExW(part_p.c_str(), final_p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             DeleteFileW(part_p.c_str());
             uint8_t fail = 0;
             sock.SendAll(&fail, 1);
@@ -2669,7 +2688,7 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
         }
         std::string disk_utf8 = GetServerFilesDirUtf8() + "\\" + xfer.file_id + ".bin";
 #else
-        if (std::rename(part_p.c_str(), final_p.c_str()) != 0) {
+        if (!linked && std::rename(part_p.c_str(), final_p.c_str()) != 0) {
             ::unlink(part_p.c_str());
             uint8_t fail = 0;
             sock.SendAll(&fail, 1);

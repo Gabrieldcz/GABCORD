@@ -6728,6 +6728,72 @@ void TestServerLeveza() {
             fs::remove_all(d, ec);
         }
 
+        auto file_stream = [&](const std::string& token, uint8_t dir, TcpSocket& fs) {
+            uint8_t hdr[72]{};
+            const uint32_t magic = kTcpFileMagic;
+            std::memcpy(hdr, &magic, 4);
+            hdr[4] = dir;
+            std::memcpy(hdr + 8, token.data(), std::min<size_t>(64, token.size()));
+            return token.size() == 64 && ConnectTls(fs, "127.0.0.1", server.TcpPort(), 2000) && fs.SendAll(hdr, sizeof(hdr));
+        };
+        auto upload = [&](const std::string& data) { // devolve o file_id (vazio = falhou)
+            nlohmann::json r;
+            a.tcp.SendJsonFrame({{"type", "file_upload_init"}, {"client_req_id", "leve"}, {"guild_id", gid}, {"channel_id", tcid},
+                                 {"filename", "dados.bin"}, {"size_bytes", data.size()}});
+            if (!a.WaitType("file_upload_ready", 3000, &r) || !r.value("ok", false)) return std::string{};
+            TcpSocket fs;
+            uint8_t ack[65]{};
+            if (!file_stream(r.value("transfer_token", std::string{}), 1, fs) || !fs.SendAll(data.data(), data.size()) ||
+                !fs.RecvExact(ack, sizeof(ack), 8000) || ack[0] != 1) {
+                return std::string{};
+            }
+            return r.value("file_id", std::string{});
+        };
+        auto download = [&](const std::string& file_id, double* secs) {
+            nlohmann::json r;
+            a.tcp.SendJsonFrame({{"type", "file_download_init"}, {"client_req_id", "leve"}, {"file_id", file_id}});
+            if (!a.WaitType("file_download_ready", 3000, &r) || !r.value("ok", false)) return std::string{};
+            TcpSocket fs;
+            uint8_t h[9]{};
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!file_stream(r.value("transfer_token", std::string{}), 2, fs) || !fs.RecvExact(h, sizeof(h), 5000) || h[0] != 1) {
+                return std::string{};
+            }
+            uint64_t n = 0;
+            std::memcpy(&n, h + 1, sizeof(n));
+            std::string out(static_cast<size_t>(std::min<uint64_t>(n, 64u * 1024u * 1024u)), '\0');
+            for (size_t off = 0; off < out.size();) {
+                const size_t want = std::min<size_t>(out.size() - off, 65536);
+                if (!fs.RecvExact(out.data() + off, want, 5000)) return std::string{};
+                off += want;
+            }
+            if (secs) *secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            return out;
+        };
+        std::string big(5u * 1024u * 1024u, '\0');
+        {
+            uint32_t x = 4242;
+            for (auto& ch : big) { x = x * 1664525u + 1013904223u; ch = static_cast<char>(x >> 24); }
+        }
+        std::string big_id;
+
+        // 9. O mesmo arquivo mandado duas vezes ocupa o disco uma vez só, e apagar uma mensagem não estraga a outra
+        {
+            const std::string f1 = upload(big);
+            nlohmann::json first_msg;
+            const bool m1 = a.WaitFor([&](const nlohmann::json& m) { return m.value("type", std::string{}) == "chat_message" &&
+                                                                            m.dump().find(f1) != std::string::npos; }, 3000, &first_msg);
+            big_id = upload(big);
+            std::error_code ec;
+            const auto bin = PathFromUtf8(GetServerFilesDirUtf8()) / (big_id + ".bin");
+            const bool shared = !big_id.empty() && std::filesystem::hard_link_count(bin, ec) == 2;
+            a.tcp.SendJsonFrame({{"type", "delete_message"}, {"guild_id", gid}, {"channel_id", tcid},
+                                 {"message_id", m1 ? first_msg["message"].value("id", uint64_t{0}) : 0}});
+            const bool del = a.WaitType("message_deleted", 3000);
+            CHECK(!f1.empty() && m1 && shared && del && std::filesystem::hard_link_count(bin, ec) == 1 && download(big_id, nullptr) == big,
+                  "Leve: arquivo repetido ocupa o disco uma vez e sobrevive a apagar a primeira mensagem");
+        }
+
         server.Stop();
     }
     cleanup();
