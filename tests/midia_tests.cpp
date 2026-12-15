@@ -16,6 +16,7 @@
 #include "audio/capture_converter.hpp"
 #include "audio/device_fallback.hpp"
 #include "video/mf_decoder.hpp"
+#include "video/camera_capture.hpp"
 #include "video/video_processor.hpp"
 #include "video/keyframe_pacer.hpp"
 #include "video/video_load_guard.hpp"
@@ -1022,6 +1023,14 @@ void TestDecoderOpensWithBusyCore() {
     MCHECK(ms < 1500, "Vídeo: a primeira transmissão abre na hora mesmo com um jogo ocupando um núcleo");
 }
 
+void TestCameraGridBitrate() {
+    const uint32_t cheio = CameraBitrateKbps(1280, 720, 30);
+    MCHECK(CameraKbpsForGrid(cheio, 1, false) == cheio && CameraKbpsForGrid(cheio, 2, false) == cheio, "Câmera: com uma ou duas pessoas vai no bitrate cheio");
+    MCHECK(CameraKbpsForGrid(cheio, 3, false) < cheio && CameraKbpsForGrid(cheio, 5, false) <= cheio * 6 / 10 &&
+           CameraKbpsForGrid(cheio, 1, true) <= cheio * 6 / 10 && CameraKbpsForGrid(350, 6, true) == 350,
+           "Câmera: na grade cheia ou com tela transmitida gasta 40% menos, sem passar do piso");
+}
+
 void TestOnsetBurstLatency() {
     // Frase que começa com 4 quadros guardados + o atual de uma vez; pausa curta entre palavras a cada 500 ms
     const auto roda = [](bool tudo_alto, uint32_t& descartes) {
@@ -1085,6 +1094,7 @@ int RunMidiaTests() {
     TestBusyDevice();
     TestReopenKeepsLevel();
     TestDecoderOpensWithBusyCore();
+    TestCameraGridBitrate();
     TestOnsetBurstLatency();
     return g_midia_failures;
 }

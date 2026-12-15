@@ -20,6 +20,11 @@ const char* CameraPresetLabel(int preset);
 // Bitrate modesto para a câmera (~1,2 Mbps em 720p30)
 uint32_t CameraBitrateKbps(uint32_t width, uint32_t height, uint32_t fps);
 
+// Bitrate conforme o tamanho em que a câmera é vista. Com várias câmeras, ou com uma tela sendo transmitida, cada uma
+// vira um cartão pequeno na grade e a imagem cheia é jogada fora na redução. Medido a 720p: a 60% do bitrate o cartão
+// (690 px) ainda fica com 43 dB, mais que os 42 dB do bitrate cheio em tela inteira.
+uint32_t CameraKbpsForGrid(uint32_t full_kbps, int cameras_in_call, bool screen_shared);
+
 class CameraReaderCallback;
 
 // Captura de câmera pelo Media Foundation (IMFSourceReader assíncrono).

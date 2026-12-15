@@ -98,6 +98,11 @@ uint32_t CameraBitrateKbps(uint32_t width, uint32_t height, uint32_t fps) {
     return static_cast<uint32_t>(std::clamp(kbps, 350.0, 3500.0));
 }
 
+uint32_t CameraKbpsForGrid(uint32_t full_kbps, int cameras_in_call, bool screen_shared) {
+    const uint32_t pct = (screen_shared || cameras_in_call >= 4) ? 60u : cameras_in_call == 3 ? 75u : 100u;
+    return std::min(full_kbps, std::max(350u, full_kbps * pct / 100u));
+}
+
 // Recebe os quadros do source reader assíncrono (chamado nas threads de trabalho do Media Foundation)
 class CameraReaderCallback final : public IMFSourceReaderCallback {
 public:
