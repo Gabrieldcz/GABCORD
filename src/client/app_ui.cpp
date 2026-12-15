@@ -7840,7 +7840,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
 
         float r = showing_video ? S(24.0f) : S(42.0f);
         ImVec2 center(std::round(wp.x + card_w * 0.5f), std::round(wp.y + (showing_video ? S(39.0f) : S(78.0f))));
-        if (speaking) {
+        if (speaking && !cam_srv) { // com a câmera ligada o disco tapava o rosto: a borda verde do card já mostra quem fala
             const float pulse = modo_leve_ui_ ? 0.4f
                 : 0.5f + 0.5f * std::sin(static_cast<float>(now_ms_stage % 100000u) * 0.0085f + static_cast<float>(peer->id));
             dl->AddCircle(center, r + S(7.0f) + pulse * S(6.5f),
