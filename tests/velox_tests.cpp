@@ -1483,22 +1483,26 @@ void RunHardwarePipelineBench(VideoCodec codec, uint32_t width, uint32_t height,
             ID3D11Texture2D* nv12 = vproc.ProcessBgraToNv12(src_bgra);
             if (!nv12) break;
 
-            eframes.clear();
             bool ok = false;
-            if (enc.UsesD3D11Input()) {
-                ok = enc.EncodeD3D11Texture(nv12, static_cast<uint64_t>(i) * dur, dur, (i == 0), eframes);
-            } else {
-                uint32_t stride = 0;
-                if (vproc.ReadbackNv12ToCpu(nv12, cpu_nv12, stride)) {
-                    ok = enc.EncodeCpuNv12(cpu_nv12.data(), stride, static_cast<uint64_t>(i) * dur, dur, (i == 0), eframes);
+            // Com a placa disputada o encoder pode levar mais de 50 ms para aceitar um quadro: tenta de novo, como o app
+            const auto limite = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            do {
+                if (enc.UsesD3D11Input()) {
+                    ok = enc.EncodeD3D11Texture(nv12, static_cast<uint64_t>(i) * dur, dur, (i == 0), eframes);
+                } else {
+                    uint32_t stride = 0;
+                    if (vproc.ReadbackNv12ToCpu(nv12, cpu_nv12, stride)) {
+                        ok = enc.EncodeCpuNv12(cpu_nv12.data(), stride, static_cast<uint64_t>(i) * dur, dur, (i == 0), eframes);
+                    }
                 }
-            }
+                for (auto& ef : eframes) { // também os que saíram numa tentativa recusada
+                    total_encoded++;
+                    total_bytes += ef.data.size();
+                    all_encoded.push_back(std::move(ef));
+                }
+                eframes.clear();
+            } while (!ok && std::chrono::steady_clock::now() < limite);
             if (!ok) break;
-            for (auto& ef : eframes) {
-                total_encoded++;
-                total_bytes += ef.data.size();
-                all_encoded.push_back(std::move(ef));
-            }
         }
         auto enc_t1 = std::chrono::steady_clock::now();
         double enc_s = std::chrono::duration<double>(enc_t1 - enc_t0).count();
