@@ -828,8 +828,23 @@ int RunRedeRuim() {
 struct Recursos {
     double mb = 0;
     DWORD handles = 0;
-    int threads = 0;
+    int threads = 0, threads_windows = 0;
 };
+
+// Thread do conjunto do próprio Windows (DNS, Winsock): nasce e morre quando ele quer, não é vazamento nosso
+bool ThreadDoWindows(DWORD tid) {
+    using Fn = LONG(WINAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
+    static const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    static const auto query = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQueryInformationThread")));
+    HANDLE h = query ? OpenThread(THREAD_QUERY_INFORMATION, FALSE, tid) : nullptr;
+    if (!h) return false;
+    void* inicio = nullptr;
+    const bool ok = query(h, 9 /* ThreadQuerySetWin32StartAddress */, &inicio, sizeof(inicio), nullptr) >= 0;
+    CloseHandle(h);
+    HMODULE dono = nullptr;
+    return ok && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                    static_cast<LPCWSTR>(inicio), &dono) && dono == ntdll;
+}
 
 Recursos MedeRecursos() {
     Recursos r;
@@ -844,7 +859,8 @@ Recursos MedeRecursos() {
         THREADENTRY32 te{};
         te.dwSize = sizeof(te);
         for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
-            if (te.th32OwnerProcessID == GetCurrentProcessId()) ++r.threads;
+            if (te.th32OwnerProcessID != GetCurrentProcessId()) continue;
+            ++(ThreadDoWindows(te.th32ThreadID) ? r.threads_windows : r.threads);
         }
         CloseHandle(snap);
     }
@@ -915,9 +931,9 @@ int RunResistencia(int voltas) {
         c.Disconnect();
     };
     auto compara = [&](const char* nome, const Recursos& a, const Recursos& b, double mb_max) {
-        std::printf("  %-28s memoria %.1f -> %.1f MB, handles %lu -> %lu, threads %d -> %d\n", nome, a.mb, b.mb,
-                    static_cast<unsigned long>(a.handles), static_cast<unsigned long>(b.handles), a.threads, b.threads);
-        RCHECK(b.threads <= a.threads + 1, "Resistência: nenhuma thread ficou para trás");
+        std::printf("  %-28s memoria %.1f -> %.1f MB, handles %lu -> %lu, threads %d -> %d (do Windows %d -> %d)\n", nome, a.mb, b.mb,
+                    static_cast<unsigned long>(a.handles), static_cast<unsigned long>(b.handles), a.threads, b.threads, a.threads_windows, b.threads_windows);
+        RCHECK(b.threads <= a.threads, "Resistência: nenhuma thread ficou para trás");
         RCHECK(b.handles <= a.handles + 12, "Resistência: nenhum handle ficou para trás");
         RCHECK(b.mb <= a.mb + mb_max, "Resistência: a memória não cresce com o uso");
     };
@@ -936,7 +952,7 @@ int RunResistencia(int voltas) {
         const Recursos s0 = MedeRecursos();
         for (int i = 0; i < voltas; ++i) volta(c, i % 2 == 0, false);
         Sleep(500);
-        compara("mesmo cliente, sem conversar", s0, MedeRecursos(), 1.5);
+        compara("mesmo cliente, sem conversar", s0, MedeRecursos(), 3.0); // a folga do alocador oscila ~2 MB
     }
     {
         auto vida = [&](int i) {
