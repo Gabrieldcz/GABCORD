@@ -2513,11 +2513,16 @@ std::string AppUI::VirtualKeyName(int vk) {
     if (vk == VK_PRIOR) return "Page Up";
     if (vk == VK_NEXT) return "Page Down";
     if (vk == VK_CAPITAL) return "Caps Lock";
-    if (vk == VK_LCONTROL || vk == VK_CONTROL) return "Ctrl Esq";
+    // A captura de atalho pega primeiro o código genérico (VK_SHIFT etc.), que vale para os dois lados:
+    // chamar ele de "Esq" fazia quem escolheu o Shift direito achar que o atalho ficou errado
+    if (vk == VK_CONTROL) return "Ctrl";
+    if (vk == VK_SHIFT) return "Shift";
+    if (vk == VK_MENU) return "Alt";
+    if (vk == VK_LCONTROL) return "Ctrl Esq";
     if (vk == VK_RCONTROL) return "Ctrl Dir";
-    if (vk == VK_LSHIFT || vk == VK_SHIFT) return "Shift Esq";
+    if (vk == VK_LSHIFT) return "Shift Esq";
     if (vk == VK_RSHIFT) return "Shift Dir";
-    if (vk == VK_LMENU || vk == VK_MENU) return "Alt Esq";
+    if (vk == VK_LMENU) return "Alt Esq";
     if (vk == VK_RMENU) return "Alt Dir";
     if (vk == VK_PAUSE) return "Pause";
     if (vk == VK_SCROLL) return "Scroll Lock";
