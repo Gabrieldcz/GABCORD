@@ -174,6 +174,7 @@ private:
     ImFont* font_semibold_ = nullptr;
     ImFont* font_title_ = nullptr;
     ImFont* font_small_ = nullptr;
+    ImFont* font_mono_ = nullptr; // código nas mensagens (nulo se o Windows não tiver a Consolas)
 
     // Soundboard
     bool sb_panel_open_ = false;

@@ -2292,6 +2292,13 @@ void AppUI::ApplyThemeAndFonts(float dpi_scale) {
         font_small_    = font_regular_;
     }
 
+    // Código nas mensagens: largura fixa, para as colunas alinharem. Um pouco menor que o texto, que é como aparece
+    static const ImWchar kMonoRanges[] = {0x0020, 0x00FF, 0};
+    const char* mono_path = "C:\\Windows\\Fonts\\consola.ttf";
+    font_mono_ = GetFileAttributesA(mono_path) != INVALID_FILE_ATTRIBUTES
+                     ? io.Fonts->AddFontFromFileTTF(mono_path, std::round(14.0f * dpi_scale_), &fcfg, kMonoRanges)
+                     : nullptr;
+
     ImGuiStyle& st = ImGui::GetStyle();
     st = ImGuiStyle(); // Reseta antes de escalar para que WM_DPICHANGED / mudanças de ui_scale sejam 100% idempotentes
     st.WindowPadding = ImVec2(16.0f, 14.0f);
@@ -5124,7 +5131,8 @@ std::string AppUI::RenderChatText(ChatRow& row, const ChatMessage& m, float max_
     ImFont* f_reg = font_regular_ ? font_regular_ : ImGui::GetFont();
     ImFont* f_bold = font_semibold_ ? font_semibold_ : f_reg;
     const float fs = f_reg->FontSize;
-    const float code_fs = std::round(fs * 0.92f);
+    ImFont* f_code = font_mono_ ? font_mono_ : f_reg;
+    const float code_fs = font_mono_ ? f_code->FontSize : std::round(fs * 0.92f);
     const float width = std::max(S(110.0f), max_w);
     if (!row.text || row.text->width != width || row.text->font_size != fs) {
         ChatTextMetrics mt;
@@ -5136,8 +5144,9 @@ std::string AppUI::RenderChatText(ChatRow& row, const ChatMessage& m, float max_
         mt.block_pad = S(8.0f);
         row.text = std::make_shared<const ChatTextLayout>(
             LayoutChatText(m.content, mt, [&](uint16_t st, const char* tb, const char* te) {
-                ImFont* f = (st & (kChatBold | kChatMention)) ? f_bold : f_reg;
-                return f->CalcTextSizeA((st & (kChatCode | kChatCodeBlock)) ? code_fs : fs, FLT_MAX, 0.0f, tb, te).x;
+                const bool code = (st & (kChatCode | kChatCodeBlock)) != 0;
+                ImFont* f = code ? f_code : ((st & (kChatBold | kChatMention)) ? f_bold : f_reg);
+                return f->CalcTextSizeA(code ? code_fs : fs, FLT_MAX, 0.0f, tb, te).x;
             }));
     }
     const std::shared_ptr<const ChatTextLayout> keep = row.text; // o clique num convite pode mexer na lista
@@ -5195,7 +5204,7 @@ std::string AppUI::RenderChatText(ChatRow& row, const ChatMessage& m, float max_
         const char* tb = l.text.data() + r.begin;
         const char* te = l.text.data() + r.end;
         const bool code = (r.style & (kChatCode | kChatCodeBlock)) != 0;
-        ImFont* f = (r.style & (kChatBold | kChatMention)) ? f_bold : f_reg;
+        ImFont* f = code ? f_code : ((r.style & (kChatBold | kChatMention)) ? f_bold : f_reg);
         ImU32 col = (r.style & kChatQuote) ? kColTextSecondary : kColTextPrimary;
         float y = p.y;
         if (r.style & (kChatMention | kChatCode)) {
