@@ -1097,6 +1097,8 @@ void AppUI::RenderUserProfilePopout(const ClientSnapshot& snap, const GuildInfo*
 
     ImGui::SetNextWindowPos(pos, ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(card_w, 0.0f), ImGuiCond_Always);
+    // Bio longa em janela baixa: o cartão para na borda de baixo e ganha barra de rolagem (volume e ações ficam no fim)
+    ImGui::SetNextWindowSizeConstraints(ImVec2(card_w, 0.0f), ImVec2(card_w, std::max(S(200.0f), vp->WorkSize.y - margin * 2.0f)));
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, S(12.0f));
@@ -1104,8 +1106,7 @@ void AppUI::RenderUserProfilePopout(const ClientSnapshot& snap, const GuildInfo*
     ImGui::PushStyleColor(ImGuiCol_PopupBg, ImGui::ColorConvertU32ToFloat4(kColCardBg));
     ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(kColBorderElev));
 
-    ImGuiWindowFlags flags = ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
-                             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings;
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings;
     if (ImGui::BeginPopup("##UserProfilePopout", flags)) {
         ImVec2 pwp = ImGui::GetWindowPos();
         ImVec2 pws = ImGui::GetWindowSize();
