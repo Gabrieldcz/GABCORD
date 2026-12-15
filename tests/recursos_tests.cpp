@@ -1,6 +1,7 @@
 // Testes dos recursos extras (menções, enquete, spoiler, jogo aberto, CS2, notificações, preferências
 // e as mensagens novas do servidor). Rodam junto com a suíte toda ou sozinhos com --recursos-only.
 
+#include "audio/audio_dsp.hpp"
 #include "client/chat_rows.hpp"
 #include "client/friend_list.hpp"
 #include "client/voice_note_cache.hpp"
@@ -1388,7 +1389,7 @@ static void TestVoiceNotes() {
     };
     const std::string bom = save("bom.wav", wav), ruim = save("ruim.wav", {'R', 'I', 'F', 'F', 1, 2, 3});
     const auto wait = [](auto&& cond) {
-        for (int i = 0; i < 400; ++i) {
+        for (int i = 0; i < 3000; ++i) { // folgado: a thread do áudio tem prioridade baixa
             if (cond()) return true;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
@@ -1418,6 +1419,69 @@ static void TestVoiceNotes() {
         RCHECK(EncodeVoiceNoteWav24k(dez.data(), dez.size(), wav) && VoiceNoteDurationFromSize("audio_20261215_101010.wav", wav.size()) == 10000 &&
                    VoiceNoteDurationFromSize("audio_x.wav", 90000000) == 0 && VoiceNoteDurationFromSize("musica.wav", wav.size()) == 0,
                "Áudio: duração pelo tamanho, antes de baixar");
+    }
+    {
+        // Ogg com Opus, como o áudio do WhatsApp: 2 s de som, 312 amostras de folga no começo e pacotes que passam de uma
+        // página para a outra
+        std::vector<uint8_t> ogg;
+        std::vector<uint8_t> carga, lacos;
+        const auto pagina = [&](uint8_t tipo, uint64_t posicao) {
+            ogg.insert(ogg.end(), {'O', 'g', 'g', 'S', 0, tipo});
+            for (int i = 0; i < 8; ++i) ogg.push_back(static_cast<uint8_t>(posicao >> (8 * i)));
+            ogg.insert(ogg.end(), {7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, static_cast<uint8_t>(lacos.size())});
+            ogg.insert(ogg.end(), lacos.begin(), lacos.end());
+            ogg.insert(ogg.end(), carga.begin(), carga.end());
+            carga.clear();
+            lacos.clear();
+        };
+        const auto pacote = [&](const std::vector<uint8_t>& b) {
+            for (size_t n = b.size();; n -= 255) {
+                lacos.push_back(static_cast<uint8_t>(std::min<size_t>(n, 255)));
+                if (n < 255) break;
+            }
+            carga.insert(carga.end(), b.begin(), b.end());
+        };
+        pacote({'O','p','u','s','H','e','a','d', 1, 1, 0x38, 0x01, 0x80, 0xBB, 0, 0, 0, 0, 0});
+        pagina(2, 0);
+        pacote({'O','p','u','s','T','a','g','s', 0, 0, 0, 0, 0, 0, 0, 0});
+        pagina(0, 0);
+        OpusCodec enc;
+        enc.InitEncoder(1, 256000, true); // pacotes com mais de 255 bytes
+        bool continua = false, grande = false;
+        for (int q = 0; q < 101; ++q) {
+            std::vector<float> som(960);
+            for (int i = 0; i < 960; ++i) som[static_cast<size_t>(i)] = 0.5f * static_cast<float>(std::sin((q * 960 + i) * 0.0576) + 0.4 * std::sin((q * 960 + i) * 0.71));
+            uint8_t b[1500];
+            const int n = enc.Encode(som.data(), 960, b, sizeof(b));
+            pacote(std::vector<uint8_t>(b, b + std::max(n, 0)));
+            if (q % 10 == 5 && n > 255) { // fecha a página no meio deste pacote
+                grande = true;
+                const size_t inteiros = static_cast<size_t>(n / 255), resto = carga.size() - static_cast<size_t>(n) + inteiros * 255;
+                const std::vector<uint8_t> sobra(carga.begin() + static_cast<std::ptrdiff_t>(resto), carga.end());
+                const uint8_t ultimo = lacos.back();
+                carga.resize(resto);
+                lacos.pop_back();
+                pagina(continua ? 1 : 0, static_cast<uint64_t>(q) * 960);
+                continua = true;
+                carga = sobra;
+                lacos = {ultimo};
+            }
+        }
+        pagina(continua ? 5 : 4, 96000 + 312);
+        const std::string zap = save("PTT-20261215-WA0001.ogg", ogg);
+        c.Get("o", zap);
+        RCHECK(wait([&] { return c.Get("o", zap).state == St::Ready; }) && grande && c.Get("o", zap).duration_ms >= 1990 && c.Get("o", zap).duration_ms <= 2000,
+               "Áudio: .ogg com Opus (WhatsApp) toca e tem a duração certa");
+        bool caiu = false; // arquivo cortado ou estragado em qualquer ponto: não trava nem lê fora
+        std::vector<float> pcm;
+        std::string erro;
+        for (size_t corte = 4; corte < ogg.size(); corte += ogg.size() / 40) {
+            std::vector<uint8_t> meio(ogg.begin(), ogg.begin() + static_cast<std::ptrdiff_t>(corte));
+            meio[corte / 2] ^= 0xFF;
+            DecodeAudioFileToMono48k(save("meio.opus", meio), 10000, pcm, erro);
+            caiu = caiu || pcm.size() > 48u * 2100u;
+        }
+        RCHECK(!caiu, "Áudio: .opus cortado ou estragado não passa do que existe");
     }
     RCHECK(IsChatMusicFilename("Forró do bom.MP3") && IsChatMusicFilename("a.m4a") && !IsChatMusicFilename("a.wav") && !IsChatMusicFilename("mp3"),
            "Áudio: reconhece música pelo nome");
