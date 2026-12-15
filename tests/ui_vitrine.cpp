@@ -586,10 +586,49 @@ struct UiVitrine {
         double envio_us = 0;  // passar vértices e comandos para o D3D11, mediana
         double allocs = 0, alloc_kb = 0;
         int vertices = 0, desenhos = 0;
+        double camadas = 0; // quantas telas cheias a placa pinta por quadro (o custo dela em vídeo fraco)
         int atlas_w = 0, atlas_h = 0;
         double fontes_ms = 0;
         bool quer_animar = false, quer_video = false;
     };
+
+    // Área dos triângulos, já recortada, dividida pela área da tela
+    static double Camadas(const ImDrawData* dd) {
+        double area = 0;
+        for (const ImDrawList* dl : dd->CmdLists) {
+            for (const ImDrawCmd& cmd : dl->CmdBuffer) {
+                const float lim[4] = {std::max(cmd.ClipRect.x, 0.0f), std::max(cmd.ClipRect.y, 0.0f),
+                                      std::min(cmd.ClipRect.z, dd->DisplaySize.x), std::min(cmd.ClipRect.w, dd->DisplaySize.y)};
+                for (unsigned i = 0; i + 2 < cmd.ElemCount; i += 3) {
+                    std::vector<ImVec2> p;
+                    for (unsigned k = 0; k < 3; ++k) {
+                        p.push_back(dl->VtxBuffer[static_cast<int>(cmd.VtxOffset + dl->IdxBuffer[static_cast<int>(cmd.IdxOffset + i + k)])].pos);
+                    }
+                    for (int b = 0; b < 4 && !p.empty(); ++b) { // corta o polígono em cada borda
+                        const auto dist = [&](const ImVec2& v) {
+                            const float c = (b % 2 == 0) ? v.x : v.y;
+                            return b < 2 ? c - lim[b] : lim[b] - c;
+                        };
+                        std::vector<ImVec2> q;
+                        for (size_t j = 0; j < p.size(); ++j) {
+                            const ImVec2 u = p[j], v = p[(j + 1) % p.size()];
+                            const float du = dist(u), dv = dist(v);
+                            if (du >= 0) q.push_back(u);
+                            if ((du >= 0) != (dv >= 0)) q.push_back(ImVec2(u.x + (v.x - u.x) * du / (du - dv), u.y + (v.y - u.y) * du / (du - dv)));
+                        }
+                        p.swap(q);
+                    }
+                    double s = 0;
+                    for (size_t j = 0; j < p.size(); ++j) {
+                        const ImVec2 u = p[j], v = p[(j + 1) % p.size()];
+                        s += static_cast<double>(u.x) * v.y - static_cast<double>(v.x) * u.y;
+                    }
+                    area += std::fabs(s) * 0.5;
+                }
+            }
+        }
+        return area / (static_cast<double>(dd->DisplaySize.x) * dd->DisplaySize.y);
+    }
 
     static void Quadro(Alvo& a, UiVitrine& v, const Cena& c, int n, float dt, double* us_ui, double* us_envio) {
         LARGE_INTEGER f, t0, t1, t2;
@@ -665,6 +704,7 @@ struct UiVitrine {
                 med->alloc_kb = static_cast<double>(t_bytes) / 1024.0 / quadros_medidos;
                 const ImDrawData* dd = ImGui::GetDrawData();
                 med->vertices = dd->TotalVtxCount;
+                med->camadas = Camadas(dd);
                 for (const ImDrawList* dl : dd->CmdLists) med->desenhos += dl->CmdBuffer.Size;
                 med->atlas_w = io.Fonts->TexWidth;
                 med->atlas_h = io.Fonts->TexHeight;
@@ -861,15 +901,15 @@ int Mede(const std::string& filtro, int quadros) {
     }
     const auto cenas = UiVitrine::Cenas();
     UiVitrine::Roda(alvo, cenas.front(), 1.0f, 0, nullptr, nullptr); // aquecimento: shaders compilados fora da medida
-    std::printf("%-20s %8s %8s %8s %8s %8s %8s %8s  %s\n", "cena (100%)", "ui us", "min us", "envio us", "alocs", "KB",
-                "vertices", "desenhos", "redesenha sem parar?");
+    std::printf("%-20s %8s %8s %8s %8s %8s %8s %8s %8s  %s\n", "cena (100%)", "ui us", "min us", "envio us", "alocs", "KB",
+                "vertices", "desenhos", "camadas", "redesenha sem parar?");
     UiVitrine::Medida ultima;
     for (const auto& c : cenas) {
         if (!CenaPedida(c.nome, filtro)) continue;
         UiVitrine::Medida m;
         if (!UiVitrine::Roda(alvo, c, 1.0f, quadros, &m, nullptr)) return 1;
-        std::printf("%-20s %8.0f %8.0f %8.0f %8.1f %8.1f %8d %8d  %s\n", c.nome, m.ui_us, m.ui_min_us, m.envio_us, m.allocs,
-                    m.alloc_kb, m.vertices, m.desenhos, m.quer_video ? "vídeo" : (m.quer_animar ? "animação" : "não"));
+        std::printf("%-20s %8.0f %8.0f %8.0f %8.1f %8.1f %8d %8d %8.2f  %s\n", c.nome, m.ui_us, m.ui_min_us, m.envio_us, m.allocs,
+                    m.alloc_kb, m.vertices, m.desenhos, m.camadas, m.quer_video ? "vídeo" : (m.quer_animar ? "animação" : "não"));
         ultima = m;
     }
     std::printf("Atlas de fontes: %dx%d (%.1f MB na placa de vídeo), montado em %.0f ms\n", ultima.atlas_w, ultima.atlas_h,
