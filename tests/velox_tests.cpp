@@ -6806,9 +6806,11 @@ void TestServerLeveza() {
             mk(i1 + ".part", 5);
             mk(i2 + ".part", 0);
             mk(i1 + ".bin", 24 * 30);
-            mk(i3 + ".bin", 24 * 30);
+            mk(i3 + ".bin", 24 * 31);
             mk(i4 + ".bin", 24);
             mk("foto.bin", 24 * 30);
+            const std::string i5(32, 'e'), i6(32, 'f');
+            mk(i5 + ".bin", 24 * 20); // mais novo que tudo que o estado conhece: o estado é que é uma cópia antiga
             const size_t only_part = VeloxServer::CleanupOrphanUploads(d.string(), nullptr);
             const std::unordered_set<std::string> known{i1};
             const size_t with_bins = VeloxServer::CleanupOrphanUploads(d.string(), &known);
@@ -6816,6 +6818,7 @@ void TestServerLeveza() {
                       fs::exists(d / (i2 + ".part")) && fs::exists(d / (i1 + ".bin")) && fs::exists(d / (i4 + ".bin")) &&
                       fs::exists(d / "foto.bin"),
                   "Leve: só sobras antigas de envio são apagadas do disco");
+            CHECK(fs::exists(d / (i5 + ".bin")), "Leve: voltar uma cópia antiga do estado não apaga os arquivos enviados depois dela");
             fs::remove_all(d, ec);
         }
 

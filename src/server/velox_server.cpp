@@ -838,6 +838,16 @@ size_t VeloxServer::CleanupOrphanUploads(const std::string& dir_utf8, const std:
     size_t removed = 0;
     std::error_code ec;
     const auto now = std::filesystem::file_time_type::clock::now();
+    // O estado só diz que um arquivo sobrou se for mais novo que ele. Se quem cuida do servidor voltou uma cópia antiga
+    // do estado, tudo que foi enviado depois dela é "desconhecido" e seria apagado de vez na subida
+    auto newest_known = std::filesystem::file_time_type::min();
+    if (known_ids) {
+        for (const auto& id : *known_ids) {
+            std::error_code fec;
+            const auto t = std::filesystem::last_write_time(PathFromUtf8(dir_utf8) / (id + ".bin"), fec);
+            if (!fec) newest_known = std::max(newest_known, t);
+        }
+    }
     for (std::filesystem::directory_iterator it(PathFromUtf8(dir_utf8), ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code fec;
         if (!it->is_regular_file(fec)) continue;
@@ -849,6 +859,7 @@ size_t VeloxServer::CleanupOrphanUploads(const std::string& dir_utf8, const std:
         if (!part && known_ids->count(id) > 0) continue;
         const auto written = it->last_write_time(fec);
         if (fec || now - written < (part ? std::chrono::hours(1) : std::chrono::hours(24 * 7))) continue;
+        if (!part && written > newest_known) continue;
         if (std::filesystem::remove(it->path(), fec)) ++removed;
     }
     return removed;
