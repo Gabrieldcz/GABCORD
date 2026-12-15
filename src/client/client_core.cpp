@@ -5466,19 +5466,26 @@ void ClientCore::EnqueueVideoForDecode(AssembledVideoFrame&& frame) {
     {
         std::lock_guard<std::mutex> lk(decode_q_mtx_);
         // Teto apertado de 3 quadros mantém a latência do espectador mínima; keyframes IDR novos descartam na hora os quadros velhos
+        const uint32_t now_ms = NowSteadyMs();
+        bool drop = false;
         if (frame.keyframe) {
             decode_queue_.clear();
             decode_wait_keyframe_ = false;
         } else if (decode_wait_keyframe_) {
-            need_kf = true; // quadro P sem a referência: decodificar daria imagem quebrada
+            drop = true; // quadro P sem a referência: decodificar daria imagem quebrada
         } else if (decode_queue_.size() >= 3) {
             // Decodificação atrasou: jogar fora um quadro P quebra os seguintes. Como na câmera:
             // limpa a fila e espera o próximo quadro-chave
             decode_queue_.clear();
             decode_wait_keyframe_ = true;
-            need_kf = true;
+            drop = true;
+            // PC que não dá conta: cada quadro-chave pedido é mais um quadro grande para atrasar, e 3 pedidos em
+            // 3,5 s fazem quem transmite baixar a qualidade para todos. Repetiu, espaça.
+            decode_kf_pacer_.OnOverflow(now_ms);
         }
-        if (!need_kf) {
+        if (drop) {
+            need_kf = decode_kf_pacer_.ShouldRequest(now_ms);
+        } else {
             decode_queue_.push_back(std::move(frame));
             decode_q_cv_.notify_one();
         }

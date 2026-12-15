@@ -750,6 +750,7 @@ private:
     std::condition_variable decode_q_cv_;
     std::deque<AssembledVideoFrame> decode_queue_;
     bool decode_wait_keyframe_ = false;            // sob decode_q_mtx_: quadro jogado fora/quebrado, só volta no próximo quadro-chave
+    KeyframePacer decode_kf_pacer_;                // sob decode_q_mtx_: quando repetir o pedido de quadro-chave
     std::atomic<uint32_t> last_decode_pli_ms_{0};  // limita o pedido de quadro-chave a um a cada 600 ms
     void RequestStreamKeyframeThrottled();
 
