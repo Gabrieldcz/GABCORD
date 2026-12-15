@@ -5503,6 +5503,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
                 std::lock_guard<std::mutex> lk(media_mtx_);
                 media_bytes_[hash] = std::move(decoded);
             }
+            media_arrivals_.fetch_add(1, std::memory_order_release);
             BumpStateVersion(); // acorda a janela: parada, ela só mostrava a foto no próximo quadro ocioso
         }
         return;

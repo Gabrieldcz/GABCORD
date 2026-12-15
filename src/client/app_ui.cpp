@@ -3102,6 +3102,11 @@ void AppUI::Render() {
     if (hwnd_ && GetForegroundWindow() != hwnd_) media_cache_.SetFreezeAnimations(true); // GIF para com a pessoa em outra janela
     media_cache_.DropIdleChatPreviews(20000);
     media_cache_.Pump();
+    // A foto que não estava no disco é pedida ao servidor e só era tentada de novo 2 s depois, mesmo chegando em 0,1 s
+    if (const uint32_t n = core_->MediaArrivals(); n != media_arrivals_seen_) {
+        media_arrivals_seen_ = n;
+        media_cache_.RetryNow();
+    }
     icons::BeginFrameTooltips(dpi_scale_, WithAlpha(kColRailBg, 248), kColBorderElev, kColCardBg, kColSidebarBg);
     const uint32_t topo_ver = core_->Audio().DeviceTopologyVersion();
     if (topo_ver != last_audio_topo_ver_) {
