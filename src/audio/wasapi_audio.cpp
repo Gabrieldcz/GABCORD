@@ -16,6 +16,10 @@
 #include <cmath>
 #include <cstring>
 
+#if defined(__SSE__) || defined(_M_X64) || defined(_M_IX86)
+#include <xmmintrin.h>
+#endif
+
 #ifndef AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
 #define AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM 0x80000000
 #endif
@@ -26,6 +30,15 @@
 namespace velox {
 
 namespace {
+
+// Liga flush-to-zero + denormals-are-zero na thread de áudio. Os filtros IIR (passa-altas, EQ), o RNNoise e o
+// Opus decaem para números subnormais no silêncio, e cada conta com subnormal custa ~100x mais na CPU x86:
+// picos de CPU justamente quando ninguém está falando. Para áudio esses valores (< 1e-38) são silêncio puro.
+void EnableAudioThreadFlushToZero() {
+#if defined(__SSE__) || defined(_M_X64) || defined(_M_IX86)
+    _mm_setcsr(_mm_getcsr() | 0x8040u); // FTZ (bit 15) + DAZ (bit 6)
+#endif
+}
 
 template <typename T>
 struct ComPtr {
@@ -1021,6 +1034,7 @@ bool AudioEngine::IsPeerSpeaking(uint32_t peer_id) const {
 
 void AudioEngine::CaptureLoop() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    EnableAudioThreadFlushToZero();
 
     // Inicializado sob demanda na primeira call de voz / teste de microfone, para que a inicialização ociosa não aloque nada de heap de RNNoise/Opus!
     std::unique_ptr<VoiceDsp> dsp;
@@ -1345,6 +1359,7 @@ void AudioEngine::CaptureLoop() {
 
 void AudioEngine::LoopbackLoop() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    EnableAudioThreadFlushToZero();
     DWORD task_idx = 0;
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
 
@@ -1577,6 +1592,7 @@ int AudioEngine::DecodeJitterFrame(PeerPlaybackState& st, float* out, size_t tar
 
 void AudioEngine::RenderLoop() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    EnableAudioThreadFlushToZero();
 
     std::vector<float> mix_stereo(static_cast<size_t>(kAudioFrameSamples) * 2, 0.0f);
     std::vector<float> decode_mono(static_cast<size_t>(kAudioFrameSamples), 0.0f);
