@@ -79,6 +79,8 @@ std::string MaskSpoilers(const std::string& text);
 // Links na ordem em que aparecem, sem repetir, sem a pontuação do fim da frase ("veja https://x.com.")
 // e sem o "||" de um spoiler colado. Para no máximo max_links.
 std::vector<std::string> ExtractChatLinks(const std::string& text, size_t max_links = 3);
+// Próximo link a partir de pos (onde começa e onde termina), com as mesmas regras
+bool FindChatLink(const std::string& text, size_t pos, size_t& out_begin, size_t& out_end);
 
 // ---------------------------------------------------------------------------
 // Prévias curtas (resposta, notificação, confirmação)

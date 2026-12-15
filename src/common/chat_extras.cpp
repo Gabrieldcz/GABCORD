@@ -273,40 +273,51 @@ std::string MaskSpoilers(const std::string& text) {
 // Links
 // ---------------------------------------------------------------------------
 
-std::vector<std::string> ExtractChatLinks(const std::string& text, size_t max_links) {
-    std::vector<std::string> out;
+bool FindChatLink(const std::string& text, size_t pos, size_t& out_begin, size_t& out_end) {
     static const char* const kSchemes[] = {"https://", "http://", "gabcord://"};
-    size_t pos = 0;
-    while (out.size() < max_links && pos < text.size()) {
+    while (pos < text.size()) {
         // O link que começa primeiro (antes pegava sempre um https:// mesmo com um http:// antes dele)
         size_t best = std::string::npos;
-        for (const char* sc : kSchemes) {
-            const size_t f = text.find(sc, pos);
-            if (f < best) best = f;
-        }
-        if (best == std::string::npos) break;
+        for (const char* sc : kSchemes) best = std::min(best, text.find(sc, pos));
+        if (best == std::string::npos) return false;
         size_t end = best;
         while (end < text.size()) {
             const unsigned char c = static_cast<unsigned char>(text[end]);
             if (std::isspace(c) || c == '"' || c == '<' || c == '>' || c == '|' || c == '`') break;
             ++end;
         }
-        std::string url = text.substr(best, end - best);
         pos = end;
-        // Pontuação de fim de frase não faz parte do link; ")" só sai se não tiver "(" aberto no link
-        while (!url.empty()) {
-            const char b = url.back();
+        // Pontuação de fim de frase (ou marcador de formatação) não faz parte do link; ")" só sai se não tiver "("
+        // aberto no link
+        while (end > best) {
+            const char b = text[end - 1];
+            const auto from = text.begin() + static_cast<std::ptrdiff_t>(best), to = text.begin() + static_cast<std::ptrdiff_t>(end);
             if (b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == '\'' || b == '*') {
-                url.pop_back();
-            } else if (b == ')' && std::count(url.begin(), url.end(), '(') < std::count(url.begin(), url.end(), ')')) {
-                url.pop_back();
+                --end;
+            } else if (b == ')' && std::count(from, to, '(') < std::count(from, to, ')')) {
+                --end;
+            } else if (b == '~' && end - best >= 2 && text[end - 2] == '~') {
+                end -= 2;
             } else {
                 break;
             }
         }
-        const size_t scheme_len = url.find("://") + 3;
-        if (url.size() <= scheme_len + 2) continue; // só "https://" ou quase nada depois
+        const size_t sep = text.find("://", best);
+        if (end <= sep + 5) continue; // só "https://" ou quase nada depois
+        out_begin = best;
+        out_end = end;
+        return true;
+    }
+    return false;
+}
+
+std::vector<std::string> ExtractChatLinks(const std::string& text, size_t max_links) {
+    std::vector<std::string> out;
+    size_t pos = 0, b = 0, e = 0;
+    while (out.size() < max_links && FindChatLink(text, pos, b, e)) {
+        std::string url = text.substr(b, e - b);
         if (std::find(out.begin(), out.end(), url) == out.end()) out.push_back(std::move(url));
+        pos = e;
     }
     return out;
 }

@@ -4,6 +4,7 @@
 #include "client/chat_rows.hpp"
 #include "client/client_extras_config.hpp"
 #include "client/wrapped_input.hpp"
+#include "client/chat_text.hpp"
 #include "common/chat_extras.hpp"
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"
@@ -240,6 +241,82 @@ void TestChatRowsHeights() {
     RCHECK(rows[0].height == 40.0f && rows[1].height < 0.0f, "Leveza: reação nova só invalida a altura dela");
     rows.SetLayoutKey(700.0f, 16.0f);
     RCHECK(rows[0].height < 0.0f, "Leveza: mudar a largura invalida as alturas");
+}
+
+// Trechos em uma linha só: cada letra do estilo entre <> e o texto
+std::string DumpChatText(const std::string& t) {
+    std::string o;
+    for (const auto& s : ParseChatText(t)) {
+        if (s.type == ChatSegType::NewLine) { o += "/"; continue; }
+        if (s.type == ChatSegType::Quote) { o += "<Q>"; continue; }
+        o += "<";
+        if (s.style & kChatBold) o += "b";
+        if (s.style & kChatItalic) o += "i";
+        if (s.style & kChatStrike) o += "s";
+        if (s.style & kChatCode) o += "c";
+        if (s.style & kChatCodeBlock) o += "B";
+        if (s.style & kChatMention) o += "m";
+        if (s.style & kChatLink) o += "l";
+        if (s.style & kChatSpoiler) o += "S";
+        o += ">" + t.substr(s.begin, s.end - s.begin);
+    }
+    return o;
+}
+
+void TestChatTextParse() {
+    const auto is = [](const char* in, const char* want, const char* what) {
+        const std::string got = DumpChatText(in);
+        const std::string msg = std::string("Formatação: ") + what + (got == want ? "" : " (veio " + got + ")");
+        RCHECK(got == want, msg.c_str());
+    };
+    is("oi gente", "<>oi gente", "texto puro é um trecho só");
+    is("a **b** c", "<>a <b>b<> c", "negrito");
+    is("*oi* e ~~nao~~", "<i>oi<> e <s>nao", "itálico e riscado");
+    is("***tudo***", "<bi>tudo", "negrito com itálico");
+    is("**a *b* c**", "<b>a <bi>b<b> c", "itálico dentro do negrito");
+    is("2*3*4 e a * b * c", "<>2*3*4 e a * b * c", "conta de vezes não vira itálico");
+    is("**sem par", "<>**sem par", "marcador sem par fica como foi digitado");
+    is("`a *b* @c`", "<c>a *b* @c", "dentro do código nada é formatado");
+    is("```cpp\nint a;\n\n  b\n```", "<B>int a;\n\n  b", "bloco de código sem o nome da linguagem");
+    is("veja ```x``` ok", "<>veja <B>x<> ok", "bloco de código no meio da linha");
+    is("```", "<>```", "crases soltas");
+    is("> cita\nfora", "<Q><>cita/<>fora", "citação vale só na linha dela");
+    is(">:( e 3 > 2", "<>>:( e 3 > 2", "carinha e sinal de maior não viram citação");
+    is("oi @gab.", "<>oi <m>@gab<>.", "menção sem o ponto final");
+    is("**https://a.com/x_*y*** fim", "<bl>https://a.com/x_*y<b>*<> fim", "link dentro de negrito");
+    is("~~https://a.com~~", "<sl>https://a.com", "link riscado não leva os ~~");
+    is("||fim **x**|| oi", "<S>fim <bS>x<> oi", "formatação dentro do spoiler");
+    is("a |||| b", "<>a |||| b", "quatro barras não são spoiler");
+}
+
+void TestChatTextLayout() {
+    const ChatMeasure um = [](uint16_t, const char* b, const char* e) { return static_cast<float>(e - b); };
+    ChatTextMetrics m;
+    m.width = 10.0f;
+    m.font_size = 1.0f;
+    m.line_h = 2.0f;
+    m.pill_pad = 1.0f;
+    m.quote_indent = 2.0f;
+    m.block_pad = 1.0f;
+    const auto piece = [](const ChatTextLayout& l, size_t i) { return l.text.substr(l.runs[i].begin, l.runs[i].end - l.runs[i].begin); };
+    auto l = LayoutChatText("aaaa bbbb cccc", m, um);
+    RCHECK(l.runs.size() == 2 && piece(l, 0) == "aaaa bbbb" && piece(l, 1) == "cccc" && l.height == 4.0f,
+           "Texto: um trecho por linha da tela, sem o espaço da quebra");
+    l = LayoutChatText("aaaaaa **bbb**, c", m, um);
+    RCHECK(l.runs.size() == 3 && l.runs[1].y == 2.0f && l.runs[2].y == 2.0f && piece(l, 2) == ", c",
+           "Texto: a vírgula não se separa da palavra em negrito");
+    l = LayoutChatText("https://a.com/abcdefgh", m, um);
+    RCHECK(l.runs.size() == 3 && l.runs[2].link == 0 && l.links.size() == 1 && l.links[0] == "https://a.com/abcdefgh",
+           "Texto: link comprido quebra e continua sendo um link só");
+    l = LayoutChatText("> aa\n> bb\nc", m, um);
+    RCHECK(l.boxes.size() == 1 && l.boxes[0].y1 == 4.0f && l.runs[0].x == 2.0f && l.runs[2].x == 0.0f,
+           "Texto: citações seguidas ficam com uma barra só");
+    l = LayoutChatText("oi\n```\na\nb\n```", m, um);
+    RCHECK(l.boxes.size() == 1 && l.boxes[0].code && l.runs.size() == 3 && l.height == l.boxes[0].y1 + 0.5f,
+           "Texto: bloco de código no fim não deixa linha vazia embaixo");
+    l = LayoutChatText("@abc @abc", m, um);
+    RCHECK(l.runs.size() == 2 && l.runs[0].x == 1.0f && l.runs[1].y == 2.0f, "Texto: a folga da menção conta na quebra");
+    RCHECK(LayoutChatText("", m, um).height == 2.0f && LayoutChatText("a\n\nb", m, um).height == 6.0f, "Texto: linha vazia ocupa uma linha");
 }
 
 void TestWrapText() {
@@ -545,6 +622,8 @@ int RunRecursosTests() {
     TestInsertAtCursor();
     TestChatRowsSearch();
     TestChatRowsFacts();
+    TestChatTextParse();
+    TestChatTextLayout();
     TestWrapText();
     TestWrappedInput();
     TestChatRowsHeights();
