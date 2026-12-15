@@ -56,6 +56,14 @@ double ControlMessageCost(const std::string& type) {
     return 0.0;
 }
 
+// O PC manda o número do pedido de arquivo como texto; o app do Android, como número. Só o texto era aceito, e o pedido do
+// celular sumia sem resposta: não dava para mandar nem baixar arquivo. Volta sempre como texto (o Android entende os dois)
+std::string ClientReqId(const nlohmann::json& msg) {
+    const auto it = msg.find("client_req_id");
+    if (it == msg.end()) return {};
+    return it->is_string() ? it->get<std::string>() : it->is_number_integer() ? it->dump() : std::string{};
+}
+
 // Cada um destes vira aviso para todo mundo (ou quadro-chave no streamer) e eram de graça: alternar "falando" em loop
 // fazia a VM mandar milhares de avisos por segundo. Balde próprio: baixar histórico e imagens nunca atrapalha a call
 bool IsCallControlMessage(const std::string& type) {
@@ -73,49 +81,127 @@ constexpr size_t kMergeFramesUpTo = 16u * 1024u; // quadros de controle na fila 
 constexpr uint32_t kStateSyncMinGapMs = 150; // intervalo mínimo entre dois state_sync para todos
 constexpr uint32_t kBackupEveryMs = 10u * 60u * 1000u; // cópia .bak do último estado bom a cada 10 min
 
-// Lê um JSON do disco com cuidado: se o arquivo estiver corrompido, ele é renomeado para .corrupt-<ms>
-// (nunca é sobrescrito) e tenta-se o .bak (última cópia boa). Carregou o principal: ele vira o novo .bak.
-bool LoadJsonFileWithBackup(const std::string& path, const std::string& what,
-                            const std::function<bool(const nlohmann::json&)>& apply,
-                            const std::function<void(const std::string&)>& log) {
-    // 0 = não existe, 1 = carregou, -1 = inválido
-    auto try_file = [&](const std::string& p) -> int {
-        nlohmann::json root;
-        {
-            std::ifstream f(PathFromUtf8(p), std::ios::binary);
-            if (!f.is_open()) return 0;
-            try {
-                f >> root;
-            } catch (const std::exception& e) {
-                log("[Server] " + what + " ilegível (" + p + "): " + e.what());
-                return -1;
-            }
-        }
-        return apply(root) ? 1 : -1;
-    };
-    const std::string bak = path + ".bak";
-    const int main_r = try_file(path);
+// Monta o JSON até onde o arquivo estiver bom: o que veio antes do corte (ou do byte estragado) fica em raiz
+struct JsonSalvage : nlohmann::json_sax<nlohmann::json> {
+    using json = nlohmann::json;
+    json root;
+    std::vector<json*> open; // só o recipiente de cima cresce, então os ponteiros de baixo continuam valendo
+    std::string next_key;
+
+    json* Put(json v) {
+        if (open.empty()) { root = std::move(v); return &root; }
+        json& top = *open.back();
+        if (top.is_array()) { top.push_back(std::move(v)); return &top.back(); }
+        return &(top[next_key] = std::move(v));
+    }
+    bool null() override { Put(nullptr); return true; }
+    bool boolean(bool v) override { Put(v); return true; }
+    bool number_integer(number_integer_t v) override { Put(v); return true; }
+    bool number_unsigned(number_unsigned_t v) override { Put(v); return true; }
+    bool number_float(number_float_t v, const string_t&) override { Put(v); return true; }
+    bool string(string_t& v) override { Put(std::move(v)); return true; }
+    bool binary(binary_t&) override { return true; }
+    bool start_object(std::size_t) override { open.push_back(Put(json::object())); return true; }
+    bool key(string_t& v) override { next_key = std::move(v); return true; }
+    bool end_object() override { open.pop_back(); return true; }
+    bool start_array(std::size_t) override { open.push_back(Put(json::array())); return true; }
+    bool end_array() override { open.pop_back(); return true; }
+    bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception&) override { return false; }
+};
+
+// A cópia é feita ao lado e trocada no fim: disco cheio no meio não estraga a cópia boa que já existia
+void RefreshBackupCopy(const std::string& path) {
+    const auto bak = PathFromUtf8(path + ".bak"), tmp = PathFromUtf8(path + ".bak.tmp");
     std::error_code ec;
-    if (main_r == 1) {
-        std::filesystem::copy_file(PathFromUtf8(path), PathFromUtf8(bak),
-                                   std::filesystem::copy_options::overwrite_existing, ec);
-        return true;
+    if (std::filesystem::copy_file(PathFromUtf8(path), tmp, std::filesystem::copy_options::overwrite_existing, ec)) {
+        std::filesystem::rename(tmp, bak, ec);
     }
-    if (main_r < 0) {
-        const std::string dst = path + ".corrupt-" + std::to_string(NowEpochMs());
-        std::filesystem::rename(PathFromUtf8(path), PathFromUtf8(dst), ec);
-        if (ec) {
-            std::error_code ec2;
-            std::filesystem::copy_file(PathFromUtf8(path), PathFromUtf8(dst), ec2);
+    if (ec) std::filesystem::remove(tmp, ec);
+}
+
+// Contador salvo (próximo id). Os ids carregados corrigem o valor se ele faltar ou vier estragado
+uint64_t SavedCounter(const nlohmann::json& root, const char* key, bool salvage) {
+    const auto it = root.find(key);
+    if (it == root.end() || (salvage && !it->is_number_unsigned())) return 1;
+    return std::max<uint64_t>(1, it->get<uint64_t>());
+}
+
+enum class JsonLoad {
+    None,      // não havia nada que desse para usar
+    Intact,    // o arquivo principal abriu inteiro
+    Recovered, // veio da cópia de segurança ou foi salvo em parte: pode faltar coisa
+};
+
+// Lê um JSON do disco com cuidado. Arquivo inteiro: vira o novo .bak. Estragado: os dois arquivos são guardados como
+// .corrupt-<ms> (nunca são sobrescritos) e vale, nesta ordem, o .bak inteiro, o que der para salvar do principal e o que
+// der para salvar do .bak. apply(root, true) pula só os itens ruins e devolve false se não sobrou nada
+JsonLoad LoadJsonFileWithBackup(const std::string& path, const std::string& what,
+                                const std::function<bool(const nlohmann::json&, bool)>& apply,
+                                const std::function<void(const std::string&)>& log) {
+    const std::string bak = path + ".bak";
+    auto exists = [](const std::string& p) {
+        std::error_code ec;
+        return std::filesystem::exists(PathFromUtf8(p), ec) || ec;
+    };
+    auto load_whole = [&](const std::string& p) {
+        std::ifstream f(PathFromUtf8(p), std::ios::binary);
+        // Antivírus ou uma cópia em andamento pode segurar o arquivo por instantes
+        for (int i = 0; i < 10 && !f.is_open(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            f.clear();
+            f.open(PathFromUtf8(p), std::ios::binary);
         }
-        log("[Server] ATENÇÃO: " + what + " corrompido. O arquivo original foi guardado em " + dst);
+        if (!f.is_open()) {
+            log("[Server] " + what + ": o arquivo existe, mas não abre (dono ou permissão?): " + p);
+            return false;
+        }
+        nlohmann::json root;
+        try {
+            f >> root;
+        } catch (const std::exception& e) {
+            log("[Server] " + what + " ilegível (" + p + "): " + e.what());
+            return false;
+        }
+        return apply(root, false);
+    };
+    auto load_part = [&](const std::string& p) {
+        std::ifstream f(PathFromUtf8(p), std::ios::binary);
+        if (!f.is_open()) return false;
+        JsonSalvage s;
+        nlohmann::json::sax_parse(f, &s);
+        return apply(s.root, true);
+    };
+
+    const bool has_main = exists(path), has_bak = exists(bak);
+    if (has_main && load_whole(path)) {
+        RefreshBackupCopy(path);
+        return JsonLoad::Intact;
     }
-    if (try_file(bak) == 1) {
-        log("[Server] " + what + " restaurado da cópia de segurança " + bak);
-        return true;
+    if (!has_main && !has_bak) return JsonLoad::None;
+
+    const std::string stamp = ".corrupt-" + std::to_string(NowEpochMs());
+    std::string kept = path;
+    std::error_code ec;
+    if (has_main) {
+        std::filesystem::rename(PathFromUtf8(path), PathFromUtf8(path + stamp), ec);
+        if (!ec) kept = path + stamp;
+        else std::filesystem::copy_file(PathFromUtf8(path), PathFromUtf8(path + stamp), ec);
+        log("[Server] ATENÇÃO: " + what + " corrompido. O arquivo original foi guardado em " + path + stamp);
     }
-    if (main_r < 0) log("[Server] Sem cópia de segurança válida de " + what + "; começando vazio.");
-    return false;
+    if (has_bak) {
+        if (load_whole(bak)) {
+            log("[Server] " + what + " restaurado da cópia de segurança " + bak);
+            return JsonLoad::Recovered;
+        }
+        std::filesystem::copy_file(PathFromUtf8(bak), PathFromUtf8(bak + stamp), ec); // o .bak será renovado daqui a pouco
+    }
+    for (const std::string& p : {kept, bak}) {
+        if (!load_part(p)) continue;
+        log("[Server] ATENÇÃO: " + what + " recuperado só em parte de " + p);
+        return JsonLoad::Recovered;
+    }
+    log("[Server] Sem cópia de segurança válida de " + what + "; começando vazio.");
+    return JsonLoad::None;
 }
 
 bool SameFileContent(const std::filesystem::path& a, const std::filesystem::path& b) {
@@ -418,18 +504,19 @@ std::string VeloxServer::MakeUniqueHandleLocked(const std::string& base) const {
 void VeloxServer::LoadAccounts() {
     if (accounts_file_.empty()) return;
     LoadJsonFileWithBackup(accounts_file_, "Arquivo de contas",
-                           [this](const nlohmann::json& root) { return ApplyAccountsJson(root); },
+                           [this](const nlohmann::json& root, bool salvage) { return ApplyAccountsJson(root, salvage); },
                            [this](const std::string& m) { Log(m); });
 }
 
-bool VeloxServer::ApplyAccountsJson(const nlohmann::json& root) {
+bool VeloxServer::ApplyAccountsJson(const nlohmann::json& root, bool salvage) {
     std::lock_guard<std::mutex> lk(state_mtx_);
     try {
         if (!root.is_object()) throw std::runtime_error("o conteúdo não é um objeto JSON");
-        next_account_id_ = std::max<uint64_t>(1, root.value("next_account_id", uint64_t{1}));
+        if (!root.contains("accounts") || !root["accounts"].is_array()) throw std::runtime_error("sem a lista de contas");
+        next_account_id_ = SavedCounter(root, "next_account_id", salvage);
         accounts_.clear();
-        if (root.contains("accounts") && root["accounts"].is_array()) {
-            for (const auto& aj : root["accounts"]) {
+        {
+            for (const auto& aj : root["accounts"]) try {
                 StoredAccount a;
                 a.id = aj.value("id", uint64_t{0});
                 if (a.id == 0) continue;
@@ -461,9 +548,11 @@ bool VeloxServer::ApplyAccountsJson(const nlohmann::json& root) {
                 }
                 next_account_id_ = std::max(next_account_id_, a.id + 1);
                 accounts_[a.id] = std::move(a);
+            } catch (const std::exception&) {
+                if (!salvage) throw;
             }
         }
-        return true;
+        return !salvage || !accounts_.empty();
     } catch (const std::exception& e) {
         accounts_.clear();
         next_account_id_ = 1;
@@ -546,9 +635,7 @@ bool VeloxServer::WriteAccountsFileToDisk(const std::string& payload) {
     if (now_ms - last_accounts_backup_ms_ >= kBackupEveryMs) {
         // O arquivo atual foi gravado por nós (é bom): vira a cópia de segurança antes de ser trocado
         last_accounts_backup_ms_ = now_ms;
-        std::error_code ec;
-        std::filesystem::copy_file(PathFromUtf8(accounts_file_), PathFromUtf8(accounts_file_ + ".bak"),
-                                   std::filesystem::copy_options::overwrite_existing, ec);
+        RefreshBackupCopy(accounts_file_);
     }
     if (WriteFileAtomicUtf8(accounts_file_, payload)) {
         saved_accounts_ = {payload.size(), std::hash<std::string>{}(payload)};
@@ -843,8 +930,20 @@ void VeloxServer::CreateDefaultGuildIfEmptyLocked(uint32_t accent_color, bool en
 bool VeloxServer::LoadState() {
     if (state_file_.empty()) return false;
     return LoadJsonFileWithBackup(state_file_, "Estado do servidor",
-                                  [this](const nlohmann::json& root) { return ApplyStateJson(root); },
-                                  [this](const std::string& m) { Log(m); });
+                                  [this](const nlohmann::json& root, bool salvage) { return ApplyStateJson(root, salvage); },
+                                  [this](const std::string& m) { Log(m); }) == JsonLoad::Intact;
+}
+
+bool VeloxServer::HasCorruptCopy(const std::string& state_file) {
+    const std::filesystem::path p = PathFromUtf8(state_file);
+    const std::string prefix = p.filename().string();
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(p.has_parent_path() ? p.parent_path() : std::filesystem::path("."), ec), end;
+         !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.rfind(prefix + ".corrupt-", 0) == 0 || name.rfind(prefix + ".bak.corrupt-", 0) == 0) return true;
+    }
+    return static_cast<bool>(ec); // pasta que não abre: na dúvida, é como se houvesse
 }
 
 size_t VeloxServer::CleanupOrphanUploads(const std::string& dir_utf8, const std::unordered_set<std::string>* known_ids) {
@@ -878,18 +977,35 @@ size_t VeloxServer::CleanupOrphanUploads(const std::string& dir_utf8, const std:
     return removed;
 }
 
-bool VeloxServer::ApplyStateJson(const nlohmann::json& root) {
+std::unordered_set<std::string> VeloxServer::KnownUploadsLocked(bool state_intact) {
+    std::unordered_set<std::string> ids;
+    // Estado que veio da cópia ou foi salvo em parte pode não conhecer arquivos que ainda serão recuperados à mão a
+    // partir do .corrupt-*: enquanto ele existir, nenhum arquivo é tratado como abandonado
+    if (!state_intact || HasCorruptCopy(state_file_)) return ids;
+    for (const auto& [fid, rec] : stored_files_) {
+        ids.insert(fid);
+        ids.insert(PathFromUtf8(rec.disk_path).stem().string());
+    }
+    for (const auto& [cid, dq] : channel_messages_) {
+        for (const auto& m : dq) for (const auto& att : m.attachments) ids.insert(att.file_id);
+    }
+    return ids;
+}
+
+bool VeloxServer::ApplyStateJson(const nlohmann::json& root, bool salvage) {
     std::lock_guard<std::mutex> lk(state_mtx_);
     try {
         if (!root.is_object()) throw std::runtime_error("o conteúdo não é um objeto JSON");
-        next_guild_id_ = std::max<uint64_t>(1, root.value("next_guild_id", uint64_t{1}));
-        next_channel_id_ = std::max<uint64_t>(1, root.value("next_channel_id", uint64_t{1}));
-        next_role_id_ = std::max<uint64_t>(1, root.value("next_role_id", uint64_t{1}));
-        next_message_id_ = std::max<uint64_t>(1, root.value("next_message_id", uint64_t{1}));
+        // Um estado de verdade sempre tem a lista de grupos: sem ela, aceitar o arquivo apagaria tudo na próxima gravação
+        if (!root.contains("guilds") || !root["guilds"].is_array()) throw std::runtime_error("sem a lista de grupos");
+        next_guild_id_ = SavedCounter(root, "next_guild_id", salvage);
+        next_channel_id_ = SavedCounter(root, "next_channel_id", salvage);
+        next_role_id_ = SavedCounter(root, "next_role_id", salvage);
+        next_message_id_ = SavedCounter(root, "next_message_id", salvage);
 
         guilds_.clear();
-        if (root.contains("guilds") && root["guilds"].is_array()) {
-            for (const auto& gj : root["guilds"]) {
+        {
+            for (const auto& gj : root["guilds"]) try {
                 StoredGuild sg;
                 sg.info = gj.at("info").get<GuildInfo>();
                 sg.open_to_all = gj.value("open_to_all", true);
@@ -904,6 +1020,7 @@ bool VeloxServer::ApplyStateJson(const nlohmann::json& root) {
                     }
                 }
                 PruneAllowedUsernames(sg);
+                if (salvage && sg.info.id == 0) continue; // cortado antes do número do grupo
                 next_guild_id_ = std::max(next_guild_id_, sg.info.id + 1);
                 for (const auto& ch : sg.info.channels) {
                     next_channel_id_ = std::max(next_channel_id_, ch.id + 1);
@@ -945,25 +1062,32 @@ bool VeloxServer::ApplyStateJson(const nlohmann::json& root) {
                     }
                 }
                 guilds_[sg.info.id] = std::move(sg);
+            } catch (const std::exception&) {
+                if (!salvage) throw;
             }
         }
 
         channel_messages_.clear();
         if (root.contains("messages") && root["messages"].is_object()) {
-            for (auto it = root["messages"].begin(); it != root["messages"].end(); ++it) {
+            for (auto it = root["messages"].begin(); it != root["messages"].end(); ++it) try {
                 uint64_t cid = std::stoull(it.key());
                 auto& dq = channel_messages_[cid];
-                for (const auto& mj : it.value()) {
+                for (const auto& mj : it.value()) try {
                     ChatMessage m = mj.get<ChatMessage>();
+                    if (salvage && m.id == 0) continue;
                     next_message_id_ = std::max(next_message_id_, m.id + 1);
                     dq.push_back(std::move(m));
+                } catch (const std::exception&) {
+                    if (!salvage) throw;
                 }
+            } catch (const std::exception&) {
+                if (!salvage) throw;
             }
         }
 
         stored_files_.clear();
         if (root.contains("stored_files") && root["stored_files"].is_array()) {
-            for (const auto& fj : root["stored_files"]) {
+            for (const auto& fj : root["stored_files"]) try {
                 StoredFileRecord rec{};
                 rec.file_id = fj.value("file_id", std::string{});
                 rec.guild_id = fj.value("guild_id", uint64_t{0});
@@ -979,6 +1103,8 @@ bool VeloxServer::ApplyStateJson(const nlohmann::json& root) {
                 if (!rec.file_id.empty() && !rec.disk_path.empty()) {
                     stored_files_[rec.file_id] = std::move(rec);
                 }
+            } catch (const std::exception&) {
+                if (!salvage) throw;
             }
         }
 
@@ -994,7 +1120,7 @@ bool VeloxServer::ApplyStateJson(const nlohmann::json& root) {
         for (auto& [cid, dq] : channel_messages_) {
             if (dq.size() > kMaxMessagesPerChannel) EvictOverflowMessagesLocked(cid);
         }
-        return true;
+        return !salvage || !guilds_.empty();
     } catch (const std::exception& e) {
         guilds_.clear();
         channel_messages_.clear();
@@ -1003,6 +1129,73 @@ bool VeloxServer::ApplyStateJson(const nlohmann::json& root) {
         Log(std::string("[Server] Estado salvo inválido: ") + e.what());
         return false;
     }
+}
+
+// UTF-8 inválido vira U+FFFD em vez de lançar exceção (senão o estado nunca mais seria salvo)
+static std::string DumpCompact(const nlohmann::json& j) {
+    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
+static void AppendJsonString(std::string& out, const std::string& s) {
+    for (const unsigned char c : s) {
+        if (c < 0x20 || c > 0x7E || c == '"' || c == '\\') { // acento, emoji, aspas: a biblioteca cuida do escape
+            out += DumpCompact(s);
+            return;
+        }
+    }
+    out += '"';
+    out += s;
+    out += '"';
+}
+
+void AppendChatMessageJson(std::string& out, const ChatMessage& m) {
+    const auto num = [&out](const char* key, auto v) { out += key; out += std::to_string(v); };
+    const auto str = [&out](const char* key, const std::string& v) { out += key; AppendJsonString(out, v); };
+    const auto flag = [&out](const char* key, bool v) { out += key; out += v ? "true" : "false"; };
+    // Campos em ordem alfabética, como a biblioteca grava
+    out += "{\"attachments\":";
+    out += m.attachments.empty() ? "[]" : DumpCompact(m.attachments);
+    num(",\"author_account_id\":", m.author_account_id);
+    num(",\"author_color\":", m.author_color);
+    num(",\"author_id\":", m.author_id);
+    str(",\"author_name\":", m.author_name);
+    num(",\"channel_id\":", m.channel_id);
+    str(",\"content\":", m.content);
+    flag(",\"edited\":", m.edited);
+    num(",\"id\":", m.id);
+    flag(",\"is_system\":", m.is_system);
+    flag(",\"pinned\":", m.pinned);
+    out += ",\"reactions\":";
+    out += m.reactions.empty() ? "[]" : DumpCompact(m.reactions);
+    str(",\"reply_author\":", m.reply_author);
+    str(",\"reply_preview\":", m.reply_preview);
+    num(",\"reply_to_id\":", m.reply_to_id);
+    num(",\"timestamp_ms\":", m.timestamp_ms);
+    out += '}';
+}
+
+std::string VeloxServer::BuildStateTextLocked() const {
+    // As mensagens são quase o arquivo todo e vão direto para o texto: montar a árvore JSON de milhares delas a cada
+    // gravação segurava state_mtx_ (chat e controle parados) e ocupava dezenas de MB por alguns instantes
+    std::string out = DumpCompact(BuildStateJsonLocked());
+    out.pop_back(); // reabre o objeto para a última chave
+    out.reserve(last_state_bytes_ + last_state_bytes_ / 16 + 4096);
+    out += ",\"messages\":{";
+    bool first_channel = true;
+    for (const auto& [cid, dq] : channel_messages_) {
+        if (!first_channel) out += ',';
+        first_channel = false;
+        out += '"' + std::to_string(cid) + "\":[";
+        for (const auto& m : dq) {
+            AppendChatMessageJson(out, m);
+            out += ',';
+        }
+        if (!dq.empty()) out.pop_back();
+        out += ']';
+    }
+    out += "}}";
+    last_state_bytes_ = out.size();
+    return out;
 }
 
 nlohmann::json VeloxServer::BuildStateJsonLocked() const {
@@ -1022,14 +1215,6 @@ nlohmann::json VeloxServer::BuildStateJsonLocked() const {
         garr.push_back(std::move(item));
     }
     root["guilds"] = std::move(garr);
-
-    nlohmann::json msgs = nlohmann::json::object();
-    for (const auto& [cid, dq] : channel_messages_) {
-        nlohmann::json arr = nlohmann::json::array();
-        for (const auto& m : dq) arr.push_back(m);
-        msgs[std::to_string(cid)] = std::move(arr);
-    }
-    root["messages"] = std::move(msgs);
 
     nlohmann::json farr = nlohmann::json::array();
     for (const auto& [fid, rec] : stored_files_) {
@@ -1057,12 +1242,6 @@ nlohmann::json VeloxServer::BuildStateJsonLocked() const {
     return root;
 }
 
-std::string VeloxServer::DumpStateJson(const nlohmann::json& root) {
-    // JSON compacto corta ~40% do tamanho do arquivo de estado e da CPU de serialização em relação a dump(2).
-    // UTF-8 inválido vira U+FFFD em vez de lançar exceção (senão o estado nunca mais seria salvo)
-    return root.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-}
-
 void VeloxServer::SaveStateLocked() {
     // Não grava aqui dentro da trava: pede a gravação logo (sem o atraso de 1,5 s); a thread de manutenção
     // serializa rapidinho na trava e grava no disco fora dela (FlushDeferredStateIfNeeded)
@@ -1075,7 +1254,7 @@ void VeloxServer::SaveStateNowLocked() {
     // Gravação síncrona: só na subida e no desligamento
     if (state_file_.empty()) return;
     try {
-        std::string payload = DumpStateJson(BuildStateJsonLocked());
+        std::string payload = BuildStateTextLocked();
         state_dirty_ = false;
         state_flush_asap_ = false;
         if (!WriteStateFileToDisk(state_file_, payload)) {
@@ -1094,9 +1273,7 @@ bool VeloxServer::WriteStateFileToDisk(const std::string& path, const std::strin
     if (now_ms - last_state_backup_ms_ >= kBackupEveryMs) {
         // O arquivo atual foi gravado por nós (é bom): vira a cópia de segurança antes de ser trocado
         last_state_backup_ms_ = now_ms;
-        std::error_code ec;
-        std::filesystem::copy_file(PathFromUtf8(path), PathFromUtf8(path + ".bak"),
-                                   std::filesystem::copy_options::overwrite_existing, ec);
+        RefreshBackupCopy(path);
     }
     const bool ok = WriteFileAtomicUtf8(path, payload);
     saved_state_ = ok ? SavedFileMark{payload.size(), std::hash<std::string>{}(payload)} : SavedFileMark{};
@@ -1113,15 +1290,15 @@ void VeloxServer::MarkStateDirtyLocked() {
 
 void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
     if (state_file_.empty()) return;
-    nlohmann::json root;
-    std::string target_file;
+    std::string payload, target_file;
+    uint32_t t0 = 0;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         if (!state_dirty_) return;
-        const uint32_t now_ms = NowSteadyMs();
+        const uint32_t now_ms = t0 = NowSteadyMs();
         if (!force && !state_flush_asap_ && (now_ms - state_dirty_since_ms_) < state_flush_gap_ms_) return;
         try {
-            root = BuildStateJsonLocked();
+            payload = BuildStateTextLocked();
             target_file = state_file_;
             state_dirty_ = false;
             state_flush_asap_ = false;
@@ -1133,16 +1310,8 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
             return;
         }
     }
-    const uint32_t t0 = NowSteadyMs();
-    // Vira texto e vai para o disco totalmente FORA de state_mtx_ para chat e controle nunca travarem!
-    std::string payload;
-    try {
-        payload = DumpStateJson(root);
-    } catch (const std::exception&) {
-        payload.clear(); // sem memória agora: continua sujo e tenta de novo, sem derrubar o servidor
-    }
-    root = nullptr; // a árvore ocupa várias vezes o tamanho do texto: solta antes de gravar
-    if (payload.empty() || !WriteStateFileToDisk(target_file, payload)) {
+    // O disco fica totalmente FORA de state_mtx_ para chat e controle nunca travarem!
+    if (!WriteStateFileToDisk(target_file, payload)) {
         std::lock_guard<std::mutex> lk(state_mtx_);
         MarkStateDirtyLocked(); // continua sujo: tenta de novo daqui a 1,5 s
         if (ShouldNotifyLegacyClient("log:state-write", 60u * 1000u)) {
@@ -1150,10 +1319,12 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
         }
     }
     // O arquivo tem o histórico inteiro e era regravado a cada 1,5 s de conversa. A espera passa a ser 20x o que a
-    // gravação custou (no máximo 10 s): ela nunca ocupa mais que ~5% do tempo. Desligar o servidor grava na hora
+    // gravação custou (ela nunca ocupa mais que ~5% do tempo) ou o tamanho a 400 KB/s, o que for maior, até 10 s.
+    // Uma queda feia perde no máximo essa espera; desligar o servidor grava na hora
     const uint32_t cost_ms = NowSteadyMs() - t0;
+    const uint32_t size_ms = static_cast<uint32_t>(std::min<size_t>(payload.size() / 400u, 10000u));
     std::lock_guard<std::mutex> lk(state_mtx_);
-    state_flush_gap_ms_ = std::clamp<uint32_t>(cost_ms * 20u, 1500u, 10000u);
+    state_flush_gap_ms_ = std::clamp<uint32_t>(std::max(cost_ms * 20u, size_ms), 1500u, 10000u);
 }
 
 void VeloxServer::StoreMediaBlobLocked(const std::string& hash, std::string data_b64) {
@@ -1605,16 +1776,11 @@ bool VeloxServer::Start(uint16_t port, const std::string& state_file, const std:
     }
     if (!start_empty) {
         LoadAccounts();
-        const bool loaded = LoadState();
+        const bool intact = LoadState();
         std::lock_guard<std::mutex> lk(state_mtx_);
         {
-            // No PC a pasta de arquivos é dividida entre servidores com estados diferentes: lá só saem os .part
-            std::unordered_set<std::string> ids;
-#ifndef _WIN32
-            if (loaded) for (const auto& [fid, rec] : stored_files_) ids.insert(fid);
-#endif
-            (void)loaded;
-            const size_t n = CleanupOrphanUploads(GetServerFilesDirUtf8(), ids.empty() ? nullptr : &ids);
+            const auto ids = KnownUploadsLocked(intact);
+            const size_t n = CleanupOrphanUploads(GetServerFilesDirUtf8(), own_files_dir_ && !ids.empty() ? &ids : nullptr);
             if (n > 0) Log("[Server] " + std::to_string(n) + " arquivo(s) abandonado(s) apagado(s) do disco.");
         }
         CreateDefaultGuildIfEmptyLocked(default_accent_color, ensure_named_guild);
@@ -2985,9 +3151,10 @@ void VeloxServer::ClientLoop(std::shared_ptr<ClientSession> session) {
     session->rate_last_ms = NowSteadyMs();
     while (running_.load() && session->alive.load()) {
         nlohmann::json msg;
-        // Mensagem, queda e desligamento acordam na hora; o tempo só serve para o prazo de login. Com 150 ms, cada
-        // pessoa parada acordava a CPU da VM ~7 vezes por segundo
-        int r = session->tcp.RecvJsonFrame(msg, session->greeted ? 2000 : 250);
+        // Não aumentar: com a máquina sem CPU, quem dorme muito entra no fim da fila quando a mensagem chega. Medido com
+        // o núcleo tomado por 2 a 6 s: 1 resposta atrasada (> 3 s) em 130 rodadas com 150 ms, 7 em 70 com 500 ms e 23 em
+        // 126 com 2 s. Os ~7 despertares por segundo por pessoa custam bem menos que isso
+        int r = session->tcp.RecvJsonFrame(msg, 150);
         if (r == 0) {
             // Conectou e não mandou hello/login em 20 s: cai (não segura vaga de conexão)
             if (!session->greeted && static_cast<int32_t>(NowSteadyMs() - login_deadline_ms) >= 0) break;
@@ -4723,7 +4890,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     }
 
     if (type == "file_upload_init") {
-        std::string req_id = msg.value("client_req_id", std::string{});
+        std::string req_id = ClientReqId(msg);
         uint64_t gid = msg.value("guild_id", uint64_t{0});
         uint64_t cid = msg.value("channel_id", uint64_t{0});
         uint64_t size_bytes = msg.value("size_bytes", uint64_t{0});
@@ -4824,7 +4991,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     }
 
     if (type == "file_download_init") {
-        std::string req_id = msg.value("client_req_id", std::string{});
+        std::string req_id = ClientReqId(msg);
         std::string file_id = SanitizeMediaHash(msg.value("file_id", std::string{}));
 
         auto fail = [&](const std::string& err) {
@@ -5681,8 +5848,18 @@ void VeloxServer::UdpLoop() {
     }
     uint32_t last_maint_ms = NowSteadyMs();
     bool punching = false;
+    // Sem CPU (a VM congela por segundos) os pacotes esperam nos 8 MB do socket e eram repassados mesmo velhos: medido
+    // com 1/8 de núcleo, a voz chegava com até 40 s de atraso e nunca alcançava o presente. Enquanto a fila não esvazia,
+    // o mais velho dela não passa de now - drained_ms: o vídeo atrasado (os pacotes grandes, que custam quase toda a
+    // CPU) sai primeiro para a voz continuar, e passando do segundo limite sai tudo. Túnel e handshake nunca saem
+    constexpr uint32_t kLateVideoMs = 400, kLateAllMs = 1500;
+    constexpr size_t kVideoSizedPacket = 600; // voz e áudio da transmissão ficam abaixo disso
+    uint32_t drained_ms = last_maint_ms, dropped = 0, dropped_log_ms = last_maint_ms - 60000u;
 
     while (running_.load()) {
+        if (const uint32_t stall = udp_stall_ms_.exchange(0); stall != 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(stall));
+        }
         // Pacote que chega acorda a thread na hora; o tempo só vale para a manutenção (abrir NAT pede rajadas rápidas).
         // Sem ninguém falando eram 50 voltas por segundo à toa
         int got = udp_socket_.RecvBatch(slots, kBatch, punching ? 20 : 150);
@@ -5753,8 +5930,20 @@ void VeloxServer::UdpLoop() {
             for (auto& db : dead_bridges) if (db) db->Stop();
         }
 
+        const uint32_t late_ms = now_ms - drained_ms;
+        if (got < kBatch) drained_ms = now_ms;
+        if (dropped != 0 && now_ms - dropped_log_ms >= 60000u) {
+            dropped_log_ms = now_ms;
+            Log("[SFU] Servidor sem CPU: " + std::to_string(dropped) + " pacote(s) atrasado(s) de voz/vídeo descartado(s).");
+            dropped = 0;
+        }
         if (got <= 0) continue;
         for (int i = 0; i < got; ++i) {
+            if (got == kBatch && late_ms >= kLateVideoMs && (late_ms >= kLateAllMs || slots[i].len >= kVideoSizedPacket) &&
+                UdpCipher::IsEnvelope(slots[i].data, slots[i].len)) {
+                ++dropped;
+                continue;
+            }
             if (slots[i].len > 0) {
                 HandleIncomingUdpDatagram(slots[i].data, slots[i].len, slots[i].from);
             }

@@ -35,6 +35,9 @@ struct ServerStats {
     uint64_t udp_bytes_relayed = 0;
 };
 
+// Acrescenta a mensagem em JSON, igual byte a byte ao que nlohmann::json(m).dump() daria, sem montar a árvore
+void AppendChatMessageJson(std::string& out, const ChatMessage& m);
+
 class VeloxServer {
 public:
     VeloxServer();
@@ -87,11 +90,13 @@ public:
     std::string TlsPin() const { return tls_pin_; }
     // SÓ para os testes automatizados: permite sessões sem login (em produção fica sempre desligado)
     void SetAllowGuestsForTesting(bool allow) { allow_guests_for_testing_ = allow; }
+    void SetOwnFilesDirForTesting(bool own) { own_files_dir_ = own; }
     // Apaga da pasta de arquivos os envios interrompidos (.part parado há 1 h) e, se known_ids vier, os .bin que nenhuma
     // mensagem usa há mais de 7 dias. Só mexe em nomes gerados pelo servidor. Devolve quantos apagou
     static size_t CleanupOrphanUploads(const std::string& dir_utf8, const std::unordered_set<std::string>* known_ids);
     // Token do Supabase que nem vale a pena consultar: não tem o formato de um JWT ou já venceu (2 min de tolerância)
     static bool IsHopelessSupabaseToken(const std::string& token, uint64_t now_ms);
+    void StallUdpForTesting(uint32_t ms) { udp_stall_ms_.store(ms); } // a thread do UDP para uma vez, como a VM sem CPU
     void SetUdpSilenceForTesting(uint32_t ms) { udp_silence_ms_.store(ms); }
     ServerStats GetStats() const;
     size_t MediaBlobsBytes() const;
@@ -351,10 +356,18 @@ private:
     size_t CountPendingTransfersLocked(uint32_t peer_id, bool uploads);
     static constexpr size_t kMaxPendingUploadsPerSession = 16;
     static constexpr size_t kMaxPendingDownloadsPerSession = 32;
-    bool LoadState(); // true = carregou do arquivo (ou da cópia de segurança)
-    bool ApplyStateJson(const nlohmann::json& root);
-    nlohmann::json BuildStateJsonLocked() const;
-    static std::string DumpStateJson(const nlohmann::json& root);
+    // No PC a pasta de arquivos é dividida entre servidores com estados diferentes: lá só saem os .part
+#ifdef _WIN32
+    bool own_files_dir_ = false;
+#else
+    bool own_files_dir_ = true;
+#endif
+    bool LoadState(); // true = o arquivo principal abriu inteiro
+    bool ApplyStateJson(const nlohmann::json& root, bool salvage); // salvage = pula só os itens ruins
+    std::unordered_set<std::string> KnownUploadsLocked(bool state_intact); // vazio = não dá para saber o que é abandonado
+    static bool HasCorruptCopy(const std::string& state_file);
+    nlohmann::json BuildStateJsonLocked() const; // tudo menos as mensagens
+    std::string BuildStateTextLocked() const;    // o arquivo de estado inteiro, já como texto
     // Pede a gravação do estado logo (feita fora da trava pela thread de manutenção)
     void SaveStateLocked();
     void SaveStateNowLocked(); // síncrona: subida e desligamento
@@ -363,7 +376,7 @@ private:
     void FlushDeferredStateIfNeeded(bool force = false);
     void StoreMediaBlobLocked(const std::string& hash, std::string data_b64);
     void LoadAccounts();
-    bool ApplyAccountsJson(const nlohmann::json& root);
+    bool ApplyAccountsJson(const nlohmann::json& root, bool salvage);
     void SaveAccountsLocked();
     void FlushAccountsIfNeeded();
     std::string BuildAccountsJsonLocked();
@@ -527,6 +540,8 @@ private:
     uint32_t last_accounts_fail_ms_ = 0;
     bool state_flush_asap_ = false;           // alguém pediu gravação "já" (SaveStateLocked)
     uint32_t state_dirty_since_ms_ = 0;
+    std::atomic<uint32_t> udp_stall_ms_{0};
+    mutable size_t last_state_bytes_ = 0;     // tamanho do último estado montado: reserva o texto de uma vez
     uint32_t state_flush_gap_ms_ = 1500;      // espera antes de gravar o chat; cresce quando a gravação fica cara
     // O que está no disco agora (tamanho e hash): conteúdo igual não é gravado de novo. Protegidos por disk_io_mtx_
     struct SavedFileMark { size_t size = 0; size_t hash = 0; };

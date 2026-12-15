@@ -55,6 +55,7 @@ void VeloxServer::EnsureSoundboardLoadedLocked() {
     soundboard_.clear();
     std::ifstream f(PathFromUtf8(state_file_ + ".soundboard.json"), std::ios::binary);
     if (!f.is_open()) return;
+    bool bad = false;
     try {
         nlohmann::json j;
         f >> j;
@@ -63,15 +64,23 @@ void VeloxServer::EnsureSoundboardLoadedLocked() {
                 const uint64_t gid = std::strtoull(it.key().c_str(), nullptr, 10);
                 if (gid == 0 || !it.value().is_array()) continue;
                 auto& vec = soundboard_[gid];
-                for (const auto& sj : it.value()) {
+                for (const auto& sj : it.value()) try {
                     SoundboardSoundInfo si = sj.get<SoundboardSoundInfo>();
                     if (IsHexId(si.id)) vec.push_back(std::move(si));
+                } catch (const std::exception&) {
+                    bad = true; // um item ruim não leva os outros sons junto
                 }
             }
         }
     } catch (...) {
         Log("[Soundboard] Índice corrompido; começando vazio.");
         soundboard_.clear();
+        bad = true;
+    }
+    if (bad) { // a próxima gravação trocaria o arquivo: o original fica guardado para dar para recuperar
+        std::error_code ec;
+        std::filesystem::copy_file(PathFromUtf8(state_file_ + ".soundboard.json"),
+                                   PathFromUtf8(state_file_ + ".soundboard.json.corrupt-" + std::to_string(NowEpochMs())), ec);
     }
 }
 

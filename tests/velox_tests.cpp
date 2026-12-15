@@ -7136,6 +7136,443 @@ void TestServerLeveza() {
     cleanup();
 }
 
+// ---------------------------------------------------------------------------------------------
+// Estado salvo: ida e volta com a 1.8.1 e arquivo estragado (--server-estado-only)
+
+static nlohmann::json LeJsonDoTeste(const std::string& path) {
+    std::ifstream f(PathFromUtf8(path), std::ios::binary);
+    nlohmann::json j = nlohmann::json::parse(f, nullptr, false);
+    // A ordem dos grupos, dos arquivos e de quem pode entrar varia no disco (mapa sem ordem); o que importa é o conteúdo
+    if (j.is_object() && j.contains("guilds")) for (auto& g : j["guilds"]) std::sort(g["allowed_accounts"].begin(), g["allowed_accounts"].end());
+    if (j.is_object()) for (const char* k : {"guilds", "stored_files", "accounts"}) {
+        if (j.contains(k) && j[k].is_array()) std::sort(j[k].begin(), j[k].end(), [](const auto& a, const auto& b) { return a.dump() < b.dump(); });
+    }
+    return j;
+}
+static std::string LeTextoDoTeste(const std::string& path) {
+    std::ifstream f(PathFromUtf8(path), std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+void TestServerEstado() {
+    std::printf("\n=== Estado salvo: volta para a 1.8.1 e arquivo estragado ===\n");
+    namespace fs = std::filesystem;
+    WinsockGuard wsa;
+    {
+        // A mensagem é escrita à mão no arquivo de estado: tem que sair igual à da biblioteca. Campo novo em ChatMessage
+        // que não entrar em AppendChatMessageJson cai aqui (os campos vêm do JSON gravado pela 1.8.1 e dos casos abaixo)
+        std::vector<ChatMessage> casos(4);
+        casos[1].id = UINT64_MAX;
+        casos[1].channel_id = 7;
+        casos[1].author_account_id = 1ull << 60;
+        casos[1].author_color = 0xFFFFFF;
+        casos[1].author_name = "Jo\xC3\xA3o";
+        casos[1].content = "aspas \" barra \\ linha\n tab\t nulo" + std::string(1, '\0') + " \x7F emoji \xF0\x9F\x98\x80";
+        casos[1].timestamp_ms = -5;
+        casos[1].is_system = casos[1].edited = casos[1].pinned = true;
+        casos[2].content = "utf-8 ruim \xC3\x28 \xFF";
+        casos[2].reply_to_id = 9;
+        casos[2].reply_author = "a/b";
+        casos[2].reply_preview = "<oi>";
+        const auto salvo = LeJsonDoTeste(std::string(GABCORD_TEST_DATA) + "/estado_1_8_1.json");
+        if (salvo.contains("messages"))
+            for (const auto& canal : salvo["messages"])
+                for (const auto& m : canal) casos.push_back(m.get<ChatMessage>());
+        bool iguais = casos.size() > 4;
+        for (const auto& m : casos) {
+            std::string direto;
+            AppendChatMessageJson(direto, m);
+            iguais = iguais && direto == nlohmann::json(m).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        }
+        CHECK(iguais, "Estado: mensagem escrita direto sai igual byte a byte à da biblioteca");
+    }
+    std::error_code ec;
+    const fs::path dir = fs::absolute("velox_test_srv_estado");
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    const std::string data_dir_before = GetAppDataDirUtf8();
+    SetAppDataDirForTests(dir.string()); // a pasta de arquivos do servidor também é de teste
+    const std::string st = (dir / "estado.json").string(), ac = st + ".accounts.json";
+    // Gravados por um servidor 1.8.1 de verdade (tag 08a02f2): 2 grupos, cargos, banido, resposta, reação, anexos, contas
+    const std::string good = LeTextoDoTeste(std::string(GABCORD_TEST_DATA) + "/estado_1_8_1.json");
+    const std::string good_acc = LeTextoDoTeste(std::string(GABCORD_TEST_DATA) + "/contas_1_8_1.json");
+    const nlohmann::json ref = LeJsonDoTeste(std::string(GABCORD_TEST_DATA) + "/estado_1_8_1.json");
+    const nlohmann::json ref_acc = LeJsonDoTeste(std::string(GABCORD_TEST_DATA) + "/contas_1_8_1.json");
+    CHECK(ref.is_object() && ref_acc.is_object(), "Estado: arquivos de exemplo da 1.8.1 encontrados");
+    if (!ref.is_object() || !ref_acc.is_object()) return;
+
+    auto put = [](const std::string& path, const std::string& data) {
+        std::ofstream f(PathFromUtf8(path), std::ios::binary | std::ios::trunc);
+        f << data;
+    };
+    auto clear = [&] { for (const auto& e : fs::directory_iterator(dir, ec)) if (e.path().filename().string().rfind("estado.json", 0) == 0) fs::remove(e.path(), ec); };
+    auto open_close = [&](bool own_files = false) {
+        VeloxServer s;
+        s.SetAuthConfig(AuthServerConfig{});
+        s.SetOwnFilesDirForTesting(own_files);
+        const bool ok = s.Start(0, st, "Estado");
+        s.Stop();
+        return ok;
+    };
+    auto kept = [&](const std::string& base, const std::string& content) { // o original estragado ficou guardado, igual?
+        for (const auto& e : fs::directory_iterator(dir, ec)) {
+            const std::string n = e.path().string();
+            if (n.rfind(base + ".corrupt-", 0) == 0 && LeTextoDoTeste(n) == content) return true;
+        }
+        return false;
+    };
+    auto messages = [](const nlohmann::json& j) {
+        size_t n = 0;
+        if (j.is_object() && j.contains("messages")) for (const auto& [c, v] : j["messages"].items()) n += v.size();
+        return n;
+    };
+
+    // 1. A versão nova abre o estado da 1.8.1 e grava exatamente o mesmo conteúdo: a 1.8.1 abre de volta sem perder nada
+    put(st, good);
+    put(ac, good_acc);
+    CHECK(open_close() && LeJsonDoTeste(st) == ref && LeJsonDoTeste(ac) == ref_acc,
+          "Estado: o que a 1.8.1 gravou volta idêntico depois de aberto pela versão nova");
+
+    // 2. Principal cortado: vale o .bak inteiro, e o arquivo cortado fica guardado
+    const std::string half = good.substr(0, good.size() * 6 / 10);
+    clear();
+    put(st, half);
+    put(st + ".bak", good);
+    put(ac, good_acc.substr(0, good_acc.size() / 2));
+    put(ac + ".bak", good_acc);
+    CHECK(open_close() && LeJsonDoTeste(st) == ref && LeJsonDoTeste(ac) == ref_acc && kept(st, half),
+          "Estado: arquivo cortado volta inteiro da cópia de segurança");
+
+    // 3. Os dois cortados: tudo que veio antes do corte é salvo e os dois originais ficam guardados
+    {
+        bool ok = true, all_kept = true;
+        for (const double p : {0.05, 0.35, 0.6, 0.8, 0.99}) {
+            const std::string cut = good.substr(0, static_cast<size_t>(static_cast<double>(good.size()) * p));
+            clear();
+            put(st, cut);
+            put(st + ".bak", cut);
+            ok = open_close() && ok;
+            all_kept = kept(st, cut) && kept(st + ".bak", cut) && all_kept;
+            const nlohmann::json now = LeJsonDoTeste(st);
+            const size_t full_msgs = [&] { // mensagens que estavam inteiras antes do corte
+                size_t n = 0;
+                for (size_t i = cut.find("\"messages\""); i != std::string::npos && (i = cut.find("\"timestamp_ms\":", i)) != std::string::npos; i += 10) {
+                    if (cut.find('}', i) != std::string::npos) ++n;
+                }
+                return n;
+            }();
+            if (cut.find("\"messages\"") != std::string::npos) ok = ok && now["guilds"] == ref["guilds"];
+            ok = ok && messages(now) >= full_msgs;
+        }
+        CHECK(ok, "Estado: sem cópia boa, tudo que veio antes do corte é recuperado");
+        CHECK(all_kept, "Estado: os originais cortados ficam guardados como .corrupt-*");
+    }
+    {
+        clear();
+        const std::string cut = good_acc.substr(0, good_acc.size() * 8 / 10);
+        put(st, good);
+        put(ac, cut);
+        const bool up = open_close();
+        const nlohmann::json now = LeJsonDoTeste(ac);
+        size_t whole = 0;
+        for (const auto& x : now["accounts"]) whole += std::count(ref_acc["accounts"].begin(), ref_acc["accounts"].end(), x);
+        CHECK(up && kept(ac, cut) && whole == 2,
+              "Estado: contas antes do corte continuam com senha e amigos");
+    }
+
+    // 4. Um item estragado (no principal e na cópia) não leva o resto junto
+    {
+        nlohmann::json bad = ref;
+        bad["messages"]["1"][1]["content"] = 5;
+        bad["messages"]["lixo"] = "texto";
+        bad["stored_files"][0]["size_bytes"] = "grande";
+        bad["next_message_id"] = "x";
+        clear();
+        put(st, bad.dump());
+        put(st + ".bak", bad.dump());
+        const bool up = open_close();
+        const nlohmann::json now = LeJsonDoTeste(st);
+        CHECK(up && now["guilds"] == ref["guilds"] && messages(now) == messages(ref) - 1 && now["stored_files"].size() == 1 &&
+                  now["next_message_id"].get<uint64_t>() == 51 && kept(st, bad.dump()),
+              "Estado: um item estragado é pulado e o resto abre");
+        // Objeto JSON válido, mas que não é um estado: antes abria "vazio" e a cópia boa era trocada por ele
+        clear();
+        put(st, "{}");
+        put(st + ".bak", good);
+        CHECK(open_close() && LeJsonDoTeste(st) == ref, "Estado: arquivo sem a lista de grupos não substitui a cópia boa");
+    }
+
+    // 5. Limpeza de arquivos abandonados: só com o estado inteiro e sem nada guardado para recuperar
+    {
+        const fs::path up_dir = PathFromUtf8(GetServerFilesDirUtf8());
+        auto bin = [&](char c, char d) { std::string id; for (int i = 0; i < 16; ++i) { id += c; id += d; } return up_dir / (id + ".bin"); };
+        const fs::path photo = bin('a', '1'), demo = bin('b', '2'), orphan = bin('c', '3');
+        auto fill = [&] {
+            for (const auto& p : {photo, demo, orphan}) {
+                put(p.string(), "conteudo...");
+                fs::last_write_time(p, fs::file_time_type::clock::now() - std::chrono::hours(24 * 60), ec);
+            }
+        };
+        auto all = [&] { return fs::exists(photo) && fs::exists(demo) && fs::exists(orphan); };
+        nlohmann::json older = ref; // cópia de segurança de antes de o replay.dem e a mensagem dele existirem
+        older["messages"]["1"].erase(2);
+        older["stored_files"].erase(0);
+        clear();
+        fill();
+        put(st, half);
+        put(st + ".bak", older.dump());
+        const bool r1 = open_close(true) && all(), r2 = open_close(true) && all();
+        CHECK(r1 && r2, "Estado: aberto pela cópia de segurança, nenhum arquivo é tratado como abandonado (nem no reinício seguinte)");
+        clear();
+        put(st, half);
+        CHECK(open_close(true) && all(), "Estado: salvo em parte, nenhum arquivo é apagado");
+        clear();
+        CHECK(open_close(true) && all(), "Estado: servidor sem estado nenhum não apaga arquivos");
+        nlohmann::json no_record = ref; // a mensagem tem o anexo, mas a lista de arquivos não
+        no_record["stored_files"].erase(0);
+        clear();
+        put(st, no_record.dump());
+        CHECK(open_close(true) && fs::exists(photo) && fs::exists(demo) && !fs::exists(orphan),
+              "Estado: com o estado inteiro só sai o arquivo que nenhuma mensagem usa");
+    }
+    SetAppDataDirForTests(data_dir_before);
+    fs::remove_all(dir, ec);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Quem ainda não atualizou: o app 1.8 do PC e o do Android, quadro por quadro como eles mandam (--server-compat-only)
+
+void TestServerCompat() {
+    std::printf("\n=== Compatibilidade: PC 1.8 e Android no servidor novo ===\n");
+    WinsockGuard wsa;
+    const std::string st_file = "velox_test_compat_state.json";
+    auto cleanup = [&]() {
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(".", ec)) {
+            if (e.path().filename().string().rfind(st_file, 0) == 0) std::filesystem::remove_all(e.path(), ec);
+        }
+    };
+    cleanup();
+    const std::string data_dir_before = GetAppDataDirUtf8();
+    SetAppDataDirForTests((std::filesystem::absolute(st_file + ".dados")).string()); // o arquivo enviado não vai para a pasta do app
+    VeloxServer server;
+    server.SetAuthConfig(AuthServerConfig{});
+    server.SetAllowGuestsForTesting(true);
+    server.SetSingleGuildMode(true);
+    CHECK(server.Start(0, st_file, "Compat"), "Compat: servidor sobe");
+    Endpoint srv;
+    ResolveEndpoint("127.0.0.1", server.UdpPort(), srv, AF_INET);
+
+    auto enter = [&](AudioTestClient& c, const nlohmann::json& hello) {
+        if (!ConnectTls(c.tcp, "127.0.0.1", server.TcpPort(), 3000)) return false;
+        c.tcp.SendJsonFrame(hello);
+        if (!c.WaitType("welcome", 5000, &c.welcome)) return false;
+        c.pid = c.welcome.value("peer_id", 0u);
+        c.tok = c.welcome.value("udp_token", 0u);
+        c.udp.Bind(0);
+        c.udp.SetKey(c.welcome);
+        return c.pid != 0 && UdpHelloBind(c, srv);
+    };
+    AudioTestClient pc, cel;
+    CHECK(enter(pc, {{"type", "hello"}, {"app_version", "1.8.1"}, {"session_token", ""}, {"supabase_access_token", ""}, {"handle", "ana"},
+                     {"username", "Ana"}, {"accent_color", 0x5865F2}, {"banner_color", 0x5865F2}, {"custom_status", ""}, {"bio", ""},
+                     {"avatar_hash", ""}, {"banner_hash", ""}, {"presence", 0}, {"protocol_version", 1}}),
+          "Compat: PC 1.8 entra e o UDP responde");
+    CHECK(enter(cel, {{"type", "hello"}, {"username", "Beto"}, {"handle", "beto"}, {"app_version", "1.0.1-android"},
+                      {"platform", "android"}, {"device_id", "aparelho-1"}, {"session_token", ""}, {"presence", 0}}),
+          "Compat: Android entra e o UDP responde");
+    uint64_t gid = 0, text = 0, voice = 0;
+    for (const auto& ch : cel.welcome["guilds"][0]["channels"]) {
+        (ch.value("type", 0) == 0 ? text : voice) = ch.value("id", uint64_t{0});
+    }
+    gid = cel.welcome["guilds"][0].value("id", uint64_t{0});
+
+    auto chat = [](const std::string& txt) {
+        return [txt](const nlohmann::json& m) {
+            return m.value("type", std::string{}) == "chat_message" && m["message"].value("content", std::string{}) == txt;
+        };
+    };
+    auto history = [&](AudioTestClient& c, int limit, uint64_t before, int want) { // lê todos os pedaços da resposta
+        c.tcp.SendJsonFrame({{"type", "fetch_history"}, {"guild_id", gid}, {"channel_id", text}, {"limit", limit}, {"before_id", before}, {"merge", false}});
+        std::vector<uint64_t> ids;
+        nlohmann::json h;
+        while (static_cast<int>(ids.size()) < want && c.WaitType("chat_history", 3000, &h)) {
+            for (const auto& m : h["messages"]) ids.push_back(m.value("id", uint64_t{0}));
+        }
+        return ids;
+    };
+
+    // Mensagens e histórico
+    {
+        bool all = true;
+        for (int i = 0; i < 30; ++i) {
+            AudioTestClient& from = i % 2 ? cel : pc;
+            AudioTestClient& to = i % 2 ? pc : cel;
+            from.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", text}, {"content", "msg " + std::to_string(i)}, {"reply_to_id", 0}});
+            all = to.WaitFor(chat("msg " + std::to_string(i)), 3000) && all;
+        }
+        CHECK(all, "Compat: mensagens nos dois sentidos");
+        const auto last = history(cel, 10, 0, 10);
+        const auto older = last.empty() ? std::vector<uint64_t>{} : history(pc, 10, *std::min_element(last.begin(), last.end()), 10);
+        CHECK(last.size() == 10 && older.size() == 10 &&
+                  *std::max_element(older.begin(), older.end()) < *std::min_element(last.begin(), last.end()),
+              "Compat: histórico novo e rolando para cima");
+    }
+
+    // Arquivo: o celular manda (client_req_id é número), o PC baixa
+    {
+        auto stream = [&](const std::string& token, uint8_t way, TcpSocket& s) {
+            uint8_t hdr[72]{};
+            const uint32_t magic = kTcpFileMagic;
+            std::memcpy(hdr, &magic, 4);
+            hdr[4] = way;
+            std::memcpy(hdr + 8, token.data(), std::min<size_t>(64, token.size()));
+            return token.size() == 64 && ConnectTls(s, "127.0.0.1", server.TcpPort(), 3000) && s.SendAll(hdr, sizeof(hdr));
+        };
+        std::string data(300000, '\0');
+        for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<char>((i * 31) >> 3);
+        cel.tcp.SendJsonFrame({{"type", "file_upload_init"}, {"client_req_id", 7}, {"guild_id", gid}, {"channel_id", text}, {"size_bytes", data.size()},
+                               {"filename", "foto.png"}, {"mime_type", "image/png"}, {"caption", "olha isso"}, {"is_image", true}, {"is_gif", false},
+                               {"thumb_hash", ""}, {"thumb_b64", ""}});
+        nlohmann::json r, m;
+        TcpSocket up, down;
+        uint8_t ack[65]{}, head[9]{};
+        const bool sent = cel.WaitType("file_upload_ready", 3000, &r) && r.value("ok", false) && r["client_req_id"] == "7" && stream(r.value("transfer_token", std::string{}), 1, up) &&
+                          up.SendAll(data.data(), data.size()) && up.RecvExact(ack, sizeof(ack), 5000) && ack[0] == 1;
+        const bool posted = pc.WaitFor(chat("olha isso"), 3000, &m) && m["message"]["attachments"].size() == 1 &&
+                            m["message"]["attachments"][0].value("is_image", false);
+        pc.tcp.SendJsonFrame({{"type", "file_download_init"}, {"client_req_id", "a"},
+                              {"file_id", posted ? m["message"]["attachments"][0].value("file_id", std::string{}) : std::string{}}});
+        std::string back(data.size(), '\0');
+        const bool got = pc.WaitType("file_download_ready", 3000, &r) && r.value("ok", false) && stream(r.value("transfer_token", std::string{}), 2, down) &&
+                         down.RecvExact(head, sizeof(head), 5000) && head[0] == 1 && down.RecvExact(back.data(), back.size(), 5000);
+        CHECK(sent && posted && got && back == data, "Compat: arquivo do celular chega igual no PC");
+    }
+
+    // Call: voz, tela e câmera
+    auto is_peer = [](uint32_t pid, const char* field) {
+        return [pid, field](const nlohmann::json& j) {
+            return j.value("type", std::string{}) == "peer_update" && j["peer"].value("id", 0u) == pid && j["peer"].contains(field) &&
+                   (j["peer"][field].is_boolean() ? j["peer"][field].get<bool>() : j["peer"][field].get<uint64_t>() != 0);
+        };
+    };
+    for (AudioTestClient* c : {&pc, &cel}) c->tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", voice}});
+    pc.tcp.SendJsonFrame({{"type", "voice_state"}, {"muted", false}, {"deafened", false}, {"speaking", false}});
+    CHECK(pc.WaitFor(is_peer(cel.pid, "voice_channel_id"), 3000) && cel.WaitFor(is_peer(pc.pid, "voice_channel_id"), 3000),
+          "Compat: os dois entram na call e se veem");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    auto count = [](AudioTestClient& c, const std::function<bool(const uint8_t*, size_t)>& ok, int want) {
+        uint8_t b[1600];
+        Endpoint from;
+        int n = 0;
+        for (const uint32_t t0 = NowSteadyMs(); n < want && NowSteadyMs() - t0 < 3000;) {
+            const int k = c.udp.RecvFrom(b, sizeof(b), from, 100);
+            if (k > 0 && ok(b, static_cast<size_t>(k))) ++n;
+        }
+        return n;
+    };
+    auto voice_ok = [&](AudioTestClient& from, AudioTestClient& to) {
+        const uint8_t opus[80] = {0x78, 1, 2, 3};
+        for (uint32_t i = 1; i <= 20; ++i) {
+            UdpAudioPacketHeader h;
+            h.flags = kAudioFlagSpeaking; h.payload_len = sizeof(opus); h.sender_id = from.pid; h.udp_token = from.tok; h.seq = i;
+            std::vector<uint8_t> p;
+            SerializeUdpAudio(h, opus, sizeof(opus), p);
+            from.udp.SendTo(p.data(), p.size(), srv);
+        }
+        return count(to, [&](const uint8_t* p, size_t n) {
+            UdpAudioPacketHeader h;
+            return p[0] == 4 && DeserializeUdpAudioHeader(p, n, h) && h.sender_id == from.pid && h.payload_len == 80 && p[kUdpAudioHeaderSize] == 0x78;
+        }, 20) == 20;
+    };
+    const bool v1 = voice_ok(pc, cel), v2 = voice_ok(cel, pc);
+    CHECK(v1 && v2, "Compat: voz do PC no celular e do celular no PC");
+
+    auto video_ok = [&](AudioTestClient& from, AudioTestClient& to, uint8_t kind, uint16_t w, uint16_t h) {
+        const std::vector<uint8_t> frame(5000, 0x67);
+        for (uint16_t i = 0; i < 5; ++i) {
+            UdpVideoFragmentHeader v;
+            v.flags = static_cast<uint8_t>(kVideoFlagKeyframe | (i == 4 ? kVideoFlagEndOfFrame : 0));
+            v.kind = kind; v.sender_id = from.pid; v.udp_token = from.tok; v.frame_id = 1; v.frag_index = i; v.frag_count = 5; v.width = w; v.height = h;
+            std::vector<uint8_t> p;
+            SerializeUdpVideoFragment(v, frame.data() + i * 1200, i == 4 ? 200 : 1200, p);
+            from.udp.SendTo(p.data(), p.size(), srv);
+        }
+        return count(to, [&](const uint8_t* p, size_t n) {
+            UdpVideoFragmentHeader v;
+            return p[0] == 6 && DeserializeUdpVideoFragmentHeader(p, n, v) && v.sender_id == from.pid && v.kind == kind && v.width == w && v.height == h;
+        }, 5) == 5;
+    };
+    auto pli_ok = [&](AudioTestClient& viewer, AudioTestClient& streamer, uint8_t flags) { // pedido de quadro-chave chega em quem transmite
+        UdpControlPacket c{UdpPacketType::VideoPli, viewer.pid, viewer.tok, streamer.pid, NowSteadyUs(), flags};
+        uint8_t b[kUdpControlPacketSize];
+        SerializeUdpControl(c, b);
+        viewer.udp.SendTo(b, sizeof(b), srv);
+        return count(streamer, [&](const uint8_t* p, size_t n) { return n >= kUdpControlPacketSize && p[0] == 7 && (p[1] & kPliFlagCamera) == flags; }, 1) == 1;
+    };
+    pc.tcp.SendJsonFrame({{"type", "start_stream"}, {"stream_info", {{"preset", 2}, {"width", 1280}, {"height", 720}, {"fps", 60}, {"bitrate_kbps", 6000},
+                          {"codec", 1}, {"capture_system_audio", false}, {"monitor_index", 0}, {"local_preview", false}}}});
+    const bool live = cel.WaitFor(is_peer(pc.pid, "streaming"), 3000);
+    cel.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", pc.pid}});
+    cel.tcp.SendJsonFrame({{"type", "request_keyframe"}, {"streamer_id", pc.pid}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const bool pli = pli_ok(cel, pc, 0);
+    CHECK(live && pli && video_ok(pc, cel, kVideoKindScreen, 1280, 720), "Compat: celular assiste a tela do PC e o pedido de quadro-chave chega");
+
+    cel.tcp.SendJsonFrame({{"type", "camera_state"}, {"on", true}});
+    const bool cam = pc.WaitFor(is_peer(cel.pid, "camera_on"), 3000);
+    pc.tcp.SendJsonFrame({{"type", "camera_view"}, {"enabled", true}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const bool cam_pli = pli_ok(pc, cel, kPliFlagCamera);
+    CHECK(cam && cam_pli && video_ok(cel, pc, kVideoKindCamera, 480, 640), "Compat: PC vê a câmera do celular e pede quadro-chave dela");
+
+    // O servidor fica sem CPU com a call andando: a fila velha não pode ser repassada com segundos de atraso
+    auto burst = [&](int n) { // voz e tela do PC ao mesmo tempo
+        const uint8_t opus[80] = {0x78};
+        const std::vector<uint8_t> frag(1200, 0x67);
+        for (int i = 0; i < n; ++i) {
+            std::vector<uint8_t> p;
+            UdpAudioPacketHeader h;
+            h.payload_len = sizeof(opus); h.sender_id = pc.pid; h.udp_token = pc.tok; h.seq = static_cast<uint32_t>(100 + i);
+            SerializeUdpAudio(h, opus, sizeof(opus), p);
+            pc.udp.SendTo(p.data(), p.size(), srv);
+            UdpVideoFragmentHeader v;
+            v.sender_id = pc.pid; v.udp_token = pc.tok; v.frame_id = static_cast<uint32_t>(100 + i); v.frag_count = 1; v.width = 1280; v.height = 720;
+            SerializeUdpVideoFragment(v, frag.data(), frag.size(), p);
+            pc.udp.SendTo(p.data(), p.size(), srv);
+        }
+    };
+    auto arrived = [&](int& voice_n, int& video_n) {
+        voice_n = video_n = 0;
+        count(cel, [&](const uint8_t* p, size_t) { voice_n += p[0] == 4; video_n += p[0] == 6; return false; }, 1);
+    };
+    int voice_n = 0, video_n = 0;
+    burst(100);
+    arrived(voice_n, video_n);
+    CHECK(voice_n == 100 && video_n == 100, "Sem CPU: com o servidor folgado passa tudo");
+    for (const uint32_t stall : {700u, 2500u}) {
+        server.StallUdpForTesting(stall);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        burst(160); // 320 pacotes: 10 lotes cheios
+        std::this_thread::sleep_for(std::chrono::milliseconds(stall));
+        arrived(voice_n, video_n);
+        std::printf("       parada de %u ms: voz %d, video %d de 160\n", stall, voice_n, video_n);
+        if (stall < 1500) CHECK(voice_n == 160 && video_n <= 16, "Sem CPU: parada curta passa a voz e descarta o vídeo velho");
+        else CHECK(voice_n <= 16 && video_n <= 16, "Sem CPU: parada longa não repassa nada velho");
+        burst(50);
+        arrived(voice_n, video_n);
+        CHECK(voice_n == 50 && video_n == 50, "Sem CPU: logo depois tudo volta a passar");
+    }
+
+    cel.tcp.SendJsonFrame({{"type", "leave_voice"}});
+    CHECK(pc.WaitFor([&](const nlohmann::json& j) { return j.value("type", std::string{}) == "peer_update" && j["peer"].value("id", 0u) == cel.pid &&
+                                                            j["peer"].value("voice_channel_id", uint64_t{1}) == 0; }, 3000),
+          "Compat: sair da call aparece para o outro");
+    server.Stop();
+    SetAppDataDirForTests(data_dir_before);
+    cleanup();
+}
+
 } // namespace
 
 int RunRecursosTests(); // tests/recursos_tests.cpp
@@ -7773,6 +8210,12 @@ int main(int argc, char** argv) {
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "SERVIDOR LEVE OK" : "SERVIDOR LEVE COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
     }
+    if (argc >= 2 && (std::string(argv[1]) == "--server-estado-only" || std::string(argv[1]) == "--server-compat-only")) {
+        std::string(argv[1]) == "--server-estado-only" ? TestServerEstado() : TestServerCompat();
+        CoUninitialize();
+        std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "SERVIDOR OK" : "SERVIDOR COM FALHAS", g_failures);
+        return (g_failures == 0) ? 0 : 1;
+    }
     if (argc >= 2 && std::string(argv[1]) == "--v2-only") {
         TestV2OptimizationsRosterAndChatFeatures();
         CoUninitialize();
@@ -7852,6 +8295,8 @@ int main(int argc, char** argv) {
     TestServerReviewHardening();
     TestServerRev2();
     TestServerLeveza();
+    TestServerEstado();
+    TestServerCompat();
     TestMobileDualSession();
     TestScreenShareCursor();
     g_failures += RunRecursosTests();

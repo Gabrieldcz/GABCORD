@@ -314,6 +314,7 @@ target_include_directories(gabcord_tests PRIVATE
 )
 target_link_libraries(GABCORD PRIVATE version)
 
+target_compile_definitions(gabcord_tests PRIVATE GABCORD_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/dados")
 target_link_libraries(gabcord_tests PRIVATE
     velox_imgui
     velox_common
@@ -331,4 +332,11 @@ if(MINGW)
     target_link_options(gabcord_tests PRIVATE -static)
 endif()
 gabcord_apply_warnings(gabcord_tests)
+# Prova de carga do servidor (ferramenta de medição: só compila quando pedem --target gabcord_carga)
+add_executable(gabcord_carga EXCLUDE_FROM_ALL tests/servidor_carga.cpp)
+target_link_libraries(gabcord_carga PRIVATE velox_server_core psapi winmm)
+if(MINGW)
+    target_link_options(gabcord_carga PRIVATE -static)
+endif()
+gabcord_apply_warnings(gabcord_carga)
 endif()
