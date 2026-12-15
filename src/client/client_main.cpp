@@ -2,6 +2,7 @@
 #include "client/app_updater.hpp"
 #include "client/client_core.hpp"
 #include "client/frame_pacing.hpp"
+#include "client/process_power.hpp"
 #include "client/theme_icon_gen.hpp"
 #include "client/window_cover.hpp"
 #include "common/app_paths.hpp"
@@ -685,6 +686,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     bool done = false;
     bool was_background = false;
     bool process_trimmed = false;
+    velox::PowerMode power_mode = velox::PowerMode::Unset;
     bool did_startup_dxgi_trim = false;
     const DWORD startup_tick = GetTickCount();
     DWORD last_render_tick = 0;
@@ -770,6 +772,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             TrimDxgiDriverMemory(g_d3d_device);
         }
 
+        auto set_power = [&](velox::PowerMode idle_mode) {
+            const velox::PowerMode want = in_voice_call ? velox::PowerMode::Call : idle_mode;
+            if (want == power_mode) return;
+            power_mode = want;
+            velox::ApplyPowerMode(want);
+        };
+
         // Devolve a memória do processo ao Windows uma vez por ida ao fundo, mas nunca no meio de uma call: isso tira
         // da RAM também o que o áudio está usando, e num PC sem memória sobrando (jogo aberto) a volta vem do disco
         // e a voz engasga. Se a call acabar com o app no fundo, o corte sai nessa hora.
@@ -787,6 +796,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
                 TrimDxgiDriverMemory(g_d3d_device);
             }
             trim_process_once();
+            set_power(velox::PowerMode::Economy);
             core.SetWindowVisible(false);
             core.TickUi();
             if (ui.PollReadyUpdate()) continue; // atualização baixada com o app na bandeja: instala e reabre
@@ -813,6 +823,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
                 TrimDxgiDriverMemory(g_d3d_device);
             }
             if (was_background) trim_process_once();
+            set_power(velox::PowerMode::Economy);
             core.SetWindowVisible(false);
             core.TickUi();
             if (g_swapchain_occluded && g_swap_chain && g_swap_chain->Present(0, DXGI_PRESENT_TEST) != DXGI_STATUS_OCCLUDED) {
@@ -826,6 +837,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         }
         if (was_background) g_redraw_requested = true;
         was_background = process_trimmed = false;
+        set_power(velox::PowerMode::Normal);
         core.SetWindowVisible(true);
 
         if (g_pending_dpi != 0) {

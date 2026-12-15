@@ -2,6 +2,7 @@
 // Rodam na suíte completa e sozinhos com "gabcord_tests.exe --leveza-only".
 
 #include "client/frame_pacing.hpp"
+#include "client/process_power.hpp"
 #include "client/window_cover.hpp"
 
 #include <cstdio>
@@ -116,6 +117,21 @@ void TestWindowCover() {
     DestroyWindow(below);
 }
 
+void TestPowerMode() {
+    auto state = [] {
+        PROCESS_POWER_THROTTLING_STATE st{};
+        st.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof(st));
+        return st;
+    };
+    LCHECK(ApplyPowerMode(PowerMode::Economy) && (state().StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED),
+           "na bandeja sem call o processo entra no modo econômico do Windows");
+    LCHECK(ApplyPowerMode(PowerMode::Call) && (state().ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) &&
+               (state().StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) == 0,
+           "em call o modo econômico fica proibido, mesmo minimizado");
+    LCHECK(ApplyPowerMode(PowerMode::Normal) && state().ControlMask == 0, "janela aberta sem call: o Windows decide");
+}
+
 } // namespace
 } // namespace velox
 
@@ -125,5 +141,6 @@ int RunLevezaTests() {
     g_lev_failures = 0;
     TestFramePacing();
     TestWindowCover();
+    TestPowerMode();
     return g_lev_failures;
 }
