@@ -916,14 +916,15 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
                     float vol = core_->Audio().GetPeerVolume(peer.id) * 100.0f;
                     ImGui::SetNextItemWidth(inner_w);
                     float min_vol = peer.is_app_owner ? 25.0f : 0.0f;
+                    // Mesmo caminho do clique direito: guarda por conta, então vale depois de reconectar ou reabrir o app
                     if (ImGui::SliderFloat("##pop_vol", &vol, min_vol, 200.0f, "%.0f%%")) {
-                        core_->Audio().SetPeerVolume(peer.id, vol / 100.0f);
+                        core_->SetPeerVolumePersistent(peer.id, peer.account_id, vol / 100.0f);
                     }
 
                     if (!peer.is_app_owner) {
                         bool lmuted = core_->Audio().GetPeerLocalMute(peer.id);
                         if (ImGui::Checkbox("Silenciar para mim", &lmuted)) {
-                            core_->Audio().SetPeerLocalMute(peer.id, lmuted);
+                            core_->SetPeerMutePersistent(peer.id, peer.account_id, lmuted);
                         }
                     }
                 }
