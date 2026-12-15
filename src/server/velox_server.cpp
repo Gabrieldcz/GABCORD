@@ -2344,7 +2344,9 @@ void VeloxServer::AcceptLoop() {
         // com conexões chegando sem parar, o estado nunca era gravado e as threads encerradas não eram recolhidas)
         {
             const uint32_t now_ms = NowSteadyMs();
-            if (now_ms - last_keepalive_ms >= 12u * 3600u * 1000u) {
+            // Pulso que falhou (rede da VM ainda subindo, Supabase fora) tenta de novo em 30 min, não em 12 h
+            const uint32_t pulse_every_ms = pulse_failed_.load() ? 30u * 60u * 1000u : 12u * 3600u * 1000u;
+            if (now_ms - last_keepalive_ms >= pulse_every_ms) {
                 last_keepalive_ms = now_ms;
                 AuthServerConfig cfg_copy;
                 {
@@ -2357,6 +2359,7 @@ void VeloxServer::AcceptLoop() {
                     pulse_thread_ = std::thread([this, cfg_copy]() {
                         int st = 0;
                         const bool ok = SupabaseKeepalivePing(cfg_copy, &st);
+                        pulse_failed_.store(!ok);
                         Log(std::string("[Supabase] Pulso de atividade: ") + (ok ? "ok" : "falhou") + " (HTTP " + std::to_string(st) + ")");
                     });
                 }

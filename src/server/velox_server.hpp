@@ -480,6 +480,7 @@ private:
 
     std::thread accept_thread_;
     std::thread pulse_thread_; // pulso de atividade no Supabase (o Stop espera)
+    std::atomic<bool> pulse_failed_{false};
     std::thread udp_thread_;
 
     mutable std::mutex state_mtx_;
