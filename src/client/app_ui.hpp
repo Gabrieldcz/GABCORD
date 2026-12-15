@@ -427,6 +427,7 @@ private:
     std::string toast_text_;
     ToastKind toast_kind_ = ToastKind::Info;
     uint32_t toast_until_ms_ = 0;
+    uint32_t toast_hold_until_ms_ = 0; // até aqui um aviso que veio do servidor espera a vez
 
     // ---- Recursos extras (app_ui_extras.cpp) ----
     // Confirmação "Tem certeza?" antes de ações sem volta. host diz onde o modal é desenhado:

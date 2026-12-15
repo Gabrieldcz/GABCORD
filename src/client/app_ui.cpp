@@ -2213,7 +2213,9 @@ void AppUI::HandleDroppedFiles(const std::vector<std::string>& utf8_paths) {
 void AppUI::ShowToast(const std::string& msg, ToastKind kind, uint32_t duration_ms) {
     toast_text_ = msg;
     toast_kind_ = kind;
-    toast_until_ms_ = NowSteadyMs() + duration_ms;
+    const uint32_t now = NowSteadyMs();
+    toast_until_ms_ = now + duration_ms;
+    toast_hold_until_ms_ = now + 500; // resposta a um clique: a próxima novidade pode entrar logo
 }
 
 void AppUI::ShowToast(const std::string& msg, uint32_t duration_ms) {
@@ -3013,9 +3015,12 @@ void AppUI::Render() {
         }
     }
 
-    std::string note;
-    if (core_->PopNotification(note)) {
+    // Um de cada vez, com tempo de ler: dois avisos juntos (vários arquivos que falharam) e só o último aparecia.
+    // Enquanto houver aviso na tela o app desenha sem parar, então a fila anda sozinha
+    const uint32_t now_note = NowSteadyMs();
+    if (std::string note; now_note >= toast_hold_until_ms_ && core_->PopNotification(note)) {
         ShowToast(note, 3200);
+        toast_hold_until_ms_ = now_note + 1500;
     }
 
     std::shared_ptr<const ClientSnapshot> snap_ptr = core_->GetSnapshotPtr();
