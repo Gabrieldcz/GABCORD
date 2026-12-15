@@ -6,6 +6,7 @@
 #include "audio/soundboard.hpp"
 #include "audio/voice_note.hpp"
 #include "audio/realtime_thread.hpp"
+#include "audio/recent_voice_table.hpp"
 #include "video/mf_decoder.hpp"
 #include "video/mf_encoder.hpp"
 
@@ -288,6 +289,17 @@ void TestRealtimeLock() {
            "Trava dividida com o som: prioridade sobe só enquanto a trava está na mão");
 }
 
+void TestRecentVoiceTable() {
+    RecentVoiceTable t;
+    t.Touch(7, 1000);
+    t.Touch(7 + RecentVoiceTable::kSlots, 1100); // mesmo slot: os dois continuam separados
+    const bool basico = t.HeardWithin(7, 1200, 250) && !t.HeardWithin(7, 1260, 250) &&
+                        t.HeardWithin(7 + RecentVoiceTable::kSlots, 1260, 250) && !t.HeardWithin(9, 1000, 250);
+    for (uint32_t id = 1000; id < 1200; ++id) t.Touch(id, 2000 + id);
+    const bool cheia = t.HeardWithin(1199, 2000 + 1200, 250) && !t.HeardWithin(7, 3200, 250);
+    MCHECK(basico && cheia, "Quem está falando: consulta sem trava, com colisão e tabela cheia");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -304,6 +316,7 @@ int RunMidiaTests() {
     TestSoundboardVoiceStealFades();
     TestRealtimeThreadScope();
     TestRealtimeLock();
+    TestRecentVoiceTable();
     return g_midia_failures;
 }
 

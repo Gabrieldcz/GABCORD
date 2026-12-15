@@ -579,6 +579,7 @@ void AudioEngine::Stop() {
     {
         const RealtimeLock lk(playback_mtx_);
         peer_streams_.clear();
+        recent_voice_.Clear();
         remote_stream_audio_.reset();
         mic_test_fifo_.clear();
     }
@@ -740,6 +741,7 @@ void AudioEngine::PushRemoteVoicePacket(uint32_t peer_id, uint32_t seq, const ui
             }
         }
         st->last_rx_ms = now_ms;
+        recent_voice_.Touch(peer_id, now_ms);
     }
     if (render_standby_.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> wlk(wake_mtx_);
@@ -1027,10 +1029,7 @@ bool AudioEngine::GetPeerLocalMute(uint32_t peer_id) const {
 }
 
 bool AudioEngine::IsPeerSpeaking(uint32_t peer_id) const {
-    const RealtimeLock lk(playback_mtx_);
-    auto it = peer_streams_.find(peer_id);
-    if (it == peer_streams_.end() || !it->second) return false;
-    return (NowSteadyMs() - it->second->last_rx_ms) < 250;
+    return recent_voice_.HeardWithin(peer_id, NowSteadyMs(), 250);
 }
 
 AudioEngine::Health AudioEngine::GetHealth() const {

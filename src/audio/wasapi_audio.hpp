@@ -2,6 +2,7 @@
 
 #include "audio/audio_dsp.hpp"
 #include "audio/jitter_buffer.hpp"
+#include "audio/recent_voice_table.hpp"
 #include "audio/sound_effects.hpp"
 #include "audio/soundboard.hpp"
 
@@ -257,6 +258,7 @@ private:
     // Estado da reprodução de voz e áudio de stream remotos
     mutable std::mutex playback_mtx_;
     std::unordered_map<uint32_t, std::unique_ptr<PeerPlaybackState>> peer_streams_;
+    RecentVoiceTable recent_voice_; // quem falou agora há pouco (leitura da interface sem trava)
     std::unique_ptr<PeerPlaybackState> remote_stream_audio_;
     std::deque<std::vector<float>> mic_test_fifo_;
     SoundEffectsMixer sfx_;
