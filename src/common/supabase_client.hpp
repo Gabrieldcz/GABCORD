@@ -49,6 +49,7 @@ struct SupabaseFriendsResult {
 };
 
 // Só para os testes: troca a rede por uma função que recebe (método, caminho, corpo). Função vazia volta ao normal.
+// O endereço que o login com Google abriria no navegador chega com o método "ABRIR".
 struct SupabaseMockReply {
     unsigned status = 200;
     std::string body;

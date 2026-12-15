@@ -6067,6 +6067,7 @@ int RunCargaTests(int ms);  // tests/carga_tests.cpp
 int RunCargaFilho(int ms);
 void InstalaFiltroDeQueda(); // tests/queda.cpp
 int RunNucleoTests();   // tests/nucleo_tests.cpp
+int RunLoginNoNavegador(); // tests/nucleo_tests.cpp
 int RunUiVitrine(int argc, char** argv); // tests/ui_vitrine.cpp
 int RunRedeArgs(int argc, char** argv);  // tests/rede_tests.cpp (-1 = argumento não é dele)
 // Revisão do app (rev-app): jitter buffer, drenagem, FEC do Opus e o resto das correções do cliente
@@ -6508,6 +6509,13 @@ int main(int argc, char** argv) {
         const int f = RunNucleoTests();
         CoUninitialize();
         std::printf("\n%s (%d falha(s))\n", f == 0 ? "NÚCLEO OK" : "NÚCLEO COM FALHAS", f);
+        return f == 0 ? 0 : 1;
+    }
+
+    // Login com Google no Edge de verdade (sem internet e sem conta): confere o script da página de volta
+    if (argc >= 2 && std::string(argv[1]) == "--login-navegador") {
+        const int f = RunLoginNoNavegador();
+        CoUninitialize();
         return f == 0 ? 0 : 1;
     }
 
