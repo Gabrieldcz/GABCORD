@@ -293,6 +293,7 @@ add_executable(gabcord_tests
     tests/queda.cpp
     tests/carga_tests.cpp
     tests/chamada_tests.cpp
+    tests/servidor_externo_tests.cpp
     tests/resistencia_tests.cpp
     tests/nucleo_tests.cpp
     tests/filho_tests.cpp
