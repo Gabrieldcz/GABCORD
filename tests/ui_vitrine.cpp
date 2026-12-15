@@ -1121,7 +1121,46 @@ static int ConfereLayoutDasCenas(const std::string& so_esta) {
     UiVitrine::Alvo alvo;
     if (!alvo.Cria()) return 1;
     size_t total = 0;
-    for (const auto& cena : UiVitrine::Cenas()) {
+    auto cenas = UiVitrine::Cenas();
+    // Painéis e janelas que só aparecem depois de um ou mais cliques a partir de uma cena ("botão|botão")
+    static const struct { const char *nome, *cena, *cliques; } kAbertas[] = {
+        {"fixadas", "chat", "##hdr_pin"},
+        {"arquivos", "chat", "##hdr_files"},
+        {"busca-no-canal", "chat", "##hdr_srch"},
+        {"ajuda-de-formatacao", "chat", "##fmt_help"},
+        {"menu-do-servidor", "chat", "dir:##guild_icon"},
+        {"menu-do-canal", "chat", "dir:##tch"},
+        {"menu-da-call", "call", "dir:##vch"},
+        {"menu-da-pessoa", "chat", "dir:##mem_btn"},
+        {"menu-na-call", "call", "dir:##vp"},
+        {"menu-do-status", "chat", "dir:##dock_self_prof"},
+        {"menu-do-arquivo", "chat", "dir:##att_info"},
+        {"meu-cartao", "chat", "##dock_self_prof"},
+        {"criar-cargo", "cargos", "+ Criar cargo"},
+        {"editar-cargo", "cargos", "##r_sel"},
+        {"banidos", "cargos", "Banidos (1)"},
+        {"atribuir-cargo", "perfil", "##add_role_pop"},
+        {"adicionar-amigo", "amigos", "Adicionar amigo/+ Amigo"},
+        {"amigos-todos", "amigos", "Todos"},
+        {"compartilhar-avancado", "compartilhar-tela", ">  Opções avançadas (codec, bitrate, prévia)"},
+        {"soundboard-adicionar", "soundboard", "+ Adicionar som"},
+        {"dados-da-transmissao", "call-tela", "Dados##st_stats"},
+        {"chat-ao-lado-da-call", "call", "##top_vchat"},
+        {"chat-ao-lado-da-tela", "call-tela", "##top_vchat"},
+    };
+    std::vector<std::string> cliques(cenas.size());
+    for (const auto& ab : kAbertas) {
+        for (size_t i = 0; i < cliques.size(); ++i) {
+            if (std::string(cenas[i].nome) != ab.cena || !cliques[i].empty()) continue;
+            auto c = cenas[i];
+            c.nome = ab.nome;
+            cenas.push_back(c);
+            cliques.push_back(ab.cliques);
+            break;
+        }
+    }
+    for (size_t i = 0; i < cenas.size(); ++i) {
+        const auto& cena = cenas[i];
         if (!so_esta.empty() && so_esta != cena.nome) continue;
         for (const bool comprido : {false, true}) {
             for (const bool pequena : {false, true}) {

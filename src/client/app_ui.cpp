@@ -7476,6 +7476,9 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         if (font_small_) ImGui::PopFont();
         {
             const auto& emo = ChatEmojiCodepoints();
+            // A área de clique do Selectable cresce com o espaçamento do estilo: com o padrão, a beirada esquerda de um
+            // emoji pertencia ao vizinho e saía o emoji errado
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(S(2.0f), ImGui::GetStyle().ItemSpacing.y));
             for (size_t ei = 0; ei < emo.size(); ++ei) {
                 if (ei % 10 != 0) ImGui::SameLine(0, S(2.0f));
                 const std::string e = Utf8FromCodepoint(emo[ei]);
@@ -7487,6 +7490,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip(":%s:", ChatEmojiNames()[ei].name);
                 ImGui::PopID();
             }
+            ImGui::PopStyleVar();
         }
         if (ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
