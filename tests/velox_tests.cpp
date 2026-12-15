@@ -6197,6 +6197,23 @@ void TestServerRev2() {
             CHECK(ups == 1 && back, "Rev2: set_presence repetido não é retransmitido; mudança é");
         }
 
+        // 6. Pedidos de envio sem enviar nada: no máximo 16 reservados por sessão
+        {
+            b.DropBacklog();
+            for (int i = 0; i < 20; ++i) {
+                b.tcp.SendJsonFrame({{"type", "file_upload_init"}, {"client_req_id", "up" + std::to_string(i)}, {"guild_id", gid},
+                                     {"channel_id", tcid}, {"filename", "a.bin"}, {"size_bytes", 1000},
+                                     {"mime_type", "application/octet-stream"}, {"caption", ""}});
+            }
+            int oks = 0, refused = 0;
+            nlohmann::json r;
+            while (oks + refused < 20 && b.WaitType("file_upload_ready", 3000, &r)) {
+                if (r.value("ok", false)) ++oks;
+                else if (r.value("error", std::string{}).find("em andamento") != std::string::npos) ++refused;
+            }
+            CHECK(oks == 16 && refused == 4, "Rev2: no máximo 16 envios de arquivo pendentes por sessão");
+        }
+
         server.Stop();
     }
     cleanup();

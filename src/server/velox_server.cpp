@@ -2126,6 +2126,21 @@ void VeloxServer::EvictOverflowMessagesLocked(uint64_t channel_id) {
     }
 }
 
+size_t VeloxServer::CountPendingTransfersLocked(uint32_t peer_id, bool uploads) {
+    // Tira os vencidos (5 min sem começar) e conta os desta sessão na direção pedida
+    const int64_t now_ms = NowEpochMs();
+    size_t n = 0;
+    for (auto it = pending_transfers_.begin(); it != pending_transfers_.end();) {
+        if (now_ms > it->second.expires_ms) {
+            it = pending_transfers_.erase(it);
+            continue;
+        }
+        if (it->second.peer_id == peer_id && it->second.is_upload == uploads) ++n;
+        ++it;
+    }
+    return n;
+}
+
 void VeloxServer::ReapRetiredWorkersLocked() {
     for (auto it = conn_workers_.begin(); it != conn_workers_.end(); ) {
         if ((*it)->done.load()) {
@@ -4329,6 +4344,11 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             fail("Arquivo grande demais: máximo 100 MB.");
             return;
         }
+        // Cada pedido reserva espaço em disco por 5 min: sem teto, um cliente travava os envios de todo mundo
+        if (CountPendingTransfersLocked(session->peer_id, true) >= kMaxPendingUploadsPerSession) {
+            fail("Muitos envios em andamento. Espere os anteriores terminarem.");
+            return;
+        }
         // Espaço livre: conta também os envios já autorizados e os que estão chegando agora, e deixa 1 GB de folga
         uint64_t pending_bytes = uploads_in_progress_bytes_;
         for (const auto& [tok, pt] : pending_transfers_) {
@@ -4353,12 +4373,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             thumb_hash.clear();
         }
 
-        // Remove os tokens de transferência pendentes expirados
         const int64_t now_ms = NowEpochMs();
-        for (auto it = pending_transfers_.begin(); it != pending_transfers_.end(); ) {
-            if (now_ms > it->second.expires_ms) it = pending_transfers_.erase(it);
-            else ++it;
-        }
 
         std::string token = GenerateRandomHexToken(32); // 64 caracteres hex
         std::string file_id = GenerateRandomHexToken(16); // 32 caracteres hex
@@ -4421,6 +4436,10 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             return;
         }
 
+        if (CountPendingTransfersLocked(session->peer_id, false) >= kMaxPendingDownloadsPerSession) {
+            fail("Muitos downloads em andamento. Espere os anteriores terminarem.");
+            return;
+        }
         std::string token = GenerateRandomHexToken(32);
         if (token.size() != 64) { fail("Falha ao gerar token de download."); return; }
 

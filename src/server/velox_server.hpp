@@ -316,6 +316,10 @@ private:
     void DeleteStoredFilesForGuildLocked(uint64_t guild_id);
     void EvictOverflowMessagesLocked(uint64_t channel_id);
     void ReapRetiredWorkersLocked();
+    // Transferências de arquivo pedidas e ainda não começadas (tira as vencidas antes de contar)
+    size_t CountPendingTransfersLocked(uint32_t peer_id, bool uploads);
+    static constexpr size_t kMaxPendingUploadsPerSession = 16;
+    static constexpr size_t kMaxPendingDownloadsPerSession = 32;
     void LoadState();
     bool ApplyStateJson(const nlohmann::json& root);
     std::string BuildStateJsonStringLocked() const;
