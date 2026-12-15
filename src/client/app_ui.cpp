@@ -9428,14 +9428,16 @@ void AppUI::RenderScreenShareModal(const ClientSnapshot& snap) {
 
 void AppUI::CarregaCamposDoPerfil() {
     const auto& cfg = core_->Config();
-    std::snprintf(buf_username_, sizeof(buf_username_), "%s", cfg.username.c_str());
-    std::snprintf(buf_custom_status_, sizeof(buf_custom_status_), "%s", cfg.custom_status.c_str());
-    std::snprintf(buf_bio_, sizeof(buf_bio_), "%s", cfg.bio.c_str());
+    std::snprintf(buf_username_, sizeof(buf_username_), "%s", TruncateUtf8(cfg.username, sizeof(buf_username_) - 1).c_str());
+    std::snprintf(buf_custom_status_, sizeof(buf_custom_status_), "%s", TruncateUtf8(cfg.custom_status, sizeof(buf_custom_status_) - 1).c_str());
+    std::snprintf(buf_bio_, sizeof(buf_bio_), "%s", TruncateUtf8(cfg.bio, sizeof(buf_bio_) - 1).c_str());
 }
 
 bool AppUI::PerfilMudou() const {
     const auto& cfg = core_->Config();
-    return cfg.username != buf_username_ || cfg.custom_status != buf_custom_status_ || cfg.bio != buf_bio_;
+    return TruncateUtf8(cfg.username, sizeof(buf_username_) - 1) != buf_username_ ||
+           TruncateUtf8(cfg.custom_status, sizeof(buf_custom_status_) - 1) != buf_custom_status_ ||
+           TruncateUtf8(cfg.bio, sizeof(buf_bio_) - 1) != buf_bio_;
 }
 
 void AppUI::SalvaPerfil() {

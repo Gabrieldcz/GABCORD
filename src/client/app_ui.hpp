@@ -255,9 +255,9 @@ private:
     bool force_scroll_bottom_ = false;
     bool open_edit_channel_modal_ = false;
     uint64_t edit_channel_id_ = 0;
-    char buf_edit_ch_name_[64]{};
-    char buf_edit_ch_topic_[128]{};
-    char buf_quick_status_[96]{};
+    char buf_edit_ch_name_[37]{};
+    char buf_edit_ch_topic_[121]{};
+    char buf_quick_status_[65]{};
     bool open_quick_switcher_ = false;
     bool focus_quick_switcher_ = false;
     char buf_quick_switch_[128]{};
@@ -328,7 +328,7 @@ private:
     char buf_auth_email_[128]{};
     char buf_auth_password_[128]{};
     char buf_auth_password2_[128]{};
-    char buf_auth_name_[64]{};
+    char buf_auth_name_[33]{};
     char buf_auth_handle_[40]{};
     char buf_auth_code_[16]{};
 
@@ -348,7 +348,8 @@ private:
     RoleInfo draft_role_sent_{};          // último estado enviado ao servidor (salvamento automático)
     uint32_t draft_role_sent_ms_ = 0;
     uint32_t role_saved_flash_ms_ = 0;
-    char buf_role_name_[48]{};
+    char buf_role_name_[33]{};
+    char buf_ban_search_[64]{};
 
     // Estado do card de popout de perfil de usuário estilo Discord
     bool profile_popout_just_opened_ = false;
@@ -360,15 +361,16 @@ private:
     float profile_popout_last_h_ = 330.0f;
 
     // Buffers dos formulários
-    char buf_username_[64]{};
-    char buf_custom_status_[96]{};
-    char buf_bio_[256]{};
+    // Do tamanho que o servidor aceita (mais o zero do fim): com folga, o que passava era cortado sem aviso
+    char buf_username_[33]{};
+    char buf_custom_status_[65]{};
+    char buf_bio_[241]{};
     char buf_join_link_[512]{};
-    char buf_new_server_name_[64]{};
+    char buf_new_server_name_[41]{};
     int new_server_color_idx_ = 0;
     int input_host_port_ = kDefaultPort;
 
-    char buf_channel_name_[64]{};
+    char buf_channel_name_[37]{};
     int new_channel_type_ = 0;
 
     char buf_chat_input_[2048]{};
