@@ -2449,20 +2449,7 @@ ImVec4 AppUI::RgbToImVec4(uint32_t rgb, float alpha) {
                   static_cast<float>(rgb & 0xFF) / 255.0f, alpha);
 }
 
-std::string AppUI::InitialsOf(const std::string& name) {
-    std::string out;
-    bool take = true;
-    for (unsigned char c : name) {
-        if (c == ' ' || c == '-' || c == '_') {
-            take = true;
-        } else if (take && c < 0x80) {
-            out.push_back(static_cast<char>(std::toupper(c)));
-            take = false;
-            if (out.size() >= 2) break;
-        }
-    }
-    return out.empty() ? "G" : out;
-}
+std::string AppUI::InitialsOf(const std::string& name) { return NameInitials(name); }
 
 std::string AppUI::FormatTimeHHMM(int64_t epoch_ms) {
     std::time_t tt = static_cast<std::time_t>(epoch_ms / 1000);
@@ -8414,10 +8401,8 @@ void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active
         });
 
         for (const RoleInfo* hr : hoisted_roles) {
-            std::string upper = hr->name;
-            for (char& ch : upper) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
             ImU32 hcol = (hr->color != 0 && hr->color != 0x99AAB5u) ? RgbToImU32(hr->color) : kColTextMuted;
-            MemberSection sec{ upper, hcol, false, {} };
+            MemberSection sec{ UpperUtf8(hr->name), hcol, false, {} };
             for (size_t i = 0; i < visible_online.size(); ++i) {
                 if (placed[i]) continue;
                 auto proles = GetMemberRolesSorted(*active_guild, visible_online[i]->account_id);

@@ -1153,9 +1153,18 @@ void TestEmojiAtlasGrowth() {
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
+static void TestNames() {
+    RCHECK(UpperUtf8("Moderação ÷ ñ z") == "MODERAÇÃO ÷ Ñ Z" && UpperUtf8("日本 ok") == "日本 OK", "Nome: maiúsculas com acento");
+    RCHECK(NameInitials("Érica Souza") == "ÉS" && NameInitials("índio") == "Í" && NameInitials("joão-pedro silva") == "JP",
+           "Nome: inicial com acento não é pulada");
+    RCHECK(NameInitials("") == "G" && NameInitials("\xF0\x9F\x94\xA5 fogo") == "F" && NameInitials("a\xC3") == "A" && NameInitials("\xC3") == "G",
+           "Nome: emoji na frente, vazio e UTF-8 quebrado");
+}
+
 int RunRecursosTests() {
     std::printf("\n=== Recursos extras: menções, enquete, spoiler, jogo, CS2, notificações e preferências ===\n");
     g_rec_failures = 0;
+    TestNames();
     TestMentions();
     TestPollParser();
     TestSpoilers();

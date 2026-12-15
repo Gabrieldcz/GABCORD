@@ -91,6 +91,10 @@ std::string EllipsizeUtf8(const std::string& s, size_t max_bytes);
 std::string ChatPreviewLine(const std::string& text, size_t max_bytes);
 // Texto para buscar e ordenar: minúsculas e sem acento ("Ação" -> "acao")
 std::string FoldSearchText(const std::string& utf8);
+// Maiúsculas com acento ("Moderação" -> "MODERAÇÃO"); o toupper do C só conhece letra sem acento
+std::string UpperUtf8(const std::string& utf8);
+// Até duas iniciais para o círculo de quem não tem foto ("Érica Souza" -> "ÉS"); "G" se o nome não tem letra nenhuma
+std::string NameInitials(const std::string& name);
 
 // "quinta-feira, 10 de dezembro de 2026 às 14:32", no horário deste PC
 std::string FormatFullDate(int64_t epoch_ms);

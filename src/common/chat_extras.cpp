@@ -311,6 +311,38 @@ bool FindChatLink(const std::string& text, size_t pos, size_t& out_begin, size_t
     return false;
 }
 
+std::string UpperUtf8(const std::string& utf8) {
+    std::string out = utf8;
+    for (size_t i = 0; i < out.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(out[i]);
+        if (c >= 'a' && c <= 'z') {
+            out[i] = static_cast<char>(c - 32);
+        } else if (c == 0xC3 && i + 1 < out.size()) { // à..þ, menos o ÷
+            const unsigned char d = static_cast<unsigned char>(out[++i]);
+            if (d >= 0xA0 && d <= 0xBE && d != 0xB7) out[i] = static_cast<char>(d - 32);
+        }
+    }
+    return out;
+}
+
+std::string NameInitials(const std::string& name) {
+    std::string out;
+    bool take = true;
+    int n = 0;
+    for (size_t i = 0; i < name.size() && n < 2; ++i) {
+        const unsigned char c = static_cast<unsigned char>(name[i]);
+        if (c == ' ' || c == '-' || c == '_') {
+            take = true;
+        } else if (take && (c < 0x80 || (c == 0xC3 && i + 1 < name.size()))) {
+            out += UpperUtf8(name.substr(i, c < 0x80 ? 1 : 2));
+            if (c >= 0x80) ++i;
+            take = false;
+            ++n;
+        }
+    }
+    return out.empty() ? "G" : out;
+}
+
 std::vector<std::string> ExtractChatLinks(const std::string& text, size_t max_links) {
     std::vector<std::string> out;
     size_t pos = 0, b = 0, e = 0;
