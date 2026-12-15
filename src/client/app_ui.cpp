@@ -2408,10 +2408,12 @@ void AppUI::RenderToast(const ImGuiViewport* vp) {
 
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     if (font_semibold_) ImGui::PushFont(font_semibold_);
-    ImVec2 ts = ImGui::CalcTextSize(toast_text_.c_str());
     float pad_l = S(18.0f);
     float pad_r = S(16.0f);
     float pad_y = S(10.0f);
+    // Avisos longos (erros do servidor, nomes de arquivo grandes) quebram em linhas em vez de vazar da janela
+    const float max_text_w = std::max(S(160.0f), std::min(S(560.0f), vp->WorkSize.x - S(40.0f)) - pad_l - pad_r);
+    ImVec2 ts = ImGui::CalcTextSize(toast_text_.c_str(), nullptr, false, max_text_w);
     float bw = ts.x + pad_l + pad_r;
     float bh = ts.y + pad_y * 2.0f;
     ImVec2 b0(std::round(vp->WorkPos.x + (vp->WorkSize.x - bw) * 0.5f),
@@ -2422,8 +2424,8 @@ void AppUI::RenderToast(const ImGuiViewport* vp) {
     dl->AddRectFilled(b0, b1, WithAlpha(kColCardBg, static_cast<uint8_t>(alpha * 250.0f)), S(10.0f));
     dl->AddRectFilled(ImVec2(b0.x + S(3.0f), b0.y + S(6.0f)), ImVec2(b0.x + S(7.0f), b1.y - S(6.0f)), stripe, S(2.0f));
     dl->AddRect(b0, b1, WithAlpha(kColBorderElev, a255), S(10.0f), 0, 1.0f);
-    dl->AddText(ImVec2(b0.x + pad_l, b0.y + pad_y),
-                WithAlpha(kColTextPrimary, a255), toast_text_.c_str());
+    dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(b0.x + pad_l, b0.y + pad_y),
+                WithAlpha(kColTextPrimary, a255), toast_text_.c_str(), nullptr, max_text_w);
     if (font_semibold_) ImGui::PopFont();
 }
 
