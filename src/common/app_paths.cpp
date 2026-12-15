@@ -97,10 +97,18 @@ std::filesystem::path PathFromUtf8(const std::string& utf8) {
 #endif
 }
 
+static std::mutex g_data_dir_mtx;
+static std::string g_data_dir_cached;
+
+void SetAppDataDirForTests(const std::string& utf8_dir) {
+    std::lock_guard<std::mutex> lk(g_data_dir_mtx);
+    EnsureDir(PathFromUtf8(utf8_dir));
+    g_data_dir_cached = utf8_dir;
+}
+
 std::string GetAppDataDirUtf8() {
-    static std::mutex mtx;
-    static std::string cached;
-    std::lock_guard<std::mutex> lk(mtx);
+    std::string& cached = g_data_dir_cached;
+    std::lock_guard<std::mutex> lk(g_data_dir_mtx);
     if (!cached.empty()) return cached;
 
 #ifdef _WIN32

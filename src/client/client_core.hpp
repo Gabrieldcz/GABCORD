@@ -414,6 +414,7 @@ public:
     static bool SetStartWithWindows(bool enable, bool minimized);
 
 private:
+    friend struct UiVitrine; // tests/ui_vitrine.cpp: monta o estado inventado para desenhar a interface sem servidor
     void InitExtras();
     void ShutdownExtras();
     ChatNotifyResult DecideIncomingChatNotifyLocked(const ChatMessage& cm, bool& out_mentioned);
