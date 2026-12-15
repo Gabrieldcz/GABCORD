@@ -424,6 +424,10 @@ public:
     static bool SetStartWithWindows(bool enable, bool minimized);
 
 private:
+    friend struct RedeTeste; // tests/rede_tests.cpp: manda e confere a voz sem microfone nem caixa de som
+    std::function<void(uint32_t sender, uint32_t seq, const uint8_t* data, size_t len)> voice_rx_tap_; // só os testes preenchem
+    // Um quadro de 20 ms do microfone, chamado pela thread de captura
+    void SendVoiceFrame(const uint8_t* opus, size_t len, uint32_t seq, bool speaking);
     friend struct UiVitrine; // tests/ui_vitrine.cpp: monta o estado inventado para desenhar a interface sem servidor
     void InitExtras();
     void ShutdownExtras();

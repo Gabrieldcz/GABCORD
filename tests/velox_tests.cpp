@@ -6063,6 +6063,7 @@ void TestRecursosServidor() {
 int RunRecursosTests(); // tests/recursos_tests.cpp
 int RunNucleoTests();   // tests/nucleo_tests.cpp
 int RunUiVitrine(int argc, char** argv); // tests/ui_vitrine.cpp
+int RunRedeArgs(int argc, char** argv);  // tests/rede_tests.cpp (-1 = argumento não é dele)
 // Revisão do app (rev-app): jitter buffer, drenagem, FEC do Opus e o resto das correções do cliente
 void TestAppRevisionFixes() {
     std::printf("\n=== Revisão do app: áudio, vídeo, config, reconexão ===\n");
@@ -6479,6 +6480,12 @@ int main(int argc, char** argv) {
     // Interface sem abrir o app: PNG de cada tela, medida de custo por quadro e comparação de duas pastas de PNG
     if (argc >= 2 && std::string(argv[1]).rfind("--ui-", 0) == 0) {
         const int rc = RunUiVitrine(argc, argv);
+        CoUninitialize();
+        return rc;
+    }
+
+    // --rede-ruim: dois clientes de verdade numa call com a rede e a CPU ruins
+    if (const int rc = RunRedeArgs(argc, argv); rc >= 0) {
         CoUninitialize();
         return rc;
     }

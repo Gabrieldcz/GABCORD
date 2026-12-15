@@ -81,34 +81,7 @@ void ClientCore::Initialize() {
     // para a inicialização nunca puxar MFPlat.DLL / Windows.Media.dll / D3D10Warp.dll nem threads de trabalho do MF!
 
     audio_.Start(config_.audio, [this](const uint8_t* opus, size_t len, uint32_t seq, bool speaking) {
-        if (!net_running_.load()) return;
-        uint32_t pid = 0, tok = 0;
-        uint64_t vch = 0;
-        Endpoint ep;
-        {
-            std::lock_guard<std::mutex> lk(state_mtx_);
-            if (conn_state_ != ConnectionState::Connected) return;
-            pid = self_peer_id_;
-            tok = udp_token_;
-            vch = active_voice_channel_id_;
-            ep = server_udp_ep_;
-        }
-        if (vch == 0 || !ep.valid) return;
-
-        UdpAudioPacketHeader hdr{};
-        hdr.type = UdpPacketType::VoiceAudio;
-        hdr.flags = speaking ? kAudioFlagSpeaking : 0;
-        hdr.payload_len = static_cast<uint16_t>(len);
-        hdr.sender_id = pid;
-        hdr.udp_token = tok;
-        hdr.seq = seq;
-        hdr.timestamp_ms = NowSteadyMs();
-
-        uint8_t pkt[kMaxUdpDatagramBytes];
-        const size_t pkt_len = SerializeUdpAudioInto(hdr, opus, len, pkt, sizeof(pkt));
-        if (pkt_len > 0) {
-            SendUdpSafe(pkt, pkt_len, ep);
-        }
+        SendVoiceFrame(opus, len, seq, speaking);
     });
 
     decode_running_.store(true);
@@ -180,6 +153,37 @@ void ClientCore::Initialize() {
     } else if (!cfg_copy.HasSupabaseConfigured() &&
                (!cfg_copy.auth_server_host.empty() || cfg_copy.HasEmailProvider() || cfg_copy.HasGoogleOAuth())) {
         EnsureAuthBackendConnected();
+    }
+}
+
+void ClientCore::SendVoiceFrame(const uint8_t* opus, size_t len, uint32_t seq, bool speaking) {
+    if (!net_running_.load()) return;
+    uint32_t pid = 0, tok = 0;
+    uint64_t vch = 0;
+    Endpoint ep;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (conn_state_ != ConnectionState::Connected) return;
+        pid = self_peer_id_;
+        tok = udp_token_;
+        vch = active_voice_channel_id_;
+        ep = server_udp_ep_;
+    }
+    if (vch == 0 || !ep.valid) return;
+
+    UdpAudioPacketHeader hdr{};
+    hdr.type = UdpPacketType::VoiceAudio;
+    hdr.flags = speaking ? kAudioFlagSpeaking : 0;
+    hdr.payload_len = static_cast<uint16_t>(len);
+    hdr.sender_id = pid;
+    hdr.udp_token = tok;
+    hdr.seq = seq;
+    hdr.timestamp_ms = NowSteadyMs();
+
+    uint8_t pkt[kMaxUdpDatagramBytes];
+    const size_t pkt_len = SerializeUdpAudioInto(hdr, opus, len, pkt, sizeof(pkt));
+    if (pkt_len > 0) {
+        SendUdpSafe(pkt, pkt_len, ep);
     }
 }
 
@@ -5412,6 +5416,7 @@ void ClientCore::UdpRecvLoop() {
         if (ptype == UdpPacketType::VoiceAudio) {
             UdpAudioPacketHeader hdr;
             if (DeserializeUdpAudioHeader(data, n, hdr)) {
+                if (voice_rx_tap_) voice_rx_tap_(hdr.sender_id, hdr.seq, data + kUdpAudioHeaderSize, hdr.payload_len);
                 audio_.PushRemoteVoicePacket(hdr.sender_id, hdr.seq,
                                              data + kUdpAudioHeaderSize, hdr.payload_len,
                                              (hdr.flags & kAudioFlagStereo) != 0);
