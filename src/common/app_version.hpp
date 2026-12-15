@@ -7,7 +7,7 @@
 
 namespace velox {
 
-inline constexpr const char* kGabcordVersion = "1.8.1";
+inline constexpr const char* kGabcordVersion = "1.9.0";
 
 // Único lugar de onde o app aceita baixar atualização (release oficial no GitHub)
 inline constexpr const char* kOfficialUpdateUrlPrefix = "https://github.com/Gabrieldcz/GABCORD/releases/download/";
