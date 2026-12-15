@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -13,6 +14,18 @@ namespace velox {
 
 constexpr int kAudioSampleRate = 48000;
 constexpr int kAudioFrameSamples = 960; // 20 ms a 48 kHz (= 2 quadros RNNoise de 480 amostras)
+
+// Saturação suave sem degrau: passa reto até 'knee' e, acima disso, uma curva tanh que encosta em 'ceiling'.
+// A curva começa com a mesma inclinação da reta, então não há salto nem "quina" no joelho
+// (o antigo knee * tanh(s / knee) pulava de 0,90 para 0,69 logo acima do limiar e distorcia os picos).
+inline float SoftClipSample(float s, float knee, float ceiling) {
+    if (!std::isfinite(s)) return 0.0f;
+    const float a = std::fabs(s);
+    if (a <= knee) return s;
+    const float room = ceiling - knee;
+    if (room <= 0.0f) return std::copysign(knee, s);
+    return std::copysign(knee + room * std::tanh((a - knee) / room), s);
+}
 
 struct VoiceDspConfig {
     float input_gain = 1.0f;                 // 0.0 .. 3.0

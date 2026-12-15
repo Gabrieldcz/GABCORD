@@ -6047,6 +6047,7 @@ void TestRecursosServidor() {
 } // namespace
 
 int RunRecursosTests(); // tests/recursos_tests.cpp
+int RunMidiaTests();    // tests/midia_tests.cpp
 // Revisão do app (rev-app): jitter buffer, drenagem, FEC do Opus e o resto das correções do cliente
 void TestAppRevisionFixes() {
     std::printf("\n=== Revisão do app: áudio, vídeo, config, reconexão ===\n");
@@ -6534,6 +6535,7 @@ int main(int argc, char** argv) {
     }
     if (argc >= 2 && std::string(argv[1]) == "--audio-only") {
         TestAudioDspAndOpus();
+        g_failures += RunMidiaTests();
         CoUninitialize();
         return (g_failures == 0) ? 0 : 1;
     }
@@ -6550,6 +6552,7 @@ int main(int argc, char** argv) {
 
     TestProtocolAndTransport();
     TestAudioDspAndOpus();
+    g_failures += RunMidiaTests();
     TestServerLoopback();
     TestInviteLinksAndNatDiscovery();
     TestWicAnimatedGifAndCircularMask();

@@ -1865,11 +1865,8 @@ void AudioEngine::RenderLoop() {
             if (frame_had_audio) {
                 auto* dst = reinterpret_cast<float*>(out_buf);
                 for (int i = 0; i < kAudioFrameSamples * 2; ++i) {
-                    float s = mix_stereo[i] * master_vol;
-                    if (std::fabs(s) > 0.90f) {
-                        s = 0.90f * std::tanh(s / 0.90f);
-                    }
-                    dst[i] = std::clamp(s, -0.99f, 0.99f);
+                    // Satura suave acima de 0,90 e encosta em 0,99 (sem o degrau que estalava nos picos)
+                    dst[i] = SoftClipSample(mix_stereo[i] * master_vol, 0.90f, 0.99f);
                 }
                 render_client->ReleaseBuffer(kAudioFrameSamples, 0);
             } else {
