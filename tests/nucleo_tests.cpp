@@ -2,6 +2,7 @@
 // Rodam junto com a suíte toda ou sozinhos com --nucleo-only. Nenhum deles fala com a internet.
 
 #include "client/client_config.hpp"
+#include "client/media_cache.hpp"
 #include "common/app_version.hpp"
 #include "common/nat_traversal.hpp"
 #include "common/net_socket.hpp"
@@ -14,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 using namespace velox;
 
@@ -180,6 +182,21 @@ void TestInvitePortRange() {
            "Link: gabcord://join/ codificado e lido de volta com a mesma porta");
 }
 
+void TestBase64RoundTrip() {
+    std::vector<uint8_t> raw(4099);
+    for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<uint8_t>((i * 131u + 7u) & 0xFFu);
+    std::vector<uint8_t> back;
+    const std::string b64 = MediaBase64Encode(raw.data(), raw.size());
+    NCHECK(MediaBase64Decode(b64, back) && back == raw, "Base64 das fotos: ida e volta de 4 KB sem diferença");
+    InviteLinkData in;
+    in.server_name = std::string(300, 'x') + "\xC3\xA7";
+    in.public_ipv4 = "200.1.2.3";
+    in.port = 1234;
+    InviteLinkData out;
+    NCHECK(DecodeInviteLink(EncodeInviteLink(in), out) && out.server_name == in.server_name && out.port == 1234,
+           "Base64 do link: nome comprido com acento volta igual");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -194,5 +211,6 @@ int RunNucleoTests() {
     TestConfigSaveWithBadUtf8();
     TestConfigLoadBrokenKeepsCopy();
     TestInvitePortRange();
+    TestBase64RoundTrip();
     return g_nuc_failures;
 }

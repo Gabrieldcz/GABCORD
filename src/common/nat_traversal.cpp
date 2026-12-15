@@ -293,9 +293,12 @@ std::string Base64UrlEncode(const std::string& in) {
     static const char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     std::string out;
     out.reserve(((in.size() + 2) / 3) * 4);
-    int val = 0, valb = -6;
+    // Acumulador sem sinal e com só os bits que ainda faltam sair: com int crescendo sem limite a conta
+    // estourava (comportamento indefinido em C++) a partir do quarto byte
+    uint32_t val = 0;
+    int valb = -6;
     for (unsigned char c : in) {
-        val = (val << 8) + c;
+        val = ((val << 8) | c) & 0xFFFFu;
         valb += 8;
         while (valb >= 0) {
             out.push_back(kTbl[(val >> valb) & 0x3F]);
@@ -307,23 +310,27 @@ std::string Base64UrlEncode(const std::string& in) {
 }
 
 bool Base64UrlDecode(const std::string& in, std::string& out) {
-    static int kDec[256];
-    static bool init = false;
-    if (!init) {
-        std::fill(std::begin(kDec), std::end(kDec), -1);
-        const char* tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        for (int i = 0; i < 64; ++i) kDec[static_cast<unsigned char>(tbl[i])] = i;
-        kDec[static_cast<unsigned char>('+')] = 62;
-        kDec[static_cast<unsigned char>('/')] = 63;
-        init = true;
-    }
+    // Tabela montada uma vez só, de forma segura entre threads (antes o "if (!init)" podia rodar em duas
+    // threads ao mesmo tempo: links chegam pela interface e pela thread de conexão)
+    struct DecTable {
+        int v[256];
+        DecTable() {
+            std::fill(std::begin(v), std::end(v), -1);
+            const char* tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            for (int i = 0; i < 64; ++i) v[static_cast<unsigned char>(tbl[i])] = i;
+            v[static_cast<unsigned char>('+')] = 62;
+            v[static_cast<unsigned char>('/')] = 63;
+        }
+    };
+    static const DecTable kDec;
     out.clear();
-    int val = 0, valb = -8;
+    uint32_t val = 0;
+    int valb = -8;
     for (unsigned char c : in) {
         if (c == '=') break;
-        int d = kDec[c];
+        int d = kDec.v[c];
         if (d == -1) return false;
-        val = (val << 6) + d;
+        val = ((val << 6) | static_cast<uint32_t>(d)) & 0xFFFFu;
         valb += 6;
         if (valb >= 0) {
             out.push_back(static_cast<char>((val >> valb) & 0xFF));

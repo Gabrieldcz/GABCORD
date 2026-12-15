@@ -415,7 +415,9 @@ bool MediaBase64Decode(const std::string& b64, std::vector<uint8_t>& out) {
     out.clear();
     if (b64.empty()) return true;
 
-    int val = 0;
+    // Acumulador sem sinal mantendo só os bits pendentes: o int de antes crescia sem limite e estourava
+    // (comportamento indefinido) logo nos primeiros caracteres de toda foto recebida
+    uint32_t val = 0;
     int valb = -8;
     out.reserve((b64.size() * 3) / 4);
     for (unsigned char c : b64) {
@@ -429,7 +431,7 @@ bool MediaBase64Decode(const std::string& b64, std::vector<uint8_t>& out) {
         else if (c == '\r' || c == '\n' || c == ' ') continue;
         else return false;
 
-        val = (val << 6) | d;
+        val = ((val << 6) | static_cast<uint32_t>(d)) & 0xFFFFu;
         valb += 6;
         if (valb >= 0) {
             out.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));

@@ -58,17 +58,21 @@ void Base64EncodeRelayAppend(const uint8_t* data, size_t len, std::string& out) 
 bool Base64DecodeRelay(std::string_view in, std::vector<uint8_t>& out) {
     out.clear();
     if (in.empty()) return true;
-    static int8_t dec[256];
-    static bool init = false;
-    if (!init) {
-        std::memset(dec, -1, sizeof(dec));
-        for (int i = 0; i < 26; ++i) dec['A' + i] = static_cast<int8_t>(i);
-        for (int i = 0; i < 26; ++i) dec['a' + i] = static_cast<int8_t>(26 + i);
-        for (int i = 0; i < 10; ++i) dec['0' + i] = static_cast<int8_t>(52 + i);
-        dec[static_cast<unsigned char>('+')] = 62;
-        dec[static_cast<unsigned char>('/')] = 63;
-        init = true;
-    }
+    // Tabela montada uma vez só e de forma segura entre threads: o relay do cliente e o do host decodificam
+    // em threads diferentes, e o "if (!init)" de antes podia rodar nas duas ao mesmo tempo
+    struct DecTable {
+        int8_t v[256];
+        DecTable() {
+            std::memset(v, -1, sizeof(v));
+            for (int i = 0; i < 26; ++i) v['A' + i] = static_cast<int8_t>(i);
+            for (int i = 0; i < 26; ++i) v['a' + i] = static_cast<int8_t>(26 + i);
+            for (int i = 0; i < 10; ++i) v['0' + i] = static_cast<int8_t>(52 + i);
+            v[static_cast<unsigned char>('+')] = 62;
+            v[static_cast<unsigned char>('/')] = 63;
+        }
+    };
+    static const DecTable kDecTable;
+    const int8_t* dec = kDecTable.v;
 
     out.reserve((in.size() * 3) / 4);
     uint32_t acc = 0;
