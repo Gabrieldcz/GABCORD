@@ -149,9 +149,11 @@ void AppUI::RenderBotNowPlayingCard(const PeerInfo& bot, const ClientSnapshot& s
     if (ImGui::SliderInt("##npvol", &vol, 0, 200, "Volume %d%%")) bot_vol_drag_ = vol;
     if (ImGui::IsItemDeactivatedAfterEdit()) {
         core_->SendBotControl(guild_id, "volume", vol); // manda só ao soltar (não inunda o servidor)
-        bot_vol_drag_ = -1;
-    } else if (!ImGui::IsItemActive()) {
-        bot_vol_drag_ = -1;
+        bot_vol_drag_ = vol;
+        bot_vol_hold_ms_ = NowSteadyMs();
+    } else if (!ImGui::IsItemActive() && bot_vol_drag_ >= 0 &&
+               (bot.np_volume == bot_vol_drag_ || NowSteadyMs() - bot_vol_hold_ms_ > 2000u)) {
+        bot_vol_drag_ = -1; // o servidor confirmou (ou não respondeu): volta a seguir o volume dele
     }
     ImGui::EndDisabled();
     if (!can_ctl && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_ChildWindows)) {

@@ -396,6 +396,7 @@ private:
     void UpdateViewedChannel();
     // Card "Tocando agora" do GABBOT embaixo dele na lista da call
     void RenderBotNowPlayingCard(const PeerInfo& bot, const ClientSnapshot& snap, uint64_t guild_id, float avail_w);
+    uint32_t bot_vol_hold_ms_ = 0; // quando o volume do card foi solto
     int bot_vol_drag_ = -1; // volume sendo arrastado no card (-1 = segue o do servidor)
     // "Chamar a galera pra call" embaixo de quem está na sua call
     void RenderCallPingButton();
