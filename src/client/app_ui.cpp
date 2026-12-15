@@ -5549,6 +5549,12 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     if (!msgs.empty() && hwnd_ && GetForegroundWindow() == hwnd_) core_->SetLastReadId(active_text_ch->id, msgs.back().id);
     bool new_divider_drawn = false;
     float jump_target_y = -1.0f;
+    // Página antiga chegou em cima (rolou até o topo): guarda onde a antiga primeira mensagem foi parar
+    const bool same_channel_as_last = (active_text_ch->id == last_scrolled_channel_id_);
+    const bool head_grew = same_channel_as_last && !msgs.empty() && last_chat_head_id_ != 0 &&
+                           msgs.front().id != 0 && msgs.front().id < last_chat_head_id_;
+    float old_head_new_y = -1.0f;
+    float head_row_y = -1.0f;
 
     ImGui::PushID("##msg_rows");
     for (size_t mi = 0; mi < msgs.size(); ++mi) {
@@ -5604,6 +5610,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             ImGui::Dummy(ImVec2(feed_avail_w, nsz.y + S(2.0f)));
         }
         if (jump_to_msg_id_ == m.id) jump_target_y = ImGui::GetCursorPosY();
+        if (mi == 0) head_row_y = ImGui::GetCursorPosY();
+        if (head_grew && m.id == last_chat_head_id_) old_head_new_y = ImGui::GetCursorPosY();
 
         // Nunca agrupa respostas, para o cabeçalho da resposta sempre aparecer claramente
         bool grouped = (m.reply_to_id == 0 && m.author_id == prev_author && (m.timestamp_ms - prev_ts) < 180000);
@@ -6372,15 +6380,25 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         chat_at_bottom_ = true;
         chat_unread_below_ = 0;
         last_chat_msg_count_ = msgs.size();
-    } else if (msgs.size() != last_chat_msg_count_) {
-        if (chat_at_bottom_ || msgs.size() < last_chat_msg_count_) {
+    } else if (msgs.size() != last_chat_msg_count_ || (!msgs.empty() && msgs.back().id != last_chat_tail_id_)) {
+        // Conta só as que chegaram embaixo: a página antiga que entra em cima não é "nova mensagem"
+        int new_below = 0;
+        for (auto it = msgs.rbegin(); it != msgs.rend() && it->id > last_chat_tail_id_; ++it) ++new_below;
+        if (chat_at_bottom_) {
             if (search_filter_low.empty()) ImGui::SetScrollHereY(1.0f);
             chat_unread_below_ = 0;
         } else {
-            chat_unread_below_ += static_cast<int>(msgs.size() - last_chat_msg_count_);
+            chat_unread_below_ += new_below;
+            // Mantém na tela a mensagem que estava sendo lida (antes pulava para o topo da página nova)
+            if (head_grew && old_head_new_y >= 0.0f && last_chat_head_y_ >= 0.0f && search_filter_low.empty()) {
+                ImGui::SetScrollY(std::max(0.0f, ImGui::GetScrollY() + (old_head_new_y - last_chat_head_y_)));
+            }
         }
         last_chat_msg_count_ = msgs.size();
     }
+    last_chat_tail_id_ = msgs.empty() ? 0 : msgs.back().id;
+    last_chat_head_id_ = msgs.empty() ? 0 : msgs.front().id;
+    last_chat_head_y_ = search_filter_low.empty() ? head_row_y : -1.0f;
 
     // Pular até a mensagem (resposta, fixada): rola para ela e marca com uma faixa por um instante
     if (jump_to_msg_id_ != 0) {

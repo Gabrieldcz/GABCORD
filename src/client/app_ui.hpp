@@ -347,6 +347,9 @@ private:
     bool focus_chat_input_ = false;
     uint64_t last_scrolled_channel_id_ = 0;
     size_t last_chat_msg_count_ = 0;
+    uint64_t last_chat_tail_id_ = 0;  // id da última mensagem no quadro anterior (para contar só as novas de baixo)
+    uint64_t last_chat_head_id_ = 0;  // id da primeira mensagem no quadro anterior (para notar página antiga carregada)
+    float last_chat_head_y_ = -1.0f;  // posição dela no feed, para não pular a leitura quando chegam as antigas
     int settings_section_ = 0;
     bool show_share_advanced_ = false;
 
