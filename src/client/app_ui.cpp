@@ -5104,19 +5104,6 @@ void AppUI::RenderCenterArea(const ClientSnapshot& snap, const GuildInfo* active
     }
 }
 
-int AppUI::ComposerInputCallback(ImGuiInputTextCallbackData* d) {
-    ComposerInput* ci = static_cast<ComposerInput*>(d->UserData);
-    if (d->EventFlag == ImGuiInputTextFlags_CallbackCompletion) return ComposerTabCompletion(d, &ci->tab_tok);
-    if (d->EventFlag == ImGuiInputTextFlags_CallbackAlways) {
-        if (ci->set_cursor >= 0) {
-            d->CursorPos = d->SelectionStart = d->SelectionEnd = std::min(ci->set_cursor, d->BufTextLen);
-            ci->set_cursor = -1;
-        }
-        ci->cursor = d->CursorPos;
-    }
-    return 0;
-}
-
 void AppUI::SetComposerText(const std::string& text) {
     std::snprintf(buf_chat_input_, sizeof(buf_chat_input_), "%s", text.c_str());
     composer_.cursor = composer_.set_cursor = static_cast<int>(std::strlen(buf_chat_input_));
@@ -5385,9 +5372,11 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         if (tit != snap.typing_users.end() && !tit->second.empty()) typing_text = FormatTypingText(tit->second);
     }
     const float typing_bar_h = typing_text.empty() ? 0.0f : S(26.0f);
-    // Shift+Enter quebra linha: o campo cresce até 5 linhas a mais
-    int composer_extra_lines = 0;
-    for (const char* cp = buf_chat_input_; *cp && composer_extra_lines < 5; ++cp) if (*cp == '\n') ++composer_extra_lines;
+    // O campo cresce com o texto (Shift+Enter ou linha que chegou na borda) até 8 linhas; depois rola por dentro
+    constexpr int kComposerMaxLines = 8;
+    const float composer_field_w = std::max(S(100.0f), ImGui::GetContentRegionAvail().x - S(32.0f) - S(44.0f) * 4.0f - S(28.0f));
+    const int composer_extra_lines =
+        std::clamp(WrappedInputLines(composer_, buf_chat_input_, composer_field_w, S(14.0f)), 1, kComposerMaxLines) - 1;
     const float composer_h = S(76.0f) + static_cast<float>(composer_extra_lines) * ImGui::GetTextLineHeight();
     float cur_pane_y = ImGui::GetCursorPosY();
     const float feed_h = std::max(S(80.0f), ImGui::GetContentRegionAvail().y - mini_call_h - search_bar_h - composer_h -
@@ -5912,25 +5901,11 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 ImGui::SetKeyboardFocusHere();
                 focus_edit_input_ = false;
             }
-            // Multilinha como o campo de mensagem: Enter salva, Shift+Enter quebra a linha. Antes era uma linha
-            // só e uma mensagem com quebras aparecia cortada no campo (dava para editar só a primeira linha)
-            int edit_extra_lines = 0;
-            for (const char* ep = buf_edit_msg_; *ep && edit_extra_lines < 6; ++ep) if (*ep == '\n') ++edit_extra_lines;
-            const float edit_h = ImGui::GetFrameHeight() + static_cast<float>(edit_extra_lines) * ImGui::GetTextLineHeight();
-            ImGuiIO& eio = ImGui::GetIO();
-            const bool edit_saved_ctrl = eio.KeyCtrl;
-            if (eio.KeyShift && !eio.KeyCtrl &&
-                (ImGui::IsKeyDown(ImGuiKey_Enter) || ImGui::IsKeyDown(ImGuiKey_KeypadEnter))) {
-                eio.KeyCtrl = true;
-            }
-            bool save_edit = ImGui::InputTextMultiline("##edit_msg_in", buf_edit_msg_, sizeof(buf_edit_msg_),
-                                                       ImVec2(std::max(S(140.0f), feed_avail_w - S(94.0f)), edit_h),
-                                                       ImGuiInputTextFlags_EnterReturnsTrue |
-                                                           ImGuiInputTextFlags_CtrlEnterForNewLine |
-                                                           ImGuiInputTextFlags_NoHorizontalScroll |
-                                                           ImGuiInputTextFlags_CallbackAlways,
-                                                       ComposerInputCallback, &edit_input_);
-            eio.KeyCtrl = edit_saved_ctrl;
+            // Multilinha como o campo de mensagem: Enter salva, Shift+Enter quebra a linha, e o texto comprido
+            // quebra sozinho na borda em vez de sumir para a direita
+            const bool save_edit = InputTextWrapped("##edit_msg_in", buf_edit_msg_, sizeof(buf_edit_msg_),
+                                                    std::max(S(140.0f), feed_avail_w - S(94.0f)), 10,
+                                                    ImGui::GetStyle().FramePadding, edit_input_);
             DrawItemFocusBorder(S(7.0f));
             // Só se não há janela por cima (o Esc dela cancelava a edição junto); o foco volta para o campo de mensagem
             if (ImGui::IsKeyPressed(ImGuiKey_Escape) &&
@@ -7245,10 +7220,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
     ImGui::SameLine(0, S(8.0f));
     ImGui::SetCursorPosY(cy);
-    float pad_v = std::max(S(6.0f), std::round((btn_sz - ImGui::GetTextLineHeight()) * 0.5f));
+    const float pad_v = std::max(S(6.0f), (btn_sz - ImGui::GetTextLineHeight()) * 0.5f);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, S(10.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(S(14.0f), pad_v));
-    ImGui::SetNextItemWidth(std::max(S(100.0f), w - S(32.0f) - btn_sz * 4.0f - S(28.0f)));
     if (focus_chat_input_ && composer_visible) {
         ImGui::SetWindowFocus();
         ImGui::SetKeyboardFocusHere();
@@ -7257,31 +7230,27 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     std::string hint = (w >= S(500.0f))
                            ? ("Conversar em #" + active_text_ch->name + " · **negrito**, `código` ou Ctrl+V")
                            : ("Conversar em #" + active_text_ch->name);
-    // Enter envia; Shift+Enter quebra a linha (o ImGui quebra linha com Ctrl+Enter neste modo)
+    // Enter envia; Shift+Enter quebra a linha. Texto comprido quebra sozinho na borda e o campo cresce
+    if (!composer_.on_tab) {
+        composer_.on_tab = [this](ImGuiInputTextCallbackData* d) { ComposerTabCompletion(d, &mention_tab_tok_); };
+    }
     const float input_h = btn_sz + static_cast<float>(composer_extra_lines) * ImGui::GetTextLineHeight();
     ImGui::SetCursorPosY(std::round((composer_h - input_h) * 0.5f));
-    ImGuiIO& cio = ImGui::GetIO();
-    const bool saved_ctrl = cio.KeyCtrl;
-    // Só no Enter: com o Ctrl "apertado" o ImGui ignora as letras, e Shift+letra (maiúscula, @, ?) não saía
-    if (cio.KeyShift && !cio.KeyCtrl &&
-        (ImGui::IsKeyDown(ImGuiKey_Enter) || ImGui::IsKeyDown(ImGuiKey_KeypadEnter))) {
-        cio.KeyCtrl = true;
-    }
     // Um id por canal: se o campo estava ativo na troca de canal, o ImGui não reescreve o rascunho do canal novo
     // com o texto que ele guardava do canal anterior
     PushId64(active_text_ch->id);
-    bool submitted = ImGui::InputTextMultiline("##msg_input", buf_chat_input_, sizeof(buf_chat_input_),
-                                               ImVec2(std::max(S(100.0f), w - S(32.0f) - btn_sz * 4.0f - S(28.0f)), input_h),
-                                               ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CtrlEnterForNewLine |
-                                                   ImGuiInputTextFlags_NoHorizontalScroll | ImGuiInputTextFlags_CallbackCompletion |
-                                                   ImGuiInputTextFlags_CallbackAlways,
-                                               ComposerInputCallback, &composer_);
-    cio.KeyCtrl = saved_ctrl;
-    const bool input_edited = ImGui::IsItemEdited();
-    const bool input_active = ImGui::IsItemActive();
+    bool submitted = InputTextWrapped("##msg_input", buf_chat_input_, sizeof(buf_chat_input_), composer_field_w,
+                                      kComposerMaxLines, ImVec2(S(14.0f), pad_v), composer_);
+    const bool input_edited = ImGui::IsItemEdited() && !composer_.escaped;
+    const bool input_active = composer_.active;
     const ImVec2 input_min = ImGui::GetItemRectMin();
     const ImVec2 input_max = ImGui::GetItemRectMax();
     ImGui::PopID();
+    // Esc tira o foco do campo no ImGui: devolve, com o texto e o cursor no lugar
+    if (composer_.escaped && editing_msg_id_ == 0 && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+        composer_.set_cursor = composer_.cursor;
+        focus_chat_input_ = true;
+    }
     if (buf_chat_input_[0] == '\0') {
         ImGui::GetWindowDrawList()->AddText(ImVec2(input_min.x + S(14.0f), input_min.y + pad_v), kColTextMuted,
                                             TruncateToWidth(hint, input_max.x - input_min.x - S(28.0f)).c_str());
@@ -7301,7 +7270,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     RenderSlashAutocomplete(input_min, w - S(48.0f));
     RenderUnsentBanner(input_min, w - S(48.0f));
     DrawItemFocusBorder(S(10.0f));
-    ImGui::PopStyleVar(2);
+    ImGui::PopStyleVar();
 
     // Contador de caracteres ao vivo dentro do campo de mensagem ao se aproximar do limite de 2000
     const size_t char_len = std::strlen(buf_chat_input_);
@@ -7323,7 +7292,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
     // Popover flutuante de autocompletar @menção acima do campo de mensagem
     {
-        composer_.tab_tok.clear();
+        mention_tab_tok_.clear();
         std::string cur_txt(buf_chat_input_);
         size_t at_pos = 0;
         // Também depois de Shift+Enter (antes só abria com espaço antes do @)
@@ -7364,7 +7333,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             }
             if (!opts.empty()) {
                 if (opts.size() > 6) opts.resize(6);
-                composer_.tab_tok = opts[0].insert_tok; // Tab completa com a primeira da lista
+                mention_tab_tok_ = opts[0].insert_tok; // Tab completa com a primeira da lista
                 const float pop_h = static_cast<float>(opts.size()) * S(28.0f) + S(12.0f);
                 const float pop_w = std::min(S(320.0f), std::max(S(210.0f), w - S(48.0f)));
                 ImGui::SetNextWindowPos(ImVec2(input_min.x, input_min.y - pop_h - S(6.0f)), ImGuiCond_Always);

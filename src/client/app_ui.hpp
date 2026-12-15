@@ -4,6 +4,7 @@
 #include "client/chat_rows.hpp"
 #include "client/client_core.hpp"
 #include "client/media_cache.hpp"
+#include "client/wrapped_input.hpp"
 #include "video/video_processor.hpp"
 
 #include <windows.h>
@@ -350,19 +351,13 @@ private:
     int new_channel_type_ = 0;
 
     char buf_chat_input_[2048]{};
-    // Conversa com o campo de mensagem por dentro do ImGui (o campo ativo guarda texto e cursor próprios)
-    struct ComposerInput {
-        std::string tab_tok;  // 1ª opção da lista de @menção aberta (Tab completa com ela)
-        int cursor = 0;       // onde o cursor estava da última vez que o campo esteve ativo (bytes)
-        int set_cursor = -1;  // posição pedida para quando o campo voltar a ficar ativo (-1 = nenhuma)
-    };
-    ComposerInput composer_;
-    ComposerInput edit_input_; // o mesmo para o campo de editar mensagem
+    std::string mention_tab_tok_;   // 1ª opção da lista de @menção aberta (Tab completa com ela)
+    WrappedInputState composer_;    // campo de mensagem
+    WrappedInputState edit_input_;  // campo de editar mensagem
+    bool composer_popup_inserted_ = false; // entrou emoji pelo popover: ao fechar, o foco volta para o campo
+    void InsertIntoComposer(const std::string& piece, bool pad_space);
     void SetComposerText(const std::string& text);      // troca o texto todo e deixa o cursor no fim
     void BeginEditMessage(const ChatMessage& m);        // abre a edição com o cursor no fim do texto
-    bool composer_popup_inserted_ = false; // entrou emoji pelo popover: ao fechar, o foco volta para o campo
-    static int ComposerInputCallback(ImGuiInputTextCallbackData* d);
-    void InsertIntoComposer(const std::string& piece, bool pad_space);
     ChatRows chat_rows_; // o que já foi calculado de cada mensagem do canal aberto
     std::shared_ptr<const ChannelMessageSnapshot> chat_rows_snap_; // segura a lista para o endereço não ser reaproveitado
     std::unordered_map<uint64_t, std::string> chat_drafts_; // texto meio digitado de cada canal
