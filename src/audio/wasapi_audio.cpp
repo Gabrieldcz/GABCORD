@@ -1481,6 +1481,7 @@ void AudioEngine::LoopbackLoop() {
 
         pcm_accum.clear();
         bool dev_failed = false;
+        int trailing_silence = 0; // quadros de silêncio que ainda vão depois do fim de um som
         while (!dev_failed && loopback_running_.load() && !restart_loopback_.load()) {
             UINT32 pkt_len = 0;
             if (FAILED(cap_client->GetNextPacketSize(&pkt_len))) {
@@ -1527,7 +1528,18 @@ void AudioEngine::LoopbackLoop() {
                     for (size_t i = 0; i < stereo_frame_floats; ++i) {
                         peak = std::max(peak, std::fabs(pcm_accum[i]));
                     }
+                    // Depois do último quadro com som, manda mais 3 quadros de silêncio (como o microfone já faz).
+                    // Sem isso o stream parava de repente e quem assiste ouvia o PLC do Opus inventando a
+                    // continuação do som (um "zumbido" curto no fim de cada efeito do jogo).
+                    bool send_frame = false;
                     if (peak > 1e-4f) {
+                        send_frame = true;
+                        trailing_silence = 3;
+                    } else if (trailing_silence > 0) {
+                        send_frame = true;
+                        --trailing_silence;
+                    }
+                    if (send_frame) {
                         PacketCallback cb;
                         {
                             std::lock_guard<std::mutex> lk(loopback_cb_mtx_);
