@@ -6438,9 +6438,11 @@ std::shared_ptr<const ChannelMessageSnapshot> ClientCore::GetChannelMessagesPtr(
     if (cit != cached_channel_msgs_.end() && cit->second) {
         return cit->second;
     }
+    if (!messages_.count(channel_id)) return kLoadingSnap; // a resposta cria a entrada, mesmo com o canal vazio
     auto it = messages_.find(channel_id);
-    if (it == messages_.end()) return kLoadingSnap; // a resposta cria a entrada, mesmo com o canal vazio
-    if (it->second.empty()) return kEmptySnap;
+    if (it == messages_.end() || it->second.empty()) {
+        return kEmptySnap;
+    }
     auto snap = std::make_shared<ChannelMessageSnapshot>();
     snap->version = channel_msg_ver_seq_;
     {
