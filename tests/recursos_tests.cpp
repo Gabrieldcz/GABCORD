@@ -768,8 +768,16 @@ void TestAttachments() {
                    "Sem conexão: apagar, editar e reagir avisam uma vez, em vez de não fazer nada");
             srv.Start(port, st, "Anexos", 0x5865F2, true);
             cli.JoinByInviteLink(EncodeInviteLink(inv), true); // o que a interface faz sozinha com a conta conectada
-            RCHECK(until([&] { return msgs().size() >= 26; }, 25000), "Anexos: a fila continua depois de reconectar");
-            RCHECK(until([&] { return cli.GetFileTransfers().empty(); }, 3000), "Anexos: e a fila esvazia");
+            // Caiu com tudo enviado e só a confirmação faltando: de propósito não repete (postaria em dobro) e fica na
+            // lista pedindo para conferir. Depende de em que instante o servidor parou
+            const auto conferir = [&] {
+                size_t n = 0;
+                for (const auto& t : cli.GetFileTransfers()) n += t.failed && t.error.rfind("A conexão caiu no fim do envio", 0) == 0;
+                return n;
+            };
+            RCHECK(until([&] { return msgs().size() + conferir() >= 26; }, 25000), "Anexos: a fila continua depois de reconectar");
+            RCHECK(until([&] { return cli.GetFileTransfers().size() == conferir(); }, 3000), "Anexos: e a fila esvazia");
+            for (const auto& t : cli.GetFileTransfers()) if (t.failed) std::printf("  %s: %s\n", t.filename.c_str(), t.error.c_str());
         }
         cli.Shutdown();
         srv.Stop();
