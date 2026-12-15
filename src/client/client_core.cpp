@@ -349,6 +349,11 @@ void ClientCore::StartCloudFriendsLoop() {
     StopCloudFriendsLoop();
     cloud_friends_running_.store(true);
     cloud_friends_poll_now_.store(true);
+    {
+        // Perfil editado sem internet, ou fechado antes de subir: sobe agora
+        std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+        if (config_.profile_pending) cloud_profile_dirty_ms_.store(std::max<uint32_t>(1u, NowSteadyMs()));
+    }
     cloud_friends_thread_.Start([this]() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         uint32_t last_poll_ms = 0;
@@ -439,7 +444,10 @@ void ClientCore::StartCloudFriendsLoop() {
             uint32_t dirty_ms = cloud_profile_dirty_ms_.load();
             if (can_poll && dirty_ms != 0 && static_cast<int32_t>(now_ms - dirty_ms) >= static_cast<int32_t>(kProfilePushDelayMs)) {
                 if (PushCloudProfile(profile_sent)) {
-                    cloud_profile_dirty_ms_.compare_exchange_strong(dirty_ms, 0u); // mudou durante o envio: vai de novo
+                    // Mudou durante o envio: vai de novo
+                    if (cloud_profile_dirty_ms_.compare_exchange_strong(dirty_ms, 0u)) {
+                        EditConfig([](ClientConfig& c) { c.profile_pending = false; });
+                    }
                 } else {
                     cloud_profile_dirty_ms_.compare_exchange_strong(dirty_ms, std::max<uint32_t>(1u, NowSteadyMs() + 15000u));
                 }
@@ -553,7 +561,9 @@ void ClientCore::StartCloudFriendsLoop() {
             }
         }
         // Fechando o app logo depois de editar: grava antes de sair
-        if (cloud_profile_dirty_ms_.exchange(0) != 0) PushCloudProfile(profile_sent);
+        if (cloud_profile_dirty_ms_.exchange(0) != 0 && PushCloudProfile(profile_sent)) {
+            EditConfig([](ClientConfig& c) { c.profile_pending = false; });
+        }
     });
 }
 
@@ -1124,6 +1134,7 @@ void ClientCore::ApplySupabaseAuthResult(const SupabaseAuthResult& r, bool silen
             c.banner_color = merge.banner_color;
             c.custom_status = merge.custom_status;
             c.bio = merge.bio;
+            if (merge.other_account) c.profile_pending = false;
             c.profile_uuid = acc.cloud_uuid;
             c.saved_email = r.email;
             if (!r.refresh_token.empty()) c.supabase_refresh_token = r.refresh_token;
@@ -1188,6 +1199,7 @@ void ClientCore::UpdateProfile(const std::string& username, uint32_t accent_colo
         config_.banner_color = banner_color & 0xFFFFFFu;
         config_.custom_status = custom_status;
         config_.bio = bio;
+        config_.profile_pending = true;
     }
     SaveConfigIfLoaded();
 

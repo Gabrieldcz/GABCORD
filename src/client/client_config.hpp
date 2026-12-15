@@ -42,6 +42,7 @@ struct ClientConfig {
     uint64_t cached_account_id = 0;
     std::string cached_cloud_uuid;
     std::string cached_handle;
+    bool profile_pending = false; // editado neste PC e ainda não confirmado pela nuvem
     std::string profile_uuid; // conta dona do nome, cores, status, bio e fotos deste PC; continua depois de sair dela
     bool cached_is_app_owner = false;
     std::string last_host = "127.0.0.1";

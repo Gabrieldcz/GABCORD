@@ -49,6 +49,7 @@ inline ProfileMerge MergeCloudProfile(const ClientConfig& c, const SupabaseAuthR
         else if (!cloud_name.empty()) m.username = cloud_name;
         return m;
     }
+    if (c.profile_pending && known) return m; // a edição daqui é mais nova que a nuvem: sobe assim que der
     if (!cloud_name.empty()) m.username = cloud_name;
     m.accent_color = r.accent_color & 0xFFFFFFu;
     m.banner_color = r.banner_color & 0xFFFFFFu;

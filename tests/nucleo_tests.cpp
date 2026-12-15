@@ -617,6 +617,11 @@ void TestProfileMerge() {
     m = MergeCloudProfile(c, r);
     NCHECK(m.username == "Ana nova" && m.accent_color == 0x445566 && m.bio.empty() && !m.is_app_owner,
            "Perfil: o que a nuvem mandou vale, inclusive a bio apagada em outro aparelho");
+    c.profile_pending = true;
+    m = MergeCloudProfile(c, r);
+    NCHECK(m.username == "Ana" && m.bio == "bio da Ana" && m.is_app_owner == false,
+           "Perfil: edição que ainda não subiu não é desfeita pela nuvem");
+    c.profile_pending = false;
     c.profile_uuid.clear();
     NCHECK(MergeCloudProfile(c, r).bio == "bio da Ana", "Perfil: config de versão antiga não perde a bio que só estava no PC");
     r = ContaDeTeste("b2", "Beto");
@@ -624,6 +629,43 @@ void TestProfileMerge() {
     NCHECK(m.other_account && m.previous_owner == "a1" && m.username == "Beto" && m.bio.empty() &&
                m.accent_color == ClientConfig{}.accent_color,
            "Perfil: outra conta começa sem nada da anterior");
+}
+
+void TestPendingProfileIsPushed() {
+    std::mutex m;
+    std::string enviado;
+    std::atomic<bool> fora{true};
+    SetSupabaseMockForTests([&](const std::string& metodo, const std::string& p, const std::string& corpo) {
+        SupabaseMockReply r{200, "[]", 0};
+        if (metodo == "PATCH" && p.find("/profiles") != std::string::npos && corpo.find("bio") != std::string::npos) {
+            if (fora) return SupabaseMockReply{0, "", 0};
+            std::lock_guard<std::mutex> lk(m);
+            enviado = corpo;
+        }
+        return r;
+    });
+    {
+        ClientCore c;
+        RedeTeste::Entra(c, ContaDeTeste("a1", "Ana"));
+        c.UpdateProfile("Ana", 1, 2, "", "bio sem internet");
+        Sleep(50);
+        c.AuthLogout(); // tenta subir na saída e a rede não deixa
+        const bool pendente = c.ConfigCopy().profile_pending;
+        fora = false;
+        SupabaseAuthResult r = ContaDeTeste("a1", "Ana");
+        r.profile_loaded = true;
+        r.bio = "bio velha da nuvem";
+        RedeTeste::Entra(c, r);
+        bool subiu = false;
+        for (int i = 0; i < 500 && !subiu; ++i) {
+            Sleep(10);
+            std::lock_guard<std::mutex> lk(m);
+            subiu = enviado.find("bio sem internet") != std::string::npos && !c.ConfigCopy().profile_pending;
+        }
+        NCHECK(pendente && subiu && c.ConfigCopy().bio == "bio sem internet",
+               "Perfil: editado sem internet, sobe no próximo login em vez de ser desfeito");
+    }
+    SetSupabaseMockForTests({});
 }
 
 void TestProfileMediaPerAccount() {
@@ -687,5 +729,6 @@ int RunNucleoTests() {
     TestLogoutForgetsFailedSend();
     TestProfileMerge();
     TestProfileMediaPerAccount();
+    TestPendingProfileIsPushed();
     return g_nuc_failures;
 }

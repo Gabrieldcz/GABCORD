@@ -184,6 +184,7 @@ bool ClientConfig::Load(const std::string& path) {
         cached_cloud_uuid = j.value("cached_cloud_uuid", std::string{});
         cached_handle = j.value("cached_handle", std::string{});
         profile_uuid = j.value("profile_uuid", std::string{});
+        profile_pending = j.value("profile_pending", false);
         cached_is_app_owner = j.value("cached_is_app_owner", false);
         last_host = j.value("last_host", last_host);
         last_port = j.value("last_port", last_port);
@@ -339,6 +340,7 @@ std::string ClientConfig::ToText() const {
         j["cached_cloud_uuid"] = cached_cloud_uuid;
         j["cached_handle"] = cached_handle;
         j["profile_uuid"] = profile_uuid;
+        j["profile_pending"] = profile_pending;
         j["cached_is_app_owner"] = cached_is_app_owner;
         j["last_host"] = last_host;
         j["last_port"] = last_port;
