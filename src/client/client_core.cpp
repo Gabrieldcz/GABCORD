@@ -4310,6 +4310,7 @@ void ClientCore::SetWindowVisible(bool visible) {
         force_keyframe_.store(true);
         WakeStreamThread();
     }
+    if (!prev && visible) RequestStreamKeyframeThrottled(); // escondido não decodifica: a imagem volta no quadro-chave
 }
 
 void ClientCore::WakeStreamThread() {
@@ -5350,7 +5351,9 @@ void ClientCore::UdpRecvLoop() {
             const uint32_t ref_rx = (rx_ms != 0) ? rx_ms : start_ms;
             const uint32_t ref_dec = (dec_ms != 0) ? dec_ms : start_ms;
             const bool stalled_rx = (ref_rx != 0 && (now_ms - ref_rx) >= 1100u);
-            const bool stalled_dec = (ref_dec != 0 && (now_ms - ref_dec) >= 1500u);
+            // Janela escondida não decodifica de propósito: isso não é travamento
+            const bool stalled_dec = window_visible_.load(std::memory_order_relaxed) &&
+                                     (ref_dec != 0 && (now_ms - ref_dec) >= 1500u);
             if (stalled_rx || stalled_dec) {
                 last_watch_recovery_ms = now_ms;
                 if (stalled_rx && ep.valid && pid != 0) {
@@ -5468,6 +5471,13 @@ void ClientCore::EnqueueVideoForDecode(AssembledVideoFrame&& frame) {
         // Teto apertado de 3 quadros mantém a latência do espectador mínima; keyframes IDR novos descartam na hora os quadros velhos
         const uint32_t now_ms = NowSteadyMs();
         bool drop = false;
+        // Minimizado, na bandeja ou coberto por um jogo em tela cheia: ninguém vê, então não gasta CPU/GPU
+        // decodificando. Ao voltar, o primeiro quadro que chegar pede um quadro-chave e a imagem segue dali.
+        if (!window_visible_.load(std::memory_order_relaxed)) {
+            decode_queue_.clear();
+            decode_wait_keyframe_ = true;
+            return;
+        }
         if (frame.keyframe) {
             decode_queue_.clear();
             decode_wait_keyframe_ = false;
