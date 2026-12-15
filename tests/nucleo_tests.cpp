@@ -1,6 +1,8 @@
 // Testes das correções do núcleo do cliente e da rede (versões, protocolo, config, cache).
 // Rodam junto com a suíte toda ou sozinhos com --nucleo-only. Nenhum deles fala com a internet.
 
+#include "rede_teste.hpp"
+
 #include "client/background_writer.hpp"
 #include "client/client_config.hpp"
 #include "client/cloud_poll_policy.hpp"
@@ -501,6 +503,60 @@ void TestControlSender() {
            "Envio: a conexão cai no meio e tudo que não saiu é avisado");
 }
 
+// Internet que aceita a conexão e não responde mais nada: o pior caso de quem espera um pedido
+struct NuvemMuda {
+    SOCKET s = INVALID_SOCKET;
+    std::string url;
+    WinsockGuard wsa;
+    NuvemMuda() {
+        s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int len = sizeof(a);
+        bind(s, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+        listen(s, 8); // ninguém chama accept: o Windows completa a conexão e o TLS fica esperando para sempre
+        getsockname(s, reinterpret_cast<sockaddr*>(&a), &len);
+        url = "https://127.0.0.1:" + std::to_string(ntohs(a.sin_port));
+    }
+    ~NuvemMuda() { closesocket(s); }
+};
+
+SupabaseAuthResult ContaDeTeste(const std::string& uuid, const std::string& nome) {
+    SupabaseAuthResult r;
+    r.ok = true;
+    r.user_uuid = uuid;
+    r.display_name = nome;
+    r.handle = nome;
+    r.email = nome + "@exemplo.com";
+    r.access_token = "acesso-" + nome;
+    r.refresh_token = "renova-" + nome;
+    r.email_verified = true;
+    return r;
+}
+
+void TestLogoutWithDeadNetwork() {
+    NuvemMuda muda;
+    {
+        ClientCore c;
+        RedeTeste::NuvemEm(c, muda.url);
+        RedeTeste::Entra(c, ContaDeTeste("a1", "ana")); // a thread de amigos começa e trava no primeiro pedido
+        Sleep(300);
+        uint32_t t0 = NowSteadyMs();
+        c.AuthLogout();
+        uint32_t dt = NowSteadyMs() - t0;
+        std::printf("  sair da conta com a nuvem muda: %u ms\n", dt);
+        NCHECK(dt < 2500, "Nuvem: sair da conta com a internet travada não espera o pedido vencer");
+        c.AuthLogin("ana@exemplo.com", "senha");
+        Sleep(300);
+        t0 = NowSteadyMs();
+        c.Shutdown();
+        dt = NowSteadyMs() - t0;
+        std::printf("  fechar com o login preso: %u ms\n", dt);
+        NCHECK(dt < 2500, "Nuvem: fechar o app com um login preso na rede é rápido");
+    }
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -528,5 +584,6 @@ int RunNucleoTests() {
     TestUdpBatchDrainsQueue();
     TestBackgroundWriter();
     TestControlSender();
+    TestLogoutWithDeadNetwork();
     return g_nuc_failures;
 }

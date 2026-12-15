@@ -145,8 +145,7 @@ void ClientCore::Initialize() {
             }
             BumpStateVersion();
         }
-        JoinCloudAuthThread();
-        cloud_auth_thread_ = std::thread([this, cfg_copy, saved_ref]() {
+        cloud_auth_thread_.Start([this, cfg_copy, saved_ref]() {
             SupabaseAuthResult r = SupabaseRefreshSession(cfg_copy, saved_ref);
             ApplySupabaseAuthResult(r, true);
         });
@@ -217,9 +216,10 @@ void ClientCore::Shutdown() {
     StopEmailConfirmListener();
     StopAllFileTransfers();
     StopCloudHostRendezvousLoop();
+    // Login ainda em andamento primeiro: quando dá certo ele mesmo abre a thread de amigos
+    google_oauth_thread_.Join();
+    cloud_auth_thread_.Join();
     StopCloudFriendsLoop();
-    JoinGoogleThread();
-    JoinCloudAuthThread();
     StopAllCamera(true);
     StopScreenShare();
     Disconnect();
@@ -316,24 +316,9 @@ void ClientCore::ApplyPendingConfigEdits() {
     BumpStateVersion(); // a interface mostra o que mudou (nome, servidores salvos...)
 }
 
-void ClientCore::JoinGoogleThread() {
-    if (google_oauth_thread_.joinable()) {
-        google_oauth_thread_.join();
-    }
-}
-
-void ClientCore::JoinCloudAuthThread() {
-    if (cloud_auth_thread_.joinable()) {
-        cloud_auth_thread_.join();
-    }
-}
-
 void ClientCore::StopEmailConfirmListener() {
     email_confirm_cancel_.store(true);
-    if (email_confirm_thread_.joinable() &&
-        email_confirm_thread_.get_id() != std::this_thread::get_id()) {
-        email_confirm_thread_.join();
-    }
+    email_confirm_thread_.Join();
 }
 
 void ClientCore::StartEmailConfirmListener() {
@@ -341,7 +326,7 @@ void ClientCore::StartEmailConfirmListener() {
     AuthServerConfig cfg_copy = GetAuthConfig();
     if (!cfg_copy.HasSupabaseConfigured()) return;
     email_confirm_cancel_.store(false);
-    email_confirm_thread_ = std::thread([this, cfg_copy]() {
+    email_confirm_thread_.Start([this, cfg_copy]() {
         SupabaseAuthResult r = SupabaseWaitEmailConfirmCallback(cfg_copy, email_confirm_cancel_, 600);
         if (r.ok && !email_confirm_cancel_.load()) {
             ApplySupabaseAuthResult(r, false);
@@ -355,16 +340,14 @@ void ClientCore::StopCloudFriendsLoop() {
         cloud_friends_running_.store(false);
     }
     cloud_friends_wake_cv_.notify_all();
-    if (cloud_friends_thread_.joinable()) {
-        cloud_friends_thread_.join();
-    }
+    cloud_friends_thread_.Join();
 }
 
 void ClientCore::StartCloudFriendsLoop() {
     StopCloudFriendsLoop();
     cloud_friends_running_.store(true);
     cloud_friends_poll_now_.store(true);
-    cloud_friends_thread_ = std::thread([this]() {
+    cloud_friends_thread_.Start([this]() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         uint32_t last_poll_ms = 0;
         uint32_t next_hb_ms = NowSteadyMs();
@@ -2973,8 +2956,7 @@ void ClientCore::AuthRegister(const std::string& email, const std::string& handl
             auth_feedback_msg_.clear();
             auth_feedback_is_error_ = false;
         }
-        JoinCloudAuthThread();
-        cloud_auth_thread_ = std::thread([this, cfg_copy, email, handle, display_name, password]() {
+        cloud_auth_thread_.Start([this, cfg_copy, email, handle, display_name, password]() {
             SupabaseAuthResult r = SupabaseSignUp(cfg_copy, email, handle, display_name, password);
             ApplySupabaseAuthResult(r, false);
         });
@@ -3018,8 +3000,7 @@ void ClientCore::AuthVerifyCode(const std::string& email, const std::string& cod
             auth_feedback_msg_.clear();
             auth_feedback_is_error_ = false;
         }
-        JoinCloudAuthThread();
-        cloud_auth_thread_ = std::thread([this, cfg_copy, email, code]() {
+        cloud_auth_thread_.Start([this, cfg_copy, email, code]() {
             SupabaseAuthResult r = SupabaseVerifyEmailOtp(cfg_copy, email, code);
             ApplySupabaseAuthResult(r, false);
         });
@@ -3054,8 +3035,7 @@ void ClientCore::AuthResendCode(const std::string& email) {
             auth_feedback_msg_.clear();
             auth_feedback_is_error_ = false;
         }
-        JoinCloudAuthThread();
-        cloud_auth_thread_ = std::thread([this, cfg_copy, email]() {
+        cloud_auth_thread_.Start([this, cfg_copy, email]() {
             SupabaseAuthResult r = SupabaseResendOtp(cfg_copy, email);
             ApplySupabaseAuthResult(r, false);
         });
@@ -3081,8 +3061,7 @@ void ClientCore::AuthLogin(const std::string& email, const std::string& password
             auth_feedback_msg_.clear();
             auth_feedback_is_error_ = false;
         }
-        JoinCloudAuthThread();
-        cloud_auth_thread_ = std::thread([this, cfg_copy, email, password]() {
+        cloud_auth_thread_.Start([this, cfg_copy, email, password]() {
             SupabaseAuthResult r = SupabaseSignInPassword(cfg_copy, email, password);
             ApplySupabaseAuthResult(r, false);
         });
@@ -3121,7 +3100,7 @@ void ClientCore::AuthStartGoogleLogin(const std::string& desired_handle) {
 
     if (cfg_copy.HasSupabaseConfigured()) {
         StopEmailConfirmListener();
-        JoinGoogleThread();
+        google_oauth_thread_.Join();
         google_oauth_cancel_.store(false);
         google_oauth_active_.store(true);
         {
@@ -3130,7 +3109,7 @@ void ClientCore::AuthStartGoogleLogin(const std::string& desired_handle) {
             auth_feedback_msg_ = "Escolha sua conta Google na aba aberta no navegador...";
             auth_feedback_is_error_ = false;
         }
-        google_oauth_thread_ = std::thread([this, cfg_copy]() {
+        google_oauth_thread_.Start([this, cfg_copy]() {
             SupabaseAuthResult sr = SupabaseSignInWithGoogle(cfg_copy, google_oauth_cancel_, 180);
             google_oauth_active_.store(false);
             ApplySupabaseAuthResult(sr, false);
@@ -3146,7 +3125,7 @@ void ClientCore::AuthStartGoogleLogin(const std::string& desired_handle) {
     }
 
     EnsureAuthBackendConnected();
-    JoinGoogleThread();
+    google_oauth_thread_.Join();
     google_oauth_cancel_.store(false);
     google_oauth_active_.store(true);
     {
@@ -3156,7 +3135,7 @@ void ClientCore::AuthStartGoogleLogin(const std::string& desired_handle) {
         auth_feedback_is_error_ = false;
     }
 
-    google_oauth_thread_ = std::thread([this, cfg_copy, desired_handle]() {
+    google_oauth_thread_.Start([this, cfg_copy, desired_handle]() {
         GoogleOAuthResult gr = RunGoogleOAuthDesktopFlow(cfg_copy, google_oauth_cancel_, 180);
         google_oauth_active_.store(false);
         if (!gr.ok) {

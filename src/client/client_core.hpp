@@ -2,6 +2,7 @@
 
 #include "audio/wasapi_audio.hpp"
 #include "client/background_writer.hpp"
+#include "client/cloud_thread.hpp"
 #include "client/app_updater.hpp"
 #include "client/client_config.hpp"
 #include "client/control_sender.hpp"
@@ -471,8 +472,6 @@ private:
     void RunNatDiscoveryWorker(uint16_t tcp_port, uint16_t udp_port);
     void JoinConnectThread();
     void JoinNatThread();
-    void JoinGoogleThread();
-    void JoinCloudAuthThread();
     void StartEmailConfirmListener();
     void StopEmailConfirmListener();
     void StartCloudFriendsLoop();
@@ -663,10 +662,10 @@ private:
 
     std::atomic<bool> google_oauth_active_{false};
     std::atomic<bool> google_oauth_cancel_{false};
-    std::thread google_oauth_thread_;
-    std::thread cloud_auth_thread_;
+    CloudThread google_oauth_thread_;
+    CloudThread cloud_auth_thread_;
     std::atomic<bool> email_confirm_cancel_{false};
-    std::thread email_confirm_thread_;
+    CloudThread email_confirm_thread_;
     std::atomic<bool> cloud_friends_running_{false};
     std::atomic<bool> cloud_friends_poll_now_{false};
     std::atomic<bool> cloud_friends_recheck_{false};   // o ritmo mudou: refaz a conta do próximo prazo
@@ -674,7 +673,7 @@ private:
     std::atomic<uint32_t> cloud_profile_dirty_ms_{0}; // hora da última edição do perfil ainda não gravada na nuvem
     std::mutex cloud_friends_wake_mtx_;            // a thread de amigos dorme até o próximo prazo
     std::condition_variable cloud_friends_wake_cv_;
-    std::thread cloud_friends_thread_;
+    CloudThread cloud_friends_thread_;
     std::atomic<bool> cloud_host_running_{false};
     std::atomic<bool> cloud_host_publish_now_{false};
     std::atomic<bool> host_is_failover_{false};

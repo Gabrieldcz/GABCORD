@@ -8,7 +8,7 @@
 //
 // Nada aqui fala com a internet nem com o Supabase.
 
-#include "client/client_core.hpp"
+#include "rede_teste.hpp"
 #include "common/app_paths.hpp"
 #include "common/nat_traversal.hpp"
 #include "common/net_socket.hpp"
@@ -35,22 +35,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-
-namespace velox {
-
-// Acesso dos testes ao que a interface não usa: mandar voz sem microfone e ver cada pacote de voz que chega
-struct RedeTeste {
-    static void Login(ClientCore& c) {
-        std::lock_guard<std::mutex> lk(c.state_mtx_);
-        c.authenticated_ = true; // sem conta não há reconexão automática
-    }
-    static void Voz(ClientCore& c, const uint8_t* data, size_t len, uint32_t seq) { c.SendVoiceFrame(data, len, seq, true); }
-    static void AoReceber(ClientCore& c, std::function<void(uint32_t, uint32_t, const uint8_t*, size_t)> fn) {
-        c.voice_rx_tap_ = std::move(fn); // antes de conectar: a thread de UDP lê sem trava
-    }
-};
-
-} // namespace velox
 
 using namespace velox;
 
