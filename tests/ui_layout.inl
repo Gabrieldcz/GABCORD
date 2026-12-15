@@ -94,9 +94,31 @@ void UiVitrine::Estica() {
 }
 
 // Cada problema vira uma linha "o quê | onde"
-void UiVitrine::ConfereLayout(Alvo& a, const Cena& cena, float escala, std::vector<std::string>& achados) {
+void UiVitrine::ConfereLayout(Alvo& a, const Cena& cena, float escala, std::vector<std::string>& achados, const std::string& cliques) {
     Sessao s(a, cena, escala, std::strncmp(cena.nome, "login", 5) != 0);
-    s.Quadros(25);
+    s.Quadros(cliques.empty() ? 25 : 8);
+    for (size_t i = 0; i < cliques.size();) {
+        const size_t fim = std::min(cliques.find('|', i), cliques.size());
+        std::string botao = cliques.substr(i, fim - i);
+        i = fim + 1;
+        const bool direito = botao.rfind("dir:", 0) == 0;
+        if (direito) botao.erase(0, 4);
+        // "Nome/Outro nome": em janela estreita alguns botões têm nome curto
+        std::string curto;
+        if (const size_t b = botao.find('/'); b != std::string::npos) { curto = botao.substr(b + 1); botao.resize(b); }
+        auto clica = [&]() { return s.Clica(botao, "", direito ? 1 : 0) || (!curto.empty() && s.Clica(curto, "", direito ? 1 : 0)); };
+        bool ok = clica();
+        for (int passo = 0; !ok && passo < 12; ++passo) { // está mais para baixo numa lista
+            for (ImGuiWindow* w : s.ig->Windows) {
+                if (w->WasActive && w->ScrollMax.y > 0.0f && !std::strstr(w->Name, "ChatFeed")) ImGui::SetScrollY(w, std::min(w->ScrollMax.y, w->Scroll.y + w->InnerRect.GetHeight() * 0.6f));
+            }
+            s.Quadros(3);
+            ok = clica();
+        }
+        // Na menor janela a lista de membros e o cartão de arquivo podem não estar na tela; no tamanho normal, sim
+        if (!ok && cena.w > 900.0f) achados.push_back("não achei para clicar | " + botao);
+        s.Quadros(8);
+    }
     std::set<std::string> ja_anotado;
     ConfereQuadro(s, a, escala, achados, ja_anotado);
     // O que fica para baixo nas listas e nas configurações: rola cada uma até o fim, uma página por vez

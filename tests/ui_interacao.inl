@@ -176,7 +176,9 @@ struct UiVitrine::Sessao {
     const ItemVisto* Acha(const std::string& nome, const std::string& janela = "") const {
         for (size_t i = g_itens.size(); i-- > 0;) {
             const ItemVisto& it = g_itens[i];
-            if (it.nome != nome || !it.NaTela()) continue;
+            if (!it.NaTela()) continue;
+            // As listas (BeginCombo) não dizem o nome: confere pelo id
+            if (it.nome != nome && !(it.nome.empty() && it.win && it.id == it.win->GetID(nome.c_str()))) continue;
             if (!janela.empty() && it.janela.find(janela) == std::string::npos) continue;
             return &it;
         }
@@ -639,6 +641,11 @@ int UiVitrine::TestaInteracao(Alvo& a) {
         UCHECK(s.Clica("Headset USB") && s.Core().config_.audio.capture_device_id == "id-2", "Voz: com dois microfones de mesmo nome, o segundo também é escolhido");
     }
 
+    return g_falhas_ui;
+}
+
+// Varreduras por todas as cenas (demoram mais)
+int UiVitrine::VarreCenas(Alvo& a) {
     // Clica em tudo, em todas as cenas, menos no que mexe com o PC de verdade (arquivos, câmera, microfone, atualização)
     for (const auto& c : Cenas()) {
         if (std::strncmp(c.nome, "login", 5) == 0 || std::strcmp(c.nome, "conectando") == 0) continue;
@@ -684,7 +691,7 @@ int UiVitrine::TestaInteracao(Alvo& a) {
 
 } // namespace velox
 // Chamado pelo main dos testes (e por --ui-testes); devolve quantas falhas teve
-int RunInterfaceTests() {
+int RunInterfaceTests(bool so_rapidos) {
     using namespace velox;
     g_falhas_ui = 0;
     UiVitrine::Alvo alvo;
@@ -693,6 +700,8 @@ int RunInterfaceTests() {
         return 1;
     }
     UiVitrine::TestaInteracao(alvo);
+    if (so_rapidos) return g_falhas_ui;
+    UiVitrine::VarreCenas(alvo);
     UCHECK(ConfereLayoutDasCenas("") == 0, "Layout: nada cortado nem sobreposto em 100, 125 e 150%, na menor janela e com nomes compridos");
     return g_falhas_ui;
 }

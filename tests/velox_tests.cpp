@@ -6987,7 +6987,7 @@ int RunCargaTests(int ms);  // tests/carga_tests.cpp
 int RunCargaFilho(int ms);
 void InstalaFiltroDeQueda(); // tests/queda.cpp
 int RunNucleoTests();   // tests/nucleo_tests.cpp
-int RunInterfaceTests(); // tests/ui_interacao.inl
+int RunInterfaceTests(bool so_rapidos = false); // tests/ui_interacao.inl
 int RunUiVitrine(int argc, char** argv); // tests/ui_vitrine.cpp
 int RunRedeArgs(int argc, char** argv);  // tests/rede_tests.cpp (-1 = argumento não é dele)
 // Revisão do app (rev-app): jitter buffer, drenagem, FEC do Opus e o resto das correções do cliente

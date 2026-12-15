@@ -6,7 +6,7 @@
 //   gabcord_tests.exe --ui-bench [cena] [quadros]        custo por quadro (CPU, vértices, desenhos, alocações)
 //   gabcord_tests.exe --ui-diff <pastaA> <pastaB>        compara PNGs de mesmo nome e diz quanto mudou
 //   gabcord_tests.exe --ui-cenas                         lista as cenas
-//   gabcord_tests.exe --ui-testes                        mouse e teclado de mentira em cada tela (roda na suíte)
+//   gabcord_tests.exe --ui-testes [rapido]               mouse e teclado de mentira em cada tela (roda na suíte)
 //   gabcord_tests.exe --ui-layout [cena]                 botão ou texto cortado ou sobreposto (roda na suíte)
 //   gabcord_tests.exe --ui-itens <cena> [escala]         nome e posição de cada botão e campo da cena
 //
@@ -745,9 +745,10 @@ struct UiVitrine {
     // ---- Testes com mouse e teclado e verificação de layout (ui_interacao.inl) ----
     struct Sessao;
     static int TestaInteracao(Alvo& a);
+    static int VarreCenas(Alvo& a);
     static int ListaItens(Alvo& a, const Cena& c, float escala);
     void Estica();
-    static void ConfereLayout(Alvo& a, const Cena& c, float escala, std::vector<std::string>& achados);
+    static void ConfereLayout(Alvo& a, const Cena& c, float escala, std::vector<std::string>& achados, const std::string& cliques = {});
     static void ConfereQuadro(Sessao& s, Alvo& a, float escala, std::vector<std::string>& achados, std::set<std::string>& ja);
 };
 
@@ -1169,7 +1170,7 @@ static int ConfereLayoutDasCenas(const std::string& so_esta) {
                 if (comprido) c.monta = [m = cena.monta](UiVitrine& v) { if (m) m(v); v.Estica(); };
                 for (const int pct : {100, 125, 150}) {
                     std::vector<std::string> achados;
-                    UiVitrine::ConfereLayout(alvo, c, static_cast<float>(pct) / 100.0f, achados);
+                    UiVitrine::ConfereLayout(alvo, c, static_cast<float>(pct) / 100.0f, achados, cliques[i]);
                     total += achados.size();
                     for (const auto& x : achados) {
                         std::printf("%s%s %.0fx%.0f %d%%: %s\n", c.nome, comprido ? " (nomes compridos)" : "", static_cast<double>(c.w),
@@ -1209,7 +1210,7 @@ int RunUiVitrine(int argc, char** argv) {
     if (modo == "--ui-png" && !p1.empty()) {
         rc = SalvaTudo(p1, p2, p3);
     } else if (modo == "--ui-testes") {
-        rc = RunInterfaceTests() == 0 ? 0 : 1;
+        rc = RunInterfaceTests(p1 == "rapido") == 0 ? 0 : 1;
     } else if (modo == "--ui-layout") {
         rc = ConfereLayoutDasCenas(p1) == 0 ? 0 : 1;
     } else if (modo == "--ui-itens") {
