@@ -2334,6 +2334,7 @@ void VeloxServer::ReapRetiredWorkersLocked() {
 
 void VeloxServer::AcceptLoop() {
     uint32_t last_reap_ms = NowSteadyMs();
+    uint32_t last_sb_log_ms = last_reap_ms;
     // Pulso no Supabase logo ao subir e depois a cada 12 h (mantém o projeto grátis acordado mesmo sem ninguém entrar)
     uint32_t last_keepalive_ms = NowSteadyMs() - 12u * 3600u * 1000u + 60u * 1000u;
     while (running_.load()) {
@@ -2366,6 +2367,12 @@ void VeloxServer::AcceptLoop() {
                         Log(std::string("[Supabase] Pulso de atividade: ") + (ok ? "ok" : "falhou") + " (HTTP " + std::to_string(st) + ")");
                     });
                 }
+            }
+            if (now_ms - last_sb_log_ms >= 24u * 3600u * 1000u) {
+                last_sb_log_ms = now_ms;
+                const uint32_t calls = sb_calls_.exchange(0), saved = sb_saved_.exchange(0);
+                Log("[Supabase] Últimas 24 h: " + std::to_string(calls) + " login(s) consultado(s), " +
+                    std::to_string(saved) + " respondido(s) sem consultar.");
             }
             if (now_ms - last_reap_ms >= 1500u) {
                 last_reap_ms = now_ms;
@@ -3424,6 +3431,10 @@ bool VeloxServer::IsHopelessSupabaseToken(const std::string& token, uint64_t now
 }
 
 SupabaseAuthResult VeloxServer::VerifySupabaseTokenCached(const AuthServerConfig& cfg, const std::string& token) {
+    struct Counter { // conta como evitada toda resposta que não chegou a consultar
+        std::atomic<uint32_t>* to;
+        ~Counter() { to->fetch_add(1, std::memory_order_relaxed); }
+    } count{&sb_saved_};
     // Cache por sha256(token): reconexões não consultam o Supabase de novo por até 10 min (ou até o token vencer).
     // Se o Supabase estiver fora do ar, aceita o token que já foi validado e ainda não venceu
     constexpr uint64_t kFreshMs = 10ull * 60ull * 1000ull;
@@ -3465,6 +3476,7 @@ SupabaseAuthResult VeloxServer::VerifySupabaseTokenCached(const AuthServerConfig
     }
     if (have && now - verified_at < kFreshMs) return cached;
 
+    count.to = &sb_calls_;
     SupabaseAuthResult ver = SupabaseVerifyAccessToken(cfg, token);
     if (ver.ok) {
         uint64_t checked_at = now;
