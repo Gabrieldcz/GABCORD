@@ -499,6 +499,17 @@ private:
     void ApplySupabaseAuthResult(const SupabaseAuthResult& r, bool silent_refresh = false);
     void RefreshCloudFriendsAsync();
     void RecheckCloudFriendsPace();
+    // Último perfil que a nuvem confirmou; salvar sem mudar nada não gera pedido
+    struct CloudProfileSent {
+        bool valid = false;
+        std::string name;
+        uint32_t accent = 0;
+        uint32_t banner = 0;
+        std::string status;
+        std::string bio;
+        bool operator==(const CloudProfileSent&) const = default;
+    };
+    bool PushCloudProfile(CloudProfileSent& last);
 
     bool SendControl(const nlohmann::json& j);
     void HandleSoundboardMessage(const std::string& type, const nlohmann::json& msg);
@@ -637,6 +648,7 @@ private:
     std::atomic<bool> cloud_friends_poll_now_{false};
     std::atomic<bool> cloud_friends_recheck_{false};   // o ritmo mudou: refaz a conta do próximo prazo
     std::atomic<bool> friends_view_open_{false};
+    std::atomic<uint32_t> cloud_profile_dirty_ms_{0}; // hora da última edição do perfil ainda não gravada na nuvem
     std::mutex cloud_friends_wake_mtx_;            // a thread de amigos dorme até o próximo prazo
     std::condition_variable cloud_friends_wake_cv_;
     std::thread cloud_friends_thread_;

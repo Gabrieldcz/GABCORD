@@ -367,6 +367,7 @@ void ClientCore::StartCloudFriendsLoop() {
         std::uniform_int_distribution<int> jitter(-20, 20);
         uint32_t last_srv_poll_ms = 0;
         SupabaseFriendsCache friends_cache;
+        CloudProfileSent profile_sent;
         while (cloud_friends_running_.load()) {
             const uint32_t now_ms = NowSteadyMs();
             const int64_t now_epoch_ms = NowEpochMs();
@@ -438,6 +439,16 @@ void ClientCore::StartCloudFriendsLoop() {
                 invisible = (config_.presence_status == PresenceStatus::Invisible);
             }
             const bool can_poll = !tok.empty() && !uuid.empty();
+
+            // Perfil editado: espera 1,5 s sem mudança nova e grava. Se falhar, tenta de novo em 15 s
+            uint32_t dirty_ms = cloud_profile_dirty_ms_.load();
+            if (can_poll && dirty_ms != 0 && static_cast<int32_t>(now_ms - dirty_ms) >= static_cast<int32_t>(kProfilePushDelayMs)) {
+                if (PushCloudProfile(profile_sent)) {
+                    cloud_profile_dirty_ms_.compare_exchange_strong(dirty_ms, 0u); // mudou durante o envio: vai de novo
+                } else {
+                    cloud_profile_dirty_ms_.compare_exchange_strong(dirty_ms, std::max<uint32_t>(1u, NowSteadyMs() + 15000u));
+                }
+            }
 
             // 1. Sinal "estou online", no ritmo próprio dele (não depende da janela nem da lista de amigos)
             if (poll_now && hb_errors > 0) next_hb_ms = now_ms; // o PC voltou da suspensão: não espera o recuo
@@ -518,6 +529,10 @@ void ClientCore::StartCloudFriendsLoop() {
                 const uint32_t since = now2 - last_poll_ms;
                 // Sem token ainda não há o que consultar: quem marca o próximo acordar é a renovação
                 if (can_poll) wait_ms = std::min(wait_ms, since >= iv ? 250u : (iv - since));
+                if (const uint32_t d = cloud_profile_dirty_ms_.load(); can_poll && d != 0) {
+                    const int32_t in = static_cast<int32_t>(d + kProfilePushDelayMs - now2);
+                    wait_ms = std::min(wait_ms, in <= 250 ? 250u : static_cast<uint32_t>(in));
+                }
                 if (can_poll && !invisible) {
                     const int32_t hb_in = static_cast<int32_t>(next_hb_ms - now2);
                     wait_ms = std::min(wait_ms, hb_in <= 250 ? 250u : static_cast<uint32_t>(hb_in));
@@ -540,7 +555,33 @@ void ClientCore::StartCloudFriendsLoop() {
                 });
             }
         }
+        // Fechando o app logo depois de editar: grava antes de sair
+        if (cloud_profile_dirty_ms_.exchange(0) != 0) PushCloudProfile(profile_sent);
     });
+}
+
+bool ClientCore::PushCloudProfile(CloudProfileSent& last) {
+    AuthServerConfig cfg;
+    std::string tok, uuid;
+    CloudProfileSent now;
+    bool mark_seen = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        cfg = auth_config_;
+        tok = cloud_access_token_;
+        uuid = self_account_.cloud_uuid;
+        std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+        now = CloudProfileSent{true, config_.username, config_.accent_color & 0xFFFFFFu, config_.banner_color & 0xFFFFFFu,
+                               config_.custom_status, config_.bio};
+        mark_seen = config_.presence_status != PresenceStatus::Invisible;
+    }
+    if (!cfg.HasSupabaseConfigured() || tok.empty() || uuid.empty()) return false;
+    if (now == last) return true; // salvou sem mudar nada
+    if (!SupabaseUpdateCloudProfile(cfg, tok, uuid, now.name, now.accent, now.banner, now.status, now.bio, mark_seen)) {
+        return false;
+    }
+    last = std::move(now);
+    return true;
 }
 
 void ClientCore::RecheckCloudFriendsPace() {
@@ -1121,14 +1162,9 @@ void ClientCore::UpdateProfile(const std::string& username, uint32_t accent_colo
     }
     SaveConfigIfLoaded();
 
-    std::string sb_tok, sb_uuid;
-    AuthServerConfig sb_cfg;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         self_account_.display_name = config_.username;
-        sb_tok = cloud_access_token_;
-        sb_uuid = self_account_.cloud_uuid;
-        sb_cfg = auth_config_;
         for (auto& p : peers_) {
             if (p.id == self_peer_id_) {
                 p.username = config_.username;
@@ -1142,17 +1178,9 @@ void ClientCore::UpdateProfile(const std::string& username, uint32_t accent_colo
         BumpStateVersion();
     }
 
-    if (sb_cfg.HasSupabaseConfigured() && !sb_tok.empty() && !sb_uuid.empty()) {
-        std::string u_copy = config_.username;
-        uint32_t ac_copy = config_.accent_color;
-        uint32_t bc_copy = config_.banner_color;
-        std::string cs_copy = config_.custom_status;
-        std::string bio_copy = config_.bio;
-        const bool mark_seen = config_.presence_status != PresenceStatus::Invisible;
-        std::thread([sb_cfg, sb_tok, sb_uuid, u_copy, ac_copy, bc_copy, cs_copy, bio_copy, mark_seen]() {
-            SupabaseUpdateCloudProfile(sb_cfg, sb_tok, sb_uuid, u_copy, ac_copy, bc_copy, cs_copy, bio_copy, mark_seen);
-        }).detach();
-    }
+    // A thread da nuvem grava o perfil; mudanças seguidas (arrastar a cor, trocar a foto e o nome) viram um pedido só
+    cloud_profile_dirty_ms_.store(std::max<uint32_t>(1u, NowSteadyMs()));
+    RecheckCloudFriendsPace();
 
     if (net_running_.load()) {
         SendControl({

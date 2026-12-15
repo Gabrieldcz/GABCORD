@@ -36,4 +36,7 @@ inline uint32_t RefusedRefreshDelayMs(uint32_t refusals) {
     return std::min<uint32_t>(300000u << step, 3600000u);
 }
 
+// Espera depois da última edição do perfil antes de gravar na nuvem
+constexpr uint32_t kProfilePushDelayMs = 1500;
+
 } // namespace velox
