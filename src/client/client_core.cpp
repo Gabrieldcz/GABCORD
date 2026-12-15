@@ -287,6 +287,7 @@ void ClientCore::WriteConfigNow() const {
 void ClientCore::EditConfig(std::function<void(ClientConfig&)> fn, bool save) {
     const unsigned long ui = ui_thread_id_.load(std::memory_order_acquire);
     if (ui == 0 || ui == GetCurrentThreadId()) {
+        ApplyPendingConfigEdits(); // as de fundo são mais antigas: aplicadas depois, desfariam esta
         {
             std::lock_guard<std::recursive_mutex> ck(config_mtx_);
             fn(config_);

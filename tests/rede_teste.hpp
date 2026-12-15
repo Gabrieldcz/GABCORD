@@ -29,6 +29,8 @@ struct RedeTeste {
         c.ApplySupabaseAuthResult(r, silencioso);
         c.auto_resume_pending_.store(false); // nenhum teste conecta no servidor de verdade
     }
+    static void Edita(ClientCore& c, std::function<void(ClientConfig&)> fn) { c.EditConfig(std::move(fn)); }
+    static void AplicaEdicoes(ClientCore& c) { c.ApplyPendingConfigEdits(); }
     static std::string Uuid(ClientCore& c) {
         std::lock_guard<std::mutex> lk(c.state_mtx_);
         return c.self_account_.cloud_uuid;

@@ -579,6 +579,16 @@ void TestShutdownDuringLogin() {
     SetSupabaseMockForTests({});
 }
 
+void TestConfigEditOrder() {
+    ClientCore c;
+    c.SetUiThread();
+    std::thread([&] { RedeTeste::Edita(c, [](ClientConfig& k) { k.supabase_refresh_token = "da conta que saiu"; }); }).join();
+    c.AuthLogout(); // a interface limpa o token; a edição de fundo ainda estava na fila
+    RedeTeste::AplicaEdicoes(c);
+    NCHECK(c.ConfigCopy().supabase_refresh_token.empty(),
+           "Config: token renovado logo antes de sair da conta não volta depois da limpeza");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -608,5 +618,6 @@ int RunNucleoTests() {
     TestControlSender();
     TestLogoutWithDeadNetwork();
     TestShutdownDuringLogin();
+    TestConfigEditOrder();
     return g_nuc_failures;
 }
