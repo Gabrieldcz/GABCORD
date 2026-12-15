@@ -5274,6 +5274,15 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             show_chat_search_ = false;
             buf_chat_search_[0] = '\0';
         }
+        // Rascunho por canal: o texto meio digitado fica no canal onde foi escrito (antes ia junto para o
+        // próximo canal e podia ser enviado no lugar errado)
+        if (last_scrolled_channel_id_ != 0) {
+            if (buf_chat_input_[0] != '\0') chat_drafts_[last_scrolled_channel_id_] = buf_chat_input_;
+            else chat_drafts_.erase(last_scrolled_channel_id_);
+        }
+        auto dit = chat_drafts_.find(active_text_ch->id);
+        std::snprintf(buf_chat_input_, sizeof(buf_chat_input_), "%s", dit != chat_drafts_.end() ? dit->second.c_str() : "");
+        if (dit != chat_drafts_.end()) chat_drafts_.erase(dit);
     }
 
     auto msg_snap = core_->GetChannelMessagesPtr(active_text_ch->id);
@@ -7147,6 +7156,9 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         (ImGui::IsKeyDown(ImGuiKey_Enter) || ImGui::IsKeyDown(ImGuiKey_KeypadEnter))) {
         cio.KeyCtrl = true;
     }
+    // Um id por canal: se o campo estava ativo na troca de canal, o ImGui não reescreve o rascunho do canal novo
+    // com o texto que ele guardava do canal anterior
+    ImGui::PushID(static_cast<int>(active_text_ch->id & 0x7FFFFFFFu));
     bool submitted = ImGui::InputTextMultiline("##msg_input", buf_chat_input_, sizeof(buf_chat_input_),
                                                ImVec2(std::max(S(100.0f), w - S(32.0f) - btn_sz * 4.0f - S(28.0f)), input_h),
                                                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CtrlEnterForNewLine |
@@ -7157,6 +7169,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     const bool input_active = ImGui::IsItemActive();
     const ImVec2 input_min = ImGui::GetItemRectMin();
     const ImVec2 input_max = ImGui::GetItemRectMax();
+    ImGui::PopID();
     if (buf_chat_input_[0] == '\0') {
         ImGui::GetWindowDrawList()->AddText(ImVec2(input_min.x + S(14.0f), input_min.y + pad_v), kColTextMuted,
                                             TruncateToWidth(hint, input_max.x - input_min.x - S(28.0f)).c_str());

@@ -345,6 +345,7 @@ private:
 
     char buf_chat_input_[2048]{};
     std::string mention_tab_tok_; // 1ª opção da lista de @menção aberta (Tab completa com ela)
+    std::unordered_map<uint64_t, std::string> chat_drafts_; // texto meio digitado de cada canal
     bool focus_chat_input_ = false;
     uint64_t last_scrolled_channel_id_ = 0;
     size_t last_chat_msg_count_ = 0;
