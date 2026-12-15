@@ -348,6 +348,19 @@ void TestCloudRefreshWithoutProfile() {
            "Nuvem: renovar o token no meio do uso faz um pedido só");
 }
 
+void TestNewIncomingRequest() {
+    auto req = [](uint64_t id, bool in) {
+        FriendRequestEntry r;
+        r.account_id = id;
+        r.incoming = in;
+        return r;
+    };
+    NCHECK(!HasNewIncomingRequest({}, {req(1, false)}) && HasNewIncomingRequest({}, {req(1, true)}) &&
+               !HasNewIncomingRequest({req(1, true)}, {req(1, true), req(2, false)}) &&
+               HasNewIncomingRequest({req(1, true)}, {req(3, true)}),
+           "Amigos: aviso só para pedido recebido que é novo, mesmo quando outro saiu da lista");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -369,5 +382,6 @@ int RunNucleoTests() {
     TestCloudPollPolicy();
     TestCloudFriendsExpiredToken();
     TestCloudRefreshWithoutProfile();
+    TestNewIncomingRequest();
     return g_nuc_failures;
 }

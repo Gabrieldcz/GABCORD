@@ -491,7 +491,7 @@ void ClientCore::StartCloudFriendsLoop() {
                 }
                 if (fr.ok) {
                     std::lock_guard<std::mutex> lk(state_mtx_);
-                    bool new_req = fr.requests.size() > friend_requests_.size();
+                    const bool new_req = HasNewIncomingRequest(friend_requests_, fr.requests);
                     // Quase sempre volta tudo igual: só acorda a interface quando algo mudou
                     const bool changed = fr.friends != friends_ || fr.requests != friend_requests_;
                     friends_ = std::move(fr.friends);
