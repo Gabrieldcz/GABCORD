@@ -57,7 +57,9 @@ struct ClientConfig {
 
     // Preferências de desempenho, bandeja, presença e aparência (v2.0 / v2.4)
     int config_version = 24;
-    bool low_power_mode = false;
+    bool low_power_mode = false;         // "Modo PC Fraco" das versões antigas: acompanha modo_leve
+    bool modo_leve = false;              // Menos animação, menos quadros por segundo e menos efeitos, sempre
+    bool modo_leve_com_jogo = true;      // Liga o modo leve sozinho enquanto um jogo estiver aberto
     bool minimize_to_tray = true;
     PresenceStatus presence_status = PresenceStatus::Online;
     int ui_theme = 0;                    // 0=Obsidiana, 1=Meia-noite AMOLED, 2=Ardósia nórdica, 3=Carmesim escuro

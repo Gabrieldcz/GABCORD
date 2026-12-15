@@ -195,6 +195,8 @@ bool ClientConfig::Load(const std::string& path) {
         int loaded_ver = j.value("config_version", 0);
         config_version = 24;
         low_power_mode = j.value("low_power_mode", false);
+        modo_leve = j.value("modo_leve", low_power_mode); // quem já usava o "Modo PC Fraco" continua com ele ligado
+        modo_leve_com_jogo = j.value("modo_leve_com_jogo", true);
         // Migra de forma limpa as configs anteriores à v2.4 para que clicar no X minimize para a bandeja do sistema por padrão (comportamento do Discord)
         minimize_to_tray = (loaded_ver < 24) ? true : j.value("minimize_to_tray", true);
         presence_status = static_cast<PresenceStatus>(std::clamp(j.value("presence_status", 0), 0, 3));
@@ -341,6 +343,8 @@ bool ClientConfig::Save(const std::string& path) const {
         j["hotkey_leave_call_vk"] = hotkey_leave_call_vk;
         j["config_version"] = config_version;
         j["low_power_mode"] = low_power_mode;
+        j["modo_leve"] = modo_leve;
+        j["modo_leve_com_jogo"] = modo_leve_com_jogo;
         j["minimize_to_tray"] = minimize_to_tray;
         j["presence_status"] = static_cast<int>(presence_status);
         j["ui_theme"] = std::clamp(ui_theme, 0, 3);
