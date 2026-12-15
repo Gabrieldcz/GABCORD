@@ -13,6 +13,7 @@ struct FramePace {
     bool video = false;       // assistindo transmissão: quadro de vídeo novo acorda a janela por conta própria
     bool animating = false;   // tem algo se mexendo na tela
     bool low_power = false;   // modo leve
+    bool focused = true;      // a janela em primeiro plano é a nossa
     uint32_t since_input_ms = 0xFFFFFFFFu;
     uint32_t since_draw_ms = 0;
 };
@@ -22,10 +23,14 @@ constexpr uint32_t kPaceTickIdleMs = 150; // e fora dela
 
 // Intervalo entre quadros nesta situação (0 = no ritmo do monitor)
 inline uint32_t FrameIntervalMs(const FramePace& p) {
-    if (p.input || p.changed) return 0;
+    if (p.input) return 0;
+    // Aberta ao lado de um jogo ou em outro monitor: 15 quadros por segundo bastam para ver quem fala e ler o
+    // chat. Passou o mouse ou clicou nela, volta ao ritmo normal na hora.
+    const bool away = !p.focused && p.since_input_ms >= 450u;
+    if (p.changed) return away ? 60u : 0u;
     if (p.video) return p.since_input_ms < 150u ? 16u : 100u; // entre um quadro de vídeo e outro: mouse e contadores
-    uint32_t iv = 500u; // parado: só o cursor do texto, o relógio da call e os contadores
-    if (p.animating) iv = p.low_power ? 40u : 30u;
+    uint32_t iv = away ? 1000u : 500u; // parado: só o cursor do texto, o relógio da call e os contadores
+    if (p.animating) iv = away ? (p.low_power ? 120u : 60u) : (p.low_power ? 40u : 30u);
     if (p.since_input_ms < 120u) iv = p.low_power ? 32u : 0u;
     else if (p.since_input_ms < 450u) iv = std::min(iv, 32u); // dicas com atraso, janelas assentando
     return iv;

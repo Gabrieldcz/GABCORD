@@ -42,6 +42,17 @@ void TestFramePacing() {
     const int speaking = FramesPerMinute([](FramePace& p, uint32_t) { p.animating = true; });
     LCHECK(speaking >= 1700 && speaking <= 2000, "alguém falando com a janela em foco: %d quadros por minuto", speaking);
 
+    const int away = FramesPerMinute([](FramePace& p, uint32_t) { p.animating = true; p.focused = false; });
+    LCHECK(away <= 1000 && away >= 850, "alguém falando com um jogo em foco: %d quadros por minuto", away);
+    const int away_busy = FramesPerMinute([](FramePace& p, uint32_t t) { p.changed = t % 20 == 0; p.focused = false; });
+    LCHECK(away_busy <= 1000, "call agitada (50 mudanças por segundo) sem foco: %d quadros por minuto", away_busy);
+    const int away_idle = FramesPerMinute([](FramePace& p, uint32_t) { p.focused = false; });
+    LCHECK(away_idle <= 60, "parada e sem foco: %d quadros por minuto", away_idle);
+    FramePace touch;
+    touch.input = true;
+    touch.focused = false;
+    LCHECK(MsUntilNextFrame(touch) == 0, "passar o mouse na janela sem foco desenha na hora");
+
     FramePace click;
     click.input = true;
     LCHECK(MsUntilNextFrame(click) == 0, "clique e tecla desenham na hora, mesmo logo depois de outro quadro");
