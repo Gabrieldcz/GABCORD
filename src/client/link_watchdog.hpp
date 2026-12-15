@@ -5,6 +5,14 @@
 
 namespace velox {
 
+// Espera antes de cada tentativa de reconexão. A primeira é quase imediata (a maioria das quedas é uma oscilação
+// curta, e cada segundo é um segundo fora da call); dali em diante 1,5 s dobrando até 30 s.
+inline uint32_t ReconnectBaseDelayMs(uint32_t attempt) {
+    if (attempt == 0) return 300u;
+    const uint32_t step = std::min<uint32_t>(attempt - 1u, 5u);
+    return std::min<uint32_t>(1500u << step, 30000u);
+}
+
 // Decide se a conexão com o servidor morreu. Silêncio longo só conta quando este PC estava acordado para ouvir:
 // se a própria thread ficou parada (jogo tomando a CPU toda, PC suspenso), o servidor não teve o que responder,
 // então o prazo recomeça com 10 s para a resposta do próximo keepalive chegar.

@@ -388,6 +388,9 @@ void TestLinkWatchdog() {
     s.Tick(51500);
     NCHECK(ok && s.Dead(51500, 1000, 26000) && !s.Dead(51500, 45000, 26000),
            "Conexão: depois da trava o servidor tem 10 s para responder; se respondeu, segue viva");
+    NCHECK(ReconnectBaseDelayMs(0) == 300u && ReconnectBaseDelayMs(1) == 1500u && ReconnectBaseDelayMs(3) == 6000u &&
+               ReconnectBaseDelayMs(6) == 30000u && ReconnectBaseDelayMs(64) == 30000u,
+           "Reconexão: primeira tentativa quase imediata, depois 1,5 s dobrando até 30 s");
 }
 
 void TestHalfSentFrameClosesLink() {

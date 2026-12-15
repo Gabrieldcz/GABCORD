@@ -3529,9 +3529,8 @@ bool ClientCore::RequestOlderHistory(uint64_t guild_id, uint64_t channel_id) {
 }
 
 uint32_t ClientCore::NextReconnectDelayMsLocked() {
-    const uint32_t step = std::min<uint32_t>(reconnect_attempts_, 5u);
+    const uint32_t base = ReconnectBaseDelayMs(reconnect_attempts_);
     reconnect_attempts_ = std::min<uint32_t>(reconnect_attempts_ + 1u, 64u);
-    const uint32_t base = std::min<uint32_t>(1500u << step, 30000u);
     static thread_local std::mt19937 rng{std::random_device{}()};
     std::uniform_int_distribution<int> jit(-20, 20);
     return static_cast<uint32_t>(static_cast<int64_t>(base) * (100 + jit(rng)) / 100);
