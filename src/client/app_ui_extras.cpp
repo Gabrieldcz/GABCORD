@@ -358,6 +358,7 @@ void AppUI::RenderPollMessage(const ChatMessage& m, uint64_t guild_id, uint64_t 
     ImGui::PopTextWrapPos();
     if (font_semibold_) ImGui::PopFont();
     ImDrawList* d = ImGui::GetWindowDrawList();
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, S(5.0f)));
     const float row_h = S(30.0f);
     const float x0 = ImGui::GetCursorPosX();
     for (size_t i = 0; i < ps.options.size(); ++i) {
@@ -380,13 +381,14 @@ void AppUI::RenderPollMessage(const ChatMessage& m, uint64_t guild_id, uint64_t 
         const float ty = p.y + (row_h - ImGui::GetTextLineHeight()) * 0.5f;
         d->AddText(ImVec2(p.x + S(10.0f), ty), pal.text_primary, label.c_str());
         d->AddText(ImVec2(p.x + w - rs.x - S(10.0f), ty), pal.text_secondary, right);
-        ImGui::Dummy(ImVec2(0, S(2.0f)));
         ImGui::PopID();
     }
     if (font_small_) ImGui::PushFont(font_small_);
     ImGui::SetCursorPosX(x0);
-    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_muted), "%zu voto(s) · clique para votar (de novo para tirar)", total);
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_muted), "%zu %s · %s", total, total == 1 ? "voto" : "votos",
+                       mine >= 0 ? "clique de novo no seu para tirar" : "clique para votar");
     if (font_small_) ImGui::PopFont();
+    ImGui::PopStyleVar();
     ImGui::EndGroup();
 }
 
