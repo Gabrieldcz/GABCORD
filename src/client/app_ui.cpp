@@ -5627,8 +5627,9 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             ImGui::SetCursorPosX(S(68.0f));
             ImVec2 rp = ImGui::GetCursorScreenPos();
             if (font_small_) ImGui::PushFont(font_small_);
+            // Uma linha só e sem abrir spoiler (a prévia vem crua do servidor; com \n a citação ocupava várias linhas)
             std::string rstr = "> " + (m.reply_author.empty() ? std::string("Mensagem") : m.reply_author) +
-                               ": " + m.reply_preview;
+                               ": " + ChatPreviewLine(m.reply_preview, 200);
             std::string rtrunc = TruncateToWidth(rstr, std::max(S(100.0f), feed_avail_w - S(96.0f)));
             // Cotovelo de ligação discreto entre a resposta e a coluna do avatar
             dl->AddLine(ImVec2(row_start.x + S(38.0f), rp.y + S(14.0f)),
