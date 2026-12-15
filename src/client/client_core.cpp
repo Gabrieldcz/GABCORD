@@ -5574,7 +5574,10 @@ void ClientCore::UdpRecvLoop() {
         uint32_t pid = 0, tok = 0, watch_id = 0;
         Endpoint ep;
         {
-            std::lock_guard<std::mutex> lk(state_mtx_);
+            // A voz de todo mundo passa por esta thread: ela não espera a interface soltar o estado, tenta de novo na
+            // próxima volta
+            std::unique_lock<std::mutex> lk(state_mtx_, std::try_to_lock);
+            if (!lk.owns_lock()) return;
             connected = (conn_state_ == ConnectionState::Connected);
             pid = self_peer_id_;
             tok = udp_token_;
