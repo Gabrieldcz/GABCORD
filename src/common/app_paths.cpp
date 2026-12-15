@@ -452,8 +452,10 @@ bool WriteFileAtomicUtf8(const std::string& utf8_path, const void* data, size_t 
     }
 #endif
 #ifdef _WIN32
-    // Antivírus/indexador (ou outra gravação trocando o mesmo arquivo) pode segurar o destino por instantes:
-    // tenta de novo algumas vezes antes de desistir
+    // Duas trocas do mesmo arquivo ao mesmo tempo: o Windows recusa uma delas. Dentro do app uma espera a outra
+    static std::mutex s_swap_mtx[16];
+    std::lock_guard<std::mutex> swap_lk(s_swap_mtx[std::hash<std::wstring>{}(dst.native()) % 16]);
+    // Antivírus/indexador (ou outro programa) pode segurar o destino por instantes: tenta de novo antes de desistir
     for (int attempt = 0; attempt < 5; ++attempt) {
         if (MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
         const DWORD err = GetLastError();

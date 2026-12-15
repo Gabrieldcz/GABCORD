@@ -118,6 +118,19 @@ bool LoadJsonFileWithBackup(const std::string& path, const std::string& what,
     return false;
 }
 
+bool SameFileContent(const std::filesystem::path& a, const std::filesystem::path& b) {
+    std::ifstream fa(a, std::ios::binary), fb(b, std::ios::binary);
+    if (!fa.is_open() || !fb.is_open()) return false;
+    std::vector<char> ba(64 * 1024), bb(64 * 1024);
+    for (;;) {
+        fa.read(ba.data(), static_cast<std::streamsize>(ba.size()));
+        fb.read(bb.data(), static_cast<std::streamsize>(bb.size()));
+        const std::streamsize n = fa.gcount();
+        if (n != fb.gcount() || !std::equal(ba.begin(), ba.begin() + n, bb.begin())) return false;
+        if (n == 0) return fa.eof() && fb.eof();
+    }
+}
+
 // max_len é em bytes; o corte nunca parte um caractere UTF-8 no meio (JSON com UTF-8 inválido derruba o dump)
 std::string SanitizeName(const std::string& s, size_t max_len, const std::string& fallback) {
     std::string out;
@@ -838,6 +851,16 @@ size_t VeloxServer::CleanupOrphanUploads(const std::string& dir_utf8, const std:
     size_t removed = 0;
     std::error_code ec;
     const auto now = std::filesystem::file_time_type::clock::now();
+    // O estado só diz que um arquivo sobrou se for mais novo que ele. Se quem cuida do servidor voltou uma cópia antiga
+    // do estado, tudo que foi enviado depois dela é "desconhecido" e seria apagado de vez na subida
+    auto newest_known = std::filesystem::file_time_type::min();
+    if (known_ids) {
+        for (const auto& id : *known_ids) {
+            std::error_code fec;
+            const auto t = std::filesystem::last_write_time(PathFromUtf8(dir_utf8) / (id + ".bin"), fec);
+            if (!fec) newest_known = std::max(newest_known, t);
+        }
+    }
     for (std::filesystem::directory_iterator it(PathFromUtf8(dir_utf8), ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code fec;
         if (!it->is_regular_file(fec)) continue;
@@ -849,6 +872,7 @@ size_t VeloxServer::CleanupOrphanUploads(const std::string& dir_utf8, const std:
         if (!part && known_ids->count(id) > 0) continue;
         const auto written = it->last_write_time(fec);
         if (fec || now - written < (part ? std::chrono::hours(1) : std::chrono::hours(24 * 7))) continue;
+        if (!part && written > newest_known + std::chrono::minutes(1)) continue;
         if (std::filesystem::remove(it->path(), fec)) ++removed;
     }
     return removed;
@@ -1954,6 +1978,17 @@ void VeloxServer::Stop() {
             cw->worker_thread.join();
         }
     }
+    {
+        // A primeira gravação garante o principal mesmo se o sistema matar o processo enquanto espera as threads; esta
+        // leva o que elas ainda fizeram ao sair (o "visto por último" de quem estava conectado, um pedido no meio)
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        if (state_dirty_) SaveStateNowLocked();
+        if (accounts_dirty_ && !accounts_file_.empty()) {
+            const std::string payload = BuildAccountsJsonLocked();
+            if (!payload.empty()) WriteAccountsFileToDisk(payload);
+            accounts_dirty_ = false;
+        }
+    }
     Log("[Server] Velox Server encerrado.");
 }
 
@@ -2728,10 +2763,16 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
                 }
             }
             std::error_code ec;
-            if (!twin.empty() && std::filesystem::file_size(PathFromUtf8(twin), ec) == xfer.size_bytes && !ec) {
+            // Confere o conteúdo: a cópia guardada pode ter estragado (queda de energia, disco com defeito), e aí mandar
+            // o arquivo de novo é justamente o conserto
+            if (!twin.empty() && SameFileContent(PathFromUtf8(twin), part_p)) {
                 std::filesystem::create_hard_link(PathFromUtf8(twin), final_p, ec);
                 linked = !ec;
-                if (linked) std::filesystem::remove(part_p, ec);
+                if (linked) {
+                    std::filesystem::remove(part_p, ec);
+                    // A data é do primeiro envio; a limpeza da subida usa ela para saber o que é recente
+                    std::filesystem::last_write_time(final_p, std::filesystem::file_time_type::clock::now(), ec);
+                }
             }
         }
 
@@ -3726,6 +3767,14 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                 session->rate_warn_ms = now_ms;
                 SendToClient(session, nlohmann::json{
                     {"type", "error"}, {"message", "Calma! Você está fazendo isso rápido demais. Espere um pouco."}});
+            }
+            // Sem resposta, o app fica mostrando "Enviando..." ou "Baixando..." para sempre
+            if (type == "file_upload_init" || type == "file_download_init") {
+                const auto rid = msg.find("client_req_id"); // texto no PC, número no celular: volta como veio
+                SendToClient(session, nlohmann::json{
+                    {"type", type == "file_upload_init" ? "file_upload_ready" : "file_download_ready"}, {"ok", false},
+                    {"client_req_id", rid != msg.end() && rid->is_primitive() ? *rid : nlohmann::json("")},
+                    {"error", "Muitos arquivos de uma vez. Espere um pouco e tente de novo."}});
             }
             return;
         }

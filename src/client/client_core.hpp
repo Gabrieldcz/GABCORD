@@ -20,6 +20,7 @@
 #include "common/types.hpp"
 #include "server/velox_server.hpp"
 #include "video/camera_capture.hpp"
+#include "video/decode_backlog.hpp"
 #include "video/keyframe_pacer.hpp"
 #include "video/mf_decoder.hpp"
 #include "video/mf_encoder.hpp"
@@ -837,6 +838,7 @@ private:
     std::condition_variable decode_q_cv_;
     std::deque<AssembledVideoFrame> decode_queue_;
     bool decode_wait_keyframe_ = false;            // sob decode_q_mtx_: quadro jogado fora/quebrado, só volta no próximo quadro-chave
+    DecodeBacklog decode_backlog_;                 // sob decode_q_mtx_
     KeyframePacer decode_kf_pacer_;                // sob decode_q_mtx_: quando repetir o pedido de quadro-chave
     std::atomic<uint32_t> last_decode_pli_ms_{0};  // limita o pedido de quadro-chave a um a cada 600 ms
     void RequestStreamKeyframeThrottled();
@@ -866,6 +868,7 @@ private:
         std::deque<AssembledVideoFrame> queue;
         bool wait_keyframe = false; // fila transbordou: descarta até o próximo quadro-chave
         KeyframePacer kf_pacer;
+        DecodeBacklog backlog;
     };
     std::mutex cam_rx_mtx_;
     std::condition_variable cam_rx_cv_;

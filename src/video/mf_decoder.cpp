@@ -51,7 +51,26 @@ bool MfVideoDecoder::IsCodecSupported(VideoCodec codec) {
     return found;
 }
 
+// Sobe a prioridade da thread atual até o fim do escopo (não desce a de quem já está acima)
+class ThreadPriorityScope {
+public:
+    explicit ThreadPriorityScope(int wanted) : old_(GetThreadPriority(GetCurrentThread())) {
+        raised_ = old_ != THREAD_PRIORITY_ERROR_RETURN && old_ < wanted && SetThreadPriority(GetCurrentThread(), wanted);
+    }
+    ~ThreadPriorityScope() { if (raised_) SetThreadPriority(GetCurrentThread(), old_); }
+    ThreadPriorityScope(const ThreadPriorityScope&) = delete;
+    ThreadPriorityScope& operator=(const ThreadPriorityScope&) = delete;
+
+private:
+    int old_;
+    bool raised_ = false;
+};
+
 bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t initial_height, bool allow_dxva) {
+    // Quem decodifica roda abaixo do normal para não tirar quadros do jogo. Com todos os núcleos ocupados, porém, cada
+    // etapa da abertura ficava esperando a vez, e a imagem chegava a demorar 6 s para aparecer. Abrir é
+    // raro e curto: só aqui a thread passa na frente
+    const ThreadPriorityScope opening(THREAD_PRIORITY_ABOVE_NORMAL);
     Shutdown();
     if (FAILED(MFStartup(MF_VERSION))) {
         last_error_ = "MFStartup falhou no decoder.";

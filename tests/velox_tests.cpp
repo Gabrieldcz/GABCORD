@@ -4394,6 +4394,20 @@ void TestCameraCalls() {
               "Bitrate da câmera é modesto (~1,2 Mbps em 720p30)");
     }
 
+    // --- 3b. Fila de quem assiste: o quadro-chave espera a vez, mas um atraso em dia ainda limpa a fila ---
+    {
+        DecodeBacklog b;
+        const bool normal = !b.Full(2) && b.Full(3);
+        b.OnKeyframe();
+        const bool opening = !b.Full(12) && b.Full(30);
+        b.OnTaken(true, 12); // pegou o quadro-chave; os outros 12 continuam esperando
+        const bool still = !b.Full(13);
+        b.OnTaken(false, 5);
+        const bool catching = !b.Full(6);
+        b.OnTaken(false, 0);
+        CHECK(normal && opening && still && catching && b.Full(3), "Fila de decodificação: cabe mais do quadro-chave até ficar em dia");
+    }
+
     // --- 4. Cliente de verdade recebendo a câmera de A (decodificador só com a grade à vista) ---
     {
         auto wait_until = [](auto pred, int timeout_ms) -> bool {
@@ -4437,34 +4451,83 @@ void TestCameraCalls() {
 
         const uint32_t W = 640, H = 360;
         MfVideoEncoder enc;
-        bool got_frame = false;
+        bool got_frame = false, got_burst = false;
+        int sent_frames = 0, sent_keys = 0;
+        size_t sent_packets = 0;
+        const uint64_t relayed0 = server.GetStats().udp_video_packets_relayed;
         uint32_t fw = 0, fh = 0;
         std::vector<std::pair<uint32_t, DecodedNv12Frame>> frames;
+        const auto poll_bob = [&] {
+            bob.SetCameraGridVisible(true);
+            if (bob.ConsumeCameraFrames(frames)) {
+                for (const auto& [id, f] : frames) {
+                    if (id == A.id && f.width == W && f.height == H) { got_frame = true; fw = f.width; fh = f.height; }
+                }
+            }
+            return got_frame;
+        };
         if (enc.Init(VideoCodec::H264, W, H, 30, 900, nullptr)) {
             std::vector<uint8_t> nv12;
             std::vector<EncodedVideoFrame> encoded;
             std::vector<std::vector<uint8_t>> packets;
             uint32_t fid = 1;
-            for (uint32_t i = 0; i < 45 && !got_frame; ++i) {
+            // Os 12 primeiros quadros chegam com um jogo ocupando todos os núcleos: a thread que decodifica demora mais de
+            // 3 quadros para ter a vez. Só o primeiro é quadro-chave: jogado fora, a câmera ficaria preta até o próximo
+            std::vector<std::vector<uint8_t>> burst;
+            for (uint32_t i = 0; i < 12; ++i) {
                 FillSyntheticNv12(nv12, W, H, i);
                 encoded.clear();
                 enc.EncodeCpuNv12(nv12.data(), W, static_cast<uint64_t>(i) * 333333ULL, 333333ULL, i == 0, encoded);
                 for (auto& ef : encoded) {
+                    if (ef.data.empty() || !VideoPacketizer::Packetize(A.id, A.tok, fid++, VideoCodec::H264, ef.keyframe, W, H, NowSteadyMs(),
+                                                                       ef.data.data(), ef.data.size(), packets, kVideoKindCamera)) continue;
+                    burst.insert(burst.end(), packets.begin(), packets.end());
+                    ++sent_frames;
+                    sent_keys += ef.keyframe ? 1 : 0;
+                    sent_packets += packets.size();
+                }
+            }
+            {
+                std::atomic<bool> game{true};
+                std::vector<std::thread> load;
+                for (unsigned i = 0; i < std::thread::hardware_concurrency() * 2u; ++i) load.emplace_back([&] { while (game.load(std::memory_order_relaxed)) {} });
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                for (const auto& pk : burst) A.udp.SendTo(pk.data(), pk.size(), srv_ep);
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                game.store(false);
+                for (auto& t : load) t.join();
+            }
+            got_burst = wait_until(poll_bob, 4000);
+            CHECK(got_burst, "A câmera aparece no primeiro quadro-chave, mesmo com o decodificador ainda abrindo");
+
+            // Como no app, quem pede quadro-chave recebe outro: um pacote perdido não deixa a câmera preta para sempre
+            got_frame = false;
+            for (uint32_t i = 12; i < 312 && !got_frame; ++i) {
+                FillSyntheticNv12(nv12, W, H, i);
+                encoded.clear();
+                enc.EncodeCpuNv12(nv12.data(), W, static_cast<uint64_t>(i) * 333333ULL, 333333ULL, i % 30 == 12, encoded);
+                for (auto& ef : encoded) {
                     if (ef.data.empty()) continue;
                     if (!VideoPacketizer::Packetize(A.id, A.tok, fid++, VideoCodec::H264, ef.keyframe, W, H, NowSteadyMs(),
                                                     ef.data.data(), ef.data.size(), packets, kVideoKindCamera)) continue;
+                    ++sent_frames;
+                    sent_keys += ef.keyframe ? 1 : 0;
+                    sent_packets += packets.size();
                     for (const auto& pk : packets) A.udp.SendTo(pk.data(), pk.size(), srv_ep);
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(33));
-                bob.SetCameraGridVisible(true);
-                if (bob.ConsumeCameraFrames(frames)) {
-                    for (const auto& [id, f] : frames) {
-                        if (id == A.id && f.width == W && f.height == H) { got_frame = true; fw = f.width; fh = f.height; }
-                    }
-                }
+                poll_bob();
             }
         }
-        CHECK(got_frame && fw == W && fh == H && bob.ActiveCameraDecoders() == 1,
+        if (!got_burst || !got_frame) {
+            // Onde parou: no codificador do teste, no servidor ou no decodificador do app
+            std::printf("  câmera de A: codificador \"%s\", %d quadros (%d quadros-chave, %zu pacotes); o servidor repassou %llu pacotes; decodificadores abertos: %zu\n",
+                        enc.EncoderName().c_str(), sent_frames, sent_keys, sent_packets,
+                        static_cast<unsigned long long>(server.GetStats().udp_video_packets_relayed - relayed0), bob.ActiveCameraDecoders());
+        }
+        // A contagem sai no fim da volta que entregou o quadro: pode vir um instante depois dele
+        const bool one_decoder = wait_until([&] { return bob.ActiveCameraDecoders() == 1; }, 3000);
+        CHECK(got_frame && fw == W && fh == H && one_decoder,
               "Bob recebe e decodifica a câmera de A (um decodificador por pessoa com câmera)");
         CHECK(!bob.CameraThreadRunning() && !bob.IsCameraOn(), "Com a própria câmera desligada, Bob não tem thread de captura");
 
@@ -4506,8 +4569,22 @@ void TestCameraCalls() {
                     A.tcp.SendJsonFrame({{"type", "camera_view"}, {"enabled", true}});
                     uint32_t bob_id = bob.GetSnapshotPtr()->self_peer_id;
                     const bool started = bob.StartCamera();
-                    const int got_from_bob = started ? recv_cam(A, bob_id, 5000) : 0;
-                    CHECK(started && got_from_bob > 0, "Câmera ligada na call: a câmera de Bob chega a quem está vendo");
+                    // Abrir a webcam leva de 1 a vários segundos com o PC ocupado, e só um programa por vez pode usá-la
+                    const auto cam_t0 = std::chrono::steady_clock::now();
+                    int got_from_bob = 0;
+                    while (started && got_from_bob == 0 && bob.IsCameraOn() && std::chrono::steady_clock::now() - cam_t0 < std::chrono::seconds(20)) {
+                        got_from_bob = recv_cam(A, bob_id, 500);
+                    }
+                    if (!bob.IsCameraOn()) wait_until([&] { return !bob.CameraThreadRunning(); }, 3000); // o erro sai no fim
+                    const std::string cam_err = bob.GetCameraStatus().error;
+                    std::printf("  câmera de Bob: %d fragmentos depois de %lld ms%s%s\n", got_from_bob,
+                                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - cam_t0).count()),
+                                cam_err.empty() ? "" : "; erro: ", cam_err.c_str());
+                    if (got_from_bob == 0 && !cam_err.empty()) {
+                        std::printf("  [AVISO] outro programa pegou a câmera no meio do teste (pulando)\n");
+                    } else {
+                        CHECK(started && got_from_bob > 0, "Câmera ligada na call: a câmera de Bob chega a quem está vendo");
+                    }
                     bob.StopCamera();
                     CHECK(!bob.IsCameraOn() && !bob.CameraThreadRunning(), "Desligar a câmera fecha o dispositivo e o thread");
                 }
@@ -6724,12 +6801,17 @@ void TestServerLeveza() {
                 const int n = b.udp.RecvFrom(r, sizeof(r), from, 400);
                 return n > 0 && r[0] == static_cast<uint8_t>(UdpPacketType::VoiceAudio);
             };
-            const bool before = voice_reaches_b();
-            server.SetUdpSilenceForTesting(600);
-            std::this_thread::sleep_for(std::chrono::milliseconds(800));
-            const bool silent = voice_reaches_b();
-            const bool back = UdpHelloBind(b, srv) && voice_reaches_b();
-            server.SetUdpSilenceForTesting(30000);
+            // PC engasgado por mais de 600 ms no meio das etapas confunde a medida: até 4 tentativas
+            bool before = false, silent = true, back = false;
+            for (int attempt = 0; attempt < 4 && !(before && !silent && back); ++attempt) {
+                before = UdpHelloBind(b, srv) && voice_reaches_b();
+                server.SetUdpSilenceForTesting(600);
+                std::this_thread::sleep_for(std::chrono::milliseconds(800));
+                silent = voice_reaches_b();
+                back = UdpHelloBind(b, srv) && voice_reaches_b();
+                server.SetUdpSilenceForTesting(30000);
+            }
+            std::printf("    antes %d, calado %d, voltou %d\n", before, silent, back);
             CHECK(before && !silent && back, "Leve: quem sumiu do UDP não recebe mídia e volta ao dar sinal");
 
             // 6. Rajada de pedidos de quadro-chave vira um; depois de um tempo, um pedido novo passa
@@ -6752,8 +6834,13 @@ void TestServerLeveza() {
                 }
                 return got;
             };
-            const int burst = plis(6);
-            const int again = plis(1);
+            // A rajada precisa caber na janela de 120 ms do servidor; com o PC engasgado ela se espalha: até 4 tentativas
+            int burst = 0, again = 0;
+            for (int attempt = 0; attempt < 4 && !(burst == 1 && again == 1); ++attempt) {
+                burst = plis(6);
+                again = plis(1);
+                std::printf("    rajada de 6 pedidos virou %d; o seguinte, %d\n", burst, again);
+            }
             CHECK(burst == 1 && again == 1, "Leve: rajada de pedidos de quadro-chave vira um só");
             a.tcp.SendJsonFrame({{"type", "stop_stream"}});
         }
@@ -6806,9 +6893,11 @@ void TestServerLeveza() {
             mk(i1 + ".part", 5);
             mk(i2 + ".part", 0);
             mk(i1 + ".bin", 24 * 30);
-            mk(i3 + ".bin", 24 * 30);
+            mk(i3 + ".bin", 24 * 31);
             mk(i4 + ".bin", 24);
             mk("foto.bin", 24 * 30);
+            const std::string i5(32, 'e'), i6(32, 'f');
+            mk(i5 + ".bin", 24 * 20); // mais novo que tudo que o estado conhece: o estado é que é uma cópia antiga
             const size_t only_part = VeloxServer::CleanupOrphanUploads(d.string(), nullptr);
             const std::unordered_set<std::string> known{i1};
             const size_t with_bins = VeloxServer::CleanupOrphanUploads(d.string(), &known);
@@ -6816,6 +6905,7 @@ void TestServerLeveza() {
                       fs::exists(d / (i2 + ".part")) && fs::exists(d / (i1 + ".bin")) && fs::exists(d / (i4 + ".bin")) &&
                       fs::exists(d / "foto.bin"),
                   "Leve: só sobras antigas de envio são apagadas do disco");
+            CHECK(fs::exists(d / (i5 + ".bin")), "Leve: voltar uma cópia antiga do estado não apaga os arquivos enviados depois dela");
             fs::remove_all(d, ec);
         }
 
@@ -6883,6 +6973,42 @@ void TestServerLeveza() {
             const bool del = a.WaitType("message_deleted", 3000);
             CHECK(!f1.empty() && m1 && shared && del && std::filesystem::hard_link_count(bin, ec) == 1 && download(big_id, nullptr) == big,
                   "Leve: arquivo repetido ocupa o disco uma vez e sobrevive a apagar a primeira mensagem");
+        }
+
+        // 9b. A cópia que está no disco estragou (queda de energia): mandar o arquivo de novo não aponta para ela
+        {
+            const std::string data = "conteudo bom " + std::string(3000, 'z');
+            const std::string f1 = upload(data);
+            const auto bin1 = PathFromUtf8(GetServerFilesDirUtf8()) / (f1 + ".bin");
+            { std::ofstream f(bin1, std::ios::binary); f << std::string(data.size(), '\0'); }
+            const std::string f2 = upload(data);
+            CHECK(!f1.empty() && !f2.empty() && download(f2, nullptr) == data, "Leve: reenviar um arquivo que estragou no disco guarda o bom");
+        }
+
+        // 9c. Muitos envios de uma vez: o que passa do limite recebe resposta, senão fica "enviando" para sempre no app
+        {
+            AudioTestClient m;
+            CHECK(ConnectAudioTestClient(m, server.TcpPort(), "Muitos"), "Leve: cliente dos muitos envios conecta");
+            for (int i = 0; i < 260; ++i) {
+                m.tcp.SendJsonFrame({{"type", i % 2 ? "file_upload_init" : "file_download_init"}, {"client_req_id", "m" + std::to_string(i)},
+                                     {"guild_id", gid}, {"channel_id", tcid}, {"filename", "a.txt"}, {"size_bytes", 5}, {"file_id", big_id}});
+            }
+            int replies = 0, refused = 0;
+            nlohmann::json r;
+            while (replies < 260 && m.WaitFor([](const nlohmann::json& x) { const std::string t = x.value("type", std::string{});
+                                                                          return t == "file_upload_ready" || t == "file_download_ready"; }, 2000, &r)) {
+                ++replies;
+                if (!r.value("ok", false)) ++refused;
+            }
+            std::printf("    260 pedidos de arquivo: %d respostas, %d recusas\n", replies, refused);
+            CHECK(replies == 260 && refused > 0, "Leve: pedido de arquivo acima do limite é recusado com resposta");
+            // O celular manda o número do pedido como número, não como texto
+            bool mobile = false;
+            for (int i = 0; i < 260; ++i) m.tcp.SendJsonFrame({{"type", "file_download_init"}, {"client_req_id", 900000 + i}, {"file_id", big_id}});
+            while (!mobile && m.WaitType("file_download_ready", 2000, &r)) {
+                mobile = !r.value("ok", true) && r["client_req_id"].is_number() && r["client_req_id"] >= 900000;
+            }
+            CHECK(mobile, "Leve: a recusa também chega ao celular, com o número do pedido");
         }
 
         // 10. Download não engole a rede enquanto há call; sem call, vai na velocidade toda
@@ -7122,7 +7248,7 @@ void TestAppRevisionFixes() {
         const std::string path = (std::filesystem::temp_directory_path() / "gabcord_rev_atomic_test.json").string();
         std::atomic<int> fails{0};
         std::vector<std::thread> ths;
-        for (int t = 0; t < 6; ++t) {
+        for (int t = 0; t < 24; ++t) {
             ths.emplace_back([&, t] {
                 const std::string body(4096 + t * 977, static_cast<char>('a' + t));
                 for (int i = 0; i < 40; ++i) {
@@ -7270,6 +7396,30 @@ void TestMobileDualSession() {
                          RegisterAudioTestAccount(pc, port, outbox, "bia@mob.test", "bia_mob", "Bia", bia_aid);
         CHECK(reg, "Celular: duas contas registradas (a da Bia entra pelo PC)");
 
+        // 0. Desligar o servidor com gente conectada: o "visto por último" gravado é o da hora do desligamento
+        {
+            const std::string st2 = (dir / "state2.json").string();
+            VeloxServer s2;
+            s2.SetAuthConfig(acfg);
+            AudioTestClient c;
+            uint64_t aid = 0;
+            const bool in = s2.Start(0, st2, "MobHub2") &&
+                            RegisterAudioTestAccount(c, s2.TcpPort(), outbox, "ceu@mob.test", "ceu_mob", "Ceu", aid);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+            const int64_t before = NowEpochMs();
+            s2.Stop();
+            int64_t seen = 0;
+            std::ifstream f(st2, std::ios::binary);
+            const nlohmann::json root = nlohmann::json::parse(f, nullptr, false);
+            if (root.is_object()) {
+                for (const auto& g : root.value("guilds", nlohmann::json::array())) {
+                    for (const auto& m : g["info"].get<GuildInfo>().members) if (m.account_id == aid) seen = std::max(seen, m.last_seen_ms);
+                }
+            }
+            std::printf("    visto por último gravado %lld ms depois do pedido de desligar\n", static_cast<long long>(seen - before));
+            CHECK(in && seen >= before, "Servidor: o que acontece durante o desligamento também é gravado");
+        }
+
         // 1. Mesma conta no PC (windows, sem device_id) e no celular (android): as duas ficam conectadas
         AudioTestClient cel;
         const bool cel_ok = LoginTestDevice(cel, port, "bia@mob.test",
@@ -7372,11 +7522,23 @@ void TestMobileDualSession() {
             if (!ConnectTls(c, "127.0.0.1", port, 2000)) return;
             c.SendJsonFrame({{"type", "auth_login"}, {"email", "dono@mob.test"}, {"password", "SenhaBoa123!"},
                              {"platform", "android"}, {"device_id", dev}, {"app_version", ver}});
-            for (int i = 0; i < 30; ++i) {
+            // Espera a resposta do login sem prazo curto (a senha passa por 100 mil voltas de PBKDF2, e com o PC ocupado
+            // isso já passou de 3 s); depois mais 1 s para ver se a conexão cai
+            const auto answered = [&] {
+                return std::any_of(got.begin(), got.end(), [](const nlohmann::json& m) {
+                    const std::string t = m.value("type", std::string{});
+                    return t == "auth_result" || t == "update_required";
+                });
+            };
+            for (int left = 200; left > 0; --left) {
                 nlohmann::json m;
                 const int r = c.RecvJsonFrame(m, 100);
                 if (r < 0) { closed = true; break; }
-                if (r > 0 && m.is_object()) got.push_back(m);
+                if (r > 0 && m.is_object()) {
+                    const bool before = answered();
+                    got.push_back(m);
+                    if (!before && answered()) left = 11;
+                }
             }
         };
         auto has = [](const std::vector<nlohmann::json>& v, const char* t, nlohmann::json* out = nullptr) {

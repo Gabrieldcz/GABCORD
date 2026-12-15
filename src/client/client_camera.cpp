@@ -423,7 +423,8 @@ void ClientCore::HandleCameraFragment(const UdpVideoFragmentHeader& hdr, const u
             if (frame.keyframe) {
                 p.queue.clear();
                 p.wait_keyframe = false;
-            } else if (p.queue.size() >= 3) {
+                p.backlog.OnKeyframe();
+            } else if (p.backlog.Full(p.queue.size())) {
                 // Decodificação atrasou: joga fora e espera o próximo quadro-chave (sem imagem quebrada)
                 p.queue.clear();
                 p.wait_keyframe = true;
@@ -526,6 +527,7 @@ void ClientCore::CameraDecodeLoop() {
                 return false;
             });
             for (auto& [id, p] : cam_rx_) {
+                if (!p.queue.empty()) p.backlog.OnTaken(p.queue.front().keyframe, p.queue.size() - 1);
                 while (!p.queue.empty()) {
                     work.emplace_back(id, std::move(p.queue.front()));
                     p.queue.pop_front();
