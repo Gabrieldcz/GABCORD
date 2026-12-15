@@ -239,6 +239,7 @@ private:
         bool deafened = false;
         bool camera_on = false;
         bool camera_view = false;
+        uint32_t last_pli_ms[2] = {0, 0}; // último pedido de quadro-chave repassado a ela (0 = tela, 1 = câmera)
         uint32_t last_udp_ms = 0; // último pacote UDP recebido desta pessoa (os apps mandam um ping por segundo)
     };
     // Dá para mandar mídia? Sem nenhum pacote há 30 s o aparelho sumiu (dormiu, perdeu a rede) e o TCP ainda não caiu

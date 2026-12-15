@@ -57,6 +57,7 @@ double ControlMessageCost(const std::string& type) {
 
 constexpr uint64_t kMaxUploadBytes = 100ULL * 1024ULL * 1024ULL;     // anexo: até 100 MB por arquivo
 constexpr uint64_t kUploadDiskReserve = 1024ULL * 1024ULL * 1024ULL; // sempre sobra 1 GB livre no disco
+constexpr uint32_t kPliMinGapMs = 120; // pedidos de quadro-chave ao mesmo streamer dentro deste tempo viram um só
 constexpr size_t kMergeFramesUpTo = 16u * 1024u; // quadros de controle na fila são juntados até este tamanho
 constexpr uint32_t kStateSyncMinGapMs = 150; // intervalo mínimo entre dois state_sync para todos
 constexpr uint32_t kBackupEveryMs = 10u * 60u * 1000u; // cópia .bak do último estado bom a cada 10 min
@@ -1149,6 +1150,8 @@ void VeloxServer::SyncSfuRoutesLocked() {
             if (prev.peer_id == r.peer_id) {
                 r.udp_ep = prev.udp_ep;
                 r.last_udp_ms = prev.last_udp_ms;
+                r.last_pli_ms[0] = prev.last_pli_ms[0];
+                r.last_pli_ms[1] = prev.last_pli_ms[1];
                 break;
             }
         }
@@ -5219,13 +5222,17 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
                 should_reply = true;
             } else if (ptype == UdpPacketType::VideoPli) {
                 const bool cam = (ctrl.flags & kPliFlagCamera) != 0;
-                for (const auto& r : sfu_routes_) {
+                for (auto& r : sfu_routes_) {
                     if (r.peer_id == ctrl.target_id && r.udp_ep.valid) {
                         // Pedido de quadro-chave da câmera: só entre quem está no mesmo canal de voz e com a câmera ligada
                         if (cam && (!r.camera_on || r.voice_channel_id == 0 ||
                                     r.voice_channel_id != sender->voice_channel_id)) break;
                         // Da tela: só quem está assistindo essa transmissão
                         if (!cam && (!r.streaming || sender->watching_streamer_id != r.peer_id)) break;
+                        // Perda na rede faz todos pedirem juntos, e um quadro-chave (enorme) já serve a todos: só o
+                        // primeiro pedido passa; quem continuar sem imagem pede de novo
+                        if (sender->last_udp_ms - r.last_pli_ms[cam ? 1 : 0] < kPliMinGapMs) break;
+                        r.last_pli_ms[cam ? 1 : 0] = sender->last_udp_ms;
                         pli_target = r.udp_ep;
                         pli_cipher = r.cipher;
                         break;

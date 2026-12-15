@@ -6640,6 +6640,31 @@ void TestServerLeveza() {
             const bool back = UdpHelloBind(b, srv) && voice_reaches_b();
             server.SetUdpSilenceForTesting(30000);
             CHECK(before && !silent && back, "Leve: quem sumiu do UDP não recebe mídia e volta ao dar sinal");
+
+            // 6. Rajada de pedidos de quadro-chave vira um; depois de um tempo, um pedido novo passa
+            a.tcp.SendJsonFrame({{"type", "start_stream"}});
+            b.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", a.pid}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            auto plis = [&](int count) {
+                a.DrainUdp(50);
+                for (int i = 0; i < count; ++i) {
+                    UdpControlPacket p{UdpPacketType::VideoPli, b.pid, b.tok, a.pid, NowSteadyUs()};
+                    uint8_t w[kUdpControlPacketSize];
+                    SerializeUdpControl(p, w);
+                    b.udp.SendTo(w, sizeof(w), srv);
+                }
+                int got = 0;
+                uint8_t r[1600];
+                Endpoint from;
+                while (a.udp.RecvFrom(r, sizeof(r), from, 250) > 0) {
+                    if (r[0] == static_cast<uint8_t>(UdpPacketType::VideoPli)) ++got;
+                }
+                return got;
+            };
+            const int burst = plis(6);
+            const int again = plis(1);
+            CHECK(burst == 1 && again == 1, "Leve: rajada de pedidos de quadro-chave vira um só");
+            a.tcp.SendJsonFrame({{"type", "stop_stream"}});
         }
 
         server.Stop();
