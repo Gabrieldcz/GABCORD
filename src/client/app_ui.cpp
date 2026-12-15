@@ -9902,23 +9902,28 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             ImGui::PopStyleColor(2);
         }
 
-        // Seletor de zoom da escala da interface (90%, 100%, 110%, 120%)
+        // Seletor de zoom da escala da interface (90% a 150%, os mesmos passos do Ctrl+= / Ctrl+-)
         ImGui::Dummy(ImVec2(0, S(12.0f)));
         if (font_small_) ImGui::PushFont(font_small_);
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "ESCALA DA INTERFACE (TEXTOS E BOTÕES)");
         if (font_small_) ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, S(4.0f)));
         {
-            const float scales[4] = { 0.90f, 1.00f, 1.10f, 1.20f };
-            const char* slbls[4] = { "90%", "100%", "110%", "120%" };
-            const char* stips[4] = { "Compacto — mais conteúdo na tela", "Padrão equilibrado",
-                                     "Grande — leitura confortável", "Extra grande — máxima legibilidade" };
+            // O Ctrl+= vai até 150%: com só 4 botões (até 120%) nenhum ficava marcado e não dava para voltar
+            // a 130-150% pelas configurações
+            constexpr int kScaleCount = 7;
+            const float scales[kScaleCount] = { 0.90f, 1.00f, 1.10f, 1.20f, 1.30f, 1.40f, 1.50f };
+            const char* slbls[kScaleCount] = { "90%", "100%", "110%", "120%", "130%", "140%", "150%" };
+            const char* stips[kScaleCount] = { "Compacto — mais conteúdo na tela", "Padrão equilibrado",
+                                               "Grande — leitura confortável", "Extra grande — máxima legibilidade",
+                                               "Para telas 4K ou de longe", "Para telas 4K ou de longe",
+                                               "Máximo — telas 4K grandes" };
             const float aw = ImGui::GetContentRegionAvail().x;
-            const float gap = S(8.0f);
-            const float pw = std::floor((aw - gap * 3.0f) * 0.25f);
-            for (int si = 0; si < 4; ++si) {
+            const float gap = S(6.0f);
+            const float pw = std::floor((aw - gap * (kScaleCount - 1)) / kScaleCount);
+            for (int si = 0; si < kScaleCount; ++si) {
                 if (si > 0) ImGui::SameLine(0, gap);
-                const float item_w = (si == 3) ? (aw - (pw + gap) * 3.0f) : pw;
+                const float item_w = (si == kScaleCount - 1) ? (aw - (pw + gap) * (kScaleCount - 1)) : pw;
                 bool sel = (std::fabs(cfg.ui_scale - scales[si]) < 0.03f);
                 if (sel) PushPrimaryBtnStyle();
                 if (sel && font_semibold_) ImGui::PushFont(font_semibold_);
