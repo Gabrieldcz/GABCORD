@@ -250,6 +250,7 @@ private:
     bool open_quick_switcher_ = false;
     bool focus_quick_switcher_ = false;
     char buf_quick_switch_[128]{};
+    float auth_card_h_ = 0.0f; // altura real do cartão de login no quadro anterior
     bool stream_audio_muted_ = false;
     float saved_stream_vol_ = 0.85f;
 

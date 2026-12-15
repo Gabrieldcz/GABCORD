@@ -697,6 +697,15 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
 
     cs.push_back({"login", [](UiVitrine&) {}, nullptr});
     cs.push_back({"login-cadastro", [](UiVitrine& v) { v.ui.auth_mode_ = 1; }, nullptr});
+    cs.push_back({"login-cadastro-baixo", [](UiVitrine& v) {
+        v.ui.auth_mode_ = 1;
+        v.core.auth_feedback_msg_ = "Este e-mail já tem uma conta. Entre com ela ou use outro e-mail.";
+        v.core.auth_feedback_is_error_ = true;
+    }, nullptr, 840.0f, 460.0f});
+    cs.push_back({"login-codigo", [](UiVitrine& v) {
+        v.core.auth_needs_verification_ = true;
+        v.core.auth_pending_email_ = "voce@exemplo.com";
+    }, nullptr});
     cs.push_back({"conectando", [](UiVitrine& v) {
         v.MontaLogado();
         v.core.guilds_.clear();

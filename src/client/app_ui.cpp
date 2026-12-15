@@ -1129,10 +1129,14 @@ void AppUI::RenderAuthScreen(const ClientSnapshot& snap) {
                                   WithAlpha(kColBlurple, 32), WithAlpha(kColBlurpleHov, 18),
                                   WithAlpha(kColRailBg, 0), WithAlpha(kColRailBg, 0));
 
-    const float est_h = snap.auth_needs_verification ? S(430.0f) : (auth_mode_ == 1 ? S(590.0f) : S(495.0f));
+    // Altura medida no quadro anterior (a estimativa fixa errava com mensagem de erro, aviso de senha ou espera do Google:
+    // o cartão saía do centro e a sombra sobrava ou faltava). Passando da janela, o cartão rola.
+    const float est_h = auth_card_h_ > 0.0f ? auth_card_h_
+                      : snap.auth_needs_verification ? S(430.0f) : (auth_mode_ == 1 ? S(590.0f) : S(495.0f));
+    const float max_card_h = std::max(S(200.0f), vp->WorkSize.y - S(36.0f));
     ImVec2 card_pos(std::round(vp0.x + (vp->WorkSize.x - card_w) * 0.5f),
                     std::round(std::max(vp0.y + S(18.0f), vp0.y + (vp->WorkSize.y - est_h) * 0.5f)));
-    DrawSoftShadow(bgdl, card_pos, ImVec2(card_pos.x + card_w, card_pos.y + std::min(est_h, vp->WorkSize.y - S(36.0f))),
+    DrawSoftShadow(bgdl, card_pos, ImVec2(card_pos.x + card_w, card_pos.y + std::min(est_h, max_card_h)),
                    S(14.0f), dpi_scale_);
 
     ImGui::SetCursorScreenPos(card_pos);
@@ -1141,9 +1145,8 @@ void AppUI::RenderAuthScreen(const ClientSnapshot& snap) {
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, S(14.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(28.0f), S(24.0f)));
-    ImGui::BeginChild("##AuthCard", ImVec2(card_w, 0.0f),
-                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
-                      ImGuiWindowFlags_NoScrollbar);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(card_w, 0.0f), ImVec2(card_w, max_card_h));
+    ImGui::BeginChild("##AuthCard", ImVec2(card_w, 0.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
 
     const float logo_sz = S(48.0f);
     const float inner_w = ImGui::GetContentRegionAvail().x;
@@ -1452,6 +1455,7 @@ void AppUI::RenderAuthScreen(const ClientSnapshot& snap) {
         if (font_small_) ImGui::PopFont();
     }
 
+    auth_card_h_ = ImGui::GetWindowHeight();
     ImGui::EndChild();
     ImGui::PopStyleVar(3);
     ImGui::PopStyleColor(2);
