@@ -110,6 +110,23 @@ void VoiceDsp::Reset() {
     limiter_gain_ = 1.0f;
     past_count_ = 0;
     onset_.clear();
+    level_min_blocks_ = 0;
+    level_min_frames_ = 0;
+    level_min_head_ = 0;
+}
+
+bool VoiceDsp::IsSteadyHum(float level_db) {
+    if (level_min_frames_ == 0) level_min_[level_min_head_] = level_db;
+    level_min_[level_min_head_] = std::min(level_min_[level_min_head_], level_db);
+    if (++level_min_frames_ >= 25) {
+        level_min_frames_ = 0;
+        level_min_head_ = (level_min_head_ + 1) % level_min_.size();
+        level_min_blocks_ = std::min<int>(level_min_blocks_ + 1, static_cast<int>(level_min_.size()));
+    }
+    if (level_min_blocks_ < static_cast<int>(level_min_.size())) return false;
+    const float floor_db = *std::min_element(level_min_.begin(), level_min_.end());
+    // Som alto fica de fora: um grito comprido também é constante e tem que sair
+    return level_db < -30.0f && level_db < floor_db + 6.0f;
 }
 
 void VoiceDsp::ResumeAfterMute() {
@@ -246,6 +263,7 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
                         : std::clamp(cfg.vad_threshold_db, -70.0f, -10.0f);
     effective_vad_db_ = open_db;
 
+    const bool steady_hum = ns_mode > 0 && IsSteadyHum(out_level_db);
     bool trigger = false;
     if (cfg.use_push_to_talk) {
         trigger = ptt_pressed;
@@ -272,6 +290,7 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
                               (out_level_db >= std::max(-28.0f, open_db + 10.0f));
                 }
             }
+            if (steady_hum) trigger = false;
         } else {
             trigger = energy_ok;
         }

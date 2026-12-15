@@ -132,6 +132,14 @@ private:
     float noise_floor_db_ = -62.0f;
     float effective_vad_db_ = -42.0f;
 
+    // Som que fica 4 s sem variar de nível não é fala (fala tem pausa e consoante fraca o tempo todo): é zumbido de
+    // fonte, ventoinha, ar-condicionado. A rede neural confunde zumbido com vogal e o microfone ficava aberto.
+    bool IsSteadyHum(float level_db);
+    std::array<float, 8> level_min_{}; // menor nível de cada meio segundo
+    size_t level_min_head_ = 0;
+    int level_min_frames_ = 0;         // quadros no meio segundo atual
+    int level_min_blocks_ = 0;
+
     // AGC + compressor + gate + limitador em sequência (passos 7 e 8)
     void ApplyDynamics(float* samples, size_t count, float target_gate);
 

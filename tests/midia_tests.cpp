@@ -699,6 +699,47 @@ void TestAgcRamp() {
     MCHECK(pior < 0.0001f, "AGC: o ganho muda em rampa, sem degrau entre um quadro e outro");
 }
 
+void TestSteadyHum() {
+    // Zumbido de rede (120 + 240 Hz) com um chiadinho: a rede neural acha que é vogal. Depois, frases por cima dele.
+    const auto roda = [](bool com_fala, int& abertos_fim, int& abertos_fala, int& total_fala) {
+        VoiceDsp d;
+        VoiceDspConfig cfg;
+        std::vector<float> v(48000 * 12, 0.0f);
+        uint32_t r = 99;
+        for (size_t i = 0; i < v.size(); ++i) {
+            r = r * 1664525u + 1013904223u;
+            const double t = static_cast<double>(i) / 48000.0;
+            v[i] = static_cast<float>(0.020 * std::sin(6.2831853 * 120.0 * t) + 0.010 * std::sin(6.2831853 * 240.0 * t)) +
+                   0.001f * static_cast<float>(static_cast<int32_t>(r)) / 2147483648.0f;
+        }
+        if (com_fala) {
+            const std::vector<float> fala = FalaSintetica(0, 24000, 1.0f);
+            for (size_t ini = 48000 * 7; ini + fala.size() < v.size(); ini += 48000) {
+                for (size_t i = 0; i < fala.size(); ++i) v[ini + i] += fala[i];
+            }
+        }
+        abertos_fim = abertos_fala = total_fala = 0;
+        for (size_t i = 0; i < v.size(); i += kAudioFrameSamples) {
+            float db = 0.0f;
+            bool ativo = false;
+            d.ProcessFrame(&v[i], kAudioFrameSamples, cfg, false, db, ativo);
+            if (i >= 48000 * 6) abertos_fim += ativo ? 1 : 0;
+            // miolo da vogal: de 200 a 560 ms depois do começo de cada frase
+            const size_t na_frase = i % 48000;
+            if (i >= 48000 * 7 && i < 48000 * 11 && na_frase >= 9600 && na_frase < 26880) {
+                ++total_fala;
+                abertos_fala += ativo ? 1 : 0;
+            }
+        }
+    };
+    int fim = 0, fala = 0, total = 0;
+    roda(false, fim, fala, total);
+    int fim2 = 0, fala2 = 0, total2 = 0;
+    roda(true, fim2, fala2, total2);
+    std::printf("  zumbido constante: %d de 300 quadros abertos; fala por cima: %d de %d\n", fim, fala2, total2);
+    MCHECK(fim == 0 && total2 > 0 && fala2 == total2, "Voz: zumbido constante não segura o microfone aberto, fala por cima passa");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -729,6 +770,7 @@ int RunMidiaTests() {
     TestKeyframeRequestMerger();
     TestPhraseOnset();
     TestAgcRamp();
+    TestSteadyHum();
     return g_midia_failures;
 }
 
