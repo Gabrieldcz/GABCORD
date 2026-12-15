@@ -2,6 +2,8 @@
 #include "client/profile_merge.hpp"
 #include "client/link_watchdog.hpp"
 #include "client/cloud_poll_policy.hpp"
+#include "audio/realtime_thread.hpp"
+#include "video/video_load_guard.hpp"
 #include "client/media_cache.hpp"
 #include "common/app_paths.hpp"
 #include "common/global_keys.hpp"
@@ -158,18 +160,19 @@ void ClientCore::Initialize() {
 
 void ClientCore::SendVoiceFrame(const uint8_t* opus, size_t len, uint32_t seq, bool speaking) {
     if (!net_running_.load()) return;
-    uint32_t pid = 0, tok = 0;
-    uint64_t vch = 0;
-    Endpoint ep;
-    {
-        std::lock_guard<std::mutex> lk(state_mtx_);
-        if (conn_state_ != ConnectionState::Connected) return;
-        pid = self_peer_id_;
-        tok = udp_token_;
-        vch = active_voice_channel_id_;
-        ep = server_udp_ep_;
+    // Para onde mandar a voz. A thread do microfone não espera a trava do estado (a interface e a gravação das
+    // configurações em disco podem segurá-la por muito tempo): se estiver ocupada, usa o destino do quadro anterior
+    VoiceRoute& route = voice_route_;
+    if (std::unique_lock<std::mutex> lk(state_mtx_, std::try_to_lock); lk.owns_lock()) {
+        route.connected = conn_state_ == ConnectionState::Connected;
+        route.pid = self_peer_id_;
+        route.tok = udp_token_;
+        route.vch = active_voice_channel_id_;
+        route.ep = server_udp_ep_;
     }
-    if (vch == 0 || !ep.valid) return;
+    const uint32_t pid = route.pid, tok = route.tok;
+    const Endpoint& ep = route.ep;
+    if (!route.connected || route.vch == 0 || !ep.valid) return;
 
     UdpAudioPacketHeader hdr{};
     hdr.type = UdpPacketType::VoiceAudio;
@@ -4346,18 +4349,22 @@ bool ClientCore::StartScreenShare(const StreamSettings& settings, std::string* w
     });
 
     if (resolved.capture_system_audio) {
-        audio_.StartLoopbackCapture([this](const uint8_t* opus, size_t len, uint32_t seq, bool) {
+        struct StreamRoute {
+            uint32_t pid = 0, tok = 0;
+            Endpoint ep;
+        };
+        audio_.StartLoopbackCapture([this, route = StreamRoute{}](const uint8_t* opus, size_t len, uint32_t seq, bool) mutable {
             if (!net_running_.load() || !streaming_active_.load()) return;
             // Bloqueio com zero espectadores: pula totalmente o envio do áudio do jogo quando ninguém está assistindo o stream!
             if (remote_stream_viewers_.load(std::memory_order_relaxed) == 0) return;
-            uint32_t pid = 0, tok = 0;
-            Endpoint ep;
-            {
-                std::lock_guard<std::mutex> lk(state_mtx_);
-                pid = self_peer_id_;
-                tok = udp_token_;
-                ep = server_udp_ep_;
+            // Mesma regra do microfone: nunca espera a trava do estado na thread de som
+            if (std::unique_lock<std::mutex> lk(state_mtx_, std::try_to_lock); lk.owns_lock()) {
+                route.pid = self_peer_id_;
+                route.tok = udp_token_;
+                route.ep = server_udp_ep_;
             }
+            const uint32_t pid = route.pid, tok = route.tok;
+            const Endpoint& ep = route.ep;
             if (!ep.valid) return;
             UdpAudioPacketHeader hdr{};
             hdr.type = UdpPacketType::StreamAudio;
@@ -4506,6 +4513,7 @@ void ClientCore::SetWindowVisible(bool visible) {
         force_keyframe_.store(true);
         WakeStreamThread();
     }
+    if (!prev && visible) RequestStreamKeyframeThrottled(); // escondido não decodifica: a imagem volta no quadro-chave
 }
 
 void ClientCore::SetStreamVideoVisible(bool visible) {
@@ -5365,9 +5373,9 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
 }
 
 void ClientCore::UdpRecvLoop() {
-    // Jogo em prioridade "Alta" roda acima de ABOVE_NORMAL e, com a CPU cheia, deixava a voz sem ser lida.
-    // Esta thread só decifra e entrega nas filas (o áudio e o vídeo são decodificados em outras): usa quase nada
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    // Toda voz que chega passa por aqui: em ABOVE_NORMAL um jogo em prioridade Alta segurava esta thread por
+    // centenas de ms e a voz dos outros sumia e voltava em rajada, mesmo com a saída de som em dia
+    const RealtimeThreadScope realtime(RealtimeThreadScope::Use::Network);
     constexpr int kRecvBatch = 16;
     constexpr size_t kSlotBytes = kMaxUdpDatagramBytes + 64;
     std::vector<uint8_t> buf(kSlotBytes * kRecvBatch);
@@ -5589,7 +5597,9 @@ void ClientCore::UdpRecvLoop() {
             const uint32_t ref_rx = (rx_ms != 0) ? rx_ms : start_ms;
             const uint32_t ref_dec = (dec_ms != 0) ? dec_ms : start_ms;
             const bool stalled_rx = (ref_rx != 0 && (now_ms - ref_rx) >= 1100u);
-            const bool stalled_dec = (ref_dec != 0 && (now_ms - ref_dec) >= 1500u);
+            // Janela escondida não decodifica de propósito: isso não é travamento
+            const bool stalled_dec = window_visible_.load(std::memory_order_relaxed) &&
+                                     (ref_dec != 0 && (now_ms - ref_dec) >= 1500u);
             if (stalled_rx || stalled_dec) {
                 last_watch_recovery_ms = now_ms;
                 if (stalled_rx && ep.valid && pid != 0) {
@@ -5710,19 +5720,33 @@ void ClientCore::EnqueueVideoForDecode(AssembledVideoFrame&& frame) {
     {
         std::lock_guard<std::mutex> lk(decode_q_mtx_);
         // Teto apertado de 3 quadros mantém a latência do espectador mínima; keyframes IDR novos descartam na hora os quadros velhos
+        const uint32_t now_ms = NowSteadyMs();
+        bool drop = false;
+        // Minimizado, na bandeja ou coberto por um jogo em tela cheia: ninguém vê, então não gasta CPU/GPU
+        // decodificando. Ao voltar, o primeiro quadro que chegar pede um quadro-chave e a imagem segue dali.
+        if (!window_visible_.load(std::memory_order_relaxed)) {
+            decode_queue_.clear();
+            decode_wait_keyframe_ = true;
+            return;
+        }
         if (frame.keyframe) {
             decode_queue_.clear();
             decode_wait_keyframe_ = false;
         } else if (decode_wait_keyframe_) {
-            need_kf = true; // quadro P sem a referência: decodificar daria imagem quebrada
+            drop = true; // quadro P sem a referência: decodificar daria imagem quebrada
         } else if (decode_queue_.size() >= 3) {
             // Decodificação atrasou: jogar fora um quadro P quebra os seguintes. Como na câmera:
             // limpa a fila e espera o próximo quadro-chave
             decode_queue_.clear();
             decode_wait_keyframe_ = true;
-            need_kf = true;
+            drop = true;
+            // PC que não dá conta: cada quadro-chave pedido é mais um quadro grande para atrasar, e 3 pedidos em
+            // 3,5 s fazem quem transmite baixar a qualidade para todos. Repetiu, espaça.
+            decode_kf_pacer_.OnOverflow(now_ms);
         }
-        if (!need_kf) {
+        if (drop) {
+            need_kf = decode_kf_pacer_.ShouldRequest(now_ms);
+        } else {
             decode_queue_.push_back(std::move(frame));
             decode_q_cv_.notify_one();
         }
@@ -5852,7 +5876,50 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
     bool sent_followup_kf = false;
     auto next_tick = stat_t0;
 
+    // PC sem folga: baixa fps e depois resolução sozinho, e volta quando sobra (nada de fila acumulando)
+    VideoLoadGuard load_guard;
+    StarvationBoost cpu_boost;
+    uint32_t applied_scale_pct = 100;
+    auto reopen_at = [&](uint32_t w, uint32_t h) -> bool {
+        encoder.Shutdown();
+        if (!vproc.Init(capture.Device(), capture.Context(), vproc_in_w, vproc_in_h, w, h) ||
+            !encoder.Init(active_codec, w, h, effective_max_fps, cur_bitrate_kbps, capture.Device())) {
+            return false;
+        }
+        out_w = w;
+        out_h = h;
+        active_codec = encoder.ActiveCodec();
+        applied_bitrate_kbps = cur_bitrate_kbps;
+        force_keyframe_.store(true);
+        return true;
+    };
+
     while (streaming_active_.load()) {
+        const bool guard_changed = load_guard.Evaluate(NowSteadyMs());
+        if (load_guard.CpuStarved() && !cpu_boost.Active()) {
+            AppendAppLog("[Stream] Jogo em prioridade alta segurando a CPU: captura da tela subiu de prioridade.");
+            cpu_boost.Update(true);
+        }
+        if (guard_changed) {
+            AppendAppLog("[Stream] Folga do PC mudou: degrau " + std::to_string(load_guard.level()) + " (" +
+                         std::to_string(load_guard.FpsCap(effective_max_fps)) + " fps, " +
+                         std::to_string(load_guard.ScalePct()) + "% da resolução).");
+            if (load_guard.ScalePct() != applied_scale_pct) {
+                const uint32_t pct = load_guard.ScalePct();
+                uint32_t base_w = 0, base_h = 0;
+                ResolvePresetDimensions(settings.preset, vproc_in_w, vproc_in_h, base_w, base_h);
+                const uint32_t old_w = out_w, old_h = out_h;
+                // Múltiplo de 16 na largura: o encoder não precisa de borda e a conversão fica alinhada
+                const uint32_t w = std::max<uint32_t>(320u, (base_w * pct / 100u) & ~15u);
+                const uint32_t h = std::max<uint32_t>(180u, (base_h * pct / 100u) & ~1u);
+                if (reopen_at(pct == 100u ? base_w : w, pct == 100u ? base_h : h)) {
+                    applied_scale_pct = pct;
+                } else if (!reopen_at(old_w, old_h)) {
+                    report_err("Encoder MF falhou: " + encoder.LastError());
+                    break;
+                }
+            }
+        }
         // Fallback automático de codec ao vivo: se QUALQUER espectador não decodifica HEVC, troca sem emendas para H.264!
         if (fallback_h264_requested_.exchange(false, std::memory_order_acq_rel) &&
             active_codec != VideoCodec::H264) {
@@ -5884,6 +5951,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
         if (!has_viewers && !want_preview) {
             // Sem ninguém assistindo: dorme até alguém chegar (antes acordava ~28x/s)
             period_off();
+            cpu_boost.Release();
             {
                 std::unique_lock<std::mutex> wlk(stream_wake_mtx_);
                 stream_wake_cv_.wait_for(wlk, std::chrono::milliseconds(1000), [&] {
@@ -5909,16 +5977,19 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
 
         period_on();
         // Modo só com prévia local (0 espectadores remotos) limita suavemente a 30 FPS, para deixar a GPU de jogo bem leve
-        const uint32_t active_fps = has_viewers ? cur_target_fps : std::min<uint32_t>(cur_target_fps, 30u);
+        const uint32_t wanted_fps = has_viewers ? cur_target_fps : std::min<uint32_t>(cur_target_fps, 30u);
+        const uint32_t active_fps = load_guard.FpsCap(wanted_fps);
         const uint64_t eff_interval_us = 1000000ULL / std::max<uint32_t>(15u, active_fps);
         const uint64_t duration_100ns = 10000000ULL / std::max<uint32_t>(15u, active_fps);
 
         auto now = std::chrono::steady_clock::now();
+        const auto ready_at = std::max(now, next_tick); // atraso do próprio trabalho não conta como falta de CPU
         if (now < next_tick) {
             int64_t wait_us = std::chrono::duration_cast<std::chrono::microseconds>(next_tick - now).count();
             sleep_precise_us(wait_us);
             now = std::chrono::steady_clock::now();
         }
+        const float late_ms = std::chrono::duration<float, std::milli>(now - ready_at).count();
         next_tick += std::chrono::microseconds(eff_interval_us);
         if (next_tick < now - std::chrono::milliseconds(50)) {
             next_tick = now + std::chrono::microseconds(eff_interval_us);
@@ -5970,6 +6041,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
             }
         }
 
+        const auto work_t0 = std::chrono::steady_clock::now();
         ID3D11Texture2D* nv12_tex = vproc.ProcessBgraToNv12(bgra);
         if (!nv12_tex) continue;
 
@@ -5988,6 +6060,8 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
                 enc_ok = encoder.EncodeCpuNv12(cpu_nv12.data(), stride, pts_100ns, duration_100ns, force_kf, encoded_frames);
             }
         }
+        load_guard.OnFrame(std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - work_t0).count(),
+                           late_ms, !enc_ok, static_cast<float>(eff_interval_us) / 1000.0f);
         if (!enc_ok) continue;
         if (force_kf) force_keyframe_.store(false);
         last_pts_100ns = pts_100ns;
@@ -6721,11 +6795,17 @@ void ClientCore::InvalidateChannelMsgCacheLocked(uint64_t channel_id) {
 std::shared_ptr<const ChannelMessageSnapshot> ClientCore::GetChannelMessagesPtr(uint64_t channel_id) const {
     static const std::shared_ptr<const ChannelMessageSnapshot> kEmptySnap =
         std::make_shared<const ChannelMessageSnapshot>();
+    static const std::shared_ptr<const ChannelMessageSnapshot> kLoadingSnap = [] {
+        auto s = std::make_shared<ChannelMessageSnapshot>();
+        s->loading = true;
+        return s;
+    }();
     std::lock_guard<std::mutex> lk(state_mtx_);
     auto cit = cached_channel_msgs_.find(channel_id);
     if (cit != cached_channel_msgs_.end() && cit->second) {
         return cit->second;
     }
+    if (!messages_.count(channel_id)) return kLoadingSnap; // a resposta cria a entrada, mesmo com o canal vazio
     auto it = messages_.find(channel_id);
     if (it == messages_.end() || it->second.empty()) {
         return kEmptySnap;

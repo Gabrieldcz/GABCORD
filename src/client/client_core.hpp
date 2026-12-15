@@ -19,6 +19,7 @@
 #include "common/types.hpp"
 #include "server/velox_server.hpp"
 #include "video/camera_capture.hpp"
+#include "video/keyframe_pacer.hpp"
 #include "video/mf_decoder.hpp"
 #include "video/mf_encoder.hpp"
 #include "video/screen_capture.hpp"
@@ -88,6 +89,7 @@ struct ChannelMessageSnapshot {
     uint64_t version = 0;
     int pinned_count = 0;
     int files_count = 0;
+    bool loading = false;        // o histórico deste canal ainda não chegou do servidor
     bool has_more_older = false; // o servidor tem mensagens mais antigas (RequestOlderHistory ao rolar até o topo)
     std::vector<ChatMessage> messages;
 };
@@ -431,6 +433,13 @@ private:
     std::function<void(uint32_t sender, uint32_t seq, const uint8_t* data, size_t len)> voice_rx_tap_; // só os testes preenchem
     // Um quadro de 20 ms do microfone, chamado pela thread de captura
     void SendVoiceFrame(const uint8_t* opus, size_t len, uint32_t seq, bool speaking);
+    struct VoiceRoute {
+        bool connected = false;
+        uint32_t pid = 0, tok = 0;
+        uint64_t vch = 0;
+        Endpoint ep;
+    };
+    VoiceRoute voice_route_; // só a thread do microfone usa
     friend struct UiVitrine; // tests/ui_vitrine.cpp: monta o estado inventado para desenhar a interface sem servidor
     void InitExtras();
     void ShutdownExtras();
@@ -798,6 +807,7 @@ private:
     std::condition_variable decode_q_cv_;
     std::deque<AssembledVideoFrame> decode_queue_;
     bool decode_wait_keyframe_ = false;            // sob decode_q_mtx_: quadro jogado fora/quebrado, só volta no próximo quadro-chave
+    KeyframePacer decode_kf_pacer_;                // sob decode_q_mtx_: quando repetir o pedido de quadro-chave
     std::atomic<uint32_t> last_decode_pli_ms_{0};  // limita o pedido de quadro-chave a um a cada 600 ms
     void RequestStreamKeyframeThrottled();
 
@@ -825,7 +835,7 @@ private:
         VideoReassembler reassembler;
         std::deque<AssembledVideoFrame> queue;
         bool wait_keyframe = false; // fila transbordou: descarta até o próximo quadro-chave
-        uint32_t last_pli_ms = 0;   // último pedido de quadro-chave feito por causa disso
+        KeyframePacer kf_pacer;
     };
     std::mutex cam_rx_mtx_;
     std::condition_variable cam_rx_cv_;

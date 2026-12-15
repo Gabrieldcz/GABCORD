@@ -30,6 +30,17 @@ size_t MentionTokenLength(const std::string& text, size_t at);
 // Autocompletar: o texto termina em "@algo" (com espaço ou quebra de linha antes do @ e nenhum depois)?
 // Devolve a posição do @ em out_at.
 bool FindTrailingMentionQuery(const std::string& text, size_t& out_at);
+// @nome que está sendo escrito onde o cursor está (também no meio do texto): posição do @ e fim do nome
+bool FindMentionQueryAt(const std::string& text, size_t cursor, size_t& out_at, size_t& out_end);
+
+struct MentionCandidate {
+    std::string token;  // o que vai depois do @ (identificador, ou o nome de quem está sem conta)
+    std::string name;
+    bool online = false;
+};
+// Quem combina com o que foi digitado, sem ligar para acento: primeiro quem começa com aquilo, e conectado antes de
+// desconectado. Cada token aparece uma vez (vale a primeira ocorrência).
+std::vector<MentionCandidate> FilterMentions(const std::vector<MentionCandidate>& people, const std::string& query, size_t max);
 
 // ---------------------------------------------------------------------------
 // Enquete: "/enquete Pergunta | opção 1 | opção 2 ..."
@@ -68,6 +79,8 @@ std::string MaskSpoilers(const std::string& text);
 // Links na ordem em que aparecem, sem repetir, sem a pontuação do fim da frase ("veja https://x.com.")
 // e sem o "||" de um spoiler colado. Para no máximo max_links.
 std::vector<std::string> ExtractChatLinks(const std::string& text, size_t max_links = 3);
+// Próximo link a partir de pos (onde começa e onde termina), com as mesmas regras
+bool FindChatLink(const std::string& text, size_t pos, size_t& out_begin, size_t& out_end);
 
 // ---------------------------------------------------------------------------
 // Prévias curtas (resposta, notificação, confirmação)
@@ -76,6 +89,29 @@ std::vector<std::string> ExtractChatLinks(const std::string& text, size_t max_li
 std::string EllipsizeUtf8(const std::string& s, size_t max_bytes);
 // Prévia de uma linha só: esconde ||spoiler||, troca quebras de linha por espaço e corta com EllipsizeUtf8
 std::string ChatPreviewLine(const std::string& text, size_t max_bytes);
+// Texto para buscar e ordenar: minúsculas e sem acento ("Ação" -> "acao")
+std::string FoldSearchText(const std::string& utf8);
+
+// "quinta-feira, 10 de dezembro de 2026 às 14:32", no horário deste PC
+std::string FormatFullDate(int64_t epoch_ms);
+// Insere um trecho (emoji, **negrito**...) na posição do cursor e devolve a nova posição do cursor (fim do trecho).
+// Posição no meio de um caractere UTF-8 recua para o começo dele. Se passar de max_bytes, não muda nada.
+// pad_space: põe um espaço antes se o trecho fosse colar na palavra da esquerda.
+size_t InsertTextAtCursor(std::string& text, size_t cursor, const std::string& ins, size_t max_bytes, bool pad_space);
+// Põe a seleção [a, b) entre os marcadores (negrito, itálico...) e continua selecionando o mesmo texto. Se já estava
+// entre eles, tira. Sem seleção, deixa o cursor no meio dos dois.
+void WrapSelection(std::string& text, size_t& a, size_t& b, const std::string& open, const std::string& close);
+
+// ---------------------------------------------------------------------------
+// "Ir até a mensagem" quando ela não está entre as carregadas
+// ---------------------------------------------------------------------------
+enum class MissingMessage : int {
+    LoadOlder = 0, // é mais antiga que a primeira da memória e o servidor ainda tem páginas
+    Deleted = 1,   // cairia no meio das carregadas, mas não está lá: foi apagada
+    TooOld = 2     // mais antiga que tudo o que dá para carregar
+};
+// first_id = id da primeira mensagem carregada (0 = nenhuma)
+MissingMessage ClassifyMissingMessage(uint64_t target_id, uint64_t first_id, bool has_more_older);
 
 // ---------------------------------------------------------------------------
 // Emojis: tira seletor de variação, união de largura zero e tons de pele (a fonte não junta esses)
@@ -84,6 +120,15 @@ std::string ChatPreviewLine(const std::string& text, size_t max_bytes);
 const std::vector<uint32_t>& ChatEmojiCodepoints();
 // Código Unicode -> UTF-8 ("" se inválido)
 std::string Utf8FromCodepoint(uint32_t cp);
+// Nome do emoji do seletor, na mesma ordem de ChatEmojiCodepoints: "fogo" (e "fire", para quem vem do Discord)
+struct ChatEmojiName { const char* name; const char* alias; };
+const std::vector<ChatEmojiName>& ChatEmojiNames();
+// ":fog" logo antes do cursor (pelo menos 2 letras; "12:30" e links não contam). out_at é a posição do ':'
+bool FindEmojiQueryAt(const std::string& text, size_t cursor, size_t& out_at);
+// Índices de ChatEmojiCodepoints, primeiro os que começam com o que foi digitado
+std::vector<size_t> FilterEmojis(const std::string& query, size_t max);
+// Troca :fogo: pelo emoji (menos dentro de código)
+std::string ReplaceEmojiNames(const std::string& text);
 std::string StripEmojiModifiers(const std::string& utf8);
 bool MayHaveEmojiModifiers(const std::string& utf8);
 

@@ -126,6 +126,13 @@ bool ScreenCapture::Init(int monitor_index) {
         mt->SetMultithreadProtected(TRUE);
         mt->Release();
     }
+    // Jogo com a GPU em 100%: copiar e converter a tela leva fração de ms, mas na fila comum esperava o quadro
+    // inteiro do jogo e a transmissão caía para poucos fps. Este dispositivo só faz isso, então pode passar na frente.
+    IDXGIDevice* gpu_dev = nullptr;
+    if (SUCCEEDED(device_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&gpu_dev))) && gpu_dev) {
+        gpu_dev->SetGPUThreadPriority(5);
+        gpu_dev->Release();
+    }
 
     if (!InitDuplicationOnly()) {
         Shutdown();
@@ -293,7 +300,21 @@ bool ScreenCapture::AcquireFrame(ID3D11Texture2D** out_tex, uint32_t timeout_ms,
     *out_tex = nullptr;
 
     if (!dupl_) {
-        if (!InitDuplicationOnly()) return false;
+        // Sem duplicação (área de trabalho segura do UAC, tela de bloqueio, jogo trocando de modo): tenta recriar
+        // no máximo 4x por segundo em vez de a cada quadro (até 120 DuplicateOutput/s à toa), e enquanto isso
+        // devolve o último quadro, para quem entra ou pede quadro-chave ver a imagem congelada e não tela preta
+        const uint32_t now_ms = static_cast<uint32_t>(GetTickCount64());
+        if (last_dupl_retry_ms_ == 0 || (now_ms - last_dupl_retry_ms_) >= 250u) {
+            last_dupl_retry_ms_ = now_ms;
+            InitDuplicationOnly();
+        }
+        if (!dupl_) {
+            if (has_cached_frame_ && cached_tex_) {
+                *out_tex = cached_tex_;
+                return true;
+            }
+            return false;
+        }
     }
 
     IDXGIResource* desktop_res = nullptr;
@@ -311,6 +332,7 @@ bool ScreenCapture::AcquireFrame(ID3D11Texture2D** out_tex, uint32_t timeout_ms,
 
     if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
         // Troca de modo de tela cheia, mudança de resolução ou área de trabalho segura do UAC
+        last_dupl_retry_ms_ = static_cast<uint32_t>(GetTickCount64());
         InitDuplicationOnly();
         if (has_cached_frame_ && cached_tex_) {
             *out_tex = cached_tex_;

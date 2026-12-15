@@ -6061,6 +6061,11 @@ void TestRecursosServidor() {
 } // namespace
 
 int RunRecursosTests(); // tests/recursos_tests.cpp
+int RunMidiaTests();    // tests/midia_tests.cpp
+int RunEncoderReopenStress(int ciclos);
+int RunCargaTests(int ms);  // tests/carga_tests.cpp
+int RunCargaFilho(int ms);
+void InstalaFiltroDeQueda(); // tests/queda.cpp
 int RunNucleoTests();   // tests/nucleo_tests.cpp
 int RunUiVitrine(int argc, char** argv); // tests/ui_vitrine.cpp
 int RunRedeArgs(int argc, char** argv);  // tests/rede_tests.cpp (-1 = argumento não é dele)
@@ -6474,6 +6479,7 @@ static void RemoveLeftoverTestBackups() {
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    InstalaFiltroDeQueda();
     RemoveLeftoverTestBackups();
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
@@ -6569,8 +6575,21 @@ int main(int argc, char** argv) {
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "REVISÃO DO APP OK" : "REVISÃO DO APP COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
     }
+    if (argc >= 3 && std::string(argv[1]) == "--carga-filho") return RunCargaFilho(std::stoi(argv[2]));
+    if (argc >= 2 && std::string(argv[1]) == "--carga-only") {
+        const int f = RunCargaTests(argc >= 3 ? std::stoi(argv[2]) : 8000);
+        CoUninitialize();
+        std::printf("\n%s (%d falha(s))\n", f == 0 ? "CARGA OK" : "CARGA COM FALHAS", f);
+        return f == 0 ? 0 : 1;
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--encoder-only") {
+        const int f = RunEncoderReopenStress(argc >= 3 ? std::stoi(argv[2]) : 200);
+        CoUninitialize();
+        return f == 0 ? 0 : 1;
+    }
     if (argc >= 2 && std::string(argv[1]) == "--audio-only") {
         TestAudioDspAndOpus();
+        g_failures += RunMidiaTests();
         CoUninitialize();
         return (g_failures == 0) ? 0 : 1;
     }
@@ -6587,6 +6606,7 @@ int main(int argc, char** argv) {
 
     TestProtocolAndTransport();
     TestAudioDspAndOpus();
+    g_failures += RunMidiaTests();
     TestServerLoopback();
     TestInviteLinksAndNatDiscovery();
     TestWicAnimatedGifAndCircularMask();

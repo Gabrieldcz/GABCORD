@@ -125,6 +125,48 @@ bool FindTrailingMentionQuery(const std::string& text, size_t& out_at) {
     return true;
 }
 
+bool FindMentionQueryAt(const std::string& text, size_t cursor, size_t& out_at, size_t& out_end) {
+    cursor = std::min(cursor, text.size());
+    size_t at = cursor;
+    while (at > 0 && text[at - 1] != '@') {
+        --at;
+        if (std::isspace(static_cast<unsigned char>(text[at]))) return false;
+    }
+    if (at == 0) return false;
+    --at;
+    if (at > 0 && IsMentionNameByte(static_cast<unsigned char>(text[at - 1]))) return false; // e-mail
+    out_at = at;
+    out_end = std::max(cursor, at + MentionTokenLength(text, at));
+    return true;
+}
+
+std::vector<MentionCandidate> FilterMentions(const std::vector<MentionCandidate>& people, const std::string& query, size_t max) {
+    const std::string q = FoldSearchText(query);
+    std::vector<std::pair<int, const MentionCandidate*>> found;
+    std::vector<std::string> seen;
+    for (const auto& p : people) {
+        if (p.token.empty()) continue;
+        const std::string tok = FoldSearchText(p.token);
+        if (std::find(seen.begin(), seen.end(), tok) != seen.end()) continue;
+        const std::string name = FoldSearchText(p.name);
+        int rank = 0;
+        if (!q.empty() && tok.compare(0, q.size(), q) != 0 && name.compare(0, q.size(), q) != 0) {
+            if (name.find(" " + q) != std::string::npos) rank = 1; // começo do sobrenome
+            else if (tok.find(q) != std::string::npos || name.find(q) != std::string::npos) rank = 2;
+            else continue;
+        }
+        seen.push_back(tok);
+        found.push_back({rank * 2 + (p.online ? 0 : 1), &p});
+    }
+    std::stable_sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<MentionCandidate> out;
+    for (const auto& f : found) {
+        if (out.size() >= max) break;
+        out.push_back(*f.second);
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // Enquete
 // ---------------------------------------------------------------------------
@@ -231,42 +273,88 @@ std::string MaskSpoilers(const std::string& text) {
 // Links
 // ---------------------------------------------------------------------------
 
-std::vector<std::string> ExtractChatLinks(const std::string& text, size_t max_links) {
-    std::vector<std::string> out;
+bool FindChatLink(const std::string& text, size_t pos, size_t& out_begin, size_t& out_end) {
     static const char* const kSchemes[] = {"https://", "http://", "gabcord://"};
-    size_t pos = 0;
-    while (out.size() < max_links && pos < text.size()) {
+    while (pos < text.size()) {
         // O link que começa primeiro (antes pegava sempre um https:// mesmo com um http:// antes dele)
         size_t best = std::string::npos;
-        for (const char* sc : kSchemes) {
-            const size_t f = text.find(sc, pos);
-            if (f < best) best = f;
-        }
-        if (best == std::string::npos) break;
+        for (const char* sc : kSchemes) best = std::min(best, text.find(sc, pos));
+        if (best == std::string::npos) return false;
         size_t end = best;
         while (end < text.size()) {
             const unsigned char c = static_cast<unsigned char>(text[end]);
             if (std::isspace(c) || c == '"' || c == '<' || c == '>' || c == '|' || c == '`') break;
             ++end;
         }
-        std::string url = text.substr(best, end - best);
         pos = end;
-        // Pontuação de fim de frase não faz parte do link; ")" só sai se não tiver "(" aberto no link
-        while (!url.empty()) {
-            const char b = url.back();
+        // Pontuação de fim de frase (ou marcador de formatação) não faz parte do link; ")" só sai se não tiver "("
+        // aberto no link
+        while (end > best) {
+            const char b = text[end - 1];
+            const auto from = text.begin() + static_cast<std::ptrdiff_t>(best), to = text.begin() + static_cast<std::ptrdiff_t>(end);
             if (b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == '\'' || b == '*') {
-                url.pop_back();
-            } else if (b == ')' && std::count(url.begin(), url.end(), '(') < std::count(url.begin(), url.end(), ')')) {
-                url.pop_back();
+                --end;
+            } else if (b == ')' && std::count(from, to, '(') < std::count(from, to, ')')) {
+                --end;
+            } else if (b == '~' && end - best >= 2 && text[end - 2] == '~') {
+                end -= 2;
             } else {
                 break;
             }
         }
-        const size_t scheme_len = url.find("://") + 3;
-        if (url.size() <= scheme_len + 2) continue; // só "https://" ou quase nada depois
+        const size_t sep = text.find("://", best);
+        if (end <= sep + 5) continue; // só "https://" ou quase nada depois
+        out_begin = best;
+        out_end = end;
+        return true;
+    }
+    return false;
+}
+
+std::vector<std::string> ExtractChatLinks(const std::string& text, size_t max_links) {
+    std::vector<std::string> out;
+    size_t pos = 0, b = 0, e = 0;
+    while (out.size() < max_links && FindChatLink(text, pos, b, e)) {
+        std::string url = text.substr(b, e - b);
         if (std::find(out.begin(), out.end(), url) == out.end()) out.push_back(std::move(url));
+        pos = e;
     }
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// Formatar a seleção
+// ---------------------------------------------------------------------------
+
+void WrapSelection(std::string& text, size_t& a, size_t& b, const std::string& open, const std::string& close) {
+    if (a > b) std::swap(a, b);
+    b = std::min(b, text.size());
+    a = std::min(a, b);
+    while (b > a && text[b - 1] == ' ') --b; // "**oi **" não vira negrito no Discord nem fica bonito aqui
+    while (a < b && text[a] == ' ') ++a;
+    const bool has = a >= open.size() && text.compare(a - open.size(), open.size(), open) == 0 &&
+                     text.compare(b, close.size(), close) == 0;
+    // "*" dentro de "**negrito**" é do negrito: só conta como itálico se sobrar um (***assim***)
+    const auto stars = [&](size_t from, int step) {
+        size_t n = 0;
+        for (size_t i = from; i < text.size() && text[i] == '*'; i = static_cast<size_t>(static_cast<std::ptrdiff_t>(i) + step)) {
+            ++n;
+            if (i == 0 && step < 0) break;
+        }
+        return n;
+    };
+    const bool mine = open != "*" || (a > 0 && stars(a - 1, -1) % 2 == 1 && stars(b, 1) % 2 == 1);
+    if (has && mine) {
+        text.erase(b, close.size());
+        text.erase(a - open.size(), open.size());
+        a -= open.size();
+        b -= open.size();
+        return;
+    }
+    text.insert(b, close);
+    text.insert(a, open);
+    a += open.size();
+    b += open.size();
 }
 
 // ---------------------------------------------------------------------------
@@ -279,9 +367,68 @@ std::string EllipsizeUtf8(const std::string& s, size_t max_bytes) {
     return CutUtf8(s, max_bytes - 3) + "...";
 }
 
+std::string FormatFullDate(int64_t epoch_ms) {
+    static const char* kDays[] = {"domingo", "segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado"};
+    static const char* kMonths[] = {"janeiro", "fevereiro", "março", "abril", "maio", "junho",
+                                    "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"};
+    const std::time_t tt = static_cast<std::time_t>(epoch_ms / 1000);
+    std::tm lt{};
+    if (epoch_ms <= 0 || localtime_s(&lt, &tt) != 0) return {};
+    char hm[8];
+    std::snprintf(hm, sizeof(hm), "%02d:%02d", lt.tm_hour, lt.tm_min);
+    return std::string(kDays[lt.tm_wday]) + ", " + std::to_string(lt.tm_mday) + " de " + kMonths[lt.tm_mon] + " de " +
+           std::to_string(lt.tm_year + 1900) + " às " + hm;
+}
+
+std::string FoldSearchText(const std::string& utf8) {
+    std::string out;
+    out.reserve(utf8.size());
+    for (size_t i = 0; i < utf8.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(utf8[i]);
+        if (c < 0x80) {
+            out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : static_cast<char>(c));
+        } else if (c == 0xC3 && i + 1 < utf8.size()) {
+            unsigned char n = static_cast<unsigned char>(utf8[i + 1]);
+            char folded = 0;
+            if ((n >= 0x80 && n <= 0x85) || (n >= 0xA0 && n <= 0xA5)) folded = 'a';
+            else if (n == 0x87 || n == 0xA7) folded = 'c';
+            else if ((n >= 0x88 && n <= 0x8B) || (n >= 0xA8 && n <= 0xAB)) folded = 'e';
+            else if ((n >= 0x8C && n <= 0x8F) || (n >= 0xAC && n <= 0xAF)) folded = 'i';
+            else if (n == 0x91 || n == 0xB1) folded = 'n';
+            else if ((n >= 0x92 && n <= 0x96) || (n >= 0xB2 && n <= 0xB6)) folded = 'o';
+            else if ((n >= 0x99 && n <= 0x9C) || (n >= 0xB9 && n <= 0xBC)) folded = 'u';
+            else if (n == 0x9D || n == 0xBD || n == 0xBF) folded = 'y';
+            if (folded != 0) {
+                out.push_back(folded);
+                ++i;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+size_t InsertTextAtCursor(std::string& text, size_t cursor, const std::string& ins, size_t max_bytes, bool pad_space) {
+    size_t at = std::min(cursor, text.size());
+    while (at > 0 && at < text.size() && (static_cast<unsigned char>(text[at]) & 0xC0) == 0x80) --at;
+    const bool pad = pad_space && at > 0 && text[at - 1] != ' ' && text[at - 1] != '\n';
+    if (ins.empty() || text.size() + ins.size() + (pad ? 1u : 0u) > max_bytes) return at;
+    const std::string piece = pad ? " " + ins : ins;
+    text.insert(at, piece);
+    return at + piece.size();
+}
+
 std::string ChatPreviewLine(const std::string& text, size_t max_bytes) {
     std::string t = OneLine(MaskSpoilers(text));
     return EllipsizeUtf8(TrimSpaces(t), max_bytes);
+}
+
+MissingMessage ClassifyMissingMessage(uint64_t target_id, uint64_t first_id, bool has_more_older) {
+    if (first_id != 0 && target_id > first_id) return MissingMessage::Deleted;
+    return has_more_older ? MissingMessage::LoadOlder : MissingMessage::TooOld;
 }
 
 // ---------------------------------------------------------------------------
@@ -297,6 +444,77 @@ const std::vector<uint32_t>& ChatEmojiCodepoints() {
         0x1F4A3, 0x1F52B, 0x1F680, 0x2705,  0x274C,  0x26A0,
     };
     return kList;
+}
+
+const std::vector<ChatEmojiName>& ChatEmojiNames() {
+    static const std::vector<ChatEmojiName> kNames = {
+        {"sorriso", "grinning"}, {"risada", "joy"}, {"morrendo_de_rir", "rofl"}, {"suando", "sweat_smile"}, {"feliz", "blush"},
+        {"apaixonado", "heart_eyes"}, {"oculos", "sunglasses"}, {"pensando", "thinking"}, {"neutro", "neutral_face"},
+        {"revirando_os_olhos", "rolling_eyes"}, {"dormindo", "sleeping"}, {"chorando", "sob"}, {"raiva", "rage"},
+        {"mente_explodindo", "exploding_head"}, {"frio", "cold_face"}, {"festa", "partying_face"}, {"grito", "scream"},
+        {"palhaco", "clown"}, {"caveira", "skull"}, {"fantasma", "ghost"}, {"joinha", "thumbsup"}, {"negativo", "thumbsdown"},
+        {"palmas", "clap"}, {"reza", "pray"}, {"forca", "muscle"}, {"olhos", "eyes"}, {"aperto_de_mao", "handshake"},
+        {"paz", "victory"}, {"fogo", "fire"}, {"cem", "100"}, {"coracao", "heart"}, {"coracao_partido", "broken_heart"},
+        {"estrela", "star"}, {"confete", "tada"}, {"trofeu", "trophy"}, {"jogo", "video_game"}, {"fone", "headphones"},
+        {"pizza", "pizza"}, {"cerveja", "beer"}, {"futebol", "soccer"}, {"bomba", "bomb"}, {"arma", "gun"},
+        {"foguete", "rocket"}, {"certo", "white_check_mark"}, {"errado", "x"}, {"aviso", "warning"},
+    };
+    return kNames;
+}
+
+bool FindEmojiQueryAt(const std::string& text, size_t cursor, size_t& out_at) {
+    cursor = std::min(cursor, text.size());
+    size_t at = cursor;
+    while (at > 0 && text[at - 1] != ':') {
+        --at;
+        const unsigned char c = static_cast<unsigned char>(text[at]);
+        if (!std::isalnum(c) && c != '_' && c < 0x80) return false;
+    }
+    if (at == 0 || cursor - at < 2) return false;
+    --at;
+    if (at > 0 && text[at - 1] != ' ' && text[at - 1] != '\n') return false;
+    out_at = at;
+    return true;
+}
+
+std::vector<size_t> FilterEmojis(const std::string& query, size_t max) {
+    const std::string q = FoldSearchText(query);
+    std::vector<size_t> out;
+    const auto& names = ChatEmojiNames();
+    for (int pass = 0; pass < 3; ++pass) {
+        for (size_t i = 0; i < names.size() && out.size() < max; ++i) {
+            const std::string n = names[i].name, a = names[i].alias;
+            const bool hit = pass == 0 ? n.compare(0, q.size(), q) == 0
+                             : pass == 1 ? a.compare(0, q.size(), q) == 0 : n.find(q) != std::string::npos;
+            if (hit && std::find(out.begin(), out.end(), i) == out.end()) out.push_back(i);
+        }
+    }
+    return out;
+}
+
+std::string ReplaceEmojiNames(const std::string& text) {
+    if (text.find(':') == std::string::npos) return text;
+    const auto& names = ChatEmojiNames();
+    std::string out;
+    bool code = false;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '`') code = !code;
+        const size_t e = text[i] == ':' && !code ? text.find(':', i + 1) : std::string::npos;
+        if (e != std::string::npos && e - i > 1 && e - i < 32) {
+            const std::string key = FoldSearchText(text.substr(i + 1, e - i - 1));
+            size_t k = 0;
+            while (k < names.size() && key != names[k].name && key != names[k].alias) ++k;
+            // "12:100:30" é horário ou placar, não o emoji de 100
+            const bool glued = i > 0 && std::isalnum(static_cast<unsigned char>(text[i - 1]));
+            if (k < names.size() && !glued) {
+                out += Utf8FromCodepoint(ChatEmojiCodepoints()[k]);
+                i = e;
+                continue;
+            }
+        }
+        out += text[i];
+    }
+    return out;
 }
 
 std::string Utf8FromCodepoint(uint32_t cp) {

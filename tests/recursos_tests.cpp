@@ -1,7 +1,11 @@
 // Testes dos recursos extras (menções, enquete, spoiler, jogo aberto, CS2, notificações, preferências
 // e as mensagens novas do servidor). Rodam junto com a suíte toda ou sozinhos com --recursos-only.
 
+#include "client/chat_rows.hpp"
 #include "client/client_extras_config.hpp"
+#include "client/wrapped_input.hpp"
+#include "client/chat_text.hpp"
+#include "client/media_cache.hpp"
 #include "common/chat_extras.hpp"
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"
@@ -59,6 +63,18 @@ void TestMentionToken() {
     RCHECK(!FindTrailingMentionQuery("@gab oi", at) && !FindTrailingMentionQuery("a@b", at) &&
                !FindTrailingMentionQuery("@gab\n", at),
            "Autocompletar @: fecha depois do espaço e não abre em e-mail");
+    size_t end = 0;
+    RCHECK(FindMentionQueryAt("fala @ga, beleza", 8, at, end) && at == 5 && end == 8, "Autocompletar @: abre no meio do texto");
+    RCHECK(FindMentionQueryAt("@gabriel oi", 3, at, end) && at == 0 && end == 8, "Autocompletar @: cursor no meio troca o nome todo");
+    RCHECK(!FindMentionQueryAt("@gab oi", 6, at, end) && !FindMentionQueryAt("a@b", 3, at, end) && !FindMentionQueryAt("oi", 2, at, end),
+           "Autocompletar @: cursor fora do nome não abre");
+    const std::vector<MentionCandidate> gente = {{"joana", "Joana", true}, {"ana", "Ana", false}, {"bia", "Bia Anastácia", true},
+                                                 {"andre", "André", true}, {"ana", "Ana de novo", true}};
+    auto r = FilterMentions(gente, "an", 8);
+    RCHECK(r.size() == 4 && r[0].token == "andre" && r[1].token == "ana" && r[2].token == "bia" && r[3].token == "joana",
+           "Autocompletar @: começo do nome primeiro, conectado antes, sem repetir");
+    RCHECK(FilterMentions(gente, "ANDRÉ", 8).size() == 1 && FilterMentions(gente, "", 2).size() == 2 && FilterMentions(gente, "x", 8).empty(),
+           "Autocompletar @: sem ligar para acento e com limite");
 }
 
 void TestPollParser() {
@@ -121,6 +137,423 @@ void TestEllipsize() {
     RCHECK(EllipsizeUtf8(std::string(300, 'x'), 140).size() <= 140, "Prévia: respeita o limite de bytes");
     RCHECK(ChatPreviewLine("o ||Bruno|| ganhou\nde novo", 80) == "o [spoiler] ganhou de novo",
            "Prévia de resposta: esconde spoiler e vira uma linha só");
+}
+
+void TestMissingMessage() {
+    RCHECK(ClassifyMissingMessage(5, 100, true) == MissingMessage::LoadOlder, "Ir até: mensagem antiga com mais páginas no servidor manda carregar");
+    RCHECK(ClassifyMissingMessage(150, 100, true) == MissingMessage::Deleted, "Ir até: buraco no meio das carregadas é mensagem apagada (não pagina à toa)");
+    RCHECK(ClassifyMissingMessage(5, 100, false) == MissingMessage::TooOld, "Ir até: sem mais páginas avisa que é antiga demais");
+}
+
+void TestInsertAtCursor() {
+    std::string t = "oi mundo";
+    size_t c = InsertTextAtCursor(t, 2, "\xF0\x9F\x98\x80", 2000, false);
+    RCHECK(t == "oi\xF0\x9F\x98\x80 mundo" && c == 6, "Cursor: emoji entra no meio do texto e o cursor fica depois dele");
+    t = "veja";
+    c = InsertTextAtCursor(t, 99, "`x`", 2000, true);
+    RCHECK(t == "veja `x`" && c == t.size(), "Cursor: trecho no fim ganha espaço antes e cursor fora do texto vai para o fim");
+    t = "a\nb";
+    c = InsertTextAtCursor(t, 2, "> ", 2000, true);
+    RCHECK(t == "a\n> b" && c == 4, "Cursor: no começo da linha não põe espaço (a citação precisa começar a linha)");
+    t = "\xC3\xA1";
+    c = InsertTextAtCursor(t, 1, "x", 2000, false);
+    RCHECK(t == "x\xC3\xA1" && c == 1, "Cursor: nunca parte um acento no meio");
+    t = "1234";
+    c = InsertTextAtCursor(t, 4, "56", 5, false);
+    RCHECK(t == "1234" && c == 4, "Cursor: o que passaria do limite não entra");
+}
+
+ChatMessage MakeMsg(uint64_t id, const std::string& author, const std::string& text) {
+    ChatMessage m;
+    m.id = id;
+    m.author_account_id = 1000 + author.size();
+    m.author_name = author;
+    m.content = text;
+    m.timestamp_ms = 1700000000000LL + static_cast<int64_t>(id) * 1000;
+    return m;
+}
+
+void TestChatRowsSearch() {
+    RCHECK(FoldSearchText("AÇÃO Você É") == "acao voce e", "Busca: sem acento e em minúsculas");
+    std::vector<ChatMessage> msgs = {MakeMsg(1, "Gab", "Ação e reação"), MakeMsg(2, "João", "nada aqui"), MakeMsg(3, "Gab", "")};
+    ChatAttachment a;
+    a.filename = "Relatório.PDF";
+    msgs[2].attachments.push_back(a);
+    ChatRows rows;
+    int s1 = 0, s2 = 0;
+    rows.Sync(msgs, 7, &s1);
+    rows.ApplyFilter(msgs, "");
+    RCHECK(rows[0].match && rows[1].match && rows.matches() == 0 && !rows[0].search_ready,
+           "Busca: sem filtro mostra tudo e não gasta memória com texto normalizado");
+    rows.ApplyFilter(msgs, "acao");
+    RCHECK(rows.matches() == 1 && rows[0].match && !rows[1].match, "Busca: acha no texto sem acento");
+    rows.ApplyFilter(msgs, "joao");
+    RCHECK(rows.matches() == 1 && rows[1].match, "Busca: acha pelo autor");
+    rows.ApplyFilter(msgs, "relatorio.pdf");
+    RCHECK(rows.matches() == 1 && rows[2].match, "Busca: acha pelo nome do arquivo");
+    msgs[1].content = "virou relatorio.pdf";
+    RCHECK(rows.Sync(msgs, 7, &s2) && rows[0].search_ready && !rows[1].search_ready,
+           "Busca: lista nova refaz só a mensagem editada");
+    rows.ApplyFilter(msgs, "relatorio.pdf");
+    RCHECK(rows.matches() == 2, "Busca: contagem acompanha a mensagem editada");
+    RCHECK(!rows.Sync(msgs, 7, &s2), "Busca: lista igual não refaz nada");
+    const auto acha = [&](const char* q) { rows.ApplyFilter(msgs, FoldSearchText(q)); return rows.matches(); };
+    msgs[0].content = "Ação de hoje em https://a.com";
+    msgs[2].attachments[0].is_image = true;
+    int s3 = 0;
+    rows.Sync(msgs, 7, &s3);
+    RCHECK(acha("hoje ação") == 1 && acha("\"hoje ação\"") == 0 && acha("\"de hoje\"") == 1,
+           "Busca: palavras em qualquer ordem, e entre aspas a frase inteira");
+    RCHECK(acha("de:João") == 1 && rows[1].match && acha("de:joao hoje") == 0 && acha("de:") == 3, "Busca: de:nome filtra quem mandou");
+    RCHECK(acha("tem:link") == 1 && rows[0].match && acha("tem:foto") == 1 && rows[2].match && acha("tem:foto tem:link") == 0,
+           "Busca: tem:foto e tem:link filtram o tipo");
+    ChatMessage x = msgs[0];
+    x.reactions.push_back({"like", {1}});
+    RCHECK(ChatMessageSignature(x) != ChatMessageSignature(msgs[0]), "Resumo da mensagem: reação nova muda o resumo");
+}
+
+void TestChatRowsFacts() {
+    std::vector<ChatMessage> msgs = {MakeMsg(1, "Gab", "oi @fulano veja https://a.com ||https://b.com||"),
+                                     MakeMsg(2, "Gab", "/enquete Que horas? | 20h | 21h"), MakeMsg(3, "Gab", "oi")};
+    ChatRows rows;
+    int s1 = 0, s2 = 0;
+    rows.SetSelfNames(msgs, "fulano", "Fulano");
+    rows.Sync(msgs, 7, &s1);
+    RCHECK(rows[0].mentions_self && rows[0].has_spoiler && !rows[2].mentions_self, "Linhas: menção e spoiler ficam guardados");
+    RCHECK(rows[0].links.size() == 2 && rows[0].links_masked.size() == 1 && rows[0].links_masked[0] == "https://a.com",
+           "Linhas: link dentro de spoiler fechado fica de fora");
+    RCHECK(rows[1].is_poll && rows[0].day_key > 20230000 && rows[0].author_key == rows[2].author_key,
+           "Linhas: enquete, dia e autor guardados");
+    rows.SetSelfNames(msgs, "outro", "outro");
+    RCHECK(!rows[0].mentions_self, "Linhas: trocar de nome refaz o destaque de menção");
+    msgs.insert(msgs.begin(), MakeMsg(0, "Bia", "mais antiga"));
+    rows.Sync(msgs, 7, &s2);
+    RCHECK(rows.size() == 4 && rows[0].id == 0 && rows[2].is_poll, "Linhas: página antiga em cima desloca sem misturar");
+    msgs.resize(1);
+    rows.Sync(msgs, 8, &s1);
+    RCHECK(rows.size() == 1 && rows[0].links.empty(), "Linhas: trocar de canal começa do zero");
+}
+
+void TestChatRowsHeights() {
+    std::vector<ChatMessage> msgs = {MakeMsg(1, "Gab", "a"), MakeMsg(2, "Gab", "b")};
+    ChatRows rows;
+    int s1 = 0, s2 = 0;
+    rows.Sync(msgs, 7, &s1);
+    rows.SetLayoutKey(600.0f, 16.0f);
+    RCHECK(!CanSkipChatRow(rows[0], false, 5000.0f, 0.0f, 500.0f, 100.0f), "Leveza: mensagem sem altura medida é desenhada");
+    rows[0].height = rows[1].height = 40.0f;
+    RCHECK(CanSkipChatRow(rows[0], false, 601.0f, 0.0f, 500.0f, 100.0f), "Leveza: abaixo da folga é pulada");
+    RCHECK(!CanSkipChatRow(rows[0], false, 590.0f, 0.0f, 500.0f, 100.0f), "Leveza: dentro da folga é desenhada");
+    RCHECK(CanSkipChatRow(rows[0], false, 100.0f, 1000.0f, 1500.0f, 100.0f), "Leveza: acima da tela é pulada");
+    RCHECK(!CanSkipChatRow(rows[0], true, 100.0f, 1000.0f, 1500.0f, 100.0f), "Leveza: mudou o agrupamento, mede de novo");
+    msgs[1].reactions.push_back({"like", {1}});
+    rows.Sync(msgs, 7, &s2);
+    RCHECK(rows[1].old_height == 40.0f, "Leveza: mensagem que mudou lembra a altura de antes");
+    RCHECK(rows[0].height == 40.0f && rows[1].height < 0.0f, "Leveza: reação nova só invalida a altura dela");
+    rows.SetLayoutKey(700.0f, 16.0f);
+    RCHECK(rows[0].height < 0.0f, "Leveza: mudar a largura invalida as alturas");
+}
+
+// Trechos em uma linha só: cada letra do estilo entre <> e o texto
+std::string DumpChatText(const std::string& t) {
+    std::string o;
+    for (const auto& s : ParseChatText(t)) {
+        if (s.type == ChatSegType::NewLine) { o += "/"; continue; }
+        if (s.type == ChatSegType::Quote) { o += "<Q>"; continue; }
+        o += "<";
+        if (s.style & kChatBold) o += "b";
+        if (s.style & kChatItalic) o += "i";
+        if (s.style & kChatStrike) o += "s";
+        if (s.style & kChatCode) o += "c";
+        if (s.style & kChatCodeBlock) o += "B";
+        if (s.style & kChatMention) o += "m";
+        if (s.style & kChatLink) o += "l";
+        if (s.style & kChatSpoiler) o += "S";
+        o += ">" + t.substr(s.begin, s.end - s.begin);
+    }
+    return o;
+}
+
+// Fotos do chat na placa de vídeo (aqui num dispositivo por software, sem janela)
+void TestChatPreviewCache() {
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) return;
+    const std::vector<uint8_t> gif = {'G', 'I', 'F', '8', '9', 'a', 2, 0, 2, 0, 0x91, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0,
+                                      0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0, 2, 2, 0x84, 0x51, 0, 0x3B};
+    {
+        MediaTextureCache c;
+        c.Init(dev);
+        c.SetMaxEntries(4);
+        bool ok = true;
+        for (const char* h : {"a", "b", "c", "d", "e", "f"}) {
+            ok = ok && c.UploadChatPreview(h, gif);
+            ok = ok && c.GetChatPreviewSrv(h, 0) != nullptr;
+        }
+        RCHECK(ok && c.EntryCount() == 6 && c.HasChatPreview("a"), "Fotos: as que estão na tela não expulsam umas às outras");
+        c.UploadChatPreview("ruim", {1, 2, 3});
+        RCHECK(c.DropIdleChatPreviews(60000) == 0, "Fotos: a que apareceu há pouco fica");
+        RCHECK(c.DropIdleChatPreviews(0) == 6 && !c.HasChatPreview("a"), "Fotos: fora da tela são soltas");
+        RCHECK(c.HasChatPreview("ruim"), "Fotos: a que não abre não é tentada de novo a cada quadro");
+        uint32_t w = 0, h = 0;
+        RCHECK(c.ChatPreviewSize("a", w, h) && w == 2 && h == 2 && !c.ChatPreviewSize("ruim", w, h), "Fotos: o tamanho continua conhecido");
+    }
+    if (ctx) ctx->Release();
+    dev->Release();
+}
+
+void TestChatTextSelection() {
+    const ChatMeasure um = [](uint16_t, const char* b, const char* e) { return static_cast<float>(e - b); };
+    ChatTextMetrics m;
+    m.width = 100.0f;
+    m.font_size = 10.0f;
+    m.line_h = 12.0f;
+    const auto l = LayoutChatText("oi **gente**\nlinha dois ||segredo||", m, um);
+    const size_t a = ChatTextHit(l, 3.2f, 5.0f, um); // início de "gente"
+    const size_t b = ChatTextHit(l, 5.4f, 14.0f, um); // depois de "linha"
+    RCHECK(l.text.compare(a, 5, "gente") == 0 && ChatTextBetween(l, a, b, true) == "gente\nlinha", "Seleção: copia sem os marcadores, entre linhas");
+    RCHECK(ChatTextBetween(l, b, a, true) == "gente\nlinha", "Seleção: de trás para a frente dá no mesmo");
+    const size_t fim = ChatTextHit(l, 999.0f, 999.0f, um);
+    RCHECK(ChatTextBetween(l, 0, fim, false) == "oi gente\nlinha dois " || ChatTextBetween(l, 0, fim, false) == "oi gente\nlinha dois",
+           "Seleção: spoiler fechado não vai junto");
+    RCHECK(ChatTextBetween(l, 0, fim, true) == "oi gente\nlinha dois segredo", "Seleção: spoiler aberto vai");
+    const auto u = LayoutChatText("ção", m, um);
+    const size_t p = ChatTextHit(u, 1.5f, 0.0f, um);
+    RCHECK(p == 2, "Seleção: não para no meio de letra acentuada");
+    RCHECK(ChatTextHit(LayoutChatText("", m, um), 5.0f, 5.0f, um) == 0, "Seleção: texto vazio");
+}
+
+void TestEmojiNames() {
+    RCHECK(ChatEmojiNames().size() == ChatEmojiCodepoints().size(), "Emoji por nome: todo emoji do seletor tem nome");
+    const auto nome = [](const char* q) {
+        const auto v = FilterEmojis(q, 7);
+        return v.empty() ? std::string() : std::string(ChatEmojiNames()[v[0]].name);
+    };
+    RCHECK(nome("fog") == "fogo" && nome("fire") == "fogo" && nome("olh") == "olhos" && nome("coração") == "coracao" && nome("zzz").empty(),
+           "Emoji por nome: acha em português, pelo nome do Discord e com acento");
+    size_t at = 99;
+    RCHECK(FindEmojiQueryAt("oi :fo", 6, at) && at == 3, "Emoji por nome: no meio do texto");
+    RCHECK(!FindEmojiQueryAt("às 12:30", 9, at) && !FindEmojiQueryAt("http://a", 8, at) && !FindEmojiQueryAt(":D", 2, at) &&
+               !FindEmojiQueryAt("nota: bom", 9, at), "Emoji por nome: hora, link e carinha não abrem a lista");
+    const std::string fogo = Utf8FromCodepoint(0x1F525);
+    RCHECK(ReplaceEmojiNames("a :fogo::FIRE: b") == "a " + fogo + fogo + " b", "Emoji por nome: :fogo: vira emoji ao enviar");
+    RCHECK(ReplaceEmojiNames("`:fogo:` 12:100:30 a:b:c :nada:") == "`:fogo:` 12:100:30 a:b:c :nada:",
+           "Emoji por nome: código, placar e nome que não existe ficam como estão");
+}
+
+void TestImageToDib() {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    // GIF 2x2 de uma cor (a 1ª da paleta, vermelho)
+    const std::vector<uint8_t> gif = {'G', 'I', 'F', '8', '9', 'a', 2, 0, 2, 0, 0x91, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0,
+                                      0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0, 2, 2, 0x84, 0x51, 0, 0x3B};
+    const auto dib = ImageBytesToDib(gif.data(), gif.size());
+    BITMAPINFOHEADER h{};
+    if (dib.size() >= sizeof(h)) std::memcpy(&h, dib.data(), sizeof(h));
+    RCHECK(dib.size() == sizeof(h) + 16 && h.biWidth == 2 && h.biHeight == 2 && h.biBitCount == 32, "Copiar foto: cabeçalho e tamanho");
+    RCHECK(dib.size() > sizeof(h) + 3 && dib[sizeof(h) + 3] == 255, "Copiar foto: sem transparência");
+    RCHECK(ImageBytesToDib(gif.data(), 5).empty() && ImageBytesToDib(nullptr, 0).empty(), "Copiar foto: arquivo estragado não copia nada");
+    if (SUCCEEDED(com)) CoUninitialize();
+}
+
+void TestFullDate() {
+    std::tm lt{};
+    lt.tm_year = 126; lt.tm_mon = 11; lt.tm_mday = 10; lt.tm_hour = 14; lt.tm_min = 5; lt.tm_isdst = -1;
+    const int64_t ms = static_cast<int64_t>(std::mktime(&lt)) * 1000;
+    RCHECK(FormatFullDate(ms) == "quinta-feira, 10 de dezembro de 2026 às 14:05", "Data completa da mensagem");
+    RCHECK(FormatFullDate(0).empty(), "Data completa: mensagem sem horário não mostra nada");
+}
+
+void TestWrapSelection() {
+    std::string t = "oi gente";
+    size_t a = 3, b = 8;
+    WrapSelection(t, a, b, "**", "**");
+    RCHECK(t == "oi **gente**" && a == 5 && b == 10, "Formatar: põe em negrito e mantém a seleção");
+    WrapSelection(t, a, b, "*", "*");
+    RCHECK(t == "oi ***gente***" && a == 6, "Formatar: itálico por cima do negrito");
+    WrapSelection(t, a, b, "*", "*");
+    RCHECK(t == "oi **gente**" && a == 5, "Formatar: repetir tira só o itálico");
+    WrapSelection(t, a, b, "**", "**");
+    RCHECK(t == "oi gente" && a == 3 && b == 8, "Formatar: repetir tira o negrito");
+    a = 0; b = 3;
+    WrapSelection(t, a, b, "~~", "~~");
+    RCHECK(t == "~~oi~~ gente", "Formatar: espaço na ponta da seleção fica de fora");
+    t = "x";
+    a = b = 1;
+    WrapSelection(t, a, b, "`", "`");
+    RCHECK(t == "x``" && a == 2 && b == 2, "Formatar: sem seleção o cursor fica no meio");
+}
+
+void TestChatTextParse() {
+    const auto is = [](const char* in, const char* want, const char* what) {
+        const std::string got = DumpChatText(in);
+        const std::string msg = std::string("Formatação: ") + what + (got == want ? "" : " (veio " + got + ")");
+        RCHECK(got == want, msg.c_str());
+    };
+    is("oi gente", "<>oi gente", "texto puro é um trecho só");
+    is("a **b** c", "<>a <b>b<> c", "negrito");
+    is("*oi* e ~~nao~~", "<i>oi<> e <s>nao", "itálico e riscado");
+    is("***tudo***", "<bi>tudo", "negrito com itálico");
+    is("**a *b* c**", "<b>a <bi>b<b> c", "itálico dentro do negrito");
+    is("2*3*4 e a * b * c", "<>2*3*4 e a * b * c", "conta de vezes não vira itálico");
+    is("**sem par", "<>**sem par", "marcador sem par fica como foi digitado");
+    is("`a *b* @c`", "<c>a *b* @c", "dentro do código nada é formatado");
+    is("```cpp\nint a;\n\n  b\n```", "<B>int a;\n\n  b", "bloco de código sem o nome da linguagem");
+    is("veja ```x``` ok", "<>veja <B>x<> ok", "bloco de código no meio da linha");
+    is("```", "<>```", "crases soltas");
+    is("> cita\nfora", "<Q><>cita/<>fora", "citação vale só na linha dela");
+    is(">:( e 3 > 2", "<>>:( e 3 > 2", "carinha e sinal de maior não viram citação");
+    is("oi @gab.", "<>oi <m>@gab<>.", "menção sem o ponto final");
+    is("**https://a.com/x_*y*** fim", "<bl>https://a.com/x_*y<b>*<> fim", "link dentro de negrito");
+    is("~~https://a.com~~", "<sl>https://a.com", "link riscado não leva os ~~");
+    is("||fim **x**|| oi", "<S>fim <bS>x<> oi", "formatação dentro do spoiler");
+    is("a |||| b", "<>a |||| b", "quatro barras não são spoiler");
+}
+
+void TestChatTextLayout() {
+    const ChatMeasure um = [](uint16_t, const char* b, const char* e) { return static_cast<float>(e - b); };
+    ChatTextMetrics m;
+    m.width = 10.0f;
+    m.font_size = 1.0f;
+    m.line_h = 2.0f;
+    m.pill_pad = 1.0f;
+    m.quote_indent = 2.0f;
+    m.block_pad = 1.0f;
+    const auto piece = [](const ChatTextLayout& l, size_t i) { return l.text.substr(l.runs[i].begin, l.runs[i].end - l.runs[i].begin); };
+    auto l = LayoutChatText("aaaa bbbb cccc", m, um);
+    RCHECK(l.runs.size() == 2 && piece(l, 0) == "aaaa bbbb" && piece(l, 1) == "cccc" && l.height == 4.0f,
+           "Texto: um trecho por linha da tela, sem o espaço da quebra");
+    l = LayoutChatText("aaaaaa **bbb**, c", m, um);
+    RCHECK(l.runs.size() == 3 && l.runs[1].y == 2.0f && l.runs[2].y == 2.0f && piece(l, 2) == ", c",
+           "Texto: a vírgula não se separa da palavra em negrito");
+    l = LayoutChatText("https://a.com/abcdefgh", m, um);
+    RCHECK(l.runs.size() == 3 && l.runs[2].link == 0 && l.links.size() == 1 && l.links[0] == "https://a.com/abcdefgh",
+           "Texto: link comprido quebra e continua sendo um link só");
+    l = LayoutChatText("> aa\n> bb\nc", m, um);
+    RCHECK(l.boxes.size() == 1 && l.boxes[0].y1 == 4.0f && l.runs[0].x == 2.0f && l.runs[2].x == 0.0f,
+           "Texto: citações seguidas ficam com uma barra só");
+    l = LayoutChatText("oi\n```\na\nb\n```", m, um);
+    RCHECK(l.boxes.size() == 1 && l.boxes[0].code && l.runs.size() == 3 && l.height == l.boxes[0].y1 + 0.5f,
+           "Texto: bloco de código no fim não deixa linha vazia embaixo");
+    l = LayoutChatText("@abc @abc", m, um);
+    RCHECK(l.runs.size() == 2 && l.runs[0].x == 1.0f && l.runs[1].y == 2.0f, "Texto: a folga da menção conta na quebra");
+    RCHECK(LayoutChatText("", m, um).height == 2.0f && LayoutChatText("a\n\nb", m, um).height == 6.0f, "Texto: linha vazia ocupa uma linha");
+}
+
+void TestWrapText() {
+    const CharAdvance um = [](unsigned int) { return 1.0f; };
+    const std::string t = "aaa bbb ccc";
+    auto l = WrapText(t, 7.0f, um);
+    RCHECK(l.size() == 2 && t.substr(l[0].begin, l[0].end - l[0].begin) == "aaa bbb " && l[1].end == t.size(),
+           "Quebra de linha: corta no espaço e o espaço do fim não conta");
+    l = WrapText("abcdefghij", 4.0f, um);
+    RCHECK(l.size() == 3 && l[1].begin == 4 && l[2].end == 10, "Quebra de linha: palavra maior que a linha é cortada");
+    l = WrapText("a\n\nb", 10.0f, um);
+    RCHECK(l.size() == 3 && l[1].begin == 2 && l[1].end == 3, "Quebra de linha: linha vazia continua existindo");
+    RCHECK(WrapText("", 10.0f, um).size() == 1 && WrapText("a\n", 10.0f, um).size() == 2, "Quebra de linha: vazio e Enter no fim");
+    const std::string ac = "\xC3\xA9\xC3\xA9\xC3\xA9";
+    l = WrapText(ac, 2.0f, um);
+    RCHECK(l.size() == 2 && l[0].end == 4, "Quebra de linha: nunca parte um acento");
+    l = WrapText(t, 7.0f, um);
+    RCHECK(WrapLineAt(t, l, 8) == 1 && WrapLineAt(t, l, 7) == 0 && WrapXAt(t, l[1], 10, um) == 2.0f,
+           "Quebra de linha: cursor na quebra aparece na linha de baixo");
+    RCHECK(WrapHit(t, l[1], 1.2f, um) == 9 && WrapHit(t, l[1], 50.0f, um) == 11 && WrapHit(t, l[0], -3.0f, um) == 0,
+           "Quebra de linha: clique acha a letra mais perto");
+}
+
+// O campo de verdade, com teclado e mouse simulados (sem janela nem placa de vídeo)
+void TestWrappedInput() {
+    ImGuiContext* ant = ImGui::GetCurrentContext();
+    ImGuiContext* ctx = ImGui::CreateContext();
+    ImGui::SetCurrentContext(ctx);
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(400, 300);
+    io.IniFilename = nullptr;
+    io.ConfigInputTrickleEventQueue = false;
+    unsigned char* px = nullptr;
+    int tw = 0, th = 0;
+    io.Fonts->GetTexDataAsAlpha8(&px, &tw, &th);
+
+    char buf[256] = "";
+    WrappedInputState st;
+    bool enviou = false, foco = true;
+    const auto quadro = [&]() {
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0, 0));
+        ImGui::SetNextWindowSize(ImVec2(400, 300));
+        ImGui::Begin("t", nullptr, ImGuiWindowFlags_NoDecoration);
+        if (foco) { ImGui::SetKeyboardFocusHere(); foco = false; }
+        if (InputTextWrapped("##c", buf, sizeof(buf), 100.0f, 3, ImVec2(4, 4), st)) enviou = true;
+        ImGui::End();
+        ImGui::Render();
+    };
+    const auto tecla = [&](ImGuiKey k, ImGuiKey mod = ImGuiKey_None) {
+        if (mod != ImGuiKey_None) io.AddKeyEvent(mod, true);
+        io.AddKeyEvent(k, true);
+        quadro();
+        io.AddKeyEvent(k, false);
+        if (mod != ImGuiKey_None) io.AddKeyEvent(mod, false);
+        quadro();
+    };
+    const auto digita = [&](const char* s) { io.AddInputCharactersUTF8(s); quadro(); };
+    quadro();
+    quadro();
+    RCHECK(st.active, "Campo: ganha o foco pedido");
+    digita("uma frase comprida que quebra");
+    RCHECK(st.lines.size() >= 3 && std::string(buf) == "uma frase comprida que quebra",
+           "Campo: quebra na tela sem pôr Enter no texto");
+    const int fim = st.cursor;
+    RCHECK(fim == static_cast<int>(std::string(buf).size()), "Campo: cursor no fim depois de digitar");
+    tecla(ImGuiKey_UpArrow);
+    const int acima = st.cursor;
+    RCHECK(acima < fim && WrapLineAt(buf, st.lines, static_cast<size_t>(acima)) + 2 == st.lines.size(),
+           "Campo: seta para cima sobe uma linha da tela, não o texto todo");
+    tecla(ImGuiKey_Home);
+    RCHECK(st.cursor == static_cast<int>(st.lines[st.lines.size() - 2].begin), "Campo: Home vai para o começo da linha da tela");
+    digita("X");
+    RCHECK(std::string(buf).find('X') != std::string::npos && buf[st.cursor - 1] == 'X', "Campo: digita onde o cursor está");
+    tecla(ImGuiKey_Z, ImGuiMod_Ctrl);
+    RCHECK(std::string(buf) == "uma frase comprida que quebra", "Campo: Ctrl+Z desfaz só o que foi digitado");
+    tecla(ImGuiKey_Escape);
+    RCHECK(std::string(buf) == "uma frase comprida que quebra" && !st.active, "Campo: Esc tira o foco mas não apaga a mensagem");
+    st.set_cursor = 3;
+    foco = true;
+    quadro();
+    quadro();
+    RCHECK(st.active && st.cursor == 3, "Campo: volta com o cursor na posição pedida");
+    tecla(ImGuiKey_Enter, ImGuiMod_Shift);
+    RCHECK(!enviou && std::string(buf) == "uma\n frase comprida que quebra", "Campo: Shift+Enter quebra a linha e não envia");
+    const float lh = ImGui::GetFontSize();
+    io.AddMousePosEvent(st.text_pos.x + 1.0f, st.text_pos.y + lh * 0.5f);
+    quadro();
+    io.AddMouseButtonEvent(0, true);
+    quadro();
+    RCHECK(st.cursor == 0, "Campo: clique põe o cursor na letra clicada");
+    io.AddMousePosEvent(st.text_pos.x + 200.0f, st.text_pos.y + lh * 0.5f);
+    quadro();
+    RCHECK(st.sel_start == 0 && st.sel_end == 3, "Campo: arrastar seleciona até o fim da linha");
+    io.AddMouseButtonEvent(0, false);
+    quadro();
+    digita("Z");
+    RCHECK(std::string(buf) == "Z\n frase comprida que quebra", "Campo: digitar troca a seleção");
+    st.format_keys = true;
+    tecla(ImGuiKey_A, ImGuiMod_Ctrl);
+    tecla(ImGuiKey_B, ImGuiMod_Ctrl);
+    RCHECK(std::string(buf) == "**Z\n frase comprida que quebra**" && st.sel_start == 2, "Campo: Ctrl+B põe a seleção em negrito");
+    tecla(ImGuiKey_B, ImGuiMod_Ctrl);
+    RCHECK(std::string(buf) == "Z\n frase comprida que quebra", "Campo: Ctrl+B de novo tira");
+    st.list_count = 3;
+    const int antes = st.cursor;
+    tecla(ImGuiKey_DownArrow);
+    RCHECK(st.list_sel == 1 && st.list_moved && st.cursor == antes, "Campo: com a lista aberta a seta anda na lista");
+    tecla(ImGuiKey_UpArrow);
+    tecla(ImGuiKey_UpArrow);
+    RCHECK(st.list_sel == 2, "Campo: a lista dá a volta");
+    st.list_count = 0;
+    tecla(ImGuiKey_Enter);
+    RCHECK(enviou, "Campo: Enter envia");
+    ImGui::DestroyContext(ctx);
+    ImGui::SetCurrentContext(ant);
 }
 
 void TestChatLinks() {
@@ -312,6 +745,21 @@ int RunRecursosTests() {
     TestTypingText();
     TestPollQuickCheck();
     TestMentionToken();
+    TestInsertAtCursor();
+    TestChatRowsSearch();
+    TestChatRowsFacts();
+    TestChatPreviewCache();
+    TestChatTextSelection();
+    TestEmojiNames();
+    TestImageToDib();
+    TestFullDate();
+    TestWrapSelection();
+    TestChatTextParse();
+    TestChatTextLayout();
+    TestWrapText();
+    TestWrappedInput();
+    TestChatRowsHeights();
+    TestMissingMessage();
     TestChatLinks();
     TestEmojiAndActivity();
     TestGameDetection();
