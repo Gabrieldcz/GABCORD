@@ -234,9 +234,11 @@ void ClientCore::Shutdown() {
         if (decode_thread_.joinable()) decode_thread_.join();
     }
     audio_.Stop();
+    SaveAllNow(); // todas as threads já pararam: aplica o que ficou na fila e grava de uma vez
+}
+
+void ClientCore::SaveAllNow() {
     ShutdownExtras();
-    // Todas as threads já pararam: aplica o que ficou na fila e grava de uma vez
-    file_writer_.Stop();
     ApplyPendingConfigEdits();
     if (config_loaded_) WriteConfigNow();
 }

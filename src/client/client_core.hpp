@@ -377,6 +377,8 @@ public:
     // Muda as preferências extras; save_now = false só marca para salvar depois (FlushExtrasIfDirty)
     void UpdateExtras(const std::function<void(ExtrasConfig&)>& fn, bool save_now = true);
     void FlushExtrasIfDirty();
+    // Grava config e preferências agora, antes de devolver (o Windows vai encerrar o processo)
+    void SaveAllNow();
     int ChannelNotifyMode(uint64_t channel_id) const;
     void SetChannelNotifyMode(uint64_t channel_id, int mode);
     // Canal de texto aberto na tela (0 = nenhum): mensagem dele com a janela em foco não toca som
