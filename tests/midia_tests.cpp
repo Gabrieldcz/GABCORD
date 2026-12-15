@@ -451,6 +451,24 @@ void TestVideoLoadGuard() {
     MCHECK(VideoLoadGuard().FpsCap(15) == 15 && VideoLoadGuard().FpsCap(120) == 120, "Tela: sem sobrecarga o fps escolhido não muda");
 }
 
+void TestCaptureLag() {
+    CaptureLag l;
+    float escuro = 0.0f, preso = 0.0f;
+    int64_t ts = 1000000;
+    for (int i = 0; i < 300; ++i) {
+        ts += (i < 150) ? 33333 : 66666; // ficou escuro: a webcam dobra o tempo de exposição
+        escuro = std::fmax(escuro, l.OnFrame(ts, ts + 5000 + (i % 3) * 500));
+    }
+    for (int i = 0; i < 30; ++i) {
+        ts += 33333;
+        preso = std::fmax(preso, l.OnFrame(ts, ts + 120000)); // a thread só ganhou a CPU 120 ms depois
+    }
+    CaptureLag z;
+    float sem_hora = 0.0f;
+    for (int i = 0; i < 100; ++i) sem_hora = std::fmax(sem_hora, z.OnFrame(0, 1000000 + i * 33333));
+    MCHECK(escuro < 3.0f && preso > 100.0f && sem_hora == 0.0f, "Câmera: webcam lenta no escuro não é confundida com PC afogado");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -474,6 +492,7 @@ int RunMidiaTests() {
     TestDenoiseToggleNoClick();
     TestDspGuard();
     TestVideoLoadGuard();
+    TestCaptureLag();
     return g_midia_failures;
 }
 

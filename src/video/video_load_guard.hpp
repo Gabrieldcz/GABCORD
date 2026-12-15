@@ -99,4 +99,24 @@ private:
     uint32_t wait_ms_ = 10000;
 };
 
+// Atraso de um quadro de câmera: quanto tempo depois de capturado ele chegou na thread, comparado com o melhor caso.
+// Olhar só o intervalo entre quadros enganaria: no escuro a webcam sozinha cai para 15 fps e o PC está folgado.
+class CaptureLag {
+public:
+    float OnFrame(int64_t capture_ts_us, int64_t now_us) {
+        if (has_ && capture_ts_us <= last_ts_us_) return 0.0f; // aparelho que não carimba a hora: não dá para saber
+        last_ts_us_ = capture_ts_us;
+        const int64_t lag = now_us - capture_ts_us;
+        // O melhor caso sobe devagar (0,1 ms por quadro) para acompanhar a deriva entre os relógios
+        best_ = (!has_ || lag < best_) ? lag : best_ + 100;
+        has_ = true;
+        return static_cast<float>(lag - std::min(best_, lag)) / 1000.0f;
+    }
+
+private:
+    int64_t best_ = 0;
+    int64_t last_ts_us_ = 0;
+    bool has_ = false;
+};
+
 } // namespace velox
