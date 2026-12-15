@@ -297,6 +297,7 @@ public:
     void StopScreenShare();
     void WatchStream(uint32_t streamer_id); // 0 = parar de assistir
     void SetWindowVisible(bool visible);
+    void ReleaseHiddenMemory(); // solta da RAM o que é fácil de refazer (janela escondida)
     // A interface avisa se a aba Amigos está na tela (decide o ritmo das consultas à nuvem)
     void SetFriendsViewOpen(bool open);
     uint32_t RemoteStreamViewers() const { return remote_stream_viewers_.load(std::memory_order_relaxed); }

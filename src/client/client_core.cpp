@@ -4395,8 +4395,23 @@ void ClientCore::WatchStream(uint32_t streamer_id) {
     }
 }
 
+void ClientCore::ReleaseHiddenMemory() {
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        cached_channel_msgs_.clear(); // refeitas na hora ao reabrir a janela
+    }
+    // Fotos e banners que já estão no disco voltam de lá quando a janela reabrir
+    std::vector<std::string> loaded;
+    {
+        std::lock_guard<std::mutex> lk(media_mtx_);
+        for (const auto& [hash, bytes] : media_bytes_) if (!bytes.empty()) loaded.push_back(hash);
+    }
+    for (const auto& hash : loaded) ReleaseMediaBytes(hash);
+}
+
 void ClientCore::SetWindowVisible(bool visible) {
     const bool prev = window_visible_.exchange(visible, std::memory_order_relaxed);
+    if (prev && !visible) ReleaseHiddenMemory();
     if (!visible) SetCameraGridVisible(false); // janela escondida: não recebe nem decodifica câmeras
     if (visible && !prev) RecheckCloudFriendsPace();
     if (!prev && visible && streaming_active_.load() && local_preview_enabled_.load()) {
@@ -6587,6 +6602,8 @@ std::shared_ptr<const ChannelMessageSnapshot> ClientCore::GetChannelMessagesPtr(
     if (it == messages_.end() || it->second.empty()) {
         return kEmptySnap;
     }
+    // Cada cópia repete todas as mensagens do canal: guarda só as dos últimos canais abertos
+    if (cached_channel_msgs_.size() >= 2) cached_channel_msgs_.clear();
     auto snap = std::make_shared<ChannelMessageSnapshot>();
     snap->version = channel_msg_ver_seq_;
     {
