@@ -316,6 +316,9 @@ void TestCloudPollPolicy() {
     NCHECK(FriendsPollIntervalMs(true, true) == 20000u && FriendsPollIntervalMs(true, false) == 60000u &&
                FriendsPollIntervalMs(false, true) == 180000u,
            "Nuvem: amigos a cada 20 s com a aba aberta, 1 min com ela fechada e 3 min na bandeja");
+    NCHECK(CloudBackoffMs(20000u, 0, 20) == 20000u && CloudBackoffMs(20000u, 1, 0) == 40000u &&
+               CloudBackoffMs(20000u, 2, -20) == 64000u && CloudBackoffMs(180000u, 500, 20) == 720000u,
+           "Nuvem: erros seguidos espaçam as consultas até 10 min, com variação");
 }
 
 } // namespace

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 namespace velox {
@@ -18,6 +19,15 @@ inline uint32_t PresenceHeartbeatDelayMs(bool last_ok) {
 inline uint32_t FriendsPollIntervalMs(bool window_visible, bool friends_open) {
     if (!window_visible) return 180000u;
     return friends_open ? 20000u : 60000u;
+}
+
+// Depois de erros seguidos o intervalo dobra até 10 min, com ±20% de variação para os clientes não voltarem
+// todos no mesmo instante quando a nuvem cai. jitter_pct vem de um sorteio entre -20 e 20.
+inline uint32_t CloudBackoffMs(uint32_t interval_ms, uint32_t errors, int jitter_pct) {
+    if (errors == 0) return interval_ms;
+    const uint64_t grown = static_cast<uint64_t>(interval_ms) << std::min<uint32_t>(errors, 8u);
+    const uint64_t capped = std::min<uint64_t>(grown, 600000u);
+    return static_cast<uint32_t>(capped * static_cast<uint64_t>(100 + std::clamp(jitter_pct, -20, 20)) / 100u);
 }
 
 } // namespace velox

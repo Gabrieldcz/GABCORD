@@ -358,6 +358,10 @@ void ClientCore::StartCloudFriendsLoop() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         uint32_t last_poll_ms = 0;
         uint32_t next_hb_ms = NowSteadyMs();
+        uint32_t hb_errors = 0, poll_errors = 0;
+        int poll_jitter = 0;
+        std::mt19937 rng{std::random_device{}()};
+        std::uniform_int_distribution<int> jitter(-20, 20);
         uint32_t last_srv_poll_ms = 0;
         SupabaseFriendsCache friends_cache;
         while (cloud_friends_running_.load()) {
@@ -411,8 +415,10 @@ void ClientCore::StartCloudFriendsLoop() {
 
             bool poll_now = cloud_friends_poll_now_.exchange(false);
             cloud_friends_recheck_.store(false);
-            const uint32_t poll_interval_ms = FriendsPollIntervalMs(window_visible_.load(std::memory_order_relaxed),
-                                                                    friends_view_open_.load(std::memory_order_relaxed));
+            uint32_t poll_interval_ms = CloudBackoffMs(
+                FriendsPollIntervalMs(window_visible_.load(std::memory_order_relaxed),
+                                      friends_view_open_.load(std::memory_order_relaxed)),
+                poll_errors, poll_jitter);
             AuthServerConfig cfg_copy;
             std::string tok, uuid;
             bool invisible = false;
@@ -430,11 +436,15 @@ void ClientCore::StartCloudFriendsLoop() {
             const bool can_poll = !tok.empty() && !uuid.empty();
 
             // 1. Sinal "estou online", no ritmo próprio dele (não depende da janela nem da lista de amigos)
+            if (poll_now && hb_errors > 0) next_hb_ms = now_ms; // o PC voltou da suspensão: não espera o recuo
             if (invisible) {
                 next_hb_ms = now_ms; // sem sinal de vida; ao sair do invisível o primeiro vai na hora
             } else if (can_poll && static_cast<int32_t>(now_ms - next_hb_ms) >= 0) {
                 const bool hb_ok = SupabaseSendPresenceHeartbeat(cfg_copy, tok, uuid);
-                next_hb_ms = NowSteadyMs() + PresenceHeartbeatDelayMs(hb_ok);
+                // A primeira falha é repetida logo (ainda dá tempo de não aparecer offline); dali em diante espaça
+                hb_errors = hb_ok ? 0 : hb_errors + 1;
+                next_hb_ms = NowSteadyMs() + CloudBackoffMs(PresenceHeartbeatDelayMs(hb_ok),
+                                                            hb_errors > 1 ? hb_errors - 1 : 0, jitter(rng));
             }
 
             // 2. Amigos, pedidos e servidores salvos
@@ -453,6 +463,8 @@ void ClientCore::StartCloudFriendsLoop() {
                     }
                 }
                 SupabaseFriendsResult fr = SupabaseFetchFriends(cfg_copy, tok, uuid, &friends_cache);
+                poll_errors = fr.ok ? 0 : poll_errors + 1;
+                poll_jitter = jitter(rng);
                 if (fr.ok) {
                     std::lock_guard<std::mutex> lk(state_mtx_);
                     bool new_req = fr.requests.size() > friend_requests_.size();
@@ -480,6 +492,9 @@ void ClientCore::StartCloudFriendsLoop() {
                     last_srv_poll_ms = now_ms;
                 }
                 last_poll_ms = now_ms;
+                poll_interval_ms = CloudBackoffMs(FriendsPollIntervalMs(window_visible_.load(std::memory_order_relaxed),
+                                                                        friends_view_open_.load(std::memory_order_relaxed)),
+                                                  poll_errors, poll_jitter);
             }
             // Dorme até o próximo prazo (próxima consulta ou renovação do token), em vez de acordar 4x por segundo.
             // RefreshCloudFriendsAsync e StopCloudFriendsLoop acordam na hora.
