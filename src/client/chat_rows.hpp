@@ -13,6 +13,13 @@ namespace velox {
 
 struct ChatRow {
     uint64_t id = 0;
+    uint64_t author_key = 0;  // conta de quem mandou (ou o peer, se não tem conta): junta mensagens seguidas
+    int64_t day_key = 0;      // dia local AAAAMMDD, para o separador de data
+    bool is_poll = false;
+    bool has_spoiler = false;
+    bool mentions_self = false;
+    std::vector<std::string> links;        // até 3 links clicáveis do texto
+    std::vector<std::string> links_masked; // os que aparecem com o spoiler ainda fechado
     bool match = true;        // passa no filtro da busca aberta
     bool search_ready = false;
     std::string search_text;  // autor, texto e nomes de arquivo sem acento e em minúsculas (só quando há busca)
@@ -26,6 +33,9 @@ public:
     // Filtro já sem acento e em minúsculas ("" = sem busca). Só refaz se o filtro ou a lista mudou.
     void ApplyFilter(const std::vector<ChatMessage>& msgs, const std::string& folded_filter);
 
+    // Nomes de quem usa o app, em minúsculas, para destacar as mensagens que o mencionam
+    void SetSelfNames(const std::vector<ChatMessage>& msgs, const std::string& handle, const std::string& username);
+
     ChatRow& operator[](size_t i) { return rows_[i]; }
     const ChatRow& operator[](size_t i) const { return rows_[i]; }
     size_t size() const { return rows_.size(); }
@@ -38,8 +48,12 @@ private:
     const void* stamp_ = nullptr;
     std::string filter_;
     bool filter_dirty_ = true;
+    std::string self_handle_, self_username_;
     int matches_ = 0;
 };
+
+// Dia local de um horário (AAAAMMDD)
+int64_t LocalDayKey(int64_t epoch_ms);
 
 // Resumo de tudo o que muda o desenho de uma mensagem (texto, reações, anexos, fixada, editada...)
 uint64_t ChatMessageSignature(const ChatMessage& m);

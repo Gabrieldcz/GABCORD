@@ -2,6 +2,7 @@
 
 #include "common/chat_extras.hpp"
 
+#include <ctime>
 #include <unordered_map>
 #include <utility>
 
@@ -22,7 +23,31 @@ void HashStr(uint64_t& h, const std::string& s) {
     HashBytes(h, s.data(), s.size());
 }
 
+void FillFresh(ChatRow& r, const ChatMessage& m) {
+    r.author_key = m.author_account_id != 0 ? m.author_account_id
+                                            : (0x8000000000000000ull | static_cast<uint64_t>(m.author_id));
+    r.day_key = LocalDayKey(m.timestamp_ms);
+    r.is_poll = IsPollMessage(m.content);
+    r.has_spoiler = !r.is_poll && HasSpoiler(m.content);
+    if (m.content.find("://") != std::string::npos) {
+        r.links = ExtractChatLinks(m.content, 3);
+        if (r.has_spoiler) r.links_masked = ExtractChatLinks(MaskSpoilers(m.content), 3);
+    }
+}
+
+bool MentionsSelf(const ChatMessage& m, const std::string& handle, const std::string& username) {
+    return !m.is_system && m.content.find('@') != std::string::npos && MessageMentionsSelf(m.content, handle, username);
+}
+
 } // namespace
+
+int64_t LocalDayKey(int64_t epoch_ms) {
+    const std::time_t tt = static_cast<std::time_t>(epoch_ms / 1000);
+    std::tm lt{};
+    localtime_s(&lt, &tt);
+    return static_cast<int64_t>(lt.tm_year + 1900) * 10000LL + static_cast<int64_t>(lt.tm_mon + 1) * 100LL +
+           static_cast<int64_t>(lt.tm_mday);
+}
 
 uint64_t ChatMessageSignature(const ChatMessage& m) {
     uint64_t h = kFnvOffset;
@@ -70,6 +95,9 @@ bool ChatRows::Sync(const std::vector<ChatMessage>& msgs, uint64_t channel_id, c
         if (it != old_at.end() && old_sigs[it->second] == sigs_[i]) {
             rows_[i] = std::move(old_rows[it->second]);
             old_at.erase(it); // id repetido (não deveria) não pega a linha já movida
+        } else {
+            FillFresh(rows_[i], msgs[i]);
+            rows_[i].mentions_self = MentionsSelf(msgs[i], self_handle_, self_username_);
         }
         rows_[i].id = msgs[i].id;
     }
@@ -77,6 +105,15 @@ bool ChatRows::Sync(const std::vector<ChatMessage>& msgs, uint64_t channel_id, c
     stamp_ = stamp;
     filter_dirty_ = true;
     return true;
+}
+
+void ChatRows::SetSelfNames(const std::vector<ChatMessage>& msgs, const std::string& handle, const std::string& username) {
+    if (handle == self_handle_ && username == self_username_) return;
+    self_handle_ = handle;
+    self_username_ = username;
+    for (size_t i = 0; i < rows_.size() && i < msgs.size(); ++i) {
+        rows_[i].mentions_self = MentionsSelf(msgs[i], self_handle_, self_username_);
+    }
 }
 
 void ChatRows::ApplyFilter(const std::vector<ChatMessage>& msgs, const std::string& folded_filter) {

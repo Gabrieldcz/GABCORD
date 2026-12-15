@@ -187,6 +187,28 @@ void TestChatRowsSearch() {
     RCHECK(ChatMessageSignature(x) != ChatMessageSignature(msgs[0]), "Resumo da mensagem: reação nova muda o resumo");
 }
 
+void TestChatRowsFacts() {
+    std::vector<ChatMessage> msgs = {MakeMsg(1, "Gab", "oi @fulano veja https://a.com ||https://b.com||"),
+                                     MakeMsg(2, "Gab", "/enquete Que horas? | 20h | 21h"), MakeMsg(3, "Gab", "oi")};
+    ChatRows rows;
+    int s1 = 0, s2 = 0;
+    rows.SetSelfNames(msgs, "fulano", "Fulano");
+    rows.Sync(msgs, 7, &s1);
+    RCHECK(rows[0].mentions_self && rows[0].has_spoiler && !rows[2].mentions_self, "Linhas: menção e spoiler ficam guardados");
+    RCHECK(rows[0].links.size() == 2 && rows[0].links_masked.size() == 1 && rows[0].links_masked[0] == "https://a.com",
+           "Linhas: link dentro de spoiler fechado fica de fora");
+    RCHECK(rows[1].is_poll && rows[0].day_key > 20230000 && rows[0].author_key == rows[2].author_key,
+           "Linhas: enquete, dia e autor guardados");
+    rows.SetSelfNames(msgs, "outro", "outro");
+    RCHECK(!rows[0].mentions_self, "Linhas: trocar de nome refaz o destaque de menção");
+    msgs.insert(msgs.begin(), MakeMsg(0, "Bia", "mais antiga"));
+    rows.Sync(msgs, 7, &s2);
+    RCHECK(rows.size() == 4 && rows[0].id == 0 && rows[2].is_poll, "Linhas: página antiga em cima desloca sem misturar");
+    msgs.resize(1);
+    rows.Sync(msgs, 8, &s1);
+    RCHECK(rows.size() == 1 && rows[0].links.empty(), "Linhas: trocar de canal começa do zero");
+}
+
 void TestChatLinks() {
     auto l = ExtractChatLinks("veja http://a.com/x e https://b.com/y.");
     RCHECK(l.size() == 2 && l[0] == "http://a.com/x" && l[1] == "https://b.com/y",
@@ -378,6 +400,7 @@ int RunRecursosTests() {
     TestMentionToken();
     TestInsertAtCursor();
     TestChatRowsSearch();
+    TestChatRowsFacts();
     TestMissingMessage();
     TestChatLinks();
     TestEmojiAndActivity();

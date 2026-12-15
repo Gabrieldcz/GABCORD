@@ -140,7 +140,6 @@ private:
     static std::string InitialsOf(const std::string& name);
     static std::string FormatTimeHHMM(int64_t epoch_ms);
     static std::string FormatDateDayLabel(int64_t epoch_ms, int64_t today_day_key, int64_t yesterday_day_key);
-    static int64_t LocalDayKey(int64_t epoch_ms);
     static std::string VirtualKeyName(int vk);
     // Grava a tecla num atalho global sem deixar duas ações na mesma tecla (devolve false se recusou)
     bool AssignHotkeyUnique(int& slot, int vk);

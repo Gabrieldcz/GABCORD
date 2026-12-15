@@ -2388,15 +2388,6 @@ std::string AppUI::FormatTimeHHMM(int64_t epoch_ms) {
     return buf;
 }
 
-int64_t AppUI::LocalDayKey(int64_t epoch_ms) {
-    std::time_t tt = static_cast<std::time_t>(epoch_ms / 1000);
-    std::tm lt{};
-    localtime_s(&lt, &tt);
-    return static_cast<int64_t>(lt.tm_year + 1900) * 10000LL +
-           static_cast<int64_t>(lt.tm_mon + 1) * 100LL +
-           static_cast<int64_t>(lt.tm_mday);
-}
-
 std::string AppUI::FormatDateDayLabel(int64_t epoch_ms, int64_t today_day_key, int64_t yesterday_day_key) {
     int64_t day_key = LocalDayKey(epoch_ms);
     if (day_key == today_day_key) return "Hoje";
@@ -5659,11 +5650,6 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     std::string self_u_low = core_->Config().username;
     for (char& c : self_u_low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
-    // Autor pela conta (o id de peer muda a cada conexão e pode ser reaproveitado por outra pessoa)
-    auto author_key_of = [](const ChatMessage& cm) -> uint64_t {
-        return cm.author_account_id != 0 ? cm.author_account_id
-                                         : (0x8000000000000000ull | static_cast<uint64_t>(cm.author_id));
-    };
     uint64_t prev_author = UINT64_MAX;
     int64_t prev_ts = 0;
     int64_t prev_day = -1;
@@ -5708,6 +5694,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
     chat_rows_.Sync(msgs, active_text_ch->id, msg_snap.get());
     chat_rows_snap_ = msg_snap;
+    chat_rows_.SetSelfNames(msgs, self_h_low, self_u_low);
     // O texto normalizado de cada mensagem fica guardado: digitar na busca não refaz tudo a cada quadro
     chat_rows_.ApplyFilter(msgs, search_filter_low);
     last_search_match_count_ = chat_rows_.matches();
@@ -5715,8 +5702,9 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     ImGui::PushID("##msg_rows");
     for (size_t mi = 0; mi < msgs.size(); ++mi) {
         const auto& m = msgs[mi];
-        if (!chat_rows_[mi].match) continue;
-        int64_t cur_day = LocalDayKey(m.timestamp_ms);
+        const ChatRow& row = chat_rows_[mi];
+        if (!row.match) continue;
+        const int64_t cur_day = row.day_key;
         if (m.timestamp_ms > 0 && cur_day != prev_day) {
             prev_day = cur_day;
             prev_author = UINT64_MAX; // Sempre mostra o cabeçalho completo depois do separador de data
@@ -5757,7 +5745,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         if (head_grew && m.id == last_chat_head_id_) old_head_new_y = ImGui::GetCursorPosY();
 
         // Nunca agrupa respostas, para o cabeçalho da resposta sempre aparecer claramente
-        bool grouped = (m.reply_to_id == 0 && author_key_of(m) == prev_author && (m.timestamp_ms - prev_ts) < 180000);
+        bool grouped = (m.reply_to_id == 0 && row.author_key == prev_author && (m.timestamp_ms - prev_ts) < 180000);
         if (!grouped) ImGui::Dummy(ImVec2(0, S(8.0f)));
 
         ImGui::PushID(static_cast<int>(m.id & 0x7FFFFFFFu));
@@ -5956,9 +5944,9 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             if (font_small_) ImGui::PopFont();
         } else if (!m.content.empty()) {
             ImGui::SetCursorPosX(S(68.0f));
-            if (IsPollMessage(m.content)) {
+            if (row.is_poll) {
                 RenderPollMessage(m, active_guild->id, active_text_ch->id, snap, std::max(S(140.0f), text_wrap_x - S(68.0f)));
-            } else if (HasSpoiler(m.content)) {
+            } else if (row.has_spoiler) {
                 // Spoiler ||assim||: escondido até clicar
                 const bool revealed = revealed_spoilers_.count(m.id) > 0;
                 std::string shown;
@@ -5989,11 +5977,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             }
 
             // Links clicáveis https://, http:// ou gabcord:// (até 3, na ordem); link dentro de spoiler fechado não aparece
-            const bool spoiler_closed = HasSpoiler(m.content) && revealed_spoilers_.count(m.id) == 0;
-            const std::vector<std::string> links =
-                (m.content.find("://") == std::string::npos)
-                    ? std::vector<std::string>{}
-                    : ExtractChatLinks(spoiler_closed ? MaskSpoilers(m.content) : m.content, 3);
+            const bool spoiler_closed = row.has_spoiler && revealed_spoilers_.count(m.id) == 0;
+            const std::vector<std::string>& links = spoiler_closed ? row.links_masked : row.links;
             for (size_t li = 0; li < links.size(); ++li) {
                 const std::string& found_url = links[li];
                 ImGui::PushID(static_cast<int>(li) + 5300);
@@ -6456,12 +6441,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         bool can_pin_msg = can_pin_channel;
         bool can_del_msg = is_msg_author || can_pin_msg;
 
-        // Verifica se esta mensagem faz @menção ao usuário atual ou a @everyone (zero alocação quando não há '@'!)
-        bool is_mentioned_row = false;
-        if (!m.content.empty() && !m.is_system && m.content.find('@') != std::string::npos) {
-            // Menção por palavra inteira: "@gab" não acende para "@gabriel"
-            is_mentioned_row = MessageMentionsSelf(m.content, self_h_low, self_u_low);
-        }
+        // Menção a quem usa o app ou a @everyone (palavra inteira: "@gab" não acende para "@gabriel")
+        const bool is_mentioned_row = row.mentions_self;
 
         // Destaque da linha (tom de @menção OU tom de hover) + horário na margem para mensagens agrupadas
         dl->ChannelsSetCurrent(0);
@@ -6505,7 +6486,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
         ImGui::PopID();
 
-        prev_author = author_key_of(m);
+        prev_author = row.author_key;
         prev_ts = m.timestamp_ms;
     }
     ImGui::PopID(); // "##msg_rows"
