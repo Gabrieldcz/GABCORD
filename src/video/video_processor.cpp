@@ -456,6 +456,10 @@ bool GpuNv12Renderer::UploadAndConvert(const uint8_t* y_data, uint32_t y_stride,
     ID3D11DepthStencilState* old_ds = nullptr;
     UINT old_stencil_ref = 0;
     ctx_->OMGetDepthStencilState(&old_ds, &old_stencil_ref);
+    // O viewport também: sem devolver, o próximo desenho da interface sairia no tamanho do vídeo
+    D3D11_VIEWPORT old_vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+    UINT old_vp_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    ctx_->RSGetViewports(&old_vp_count, old_vps);
 
     D3D11_VIEWPORT vp{};
     vp.Width = static_cast<float>(width);
@@ -486,6 +490,7 @@ bool GpuNv12Renderer::UploadAndConvert(const uint8_t* y_data, uint32_t y_stride,
     ctx_->OMSetBlendState(old_blend, old_blend_factor, old_sample_mask);
     ctx_->OMSetDepthStencilState(old_ds, old_stencil_ref);
     ctx_->RSSetState(old_rs);
+    ctx_->RSSetViewports(old_vp_count, old_vp_count > 0 ? old_vps : nullptr);
     if (old_rtv) old_rtv->Release();
     if (old_dsv) old_dsv->Release();
     if (old_rs) old_rs->Release();
