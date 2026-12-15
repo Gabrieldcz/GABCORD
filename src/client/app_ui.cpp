@@ -5460,7 +5460,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             ImGui::SetKeyboardFocusHere();
             focus_chat_search_ = false;
         }
-        ImGui::InputTextWithHint("##srch_in", "Filtrar mensagens por palavra, autor ou arquivo...",
+        ImGui::InputTextWithHint("##srch_in", "Buscar no canal: palavras, de:nome, tem:foto, tem:arquivo, tem:link...",
                                  buf_chat_search_, sizeof(buf_chat_search_));
         chat_search_active_ = ImGui::IsItemActive();
         if (badge_reserve > 0.0f) {

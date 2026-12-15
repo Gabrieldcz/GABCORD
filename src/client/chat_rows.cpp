@@ -1,7 +1,9 @@
 #include "client/chat_rows.hpp"
 
+#include "audio/voice_note.hpp"
 #include "common/chat_extras.hpp"
 
+#include <algorithm>
 #include <ctime>
 #include <unordered_map>
 #include <utility>
@@ -132,11 +134,68 @@ void ChatRows::SetSelfNames(const std::vector<ChatMessage>& msgs, const std::str
     }
 }
 
+ChatSearch ParseChatSearch(const std::string& folded) {
+    ChatSearch s;
+    size_t i = 0;
+    while (i < folded.size()) {
+        if (folded[i] == ' ') { ++i; continue; }
+        size_t e = 0;
+        std::string w;
+        if (folded[i] == '"') {
+            e = folded.find('"', i + 1);
+            w = folded.substr(i + 1, (e == std::string::npos ? folded.size() : e) - i - 1);
+            i = e == std::string::npos ? folded.size() : e + 1;
+            if (!w.empty()) s.words.push_back(std::move(w));
+            continue;
+        }
+        e = std::min(folded.find(' ', i), folded.size());
+        w = folded.substr(i, e - i);
+        i = e;
+        if (w.rfind("de:", 0) == 0) {
+            s.from = w.substr(w.size() > 3 && w[3] == '@' ? 4 : 3);
+            continue; // "de:" ainda sem nome: espera a pessoa terminar de digitar
+        }
+        if (w.rfind("tem:", 0) == 0) {
+            const std::string k = w.substr(4);
+            const struct { const char* name; uint8_t bit; } kKinds[] = {
+                {"foto", ChatSearch::kPhoto}, {"imagem", ChatSearch::kPhoto}, {"gif", ChatSearch::kPhoto},
+                {"arquivo", ChatSearch::kFile}, {"audio", ChatSearch::kAudio}, {"link", ChatSearch::kLink},
+                {"enquete", ChatSearch::kPoll}};
+            for (const auto& kind : kKinds) {
+                if (!k.empty() && std::string(kind.name).compare(0, k.size(), k) == 0) { s.has |= kind.bit; break; }
+            }
+            continue;
+        }
+        s.words.push_back(std::move(w));
+    }
+    return s;
+}
+
+namespace {
+
+bool MatchesSearch(const ChatSearch& s, const ChatRow& r, const ChatMessage& m) {
+    if (!s.from.empty() && r.search_text.substr(0, r.search_text.find('\n')).find(s.from) == std::string::npos) return false;
+    if (s.has != 0) {
+        uint8_t got = 0;
+        if (!r.links.empty()) got |= ChatSearch::kLink;
+        if (r.is_poll) got |= ChatSearch::kPoll;
+        for (const auto& a : m.attachments) {
+            got |= a.is_image ? ChatSearch::kPhoto : (IsVoiceAudioFilename(a.filename) ? ChatSearch::kAudio : ChatSearch::kFile);
+        }
+        if ((got & s.has) != s.has) return false;
+    }
+    return std::all_of(s.words.begin(), s.words.end(),
+                       [&](const std::string& w) { return r.search_text.find(w) != std::string::npos; });
+}
+
+} // namespace
+
 void ChatRows::ApplyFilter(const std::vector<ChatMessage>& msgs, const std::string& folded_filter) {
     if (!filter_dirty_ && folded_filter == filter_) return;
     filter_ = folded_filter;
     filter_dirty_ = false;
     matches_ = 0;
+    search_ = ParseChatSearch(filter_);
     for (size_t i = 0; i < rows_.size() && i < msgs.size(); ++i) {
         ChatRow& r = rows_[i];
         if (filter_.empty()) {
@@ -152,7 +211,7 @@ void ChatRows::ApplyFilter(const std::vector<ChatMessage>& msgs, const std::stri
             for (const auto& a : msgs[i].attachments) r.search_text += '\n' + FoldSearchText(a.filename);
             r.search_ready = true;
         }
-        r.match = r.search_text.find(filter_) != std::string::npos;
+        r.match = MatchesSearch(search_, r, msgs[i]);
         if (r.match) ++matches_;
     }
 }

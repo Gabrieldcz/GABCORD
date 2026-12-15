@@ -31,6 +31,17 @@ struct ChatRow {
     std::string search_text;  // autor, texto e nomes de arquivo sem acento e em minúsculas (só quando há busca)
 };
 
+// Busca do canal. Todas as palavras têm que aparecer (em qualquer ordem); "entre aspas" procura a frase inteira;
+// de:nome filtra quem mandou; tem:foto, tem:arquivo, tem:audio, tem:link e tem:enquete filtram o tipo.
+struct ChatSearch {
+    std::vector<std::string> words; // sem acento e em minúsculas
+    std::string from;
+    enum Has : uint8_t { kPhoto = 1, kFile = 2, kAudio = 4, kLink = 8, kPoll = 16 };
+    uint8_t has = 0;
+    bool empty() const { return words.empty() && from.empty() && has == 0; }
+};
+ChatSearch ParseChatSearch(const std::string& folded);
+
 class ChatRows {
 public:
     // Acompanha a lista de mensagens do canal. stamp muda a cada lista nova (igual = nada a fazer).
@@ -49,6 +60,7 @@ public:
     const ChatRow& operator[](size_t i) const { return rows_[i]; }
     size_t size() const { return rows_.size(); }
     int matches() const { return matches_; }
+    const ChatSearch& search() const { return search_; }
 
 private:
     std::vector<ChatRow> rows_;
@@ -56,6 +68,7 @@ private:
     uint64_t channel_id_ = 0;
     const void* stamp_ = nullptr;
     std::string filter_;
+    ChatSearch search_;
     bool filter_dirty_ = true;
     float layout_w_ = 0.0f, layout_font_ = 0.0f;
     std::string self_handle_, self_username_;

@@ -197,6 +197,16 @@ void TestChatRowsSearch() {
     rows.ApplyFilter(msgs, "relatorio.pdf");
     RCHECK(rows.matches() == 2, "Busca: contagem acompanha a mensagem editada");
     RCHECK(!rows.Sync(msgs, 7, &s2), "Busca: lista igual não refaz nada");
+    const auto acha = [&](const char* q) { rows.ApplyFilter(msgs, FoldSearchText(q)); return rows.matches(); };
+    msgs[0].content = "Ação de hoje em https://a.com";
+    msgs[2].attachments[0].is_image = true;
+    int s3 = 0;
+    rows.Sync(msgs, 7, &s3);
+    RCHECK(acha("hoje ação") == 1 && acha("\"hoje ação\"") == 0 && acha("\"de hoje\"") == 1,
+           "Busca: palavras em qualquer ordem, e entre aspas a frase inteira");
+    RCHECK(acha("de:João") == 1 && rows[1].match && acha("de:joao hoje") == 0 && acha("de:") == 3, "Busca: de:nome filtra quem mandou");
+    RCHECK(acha("tem:link") == 1 && rows[0].match && acha("tem:foto") == 1 && rows[2].match && acha("tem:foto tem:link") == 0,
+           "Busca: tem:foto e tem:link filtram o tipo");
     ChatMessage x = msgs[0];
     x.reactions.push_back({"like", {1}});
     RCHECK(ChatMessageSignature(x) != ChatMessageSignature(msgs[0]), "Resumo da mensagem: reação nova muda o resumo");
