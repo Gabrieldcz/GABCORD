@@ -2150,6 +2150,7 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
             ImGui::EndChild();
         } else {
             ImGui::BeginChild("##BanList", ImVec2(0, body_h), false);
+            if (ImGui::IsWindowAppearing()) buf_ban_search_[0] = '\0';
             if (active_guild->bans.empty()) {
                 ImGui::Dummy(ImVec2(0, S(8.0f)));
                 ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextSecondary),
@@ -2157,7 +2158,20 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
             } else {
                 const float bw_row = ImGui::GetContentRegionAvail().x;
                 ImDrawList* bdl = ImGui::GetWindowDrawList();
+                std::string q;
+                if (active_guild->bans.size() >= 8 || buf_ban_search_[0]) {
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::InputTextWithHint("##ban_busca", "Buscar banido...", buf_ban_search_, sizeof(buf_ban_search_));
+                    DrawItemFocusBorder(S(8.0f));
+                    ImGui::Dummy(ImVec2(0, S(2.0f)));
+                    q = FoldSearchText(buf_ban_search_);
+                    if (!q.empty() && q[0] == '@') q.erase(0, 1);
+                }
+                bool achou = false;
                 for (const auto& b : active_guild->bans) {
+                    if (!q.empty() && FoldSearchText(b.display_name).find(q) == std::string::npos &&
+                        FoldSearchText(b.handle).find(q) == std::string::npos) continue;
+                    achou = true;
                     ImGui::PushID(static_cast<int>(b.account_id) + 81000);
                     ImVec2 bp = ImGui::GetCursorScreenPos();
                     const float bh = S(46.0f);
@@ -2178,6 +2192,7 @@ void AppUI::RenderServerRolesModal(const ClientSnapshot& snap, const GuildInfo* 
                     ImGui::SetCursorScreenPos(ImVec2(bp.x, bp.y + bh + S(6.0f)));
                     ImGui::PopID();
                 }
+                if (!achou) ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextSecondary), "Ninguém banido com esse nome.");
             }
             ImGui::EndChild();
         }
