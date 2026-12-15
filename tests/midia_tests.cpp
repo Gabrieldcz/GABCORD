@@ -4,6 +4,7 @@
 #include "audio/audio_dsp.hpp"
 #include "audio/soundboard.hpp"
 #include "audio/voice_note.hpp"
+#include "video/mf_decoder.hpp"
 #include "video/mf_encoder.hpp"
 
 #include <algorithm>
@@ -133,6 +134,40 @@ void TestEncoderReopenCycles() {
     MCHECK(all_ok && all_hw, "Encoder: 14 aberturas seguidas continuam no hardware (sessões da GPU são devolvidas)");
 }
 
+void TestSoftwareEncoderKeyframes() {
+    // Encoder de software (sem GPU): 30 quadros, só o primeiro e o 15º pedidos como quadro-chave.
+    // Os outros não podem sair marcados como chave (nem ganhar SPS/PPS na frente) e tudo tem que decodificar.
+    const uint32_t w = 320, h = 240;
+    MfVideoEncoder enc;
+    if (!enc.Init(VideoCodec::H264, w, h, 30, 800, nullptr, false)) {
+        std::printf("  (sem encoder H.264 de software: teste pulado) %s\n", enc.LastError().c_str());
+        return;
+    }
+    MfVideoDecoder dec;
+    const bool dec_ok = dec.Init(VideoCodec::H264, w, h, false);
+    std::vector<uint8_t> nv12(static_cast<size_t>(w) * h * 3 / 2, 128);
+    int keyframes = 0;
+    int frames_out = 0;
+    int decoded = 0;
+    std::vector<DecodedNv12Frame> pool;
+    for (int i = 0; i < 30; ++i) {
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) nv12[y * w + x] = static_cast<uint8_t>((x + y + i * 7) & 0xFF);
+        }
+        std::vector<EncodedVideoFrame> out;
+        enc.EncodeCpuNv12(nv12.data(), w, static_cast<uint64_t>(i) * 333333ULL, 333333ULL, i == 0 || i == 15, out);
+        for (auto& f : out) {
+            ++frames_out;
+            if (f.keyframe) ++keyframes;
+            size_t n = 0;
+            if (dec_ok && dec.DecodeInto(f.data.data(), f.data.size(), f.pts_100ns, pool, n)) decoded += static_cast<int>(n);
+        }
+    }
+    MCHECK(!enc.IsHardware() && frames_out >= 25 && keyframes >= 1 && keyframes <= 3,
+           "Encoder de software: só os quadros pedidos saem como chave (amostra de saída reaproveitada limpa)");
+    MCHECK(!dec_ok || decoded >= 20, "Encoder de software: o que sai decodifica");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -143,5 +178,6 @@ int RunMidiaTests() {
     TestSoundboardMixSaturation();
     TestDspResumeAfterMute();
     TestEncoderReopenCycles();
+    TestSoftwareEncoderKeyframes();
     return g_midia_failures;
 }

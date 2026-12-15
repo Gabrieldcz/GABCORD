@@ -79,7 +79,7 @@ bool MfVideoEncoder::IsHardwareEncoderAvailable(VideoCodec codec) {
 }
 
 bool MfVideoEncoder::Init(VideoCodec codec, uint32_t width, uint32_t height, uint32_t fps,
-                          uint32_t bitrate_kbps, ID3D11Device* d3d_device) {
+                          uint32_t bitrate_kbps, ID3D11Device* d3d_device, bool allow_hardware) {
     Shutdown();
     if (FAILED(MFStartup(MF_VERSION))) {
         last_error_ = "MFStartup falhou.";
@@ -95,7 +95,7 @@ bool MfVideoEncoder::Init(VideoCodec codec, uint32_t width, uint32_t height, uin
     cached_param_sets_.clear();
 
     // 1. Tenta primeiro o MFT de encoder de hardware (NVENC / AMF / QuickSync)
-    if (TryActivateAndConfigure(true, codec_, d3d_device)) {
+    if (allow_hardware && TryActivateAndConfigure(true, codec_, d3d_device)) {
         return true;
     }
     // 2. Alternativa: MFT de encoder de software para o codec escolhido
@@ -105,7 +105,7 @@ bool MfVideoEncoder::Init(VideoCodec codec, uint32_t width, uint32_t height, uin
     // 3. Se o HEVC falhou por completo, cai para H.264 de hardware e depois de software
     if (codec_ == VideoCodec::HEVC) {
         codec_ = VideoCodec::H264;
-        if (TryActivateAndConfigure(true, VideoCodec::H264, d3d_device)) return true;
+        if (allow_hardware && TryActivateAndConfigure(true, VideoCodec::H264, d3d_device)) return true;
         if (TryActivateAndConfigure(false, VideoCodec::H264, nullptr)) return true;
     }
 
@@ -321,11 +321,46 @@ void MfVideoEncoder::Shutdown() {
         MFShutdown();
         mf_started_ = false;
     }
+    if (out_sample_) {
+        out_sample_->Release();
+        out_sample_ = nullptr;
+    }
+    out_sample_bytes_ = 0;
     is_async_ = false;
     is_hardware_ = false;
     uses_d3d11_input_ = false;
     pending_need_input_ = 0;
     cached_param_sets_.clear();
+}
+
+IMFSample* MfVideoEncoder::GetOutputSample(DWORD need_bytes) {
+    if (out_sample_ && out_sample_bytes_ >= need_bytes) {
+        // Limpa os atributos do quadro anterior (senão o CleanPoint de um quadro-chave ficaria grudado)
+        out_sample_->DeleteAllItems();
+        IMFMediaBuffer* b = nullptr;
+        if (SUCCEEDED(out_sample_->GetBufferByIndex(0, &b)) && b) {
+            b->SetCurrentLength(0);
+            b->Release();
+        }
+        return out_sample_;
+    }
+    if (out_sample_) {
+        out_sample_->Release();
+        out_sample_ = nullptr;
+    }
+    out_sample_bytes_ = 0;
+    IMFSample* smp = nullptr;
+    if (FAILED(MFCreateSample(&smp)) || !smp) return nullptr;
+    IMFMediaBuffer* obuf = nullptr;
+    if (FAILED(MFCreateMemoryBuffer(need_bytes, &obuf)) || !obuf) {
+        smp->Release();
+        return nullptr;
+    }
+    smp->AddBuffer(obuf);
+    obuf->Release();
+    out_sample_ = smp;
+    out_sample_bytes_ = need_bytes;
+    return out_sample_;
 }
 
 void MfVideoEncoder::PumpAsyncEvents(uint32_t max_wait_ms, bool wait_for_need_input,
@@ -496,16 +531,11 @@ bool MfVideoEncoder::DrainAvailableOutputs(std::vector<EncodedVideoFrame>& out_f
 
         IMFSample* alloc_sample = nullptr;
         if (!output_provides_samples_) {
+            // Encoder de software: a mesma amostra de 1 MB serve para todos os quadros
+            // (antes eram duas alocações de 1 MB por quadro, uma delas só para ouvir "precisa de mais entrada")
             MFT_OUTPUT_STREAM_INFO osi{};
             mft_->GetOutputStreamInfo(0, &osi);
-            DWORD buf_size = std::max<DWORD>(osi.cbSize, 1024 * 1024);
-            if (SUCCEEDED(MFCreateSample(&alloc_sample)) && alloc_sample) {
-                IMFMediaBuffer* obuf = nullptr;
-                if (SUCCEEDED(MFCreateMemoryBuffer(buf_size, &obuf)) && obuf) {
-                    alloc_sample->AddBuffer(obuf);
-                    obuf->Release();
-                }
-            }
+            alloc_sample = GetOutputSample(std::max<DWORD>(osi.cbSize, 1024 * 1024));
             odb.pSample = alloc_sample;
         }
 
@@ -514,11 +544,9 @@ bool MfVideoEncoder::DrainAvailableOutputs(std::vector<EncodedVideoFrame>& out_f
         if (odb.pEvents) odb.pEvents->Release();
 
         if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
-            if (alloc_sample) alloc_sample->Release();
             break;
         }
         if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-            if (alloc_sample) alloc_sample->Release();
             IMFMediaType* nt = nullptr;
             if (SUCCEEDED(mft_->GetOutputAvailableType(0, 0, &nt)) && nt) {
                 mft_->SetOutputType(0, nt, 0);
@@ -527,13 +555,12 @@ bool MfVideoEncoder::DrainAvailableOutputs(std::vector<EncodedVideoFrame>& out_f
             continue;
         }
         if (FAILED(hr)) {
-            if (alloc_sample) alloc_sample->Release();
             break;
         }
 
         if (odb.pSample) {
             ProcessEncodedSample(odb.pSample, out_frames);
-            odb.pSample->Release();
+            if (odb.pSample != alloc_sample) odb.pSample->Release(); // a amostra reaproveitada continua nossa
         }
         if (is_async_) {
             // No MFT assíncrono, cada METransformHaveOutput corresponde a exatamente uma chamada de ProcessOutput!
