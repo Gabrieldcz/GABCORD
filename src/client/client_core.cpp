@@ -6389,10 +6389,14 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
         }
         load_guard.OnFrame(std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - work_t0).count(),
                            late_ms, !enc_ok, static_cast<float>(eff_interval_us) / 1000.0f);
-        if (!enc_ok) continue;
-        if (force_kf) force_keyframe_.store(false);
-        last_pts_100ns = pts_100ns;
-        last_encoded_ms = now_ms;
+        // Mesmo recusando este quadro, o encoder pode ter devolvido os anteriores: sem eles a imagem de quem assiste
+        // quebraria até o próximo quadro-chave
+        if (!enc_ok && encoded_frames.empty()) continue;
+        if (enc_ok) {
+            if (force_kf) force_keyframe_.store(false);
+            last_pts_100ns = pts_100ns;
+            last_encoded_ms = now_ms;
+        }
 
         uint32_t pid = 0, tok = 0;
         Endpoint ep;
