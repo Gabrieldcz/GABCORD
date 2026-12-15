@@ -8224,6 +8224,11 @@ void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active
     const float row_h = S(52.0f);
     const uint32_t now_ms_mem = NowSteadyMs();
     int offline_uid = 0;
+    // Linha fora da tela só reserva o lugar dela. Sobra uma de folga para cada lado (setas do teclado), e com
+    // um menu aberto todas continuam valendo, senão o menu de quem saiu da vista fecharia sozinho.
+    const float vis_top = mdl->GetClipRectMin().y - row_h * 2.0f;
+    const float vis_bottom = mdl->GetClipRectMax().y + row_h * 2.0f;
+    const bool menu_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
     for (const auto& sec : member_list_.sections) {
         ImGui::Dummy(ImVec2(0, S(8.0f)));
         ImGui::SetCursorPosX(S(14.0f));
@@ -8235,10 +8240,14 @@ void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active
             const bool is_offline = sec.is_offline || !peer->online;
             const bool is_self = (!is_offline && peer->id == snap.self_peer_id);
             const int push_id = is_offline ? (190000 + (++offline_uid)) : (90000 + static_cast<int>(peer->id));
-            ImGui::PushID(push_id);
             ImGui::SetCursorPosX(S(8.0f));
             ImVec2 p = ImGui::GetCursorScreenPos();
             ImVec2 sz(std::max(S(60.0f), avail_w - S(16.0f)), row_h);
+            if (!menu_open && (p.y + row_h < vis_top || p.y > vis_bottom)) {
+                ImGui::Dummy(sz);
+                continue;
+            }
+            ImGui::PushID(push_id);
             if (ImGui::InvisibleButton("##mem_btn", sz)) {
                 OpenProfilePopout(*peer, is_self, ImVec2(p.x - S(12.0f), p.y - S(8.0f)), true);
             }
