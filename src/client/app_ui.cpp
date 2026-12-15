@@ -1634,6 +1634,7 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
 
     // Corpo de Amigos
     ImGui::BeginChild("##FriendsBody", ImVec2(0, 0), false);
+    if (ImGui::IsWindowAppearing()) buf_friend_search_[0] = '\0'; // não volta com a busca antiga escondendo gente
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImGui::SetCursorPos(ImVec2(S(24.0f), S(20.0f)));
     const float content_w = std::max(S(260.0f), ImGui::GetWindowWidth() - S(48.0f));
@@ -1759,12 +1760,29 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
             if (friends_tab_ == 0 && !f.online) continue;
             list.push_back(&f);
         }
+        const size_t na_aba = list.size();
+        // Busca por nome ou @usuário quando a lista já passa da tela
+        if (na_aba >= 8 || buf_friend_search_[0]) {
+            ImGui::SetNextItemWidth(std::min(content_w, S(320.0f)));
+            ImGui::InputTextWithHint("##fr_busca", "Buscar amigo...", buf_friend_search_, sizeof(buf_friend_search_));
+            DrawItemFocusBorder(S(8.0f));
+            ImGui::Dummy(ImVec2(0, S(6.0f)));
+            ImGui::SetCursorPosX(S(24.0f));
+            std::string q = FoldSearchText(buf_friend_search_);
+            if (!q.empty() && q[0] == '@') q.erase(0, 1);
+            list.erase(std::remove_if(list.begin(), list.end(), [&](const FriendEntry* f) {
+                return FoldSearchText(f->display_name).find(q) == std::string::npos &&
+                       FoldSearchText(f->handle).find(q) == std::string::npos;
+            }), list.end());
+        }
         // Online primeiro e depois por nome (sem diferenciar maiúsculas): antes vinha na ordem do servidor
         std::stable_sort(list.begin(), list.end(), [](const FriendEntry* a, const FriendEntry* b) {
             if (a->online != b->online) return a->online;
             return FoldSearchText(a->display_name) < FoldSearchText(b->display_name);
         });
-        if (list.empty()) {
+        if (list.empty() && na_aba > 0) {
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextSecondary), "Nenhum amigo com esse nome.");
+        } else if (list.empty()) {
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColCardBg));
             ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(kColBorderPane));
             ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, S(10.0f));

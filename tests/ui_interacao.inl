@@ -617,6 +617,23 @@ int UiVitrine::TestaInteracao(Alvo& a) {
         UCHECK(!Sessao::PopupAberto() && s.Core().config_.username == nome + " JR", "Perfil: fechar de novo descarta");
     }
 
+    // Busca na lista de amigos
+    {
+        const std::vector<Cena> cenas = Cenas();
+        const Cena muitos = *std::find_if(cenas.begin(), cenas.end(), [](const Cena& c) { return std::strcmp(c.nome, "amigos-muitos") == 0; });
+        Sessao s(a, muitos);
+        auto linhas = []() {
+            return std::count_if(g_itens.begin(), g_itens.end(), [](const ItemVisto& i) { return i.nome == "Remover"; });
+        };
+        UCHECK(linhas() > 5 && s.Clica("##fr_busca"), "Amigos: lista comprida tem busca");
+        s.Digita("antonia");
+        s.Quadros(2);
+        UCHECK(linhas() == 1, "Amigos: a busca ignora acento e maiúscula");
+        s.Digita("zzz");
+        s.Quadros(2);
+        UCHECK(linhas() == 0 && s.Acha("##fr_busca"), "Amigos: sem resultado, o campo continua lá para apagar");
+    }
+
     // Menus do botão direito
     {
         Sessao s(a, Cena{"menus", em_call, nullptr});

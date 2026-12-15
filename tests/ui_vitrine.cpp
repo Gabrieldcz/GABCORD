@@ -964,6 +964,21 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         if (q == 2) v.ui.sb_panel_open_ = true;
     }});
     cs.push_back({"amigos", logado, [](UiVitrine& v, int) { v.ui.viewing_friends_ = true; }});
+    cs.push_back({"amigos-muitos", logado, [](UiVitrine& v, int q) {
+        v.ui.viewing_friends_ = true;
+        v.ui.friends_tab_ = 1;
+        if (q > 0) return;
+        for (uint64_t i = 0; i < 14; ++i) {
+            FriendEntry f;
+            f.account_id = 9600 + i;
+            f.handle = "amigo" + std::to_string(i);
+            f.display_name = (i == 3 ? "Úrsula Antônia" : "Amigo " + std::to_string(i));
+            f.accent_color = 0x5865F2;
+            v.core.friends_.push_back(f);
+            v.core.guilds_.front().bans.push_back({9800 + i, "fora" + std::to_string(i), i == 3 ? "Zé Ruído" : "Banido " + std::to_string(i), ""});
+        }
+        v.core.BumpStateVersion();
+    }});
     cs.push_back({"amigos-pendentes", logado, [](UiVitrine& v, int) {
         v.ui.viewing_friends_ = true;
         v.ui.friends_tab_ = 2;
