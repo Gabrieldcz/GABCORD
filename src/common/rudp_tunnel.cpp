@@ -445,7 +445,10 @@ void RudpPeer::ProcessIncoming(const IncomingDatagram& dg, uint32_t now_ms) {
 
     // 1. Processa o ACK cumulativo + máscara de bits do SACK (com amostragem de RTT pelo algoritmo de Karn)
     if ((hdr.flags & kRudpFlagAck) || hdr.ack_seq > 0) {
-        if (hdr.ack_seq > s.tx_acked_seq) {
+        // ACK de algo que nunca foi enviado (pacote velho de outra sessão, lixo do relay) é ignorado: com
+        // tx_acked_seq passando de next_tx_seq, a conta da janela (next_tx_seq - tx_acked_seq) dava a volta
+        // e o stream parava de enviar para sempre
+        if (hdr.ack_seq > s.tx_acked_seq && hdr.ack_seq < s.next_tx_seq) {
             s.tx_acked_seq = hdr.ack_seq;
             for (auto uit = s.unacked.begin(); uit != s.unacked.end(); ) {
                 if (uit->first <= s.tx_acked_seq) {
