@@ -6336,6 +6336,39 @@ void TestServerRev2() {
             CHECK(served >= 5 && calma, "Rev2: imagem grande pedida em loop é barrada pelo limite (custo pelo tamanho)");
         }
 
+        // 13. Cargo só para membro do grupo (conta inventada não entra na lista de cargos)
+        {
+            uint64_t role_id = 0;
+            for (const auto& g : own.welcome["guilds"]) {
+                if (g.value("id", uint64_t{0}) != gid) continue;
+                for (const auto& r : g["roles"]) {
+                    if (!r.value("is_default", false)) { role_id = r.value("id", uint64_t{0}); break; }
+                }
+            }
+            own.DropBacklog();
+            own.tcp.SendJsonFrame({{"type", "assign_role"}, {"guild_id", gid}, {"target_account_id", 987654321ULL},
+                                   {"role_id", role_id}, {"assign", true}});
+            const bool denied = own.WaitFor([](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "error" &&
+                       m.value("message", std::string{}).find("não é membro") != std::string::npos;
+            }, 2000);
+            own.tcp.SendJsonFrame({{"type", "assign_role"}, {"guild_id", gid}, {"target_account_id", b_aid},
+                                   {"role_id", role_id}, {"assign", true}});
+            nlohmann::json ss;
+            bool member_ok = false, ghost = true;
+            if (own.WaitType("state_sync", 2000, &ss)) {
+                for (const auto& g : ss["guilds"]) {
+                    if (g.value("id", uint64_t{0}) != gid) continue;
+                    ghost = false;
+                    for (const auto& mr : g["member_roles"]) {
+                        if (mr.value("account_id", uint64_t{0}) == 987654321ULL) ghost = true;
+                        if (mr.value("account_id", uint64_t{0}) == b_aid) member_ok = true;
+                    }
+                }
+            }
+            CHECK(role_id != 0 && denied && member_ok && !ghost, "Rev2: cargo só é dado a quem é membro do grupo");
+        }
+
         // 12. Arquivo enviado por quem já fechou o app (ou reconectou) sai com o nome certo, não "Jogador"
         {
             AudioTestClient d;

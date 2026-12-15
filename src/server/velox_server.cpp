@@ -4106,6 +4106,13 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         auto& mroles = it->second.info.member_roles;
         auto mit = std::find_if(mroles.begin(), mroles.end(), [&](const MemberRoleEntry& e) { return e.account_id == target_aid; });
         if (assign) {
+            // Só membro do grupo recebe cargo: com qualquer número de conta a lista de cargos crescia sem limite
+            // (cada entrada vai para o arquivo e para todo state_sync)
+            const auto& mems = it->second.info.members;
+            if (std::none_of(mems.begin(), mems.end(), [&](const GuildMemberRecord& m) { return m.account_id == target_aid; })) {
+                SendToClient(session, {{"type", "error"}, {"message", "Essa pessoa não é membro do grupo."}});
+                return;
+            }
             if (mit == mroles.end()) {
                 mroles.push_back(MemberRoleEntry{target_aid, {rid}});
             } else if (std::find(mit->role_ids.begin(), mit->role_ids.end(), rid) == mit->role_ids.end()) {
