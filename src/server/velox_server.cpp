@@ -48,6 +48,9 @@ double ControlMessageCost(const std::string& type) {
         return 3.0;
     }
     if (type == "update_profile" || type == "set_profile_media") return 5.0;
+    // Login: senha (PBKDF2 de 100 mil voltas), e-mail de código e state_sync para todos. Um cliente normal
+    // manda um ou dois por conexão; em loop travava a VM inteira
+    if (type == "hello" || type.rfind("auth_", 0) == 0) return 25.0;
     if (type.rfind("soundboard_", 0) == 0) return 2.0;
     return 0.0;
 }

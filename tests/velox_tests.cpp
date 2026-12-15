@@ -6128,6 +6128,20 @@ void TestServerRev2() {
             CHECK(!own.WaitType("state_sync", 700), "Rev2: queda de conexão sem login não manda state_sync para todos");
         }
 
+        // 2. Login em loop (senha errada) esbarra no limite de pedidos da conexão
+        {
+            AudioTestClient brute;
+            bool ok = ConnectTls(brute.tcp, "127.0.0.1", server.TcpPort(), 2000);
+            for (int i = 0; ok && i < 40; ++i) {
+                brute.tcp.SendJsonFrame({{"type", "auth_login"}, {"email", "bia@rev2.test"}, {"password", "chute" + std::to_string(i)}});
+            }
+            const bool calma = ok && brute.WaitFor([](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "error" &&
+                       m.value("message", std::string{}).find("rápido demais") != std::string::npos;
+            }, 8000);
+            CHECK(calma, "Rev2: tentativas de login em loop são barradas pelo limite de pedidos");
+        }
+
         server.Stop();
     }
     cleanup();
