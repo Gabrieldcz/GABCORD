@@ -1,6 +1,7 @@
 // Testes dos recursos extras (menções, enquete, spoiler, jogo aberto, CS2, notificações, preferências
 // e as mensagens novas do servidor). Rodam junto com a suíte toda ou sozinhos com --recursos-only.
 
+#include "client/chat_rows.hpp"
 #include "client/client_extras_config.hpp"
 #include "common/chat_extras.hpp"
 #include "common/net_socket.hpp"
@@ -145,6 +146,45 @@ void TestInsertAtCursor() {
     t = "1234";
     c = InsertTextAtCursor(t, 4, "56", 5, false);
     RCHECK(t == "1234" && c == 4, "Cursor: o que passaria do limite não entra");
+}
+
+ChatMessage MakeMsg(uint64_t id, const std::string& author, const std::string& text) {
+    ChatMessage m;
+    m.id = id;
+    m.author_account_id = 1000 + author.size();
+    m.author_name = author;
+    m.content = text;
+    m.timestamp_ms = 1700000000000LL + static_cast<int64_t>(id) * 1000;
+    return m;
+}
+
+void TestChatRowsSearch() {
+    RCHECK(FoldSearchText("AÇÃO Você É") == "acao voce e", "Busca: sem acento e em minúsculas");
+    std::vector<ChatMessage> msgs = {MakeMsg(1, "Gab", "Ação e reação"), MakeMsg(2, "João", "nada aqui"), MakeMsg(3, "Gab", "")};
+    ChatAttachment a;
+    a.filename = "Relatório.PDF";
+    msgs[2].attachments.push_back(a);
+    ChatRows rows;
+    int s1 = 0, s2 = 0;
+    rows.Sync(msgs, 7, &s1);
+    rows.ApplyFilter(msgs, "");
+    RCHECK(rows[0].match && rows[1].match && rows.matches() == 0 && !rows[0].search_ready,
+           "Busca: sem filtro mostra tudo e não gasta memória com texto normalizado");
+    rows.ApplyFilter(msgs, "acao");
+    RCHECK(rows.matches() == 1 && rows[0].match && !rows[1].match, "Busca: acha no texto sem acento");
+    rows.ApplyFilter(msgs, "joao");
+    RCHECK(rows.matches() == 1 && rows[1].match, "Busca: acha pelo autor");
+    rows.ApplyFilter(msgs, "relatorio.pdf");
+    RCHECK(rows.matches() == 1 && rows[2].match, "Busca: acha pelo nome do arquivo");
+    msgs[1].content = "virou relatorio.pdf";
+    RCHECK(rows.Sync(msgs, 7, &s2) && rows[0].search_ready && !rows[1].search_ready,
+           "Busca: lista nova refaz só a mensagem editada");
+    rows.ApplyFilter(msgs, "relatorio.pdf");
+    RCHECK(rows.matches() == 2, "Busca: contagem acompanha a mensagem editada");
+    RCHECK(!rows.Sync(msgs, 7, &s2), "Busca: lista igual não refaz nada");
+    ChatMessage x = msgs[0];
+    x.reactions.push_back({"like", {1}});
+    RCHECK(ChatMessageSignature(x) != ChatMessageSignature(msgs[0]), "Resumo da mensagem: reação nova muda o resumo");
 }
 
 void TestChatLinks() {
@@ -337,6 +377,7 @@ int RunRecursosTests() {
     TestPollQuickCheck();
     TestMentionToken();
     TestInsertAtCursor();
+    TestChatRowsSearch();
     TestMissingMessage();
     TestChatLinks();
     TestEmojiAndActivity();

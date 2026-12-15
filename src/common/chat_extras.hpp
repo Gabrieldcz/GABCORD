@@ -76,6 +76,8 @@ std::vector<std::string> ExtractChatLinks(const std::string& text, size_t max_li
 std::string EllipsizeUtf8(const std::string& s, size_t max_bytes);
 // Prévia de uma linha só: esconde ||spoiler||, troca quebras de linha por espaço e corta com EllipsizeUtf8
 std::string ChatPreviewLine(const std::string& text, size_t max_bytes);
+// Texto para buscar e ordenar: minúsculas e sem acento ("Ação" -> "acao")
+std::string FoldSearchText(const std::string& utf8);
 // Insere um trecho (emoji, **negrito**...) na posição do cursor e devolve a nova posição do cursor (fim do trecho).
 // Posição no meio de um caractere UTF-8 recua para o começo dele. Se passar de max_bytes, não muda nada.
 // pad_space: põe um espaço antes se o trecho fosse colar na palavra da esquerda.

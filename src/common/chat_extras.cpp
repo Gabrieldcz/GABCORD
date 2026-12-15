@@ -279,6 +279,37 @@ std::string EllipsizeUtf8(const std::string& s, size_t max_bytes) {
     return CutUtf8(s, max_bytes - 3) + "...";
 }
 
+std::string FoldSearchText(const std::string& utf8) {
+    std::string out;
+    out.reserve(utf8.size());
+    for (size_t i = 0; i < utf8.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(utf8[i]);
+        if (c < 0x80) {
+            out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : static_cast<char>(c));
+        } else if (c == 0xC3 && i + 1 < utf8.size()) {
+            unsigned char n = static_cast<unsigned char>(utf8[i + 1]);
+            char folded = 0;
+            if ((n >= 0x80 && n <= 0x85) || (n >= 0xA0 && n <= 0xA5)) folded = 'a';
+            else if (n == 0x87 || n == 0xA7) folded = 'c';
+            else if ((n >= 0x88 && n <= 0x8B) || (n >= 0xA8 && n <= 0xAB)) folded = 'e';
+            else if ((n >= 0x8C && n <= 0x8F) || (n >= 0xAC && n <= 0xAF)) folded = 'i';
+            else if (n == 0x91 || n == 0xB1) folded = 'n';
+            else if ((n >= 0x92 && n <= 0x96) || (n >= 0xB2 && n <= 0xB6)) folded = 'o';
+            else if ((n >= 0x99 && n <= 0x9C) || (n >= 0xB9 && n <= 0xBC)) folded = 'u';
+            else if (n == 0x9D || n == 0xBD || n == 0xBF) folded = 'y';
+            if (folded != 0) {
+                out.push_back(folded);
+                ++i;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
 size_t InsertTextAtCursor(std::string& text, size_t cursor, const std::string& ins, size_t max_bytes, bool pad_space) {
     size_t at = std::min(cursor, text.size());
     while (at > 0 && at < text.size() && (static_cast<unsigned char>(text[at]) & 0xC0) == 0x80) --at;

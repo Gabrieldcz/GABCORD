@@ -2409,37 +2409,6 @@ std::string AppUI::FormatDateDayLabel(int64_t epoch_ms, int64_t today_day_key, i
     return buf;
 }
 
-std::string AppUI::FoldSearchText(const std::string& utf8) {
-    std::string out;
-    out.reserve(utf8.size());
-    for (size_t i = 0; i < utf8.size(); ++i) {
-        unsigned char c = static_cast<unsigned char>(utf8[i]);
-        if (c < 0x80) {
-            out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : static_cast<char>(c));
-        } else if (c == 0xC3 && i + 1 < utf8.size()) {
-            unsigned char n = static_cast<unsigned char>(utf8[i + 1]);
-            char folded = 0;
-            if ((n >= 0x80 && n <= 0x85) || (n >= 0xA0 && n <= 0xA5)) folded = 'a';
-            else if (n == 0x87 || n == 0xA7) folded = 'c';
-            else if ((n >= 0x88 && n <= 0x8B) || (n >= 0xA8 && n <= 0xAB)) folded = 'e';
-            else if ((n >= 0x8C && n <= 0x8F) || (n >= 0xAC && n <= 0xAF)) folded = 'i';
-            else if (n == 0x91 || n == 0xB1) folded = 'n';
-            else if ((n >= 0x92 && n <= 0x96) || (n >= 0xB2 && n <= 0xB6)) folded = 'o';
-            else if ((n >= 0x99 && n <= 0x9C) || (n >= 0xB9 && n <= 0xBC)) folded = 'u';
-            else if (n == 0x9D || n == 0xBD || n == 0xBF) folded = 'y';
-            if (folded != 0) {
-                out.push_back(folded);
-                ++i;
-            } else {
-                out.push_back(static_cast<char>(c));
-            }
-        } else {
-            out.push_back(static_cast<char>(c));
-        }
-    }
-    return out;
-}
-
 void AppUI::RenderToast(const ImGuiViewport* vp) {
     if (toast_text_.empty()) return;
     uint32_t now = NowSteadyMs();
@@ -5702,7 +5671,6 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     const int64_t today_day_key = LocalDayKey(now_epoch_chat);
     const int64_t yesterday_day_key = LocalDayKey(now_epoch_chat - 86400000LL);
     const uint32_t now_ms_chat = NowSteadyMs();
-    int matched_msgs = 0;
 
     struct HoverMsgTarget {
         bool valid = false;
@@ -5738,23 +5706,16 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     float old_head_new_y = -1.0f;
     float head_row_y = -1.0f;
 
+    chat_rows_.Sync(msgs, active_text_ch->id, msg_snap.get());
+    chat_rows_snap_ = msg_snap;
+    // O texto normalizado de cada mensagem fica guardado: digitar na busca não refaz tudo a cada quadro
+    chat_rows_.ApplyFilter(msgs, search_filter_low);
+    last_search_match_count_ = chat_rows_.matches();
+
     ImGui::PushID("##msg_rows");
     for (size_t mi = 0; mi < msgs.size(); ++mi) {
         const auto& m = msgs[mi];
-        if (!search_filter_low.empty()) {
-            bool found_match = (FoldSearchText(m.content).find(search_filter_low) != std::string::npos) ||
-                               (FoldSearchText(m.author_name).find(search_filter_low) != std::string::npos);
-            if (!found_match) {
-                for (const auto& att : m.attachments) {
-                    if (FoldSearchText(att.filename).find(search_filter_low) != std::string::npos) {
-                        found_match = true;
-                        break;
-                    }
-                }
-            }
-            if (!found_match) continue;
-        }
-        ++matched_msgs;
+        if (!chat_rows_[mi].match) continue;
         int64_t cur_day = LocalDayKey(m.timestamp_ms);
         if (m.timestamp_ms > 0 && cur_day != prev_day) {
             prev_day = cur_day;
@@ -6549,9 +6510,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     }
     ImGui::PopID(); // "##msg_rows"
 
-    last_search_match_count_ = matched_msgs;
-
-    if (!search_filter_low.empty() && matched_msgs == 0) {
+    if (!search_filter_low.empty() && chat_rows_.matches() == 0) {
         ImGui::SetCursorPos(ImVec2(S(20.0f), S(20.0f)));
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted),
                            "Nenhuma mensagem encontrada para \"%s\".", buf_chat_search_);

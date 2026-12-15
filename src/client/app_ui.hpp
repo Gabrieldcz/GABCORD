@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/voice_note.hpp"
+#include "client/chat_rows.hpp"
 #include "client/client_core.hpp"
 #include "client/media_cache.hpp"
 #include "video/video_processor.hpp"
@@ -139,7 +140,6 @@ private:
     static std::string FormatTimeHHMM(int64_t epoch_ms);
     static std::string FormatDateDayLabel(int64_t epoch_ms, int64_t today_day_key, int64_t yesterday_day_key);
     static int64_t LocalDayKey(int64_t epoch_ms);
-    static std::string FoldSearchText(const std::string& utf8);
     static std::string VirtualKeyName(int vk);
     // Grava a tecla num atalho global sem deixar duas ações na mesma tecla (devolve false se recusou)
     bool AssignHotkeyUnique(int& slot, int vk);
@@ -362,6 +362,8 @@ private:
     bool composer_popup_inserted_ = false; // entrou emoji pelo popover: ao fechar, o foco volta para o campo
     static int ComposerInputCallback(ImGuiInputTextCallbackData* d);
     void InsertIntoComposer(const std::string& piece, bool pad_space);
+    ChatRows chat_rows_; // o que já foi calculado de cada mensagem do canal aberto
+    std::shared_ptr<const ChannelMessageSnapshot> chat_rows_snap_; // segura a lista para o endereço não ser reaproveitado
     std::unordered_map<uint64_t, std::string> chat_drafts_; // texto meio digitado de cada canal
     bool focus_chat_input_ = false;
     uint64_t last_scrolled_channel_id_ = 0;
