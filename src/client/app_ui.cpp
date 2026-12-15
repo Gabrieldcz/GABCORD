@@ -9722,7 +9722,8 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             }
             ImGui::EndDisabled();
         } else {
-            if (capturing_ptt_key_) PushPrimaryBtnStyle();
+            const bool ptt_on = capturing_ptt_key_; // o clique troca o valor antes do Pop
+            if (ptt_on) PushPrimaryBtnStyle();
             std::string ptt = capturing_ptt_key_ ? "Pressione uma tecla ou botão do mouse (ESC cancela)..."
                                                  : ("Tecla: " + VirtualKeyName(acfg.ptt_virtual_key));
             if (ImGui::Button(ptt.c_str(), ImVec2(-1, S(34.0f)))) {
@@ -9730,7 +9731,7 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
                 key_capture_ignore_until_ms_ = now_ms + 180;
             }
             if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            if (capturing_ptt_key_) PopPrimaryBtnStyle();
+            if (ptt_on) PopPrimaryBtnStyle();
             if (capturing_ptt_key_ && now_ms >= key_capture_ignore_until_ms_) {
                 if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
                     capturing_ptt_key_ = false;
