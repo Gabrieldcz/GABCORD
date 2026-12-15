@@ -6465,6 +6465,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
             if (att.is_image && !att.thumb_hash.empty()) {
                 uint32_t iw = 0, ih = 0;
+                const uint32_t gif_before = media_cache_.NextGifChangeMs();
                 ID3D11ShaderResourceView* psrv = ResolveChatPreviewSrv(att.thumb_hash, now_ms_chat, &iw, &ih);
                 bool known = psrv || media_cache_.ChatPreviewSize(att.thumb_hash, iw, ih);
                 if (!known && media_cache_.IsLoading(MediaKind::Preview, att.thumb_hash)) {
@@ -6476,6 +6477,8 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                     const float dw = std::max(S(64.0f), std::round(static_cast<float>(iw) * sc));
                     const float dh = std::max(S(48.0f), std::round(static_cast<float>(ih) * sc));
                     const ImVec2 ip = ImGui::GetCursorScreenPos();
+                    // As linhas logo acima e abaixo da tela também são montadas: GIF que ninguém vê não pede quadro
+                    if (!ImGui::IsRectVisible(ip, ImVec2(ip.x + dw, ip.y + dh))) media_cache_.SetNextGifChangeMs(gif_before);
                     const ImVec2 ip1(ip.x + dw, ip.y + dh);
                     ImGui::SetNextItemAllowOverlap();
                     if (ImGui::InvisibleButton("##img_prev", ImVec2(dw, dh))) {

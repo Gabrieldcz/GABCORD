@@ -143,6 +143,7 @@ public:
     // GIFs pedidos desde o BeginFrame: quanto falta para o primeiro deles trocar de quadro (0xFFFFFFFF = nenhum)
     void BeginFrame() { next_gif_change_ms_ = 0xFFFFFFFFu; }
     uint32_t NextGifChangeMs() const { return next_gif_change_ms_; }
+    void SetNextGifChangeMs(uint32_t ms) { next_gif_change_ms_ = ms; }
 
     bool HasEntry(const std::string& hash, bool is_banner) const;
     bool UploadFromBytes(const std::string& hash, bool is_banner, const std::vector<uint8_t>& raw_bytes);
