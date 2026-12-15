@@ -2333,17 +2333,22 @@ std::string AppUI::TruncateToWidth(const std::string& text, float max_px) {
     if (max_px <= 16.0f || text.empty()) return {};
     if (ImGui::CalcTextSize(text.c_str()).x <= max_px) return text;
     const float ell_w = ImGui::CalcTextSize("...").x;
-    std::string out = text;
-    while (!out.empty()) {
-        // Volta um codepoint UTF-8 inteiro para os acentos do português (multibyte) nunca serem partidos!
-        do {
-            out.pop_back();
-        } while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80);
-        if (ImGui::CalcTextSize(out.c_str()).x + ell_w <= max_px) {
-            return out + "...";
-        }
+    // Busca binária nas fronteiras de caractere UTF-8 (acento nunca é partido). Antes tirava um caractere por
+    // vez e medido de novo: uma mensagem de 2000 bytes custava milhares de medições por quadro.
+    std::vector<size_t> cuts; // posições em bytes onde dá para cortar
+    cuts.reserve(text.size());
+    for (size_t i = 1; i < text.size(); ++i) {
+        if ((static_cast<unsigned char>(text[i]) & 0xC0) != 0x80) cuts.push_back(i);
     }
-    return "...";
+    const char* base = text.c_str();
+    size_t lo = 0, hi = cuts.size(); // cuts[0..lo) cabem; procura o maior que ainda cabe
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (ImGui::CalcTextSize(base, base + cuts[mid]).x + ell_w <= max_px) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == 0) return "...";
+    return text.substr(0, cuts[lo - 1]) + "...";
 }
 
 ImU32 AppUI::RgbToImU32(uint32_t rgb, uint8_t alpha) {
