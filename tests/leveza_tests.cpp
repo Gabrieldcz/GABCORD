@@ -61,7 +61,12 @@ void TestFramePacing() {
     LCHECK(MsUntilNextFrame(news) == 0, "mensagem nova aparece na hora");
     FramePace after;
     after.since_input_ms = 60;
-    LCHECK(MsUntilNextFrame(after) == 0, "logo depois do clique segue no ritmo do monitor");
+    after.since_draw_ms = 16;
+    LCHECK(MsUntilNextFrame(after) == 0, "logo depois do clique segue a 60 quadros por segundo");
+    const int hover = FramesPerMinute([](FramePace& p, uint32_t) { p.hover = true; });
+    LCHECK(hover <= 4000 && hover >= 3600, "mouse passeando num monitor de 144 Hz: %d quadros por minuto", hover);
+    const int drag = FramesPerMinute([](FramePace& p, uint32_t) { p.input = true; });
+    LCHECK(drag > 8000, "arrastar e rolar seguem na taxa do monitor: %d quadros por minuto", drag);
 }
 
 } // namespace

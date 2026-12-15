@@ -9,7 +9,8 @@ namespace velox {
 
 struct FramePace {
     bool changed = false;     // o estado mostrado mudou (mensagem nova, alguém falou, dispositivo sumiu...)
-    bool input = false;       // chegou clique, tecla, roda ou evento da janela desde o último quadro
+    bool input = false;       // chegou clique, tecla, roda, arrasto ou evento da janela desde o último quadro
+    bool hover = false;       // só o mouse andou, sem botão apertado
     bool video = false;       // assistindo transmissão: quadro de vídeo novo acorda a janela por conta própria
     bool animating = false;   // tem algo se mexendo na tela
     bool low_power = false;   // modo leve
@@ -31,7 +32,9 @@ inline uint32_t FrameIntervalMs(const FramePace& p) {
     if (p.video) return p.since_input_ms < 150u ? 16u : 100u; // entre um quadro de vídeo e outro: mouse e contadores
     uint32_t iv = away ? 1000u : 500u; // parado: só o cursor do texto, o relógio da call e os contadores
     if (p.animating) iv = away ? (p.low_power ? 120u : 60u) : (p.low_power ? 40u : 30u);
-    if (p.since_input_ms < 120u) iv = p.low_power ? 32u : 0u;
+    // Mouse passeando e assentando depois de um clique: 60 por segundo. O cursor é do Windows e continua liso;
+    // num monitor de 144 ou 240 Hz redesenhar a janela inteira a cada passo só gasta CPU e placa.
+    if (p.hover || p.since_input_ms < 120u) iv = p.low_power ? 32u : 15u;
     else if (p.since_input_ms < 450u) iv = std::min(iv, 32u); // dicas com atraso, janelas assentando
     return iv;
 }

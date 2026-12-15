@@ -62,6 +62,7 @@ UINT g_resize_h = 0;
 UINT g_pending_dpi = 0;
 DWORD g_last_input_tick = 0;
 HANDLE g_frame_ready = nullptr; // o monitor já pegou o quadro anterior: dá para desenhar o próximo sem esperar no Present
+bool g_mouse_moved = false;     // o mouse andou por cima sem botão apertado (pede quadro, mas sem pressa)
 bool g_redraw_requested = true; // clique, tecla, roda, mouse ou evento da janela ainda não desenhado
 bool g_force_exit = false;
 bool g_tray_installed = false;
@@ -696,7 +697,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         while (PeekMessageW(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
             // Teclas do jogo em foco chegam aqui por Raw Input, e o aviso de estado novo só acorda o laço:
             // nenhum dos dois pede redesenho por si
-            if (msg.message != WM_INPUT && msg.message != WM_STATE_WAKE && msg.message != WM_TRAYICON) g_redraw_requested = true;
+            if ((msg.message == WM_MOUSEMOVE && (msg.wParam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0) ||
+                msg.message == WM_MOUSELEAVE) g_mouse_moved = true;
+            else if (msg.message != WM_INPUT && msg.message != WM_STATE_WAKE && msg.message != WM_TRAYICON) g_redraw_requested = true;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
             if (msg.message == WM_QUIT) done = true;
@@ -880,6 +883,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             const DWORD now_tick = GetTickCount();
             velox::FramePace pace;
             pace.input = g_redraw_requested;
+            pace.hover = g_mouse_moved;
             pace.changed = ui.HasUndrawnChange();
             pace.video = ui.WantsHighFps();
             pace.animating = ui.WantsActiveAnimation();
@@ -922,7 +926,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
                                               QS_ALLINPUT) != WAIT_OBJECT_0) continue;
             }
         }
-        g_redraw_requested = false;
+        g_redraw_requested = g_mouse_moved = false;
         last_render_tick = last_ui_tick = GetTickCount(); // o Render já chama o TickUi
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
