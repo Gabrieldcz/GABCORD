@@ -10107,16 +10107,36 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         ImGui::Dummy(ImVec2(0, S(6.0f)));
 
         const float opt_aw = ImGui::GetContentRegionAvail().x;
-        if (ImGui::Checkbox("Modo PC Fraco (economia máxima de CPU, RAM e GPU)", &cfg.low_power_mode)) {
+        if (ImGui::Checkbox("Modo leve", &cfg.modo_leve)) {
+            cfg.low_power_mode = cfg.modo_leve;
             perf_changed = true;
         }
         if (font_small_) ImGui::PushFont(font_small_);
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + S(26.0f));
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(S(140.0f), opt_aw - S(30.0f)));
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted),
-                           "Reduz o FPS ocioso da interface (~10 FPS) e congela GIFs animados enquanto você joga.");
+                           "Menos animação, menos quadros por segundo e menos efeitos. A voz e a transmissão continuam iguais.");
         ImGui::PopTextWrapPos();
         if (font_small_) ImGui::PopFont();
+
+        ImGui::Dummy(ImVec2(0, S(8.0f)));
+        ImGui::BeginDisabled(cfg.modo_leve); // já está sempre ligado: a chave automática não muda nada
+        if (ImGui::Checkbox("Ligar o modo leve sozinho com um jogo aberto", &cfg.modo_leve_com_jogo)) {
+            perf_changed = true;
+        }
+        ImGui::EndDisabled();
+        {
+            const std::string game = core_->CurrentGameName();
+            const bool leve = core_->ModoLeveAtivo();
+            const std::string agora = !leve ? std::string("Agora: desligado")
+                                      : (cfg.modo_leve ? std::string("Agora: ligado")
+                                                       : "Agora: ligado por causa do " + game);
+            if (font_small_) ImGui::PushFont(font_small_);
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + S(26.0f));
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(leve ? kColGreen : kColTextMuted), "%s",
+                               TruncateToWidth(agora, std::max(S(140.0f), opt_aw - S(30.0f))).c_str());
+            if (font_small_) ImGui::PopFont();
+        }
 
         ImGui::Dummy(ImVec2(0, S(8.0f)));
         if (ImGui::Checkbox("Minimizar para a bandeja do Windows ao clicar no X (padrão Discord)", &cfg.minimize_to_tray)) {
