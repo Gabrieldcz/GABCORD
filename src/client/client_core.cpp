@@ -5044,8 +5044,11 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
                     }
                 }
             }
-            std::lock_guard<std::mutex> lk(state_mtx_);
-            pending_notifications_.push_back(err);
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                pending_notifications_.push_back(err);
+            }
+            BumpStateVersion(); // acorda a interface: sem isto o aviso esperava a próxima novidade
             return;
         }
         StartUploadStreamWorker(req_id, msg.value("transfer_token", std::string{}), msg.value("file_id", std::string{}));
@@ -5069,8 +5072,11 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
                     }
                 }
             }
-            std::lock_guard<std::mutex> lk(state_mtx_);
-            pending_notifications_.push_back(err);
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                pending_notifications_.push_back(err);
+            }
+            BumpStateVersion(); // acorda a interface: sem isto o aviso esperava a próxima novidade
             return;
         }
         StartDownloadStreamWorker(req_id,
