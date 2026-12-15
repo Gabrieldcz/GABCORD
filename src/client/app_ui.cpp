@@ -5149,6 +5149,18 @@ int AppUI::ComposerInputCallback(ImGuiInputTextCallbackData* d) {
     return 0;
 }
 
+void AppUI::SetComposerText(const std::string& text) {
+    std::snprintf(buf_chat_input_, sizeof(buf_chat_input_), "%s", text.c_str());
+    composer_.cursor = composer_.set_cursor = static_cast<int>(std::strlen(buf_chat_input_));
+}
+
+void AppUI::BeginEditMessage(const ChatMessage& m) {
+    editing_msg_id_ = m.id;
+    std::snprintf(buf_edit_msg_, sizeof(buf_edit_msg_), "%s", m.content.c_str());
+    edit_input_.cursor = edit_input_.set_cursor = static_cast<int>(std::strlen(buf_edit_msg_));
+    focus_edit_input_ = true;
+}
+
 // Emoji e formatação entram onde o cursor estava (antes iam sempre para o fim do texto)
 void AppUI::InsertIntoComposer(const std::string& piece, bool pad_space) {
     std::string txt = buf_chat_input_;
@@ -5942,7 +5954,9 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                                                        ImVec2(std::max(S(140.0f), feed_avail_w - S(94.0f)), edit_h),
                                                        ImGuiInputTextFlags_EnterReturnsTrue |
                                                            ImGuiInputTextFlags_CtrlEnterForNewLine |
-                                                           ImGuiInputTextFlags_NoHorizontalScroll);
+                                                           ImGuiInputTextFlags_NoHorizontalScroll |
+                                                           ImGuiInputTextFlags_CallbackAlways,
+                                                       ComposerInputCallback, &edit_input_);
             eio.KeyCtrl = edit_saved_ctrl;
             DrawItemFocusBorder(S(7.0f));
             if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
@@ -6692,9 +6706,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                                   [this](ImDrawList* d, ImVec2 c, bool h) {
                                       icons::DrawEdit(d, c, S(16.0f), h ? kColTextPrimary : kColTextSecondary);
                                   }, "Editar mensagem", S(6.0f))) {
-                editing_msg_id_ = hm.id;
-                std::snprintf(buf_edit_msg_, sizeof(buf_edit_msg_), "%s", hm.content.c_str());
-                focus_edit_input_ = true;
+                BeginEditMessage(hm);
             }
             bx += ib_sz + ib_gap;
         }
@@ -6779,9 +6791,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 begin_reply_to(*cm);
             }
             if (can_edit && ImGui::MenuItem("Editar mensagem")) {
-                editing_msg_id_ = cm->id;
-                std::snprintf(buf_edit_msg_, sizeof(buf_edit_msg_), "%s", cm->content.c_str());
-                focus_edit_input_ = true;
+                BeginEditMessage(*cm);
             }
             if (can_pin && ImGui::MenuItem(cm->pinned ? "Desafixar mensagem" : "Fixar mensagem")) {
                 core_->PinChatMessage(active_guild->id, active_text_ch->id, cm->id);
@@ -7270,9 +7280,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             const bool mine = (it->author_id == snap.self_peer_id && snap.self_peer_id != 0) ||
                               (snap.self_account.account_id != 0 && it->author_account_id == snap.self_account.account_id);
             if (mine && !it->content.empty() && !it->is_system) {
-                editing_msg_id_ = it->id;
-                std::snprintf(buf_edit_msg_, sizeof(buf_edit_msg_), "%s", it->content.c_str());
-                focus_edit_input_ = true;
+                BeginEditMessage(*it);
                 jump_to_msg_id_ = it->id;
                 break;
             }
@@ -7362,7 +7370,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                         if (!opts[oi].online) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kColTextMuted));
                         if (ImGui::Selectable(opts[oi].display.c_str(), false, 0, ImVec2(0, S(24.0f)))) {
                             std::string replaced = cur_txt.substr(0, at_pos) + "@" + opts[oi].insert_tok + " ";
-                            std::snprintf(buf_chat_input_, sizeof(buf_chat_input_), "%s", replaced.c_str());
+                            SetComposerText(replaced);
                             focus_chat_input_ = true;
                         }
                         if (!opts[oi].online) ImGui::PopStyleColor();

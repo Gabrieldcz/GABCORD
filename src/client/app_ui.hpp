@@ -356,6 +356,9 @@ private:
         int set_cursor = -1;  // posição pedida para quando o campo voltar a ficar ativo (-1 = nenhuma)
     };
     ComposerInput composer_;
+    ComposerInput edit_input_; // o mesmo para o campo de editar mensagem
+    void SetComposerText(const std::string& text);      // troca o texto todo e deixa o cursor no fim
+    void BeginEditMessage(const ChatMessage& m);        // abre a edição com o cursor no fim do texto
     bool composer_popup_inserted_ = false; // entrou emoji pelo popover: ao fechar, o foco volta para o campo
     static int ComposerInputCallback(ImGuiInputTextCallbackData* d);
     void InsertIntoComposer(const std::string& piece, bool pad_space);

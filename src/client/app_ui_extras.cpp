@@ -414,7 +414,7 @@ void AppUI::RenderSlashAutocomplete(ImVec2 input_min, float max_w) {
             ImGui::PushID(static_cast<int>(i));
             const ImVec2 p = ImGui::GetCursorScreenPos();
             if (ImGui::Selectable("##sc", false, 0, ImVec2(0, row_h))) {
-                std::snprintf(buf_chat_input_, sizeof(buf_chat_input_), "%s ", cmds[i].name);
+                SetComposerText(std::string(cmds[i].name) + " ");
                 focus_chat_input_ = true;
             }
             ImDrawList* d = ImGui::GetWindowDrawList();
