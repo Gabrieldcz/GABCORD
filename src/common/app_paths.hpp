@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <string>
 
@@ -25,6 +26,11 @@ std::string GetBannerCachePath();    // %LOCALAPPDATA%\GABCORD\media\banner.dat
 std::string GetAccountMediaDirUtf8(); // %LOCALAPPDATA%\GABCORD\media\contas (fotos das contas fora de uso)
 std::string GetServerFilesDirUtf8(); // %LOCALAPPDATA%\GABCORD\server_files
 std::string GetDownloadsDirUtf8();   // %LOCALAPPDATA%\GABCORD\downloads
+// %LOCALAPPDATA%\GABCORD\colados: prints, textos e áudios gravados aqui só para serem enviados. O que tem mais de 7 dias
+// é apagado na primeira vez que a pasta é usada (antes cada print colado ficava para sempre em downloads)
+std::string GetPastedDirUtf8();
+// Apaga os arquivos (não as subpastas) que não mudam há mais de max_age. Devolve quantos saíram
+size_t RemoveOldFiles(const std::string& utf8_dir, std::chrono::hours max_age);
 std::string GetAppLogPath();         // %LOCALAPPDATA%\GABCORD\gabcord.log
 
 // Logger de diagnóstico rotativo e thread-safe em %LOCALAPPDATA%\GABCORD\gabcord.log (máx. ~256 KiB)

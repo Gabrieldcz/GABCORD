@@ -5300,7 +5300,7 @@ void AppUI::FinishVoiceNote() {
     std::snprintf(fname, sizeof(fname), "audio_%04d%02d%02d_%02d%02d%02d.wav",
                   tm_loc.tm_year + 1900, tm_loc.tm_mon + 1, tm_loc.tm_mday,
                   tm_loc.tm_hour, tm_loc.tm_min, tm_loc.tm_sec);
-    std::string out_path = GetDownloadsDirUtf8() + "\\" + fname;
+    std::string out_path = GetPastedDirUtf8() + "\\" + fname;
     if (!WriteFileAtomicUtf8(out_path, wav_bytes.data(), wav_bytes.size())) {
         ShowToast("Não foi possível salvar arquivo de áudio.", ToastKind::Error, 2800);
         return;

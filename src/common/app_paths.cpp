@@ -208,6 +208,33 @@ std::string GetDownloadsDirUtf8() {
 #endif
 }
 
+std::string GetPastedDirUtf8() {
+    const std::filesystem::path dir = EnsureDir(PathFromUtf8(GetAppDataDirUtf8()) / "colados");
+#ifdef _WIN32
+    const std::string out = WideToUtf8Paths(dir.wstring());
+#else
+    const std::string out = dir.string();
+#endif
+    static std::once_flag once;
+    std::call_once(once, [&] { RemoveOldFiles(out, std::chrono::hours(24 * 7)); });
+    return out;
+}
+
+size_t RemoveOldFiles(const std::string& utf8_dir, std::chrono::hours max_age) {
+    std::error_code ec;
+    size_t n = 0;
+    const auto limit = std::filesystem::file_time_type::clock::now() - max_age;
+    std::filesystem::directory_iterator it(PathFromUtf8(utf8_dir), ec), end;
+    while (!ec && it != end) {
+        const std::filesystem::path p = it->path();
+        std::error_code e;
+        const bool old = it->is_regular_file(e) && !e && it->last_write_time(e) < limit && !e;
+        it.increment(ec);
+        if (old && std::filesystem::remove(p, e)) ++n;
+    }
+    return n;
+}
+
 std::string GetAppLogPath() {
 #ifdef _WIN32
     std::filesystem::path p = PathFromUtf8(GetAppDataDirUtf8()) / L"gabcord.log";

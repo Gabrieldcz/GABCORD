@@ -1251,12 +1251,29 @@ static void TestVoiceNotes() {
     fs::remove_all(dir, ec);
 }
 
+static void TestPastedDir() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "gabcord_teste_colados";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "pasta", ec);
+    for (const char* n : {"velho.png", "novo.png"}) std::ofstream(dir / n) << "x";
+    fs::last_write_time(dir / "velho.png", fs::file_time_type::clock::now() - std::chrono::hours(24 * 8), ec);
+    fs::last_write_time(dir / "pasta", fs::file_time_type::clock::now() - std::chrono::hours(24 * 30), ec);
+    const size_t n = RemoveOldFiles(dir.string(), std::chrono::hours(24 * 7));
+    RCHECK(n == 1 && !fs::exists(dir / "velho.png") && fs::exists(dir / "novo.png") && fs::exists(dir / "pasta"),
+           "Colados: sai só o arquivo com mais de 7 dias");
+    RCHECK(RemoveOldFiles((dir / "não existe").string(), std::chrono::hours(1)) == 0, "Colados: pasta que não existe não é erro");
+    fs::remove_all(dir, ec);
+}
+
 int RunRecursosTests() {
     std::printf("\n=== Recursos extras: menções, enquete, spoiler, jogo, CS2, notificações e preferências ===\n");
     g_rec_failures = 0;
     TestNames();
     TestFriendList();
     TestVoiceNotes();
+    TestPastedDir();
     TestMentions();
     TestPollParser();
     TestSpoilers();

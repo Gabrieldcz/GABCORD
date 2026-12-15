@@ -717,7 +717,7 @@ bool ExtractClipboardAttachments(HWND owner, std::vector<std::string>& out_utf8_
                                            IID_PPV_ARGS(factory.Put()))) && factory) {
                 std::vector<uint8_t> png_bytes;
                 if (EncodeRgbaToPngBytes(factory.p, rgba.data(), w, h, png_bytes) && !png_bytes.empty()) {
-                    std::string out_file = GetDownloadsDirUtf8() + "\\imagem_" + std::to_string(NowEpochMs()) + ".png";
+                    std::string out_file = GetPastedDirUtf8() + "\\imagem_" + std::to_string(NowEpochMs()) + ".png";
                     if (WriteFileAtomicUtf8(out_file, png_bytes.data(), png_bytes.size())) {
                         out_utf8_paths.push_back(out_file);
                         return true;
