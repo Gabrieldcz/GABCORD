@@ -21,6 +21,7 @@ struct VeloxServer::MusicBot {
         std::string target;       // link do YouTube ou "ytsearch1:..."
         std::string label;        // o que a pessoa digitou (até saber o título)
         std::string requested_by;
+        bool again = false;       // repetição (/repetir): não anuncia de novo no chat
     };
 
     uint64_t guild_id = 0;
@@ -36,9 +37,11 @@ struct VeloxServer::MusicBot {
     bool has_current = false;
     std::string current_title;
     std::string current_by; // quem pediu a música atual (card "Tocando agora")
+    uint32_t position_s = 0; // quanto já tocou da música atual
     bool paused = false;
     bool skip = false;
     bool stop = false;
+    bool repeat = false; // /repetir: a música atual volta a tocar quando acaba
     int volume_pct = 100;
     bool speaking = false;
 
@@ -192,6 +195,22 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
     const bool in_voice = session->info.voice_guild_id == gid && session->info.voice_channel_id != 0;
     const std::string who = session->info.username;
 
+    if (cmd.cmd == BotCmd::NowPlaying) {
+        std::string txt = "Nada tocando agora. Use /play <música>.";
+        if (bot) {
+            std::lock_guard<std::mutex> lk(bot->mtx);
+            if (bot->has_current) {
+                const std::string ss = std::to_string(bot->position_s % 60);
+                txt = (bot->paused ? "Pausado: " : "Tocando: ") +
+                      (bot->current_title.empty() ? std::string("(carregando...)") : bot->current_title) + "\nTempo: " +
+                      std::to_string(bot->position_s / 60) + (ss.size() < 2 ? ":0" : ":") + ss +
+                      "   Pedido por " + bot->current_by + "   Volume: " + std::to_string(bot->volume_pct) + "%";
+            }
+        }
+        reply(txt);
+        return;
+    }
+
     if (cmd.cmd == BotCmd::Queue) {
         if (!bot) { reply("A fila está vazia. Use /play <música>."); return; }
         std::string txt;
@@ -267,8 +286,6 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
             const size_t pos = bot->queue.size();
             if (bot->has_current) {
                 reply("Adicionado à fila (#" + std::to_string(pos) + "): " + tr.label);
-                // Já resolve no YouTube enquanto a atual toca: quando chegar a vez, começa na hora
-                if (bot->backend.prefetch) bot->backend.prefetch(tr.target);
             }
             bot->cv.notify_all();
             return;
@@ -329,8 +346,33 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
             else {
                 bot->skip = true;
                 bot->paused = false;
+                bot->repeat = false;
                 answer = "Pulando: " + (bot->current_title.empty() ? std::string("música atual") : bot->current_title);
             }
+            break;
+        case BotCmd::Repeat:
+            // Logo depois do /play a música ainda está na fila: vale para ela
+            if (!bot->has_current && bot->queue.empty() && !bot->repeat) answer = "Não tem nada tocando.";
+            else {
+                bot->repeat = !bot->repeat;
+                answer = bot->repeat ? "Vou repetir essa música até alguém usar /repetir ou /pular."
+                                     : "Não repito mais: depois dessa, segue a fila.";
+            }
+            break;
+        case BotCmd::Remove:
+            if (static_cast<size_t>(cmd.index) > bot->queue.size()) {
+                answer = bot->queue.empty() ? std::string("A fila está vazia.")
+                                            : "A fila só tem " + std::to_string(bot->queue.size()) + " música(s). Veja com /fila.";
+            } else {
+                const auto it = bot->queue.begin() + (cmd.index - 1);
+                answer = "Tirei da fila: " + it->label;
+                bot->queue.erase(it);
+            }
+            break;
+        case BotCmd::Clear:
+            answer = bot->queue.empty() ? std::string("A fila já está vazia.")
+                                        : "Fila limpa (" + std::to_string(bot->queue.size()) + " música(s)). A atual continua tocando.";
+            bot->queue.clear();
             break;
         case BotCmd::Stop:
             bot->stop = true;
@@ -417,6 +459,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
     bool announced = false;
     bool eof = false;
     uint64_t frames_sent = 0;
+    std::string prefetched; // última música mandada resolver antes da hora
     uint32_t seq = 1;
     bool speaking = false;
     auto now = Clock::now();
@@ -478,6 +521,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
                 bot->has_current = true;
                 bot->current_title.clear();
                 bot->current_by = next.requested_by;
+                bot->position_s = 0;
                 bot->paused = false;
                 paused = false;
                 got_next = true;
@@ -578,7 +622,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
                     bot->current_title = title;
                 }
                 announced = true;
-                BotPostChat(bot, "Tocando agora: " + title + "  (pedido por " + cur.requested_by + ")");
+                if (!cur.again) BotPostChat(bot, "Tocando agora: " + title + "  (pedido por " + cur.requested_by + ")");
                 BotBroadcastPeer(bot);
             }
         }
@@ -610,7 +654,18 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
             }
             fifo.erase(fifo.begin(), fifo.begin() + static_cast<std::ptrdiff_t>(kFrame) * 2);
 
-            const int enc_len = opus_encode_float(enc, pcm.data(), kFrame, opus_out, static_cast<opus_int32>(sizeof(opus_out)));
+            // Quem vai ouvir (ensurdecido não recebe nada, igual à voz das pessoas). Ninguém ouvindo agora: nem codifica
+            targets.clear();
+            {
+                const uint32_t now_ms = NowSteadyMs();
+                std::lock_guard<std::mutex> slk(sfu_mtx_);
+                for (const auto& r : sfu_routes_) {
+                    if (r.voice_channel_id != bot->voice_channel_id || r.deafened || !CanReceiveMedia(r, now_ms)) continue;
+                    targets.emplace_back(r.udp_ep, r.cipher);
+                }
+            }
+            const int enc_len = targets.empty() ? 0
+                : opus_encode_float(enc, pcm.data(), kFrame, opus_out, static_cast<opus_int32>(sizeof(opus_out)));
             if (enc_len > 0) {
                 UdpAudioPacketHeader hdr{};
                 hdr.type = UdpPacketType::VoiceAudio;
@@ -622,21 +677,31 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
                 hdr.timestamp_ms = NowSteadyMs();
                 const size_t pn = SerializeUdpAudioInto(hdr, opus_out, static_cast<size_t>(enc_len), pkt, sizeof(pkt));
                 if (pn > 0) {
-                    targets.clear();
-                    {
-                        std::lock_guard<std::mutex> slk(sfu_mtx_);
-                        for (const auto& r : sfu_routes_) {
-                            // Quem está ensurdecido não recebe nada (igual à voz das pessoas)
-                            if (!r.alive || !r.udp_ep.valid || r.deafened) continue;
-                            if (r.voice_channel_id == bot->voice_channel_id) targets.emplace_back(r.udp_ep, r.cipher);
-                        }
-                    }
                     for (const auto& [ep, c] : targets) SendSfuSealed(pkt, pn, ep, c);
                     stat_voice_pkts_.fetch_add(targets.size(), std::memory_order_relaxed);
                     stat_udp_bytes_.fetch_add(targets.size() * static_cast<uint64_t>(pn), std::memory_order_relaxed);
                 }
             }
             ++frames_sent;
+            if (frames_sent % 50 == 0) {
+                std::lock_guard<std::mutex> lk(bot->mtx);
+                bot->position_s = static_cast<uint32_t>(frames_sent / 50);
+            }
+            // Depois de 5 s tocando, resolve no YouTube SÓ a próxima da fila (quando chegar a vez, começa na hora).
+            // Antes cada /play resolvia na hora: ~12 s de CPU por música, disputando com a atual, e tudo jogado fora
+            // com um /parar ou /pular
+            if (frames_sent >= 250 && frames_sent % 50 == 0 && bot->backend.prefetch) {
+                std::string next_target;
+                {
+                    std::lock_guard<std::mutex> lk(bot->mtx);
+                    if (bot->repeat) next_target = cur.target;
+                    else if (!bot->queue.empty()) next_target = bot->queue.front().target;
+                }
+                if (!next_target.empty() && next_target != prefetched) {
+                    prefetched = next_target;
+                    bot->backend.prefetch(next_target);
+                }
+            }
             last_sent = Clock::now();
             next_tick += milliseconds(20);
             if (Clock::now() - next_tick > milliseconds(200)) next_tick = Clock::now();
@@ -653,6 +718,14 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
                 }
                 BotPostChat(bot, e);
                 Log("[Bot] Música sem áudio: " + cur.target);
+            }
+            // Só repete o que tocou de verdade (pelo menos 0,2 s): música com erro não vira laço
+            if (frames_sent >= 10) {
+                std::lock_guard<std::mutex> lk(bot->mtx);
+                if (bot->repeat && !bot->stop) {
+                    cur.again = true;
+                    bot->queue.push_front(cur);
+                }
             }
             end_track();
             continue;
@@ -675,7 +748,9 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
 
         // Ainda carregando (yt-dlp) ou buffer vazio por um instante
         if (speaking && Clock::now() - last_sent > milliseconds(400)) set_speaking(false);
-        std::this_thread::sleep_for(milliseconds(10));
+        // Enquanto o YouTube não responde (~12 s na VM) basta olhar 20 vezes por segundo: cada volta abre o arquivo do
+        // título e disputa a CPU com o próprio yt-dlp
+        std::this_thread::sleep_for(milliseconds(frames_sent == 0 ? 50 : 10));
     }
 
     if (src) src->Kill();

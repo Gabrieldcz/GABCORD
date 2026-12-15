@@ -87,6 +87,12 @@ public:
     std::string TlsPin() const { return tls_pin_; }
     // SÓ para os testes automatizados: permite sessões sem login (em produção fica sempre desligado)
     void SetAllowGuestsForTesting(bool allow) { allow_guests_for_testing_ = allow; }
+    // Apaga da pasta de arquivos os envios interrompidos (.part parado há 1 h) e, se known_ids vier, os .bin que nenhuma
+    // mensagem usa há mais de 7 dias. Só mexe em nomes gerados pelo servidor. Devolve quantos apagou
+    static size_t CleanupOrphanUploads(const std::string& dir_utf8, const std::unordered_set<std::string>* known_ids);
+    // Token do Supabase que nem vale a pena consultar: não tem o formato de um JWT ou já venceu (2 min de tolerância)
+    static bool IsHopelessSupabaseToken(const std::string& token, uint64_t now_ms);
+    void SetUdpSilenceForTesting(uint32_t ms) { udp_silence_ms_.store(ms); }
     ServerStats GetStats() const;
     size_t MediaBlobsBytes() const;
 
@@ -162,12 +168,18 @@ private:
         double rate_tokens = 400.0;  // balde de fichas (kRateBucketMax)
         uint32_t rate_last_ms = 0;
         uint32_t rate_warn_ms = 0;
+        double call_tokens = 240.0;  // balde separado das mensagens da call (kCallBucketMax)
+        uint32_t call_tokens_ms = 0;
         std::atomic<bool> update_blocked{false}; // versão antiga com atualização obrigatória: recebe o aviso e cai
         std::thread reader_thread;
         // Fila de saída com thread própria: um cliente com internet lenta só atrasa a si mesmo, nunca os outros
         std::mutex out_mtx;
         std::condition_variable out_cv;
-        std::deque<std::shared_ptr<const std::string>> out_q;
+        struct OutFrame {
+            std::shared_ptr<const std::string> wire;
+            bool state_sync = false;
+        };
+        std::deque<OutFrame> out_q;
         size_t out_bytes = 0;
         bool out_stop = false;
         bool out_busy = false; // escritor no meio de um envio
@@ -234,9 +246,17 @@ private:
         bool deafened = false;
         bool camera_on = false;
         bool camera_view = false;
+        uint32_t last_pli_ms[2] = {0, 0}; // último pedido de quadro-chave repassado a ela (0 = tela, 1 = câmera)
+        uint32_t last_udp_ms = 0; // último pacote UDP recebido desta pessoa (os apps mandam um ping por segundo)
     };
+    // Dá para mandar mídia? Sem nenhum pacote há 30 s o aparelho sumiu (dormiu, perdeu a rede) e o TCP ainda não caiu
+    bool CanReceiveMedia(const SfuPeerRoute& r, uint32_t now_ms) const {
+        return r.alive && r.udp_ep.valid && now_ms - r.last_udp_ms < udp_silence_ms_.load(std::memory_order_relaxed);
+    }
+    std::atomic<uint32_t> udp_silence_ms_{30000};
 
     void AcceptLoop();
+    void SaveLoop();
     void UdpLoop();
     void SyncSfuRoutesLocked();
     // Câmera: desliga a de quem saiu da call e avisa cada câmera ligada de quantos no canal estão vendo
@@ -257,6 +277,10 @@ private:
     void SendSfuSealed(const uint8_t* data, size_t len, const Endpoint& dst, const std::shared_ptr<UdpCipher>& cipher);
     void ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw);
     void HandleFileStreamConnection(TcpSocket& sock);
+    // Com gente na call, os downloads somados ficam em ~4 MB/s: a VM tem 50 Mbps e um arquivo grande engasgava a voz
+    void PaceDownload(size_t bytes);
+    std::mutex pace_mtx_;
+    std::chrono::steady_clock::time_point pace_next_{};
     void ClientLoop(std::shared_ptr<ClientSession> session);
 
     void HandleControlMessage(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg);
@@ -264,17 +288,24 @@ private:
     void HandleAuthRegister(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg);
     void HandleAuthResendCode(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg);
     void HandleAuthGoogle(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg);
+    void HandleAuthLogin(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg);
     void HandleDisconnect(const std::shared_ptr<ClientSession>& session);
 
     bool SendToClient(const std::shared_ptr<ClientSession>& session, const nlohmann::json& j);
     // Mesmo quadro já serializado para vários clientes (monta o JSON uma vez só)
     static std::shared_ptr<const std::string> MakeWireFrame(const nlohmann::json& j);
-    bool SendWireToClient(const std::shared_ptr<ClientSession>& session, const std::shared_ptr<const std::string>& wire);
+    bool SendWireToClient(const std::shared_ptr<ClientSession>& session, const std::shared_ptr<const std::string>& wire,
+                          bool is_state_sync = false);
     void SessionWriterLoop(std::shared_ptr<ClientSession> session);
     static void StopSessionWriter(ClientSession& s);
     static constexpr size_t kMaxSessionOutBytes = 32u * 1024u * 1024u; // acima disso o cliente está travado: desconecta
     void NotifyStreamerViewerCountLocked(uint32_t streamer_id);
-    void BroadcastStateSyncLocked();
+    // Tira a sessão da call (moderação, saída, outro aparelho, canal apagado): transmissão, quem assiste e contagem
+    void LeaveVoiceLocked(ClientSession& s);
+    // except_peer_id: quem acabou de receber o welcome já tem o estado atual (0 = manda para todos)
+    void BroadcastStateSyncLocked(uint32_t except_peer_id = 0);
+    void SendStateSyncNowLocked(uint32_t except_peer_id);
+    void FlushPendingStateSync(); // manda o state_sync adiado (chamado pela thread de manutenção)
     void BroadcastPeerUpdateLocked(const PeerInfo& peer);
     void BroadcastToGuildMembersLocked(uint64_t guild_id, const nlohmann::json& j, uint32_t exclude_peer_id = 0);
     bool UpsertGuildMemberLocked(StoredGuild& sg, const PeerInfo& info);
@@ -295,6 +326,10 @@ private:
     void SendFriendsSyncLocked(const std::shared_ptr<ClientSession>& session);
     void PushFriendsSyncForAccountLocked(uint64_t account_id);
     bool IsAccountOnlineLocked(uint64_t account_id) const;
+    // Sessão viva e com login (ou convidado nos testes): só ela recebe chat, lista de grupos e pessoas
+    bool ReceivesBroadcastsLocked(const ClientSession& s) const {
+        return s.alive.load() && (s.authenticated || allow_guests_for_testing_);
+    }
     bool IsAccountAppOwnerLocked(uint64_t account_id) const;
     bool IsAccountBannedLocked(const StoredGuild& sg, uint64_t account_id) const;
     std::string MakeUniqueHandleLocked(const std::string& base) const;
@@ -311,9 +346,15 @@ private:
     void DeleteStoredFilesForGuildLocked(uint64_t guild_id);
     void EvictOverflowMessagesLocked(uint64_t channel_id);
     void ReapRetiredWorkersLocked();
-    void LoadState();
+    static constexpr size_t kMaxChannelsPerGuild = 100;
+    // Transferências de arquivo pedidas e ainda não começadas (tira as vencidas antes de contar)
+    size_t CountPendingTransfersLocked(uint32_t peer_id, bool uploads);
+    static constexpr size_t kMaxPendingUploadsPerSession = 16;
+    static constexpr size_t kMaxPendingDownloadsPerSession = 32;
+    bool LoadState(); // true = carregou do arquivo (ou da cópia de segurança)
     bool ApplyStateJson(const nlohmann::json& root);
-    std::string BuildStateJsonStringLocked() const;
+    nlohmann::json BuildStateJsonLocked() const;
+    static std::string DumpStateJson(const nlohmann::json& root);
     // Pede a gravação do estado logo (feita fora da trava pela thread de manutenção)
     void SaveStateLocked();
     void SaveStateNowLocked(); // síncrona: subida e desligamento
@@ -324,6 +365,9 @@ private:
     void LoadAccounts();
     bool ApplyAccountsJson(const nlohmann::json& root);
     void SaveAccountsLocked();
+    void FlushAccountsIfNeeded();
+    std::string BuildAccountsJsonLocked();
+    bool WriteAccountsFileToDisk(const std::string& payload);
     void MarkGuildCloudDirtyLocked(uint64_t guild_id);
     void QueueCloudMessageDirtyLocked(uint64_t guild_id, uint64_t channel_id,
                                       const ChatMessage& msg, bool deleted = false);
@@ -391,6 +435,7 @@ private:
     SupabaseAuthResult VerifySupabaseTokenCached(const AuthServerConfig& cfg, const std::string& token);
     std::mutex sb_token_cache_mtx_;
     std::unordered_map<std::string, SbTokenCacheEntry> sb_token_cache_;
+    std::unordered_map<std::string, uint64_t> sb_refused_until_; // tokens que o Supabase acabou de recusar (1 min)
     std::string update_manifest_path_;
     // Cache do update.json (relido só quando o arquivo muda)
     nlohmann::json LoadUpdateManifest();
@@ -438,11 +483,18 @@ private:
 
     std::thread accept_thread_;
     std::thread pulse_thread_; // pulso de atividade no Supabase (o Stop espera)
+    std::atomic<bool> pulse_failed_{false};
+    std::atomic<uint32_t> sb_calls_{0}, sb_saved_{0}; // chamadas feitas e evitadas desde o último resumo no log
+    std::atomic<uint32_t> sb_last_profile_ms_{0}; // último perfil lido do banco do Supabase (0 = nunca)
     std::thread udp_thread_;
+    std::thread save_thread_; // grava o estado e as contas no disco
 
     mutable std::mutex state_mtx_;
     bool single_guild_mode_ = false;
     uint32_t next_peer_id_ = 1;
+    uint32_t last_state_sync_ms_ = 0;              // último state_sync mandado para todos
+    std::atomic<bool> state_sync_pending_{false};  // há um state_sync adiado (várias mudanças seguidas viram um só)
+    uint32_t state_sync_pending_except_ = 0;
     uint64_t next_account_id_ = 1;
     uint64_t next_guild_id_ = 1;
     uint64_t next_channel_id_ = 1;
@@ -471,8 +523,15 @@ private:
     // Persistência do estado fora do lock, com debounce
     std::mutex disk_io_mtx_;
     bool state_dirty_ = false;
+    bool accounts_dirty_ = false;             // contas mudaram: FlushAccountsIfNeeded grava
+    uint32_t last_accounts_fail_ms_ = 0;
     bool state_flush_asap_ = false;           // alguém pediu gravação "já" (SaveStateLocked)
     uint32_t state_dirty_since_ms_ = 0;
+    uint32_t state_flush_gap_ms_ = 1500;      // espera antes de gravar o chat; cresce quando a gravação fica cara
+    // O que está no disco agora (tamanho e hash): conteúdo igual não é gravado de novo. Protegidos por disk_io_mtx_
+    struct SavedFileMark { size_t size = 0; size_t hash = 0; };
+    SavedFileMark saved_state_, saved_accounts_;
+    static bool AlreadySaved(const SavedFileMark& mark, const std::string& path, const std::string& payload);
     uint32_t last_state_backup_ms_ = 0;       // protegido por disk_io_mtx_
     uint32_t last_accounts_backup_ms_ = 0;    // protegido por disk_io_mtx_
 

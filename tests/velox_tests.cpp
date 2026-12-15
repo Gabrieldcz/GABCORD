@@ -5111,6 +5111,10 @@ void TestMusicBotServer() {
         auto p = ParseBotCommand("/play never gonna give you up");
         CHECK(p.cmd == BotCmd::Play && p.arg == "never gonna give you up" && p.error.empty(),
               "Bot: /play <nome> reconhecido com o texto da busca");
+        CHECK(ParseBotCommand("/remover 3").index == 3 && !ParseBotCommand("/remover").error.empty() &&
+                  !ParseBotCommand("/remover abc").error.empty() && !ParseBotCommand("/remover 0").error.empty() &&
+                  ParseBotCommand("/limpar").cmd == BotCmd::Clear && ParseBotCommand("/np").cmd == BotCmd::NowPlaying,
+              "Bot: /remover, /limpar e /tocando reconhecidos");
         CHECK(ParseBotCommand("/PAUSE").cmd == BotCmd::Pause && ParseBotCommand("/continuar").cmd == BotCmd::Resume &&
               ParseBotCommand("/pular").cmd == BotCmd::Skip && ParseBotCommand("/parar").cmd == BotCmd::Stop &&
               ParseBotCommand("/fila").cmd == BotCmd::Queue && ParseBotCommand("/ajuda").cmd == BotCmd::Help &&
@@ -5179,6 +5183,12 @@ void TestMusicBotServer() {
         return MakeSineBotSource(440.0, 0.5f, dur, "Seno de teste 440 Hz");
     };
     be.idle_timeout_ms = 1500;
+    std::mutex pre_mtx;
+    std::vector<std::string> prefetched;
+    be.prefetch = [&](const std::string& t) {
+        std::lock_guard<std::mutex> lk(pre_mtx);
+        prefetched.push_back(t);
+    };
     server.SetMusicBotBackend(be);
     CHECK(server.Start(0, st_file, "BotTest"), "Bot: servidor de teste sobe");
     Endpoint srv;
@@ -5294,6 +5304,26 @@ void TestMusicBotServer() {
     CHECK(a.WaitBotChat("Adicionado à fila (#1)", 3000), "Bot: /play com música tocando entra na fila");
     say(a, "/fila");
     CHECK(a.WaitBotChat("segunda musica", 3000), "Bot: /fila mostra a música esperando");
+    std::string np;
+    say(c, "/tocando");
+    CHECK(a.WaitBotChat("Tempo: 0:0", 3000, &np) && np.find("Tempo: 0:00") == std::string::npos &&
+              np.find("Seno de teste 440 Hz") != std::string::npos && np.find("Pedido por Ana") != std::string::npos,
+          "Bot: /tocando mostra a música, o tempo e quem pediu (de qualquer canal)");
+    say(a, "/play terceira musica");
+    say(a, "/play quarta musica");
+    CHECK(a.WaitBotChat("Adicionado à fila (#3)", 3000), "Bot: mais duas músicas na fila");
+    std::this_thread::sleep_for(std::chrono::milliseconds(4000));
+    {
+        std::lock_guard<std::mutex> lk(pre_mtx);
+        CHECK(prefetched.size() == 1 && prefetched[0] == "ytsearch1:segunda musica",
+              "Bot: só a próxima da fila é resolvida antes da hora (não a fila inteira)");
+    }
+    say(a, "/remover 2");
+    CHECK(a.WaitBotChat("Tirei da fila: terceira musica", 3000), "Bot: /remover tira a música certa");
+    say(a, "/remover 9");
+    CHECK(a.WaitBotChat("A fila só tem 2", 3000), "Bot: /remover com número que não existe explica");
+    say(a, "/limpar");
+    CHECK(a.WaitBotChat("Fila limpa (2", 3000) && server.ActiveMusicBotCount() == 1, "Bot: /limpar esvazia a fila e a atual segue");
 
     a.DropBacklog();
     say(a, "/parar");
@@ -5311,6 +5341,21 @@ void TestMusicBotServer() {
     const bool idle_left = a.WaitBotChat("A fila acabou", 6000);
     for (int i = 0; i < 40 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     CHECK(idle_left && server.ActiveMusicBotCount() == 0, "Bot: sai sozinho quando a fila acaba e fica ocioso");
+
+    // /repetir: a mesma música volta sozinha, sem anunciar de novo, até desligar
+    a.DropBacklog();
+    const int opens_before = opens.load();
+    say(a, "/play musica curta");
+    say(a, "/repetir");
+    const bool rep_on = a.WaitBotChat("Vou repetir", 3000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+    const int replays = opens.load() - opens_before;
+    say(a, "/repetir");
+    const bool rep_off = a.WaitBotChat("Não repito mais", 3000) && a.WaitBotChat("A fila acabou", 6000);
+    int announces = 0;
+    while (a.WaitBotChat("Tocando agora", 0)) ++announces;
+    CHECK(rep_on && replays >= 3 && rep_off && announces == 1, "Bot: /repetir toca de novo sem encher o chat e desliga");
+    for (int i = 0; i < 40 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     // Fonte que falha: mensagem amigável no chat
     a.DropBacklog();
@@ -6061,6 +6106,881 @@ void TestRecursosServidor() {
     std::remove((st_file + ".accounts.json").c_str());
 }
 
+// ---------------------------------------------------------------------------------------------
+// Revisão 2 do servidor: sessão sem login, limites contra cliente malicioso, moderação e estado (--server-rev2-only)
+// ---------------------------------------------------------------------------------------------
+void TestServerRev2() {
+    std::printf("\n=== Revisão 2 do servidor (sem login, limites, moderação, estado) ===\n");
+    WinsockGuard wsa;
+    const std::string st_file = "velox_test_rev2_state.json";
+    const std::string outbox = "velox_test_rev2_outbox.json";
+    auto cleanup = [&]() {
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(".", ec)) {
+            const std::string n = e.path().filename().string();
+            if (n.rfind(st_file, 0) == 0) std::filesystem::remove_all(e.path(), ec);
+        }
+        std::remove(outbox.c_str());
+    };
+    cleanup();
+
+    AuthServerConfig acfg{};
+    acfg.owner_email = "dono@rev2.test";
+    acfg.dev_local_outbox_path = outbox;
+    {
+        VeloxServer server;
+        server.SetAuthConfig(acfg);
+        CHECK(server.Start(0, st_file, "Rev2Hub"), "Rev2: servidor de teste sobe");
+        AudioTestClient own, b, c;
+        uint64_t own_aid = 0, b_aid = 0, c_aid = 0;
+        const bool reg = RegisterAudioTestAccount(own, server.TcpPort(), outbox, "dono@rev2.test", "dono_rev2", "Dono", own_aid) &&
+                         RegisterAudioTestAccount(b, server.TcpPort(), outbox, "bia@rev2.test", "bia_rev2", "Bia", b_aid) &&
+                         RegisterAudioTestAccount(c, server.TcpPort(), outbox, "caio@rev2.test", "caio_rev2", "Caio", c_aid);
+        CHECK(reg, "Rev2: três contas registradas");
+        uint64_t gid = 0, tcid = 0, vcid = 0;
+        for (const auto& g : own.welcome.value("guilds", nlohmann::json::array())) {
+            const GuildInfo gi = g.get<GuildInfo>();
+            gid = gi.id;
+            for (const auto& ch : gi.channels) {
+                if (ch.type == ChannelType::Text && tcid == 0) tcid = ch.id;
+                if (ch.type == ChannelType::Voice && vcid == 0) vcid = ch.id;
+            }
+            break;
+        }
+        CHECK(gid != 0 && tcid != 0 && vcid != 0, "Rev2: grupo, canal de texto e de voz encontrados");
+        auto chat_with = [](const std::string& txt) {
+            return [txt](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "chat_message" && m.contains("message") &&
+                       m["message"].value("content", std::string{}) == txt;
+            };
+        };
+
+        // 1. Conexão TLS sem login (calada ou com hello sem sessão) não recebe chat, grupos nem pessoas
+        {
+            AudioTestClient mudo, sem_login;
+            const bool c1 = ConnectTls(mudo.tcp, "127.0.0.1", server.TcpPort(), 2000);
+            const bool c2 = ConnectTls(sem_login.tcp, "127.0.0.1", server.TcpPort(), 2000);
+            sem_login.tcp.SendJsonFrame({{"type", "hello"}, {"username", "Intruso"}, {"app_version", kGabcordVersion}});
+            const bool expirou = sem_login.WaitType("auth_result", 3000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            own.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "segredo"}});
+            CHECK(b.WaitFor(chat_with("segredo"), 3000), "Rev2: membro logado recebe a mensagem");
+            auto leaked = [](const nlohmann::json& m) {
+                const std::string t = m.value("type", std::string{});
+                return t == "chat_message" || t == "state_sync" || t == "peer_update" || t == "welcome";
+            };
+            CHECK(c1 && c2 && expirou && !mudo.WaitFor(leaked, 600) && !sem_login.WaitFor(leaked, 300),
+                  "Rev2: conexão sem login não recebe chat, lista de grupos nem de pessoas");
+            // ...e também não aparece como "JogadorN" na lista de pessoas de quem está logado
+            own.DropBacklog();
+            own.tcp.SendJsonFrame({{"type", "create_channel"}, {"guild_id", gid}, {"name", "rev2-extra"}});
+            nlohmann::json ss;
+            bool only_logged = own.WaitType("state_sync", 3000, &ss) && ss.contains("peers");
+            if (only_logged) {
+                for (const auto& p : ss["peers"]) {
+                    if (!IsBotPeerId(p.value("id", 0u)) && p.value("account_id", uint64_t{0}) == 0) only_logged = false;
+                }
+            }
+            CHECK(only_logged, "Rev2: conexão sem login não aparece na lista de pessoas");
+            // A saída de quem nunca logou não dispara state_sync para todo mundo
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            while (own.WaitType("state_sync", 100)) {}
+            own.DropBacklog();
+            mudo.tcp.Close();
+            sem_login.tcp.Close();
+            CHECK(!own.WaitType("state_sync", 700), "Rev2: queda de conexão sem login não manda state_sync para todos");
+        }
+
+        // 2. Login em loop (senha errada) esbarra no limite de pedidos da conexão
+        {
+            AudioTestClient brute;
+            bool ok = ConnectTls(brute.tcp, "127.0.0.1", server.TcpPort(), 2000);
+            for (int i = 0; ok && i < 40; ++i) {
+                brute.tcp.SendJsonFrame({{"type", "auth_login"}, {"email", "bia@rev2.test"}, {"password", "chute" + std::to_string(i)}});
+            }
+            const bool calma = ok && brute.WaitFor([](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "error" &&
+                       m.value("message", std::string{}).find("rápido demais") != std::string::npos;
+            }, 8000);
+            CHECK(calma, "Rev2: tentativas de login em loop são barradas pelo limite de pedidos");
+        }
+
+        // 3. A senha (PBKDF2) é conferida fora da trava geral: logins errados em sequência não seguram o chat
+        {
+            std::string h;
+            const auto t0 = std::chrono::steady_clock::now();
+            HashPasswordPbkdf2("medindo", h);
+            const double pbkdf2_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            AudioTestClient brute;
+            bool ok = ConnectTls(brute.tcp, "127.0.0.1", server.TcpPort(), 2000);
+            for (int i = 0; ok && i < 12; ++i) {
+                brute.tcp.SendJsonFrame({{"type", "auth_login"}, {"email", "bia@rev2.test"}, {"password", "x" + std::to_string(i)}});
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(std::max(5.0, pbkdf2_ms))));
+            b.DropBacklog();
+            const auto t1 = std::chrono::steady_clock::now();
+            own.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "sem travar"}});
+            const bool got = b.WaitFor(chat_with("sem travar"), 5000);
+            const double chat_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+            std::printf("  PBKDF2 %.0f ms; chat durante 12 logins errados: %.0f ms\n", pbkdf2_ms, chat_ms);
+            CHECK(ok && got && chat_ms < std::max(150.0, 4.0 * pbkdf2_ms),
+                  "Rev2: logins errados em sequência não travam o chat dos outros");
+            int answers = 0;
+            while (brute.WaitType("auth_result", 3000)) if (++answers == 12) break;
+            CHECK(answers == 12, "Rev2: cada login errado recebe a resposta \"senha inválida\"");
+        }
+
+        auto peer_upd_of = [](uint32_t pid) {
+            return [pid](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "peer_update" && m.contains("peer") && m["peer"].value("id", 0u) == pid;
+            };
+        };
+
+        // 4. voice_state repetido não vira peer_update para todo mundo; mudança de verdade vira
+        {
+            own.DropBacklog();
+            for (int i = 0; i < 6; ++i) {
+                b.tcp.SendJsonFrame({{"type", "voice_state"}, {"muted", true}, {"deafened", false}, {"speaking", false}});
+            }
+            int ups = 0;
+            while (own.WaitFor(peer_upd_of(b.pid), 500)) ++ups;
+            b.tcp.SendJsonFrame({{"type", "voice_state"}, {"muted", false}, {"deafened", false}, {"speaking", false}});
+            const bool changed = own.WaitFor(peer_upd_of(b.pid), 2000);
+            CHECK(ups == 1 && changed, "Rev2: voice_state repetido não é retransmitido; mudança é");
+        }
+
+        // 5. set_presence repetido idem
+        {
+            own.DropBacklog();
+            for (int i = 0; i < 6; ++i) b.tcp.SendJsonFrame({{"type", "set_presence"}, {"presence", 1}});
+            int ups = 0;
+            while (own.WaitFor(peer_upd_of(b.pid), 500)) ++ups;
+            b.tcp.SendJsonFrame({{"type", "set_presence"}, {"presence", 0}});
+            const bool back = own.WaitFor(peer_upd_of(b.pid), 2000);
+            CHECK(ups == 1 && back, "Rev2: set_presence repetido não é retransmitido; mudança é");
+        }
+
+        // 6. Pedidos de envio sem enviar nada: no máximo 16 reservados por sessão
+        {
+            b.DropBacklog();
+            for (int i = 0; i < 20; ++i) {
+                b.tcp.SendJsonFrame({{"type", "file_upload_init"}, {"client_req_id", "up" + std::to_string(i)}, {"guild_id", gid},
+                                     {"channel_id", tcid}, {"filename", "a.bin"}, {"size_bytes", 1000},
+                                     {"mime_type", "application/octet-stream"}, {"caption", ""}});
+            }
+            int oks = 0, refused = 0;
+            nlohmann::json r;
+            while (oks + refused < 20 && b.WaitType("file_upload_ready", 3000, &r)) {
+                if (r.value("ok", false)) ++oks;
+                else if (r.value("error", std::string{}).find("em andamento") != std::string::npos) ++refused;
+            }
+            CHECK(oks == 16 && refused == 4, "Rev2: no máximo 16 envios de arquivo pendentes por sessão");
+        }
+
+        // 7. Pedido de quadro-chave só de quem está assistindo a transmissão
+        {
+            b.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+            b.tcp.SendJsonFrame({{"type", "start_stream"}});
+            CHECK(own.WaitFor([&](const nlohmann::json& m) {
+                      return peer_upd_of(b.pid)(m) && m["peer"].value("streaming", false);
+                  }, 3000),
+                  "Rev2: Bia começa a transmitir");
+            b.DropBacklog();
+            c.tcp.SendJsonFrame({{"type", "request_keyframe"}, {"streamer_id", b.pid}});
+            c.tcp.SendJsonFrame({{"type", "stream_codec_fallback"}, {"streamer_id", b.pid}, {"codec", 0}});
+            const bool leaked = b.WaitFor([](const nlohmann::json& m) {
+                const std::string t = m.value("type", std::string{});
+                return t == "keyframe_requested" || t == "stream_codec_fallback";
+            }, 600);
+            own.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", b.pid}});
+            const bool on_watch = b.WaitType("keyframe_requested", 2000);
+            own.tcp.SendJsonFrame({{"type", "request_keyframe"}, {"streamer_id", b.pid}});
+            const bool on_request = b.WaitType("keyframe_requested", 2000);
+            CHECK(!leaked && on_watch && on_request, "Rev2: só quem assiste pede quadro-chave ou troca de codec ao streamer");
+            // 8. Quem assistia e foi tirado da call por um moderador sai da contagem de espectadores do streamer
+            c.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+            c.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", b.pid}});
+            const bool two = b.WaitFor([](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "stream_viewers" && m.value("count", 0u) == 2;
+            }, 3000);
+            own.tcp.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", gid}, {"target_peer_id", c.pid},
+                                   {"target_account_id", c_aid}, {"action", "kick_voice"}});
+            const bool one = b.WaitFor([](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "stream_viewers" && m.value("count", 99u) == 1;
+            }, 3000);
+            CHECK(two && one, "Rev2: espectador tirado da call pelo moderador sai da contagem do streamer");
+            c.tcp.SendJsonFrame({{"type", "leave_voice"}});
+            c.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", 0}});
+            own.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", 0}});
+            b.tcp.SendJsonFrame({{"type", "stop_stream"}});
+            b.tcp.SendJsonFrame({{"type", "leave_voice"}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
+
+        // 9. Com conexões chegando sem parar, o estado continua sendo gravado no disco
+        {
+            std::atomic<bool> flood{true};
+            std::atomic<int> conns{0};
+            const uint16_t port = server.TcpPort();
+            std::thread th([&] {
+                while (flood.load()) {
+                    TcpSocket t;
+                    if (t.Connect("127.0.0.1", port, 500)) conns.fetch_add(1);
+                    t.Close();
+                }
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            own.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "gravado na enxurrada"}});
+            bool saved = false;
+            for (int i = 0; i < 40 && !saved; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                std::ifstream f(st_file, std::ios::binary);
+                const std::string body((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                saved = body.find("gravado na enxurrada") != std::string::npos;
+            }
+            flood.store(false);
+            th.join();
+            std::printf("  %d conexões durante o teste de gravação\n", conns.load());
+            CHECK(saved, "Rev2: estado é gravado mesmo com conexões chegando sem parar");
+        }
+
+        // 10. Histórico grande em loop esbarra no limite de pedidos (página cheia custa mais que página vazia)
+        {
+            for (int i = 0; i < 150; ++i) {
+                AudioTestClient& who = (i % 2 == 0) ? own : b;
+                who.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid},
+                                       {"content", "historico " + std::to_string(i)}});
+            }
+            CHECK(c.WaitFor(chat_with("historico 149"), 5000), "Rev2: 150 mensagens no canal");
+            c.DropBacklog();
+            for (int i = 0; i < 250; ++i) {
+                c.tcp.SendJsonFrame({{"type", "fetch_history"}, {"guild_id", gid}, {"channel_id", tcid}, {"all", true}});
+            }
+            const bool calma = c.WaitFor([](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "error" &&
+                       m.value("message", std::string{}).find("rápido demais") != std::string::npos;
+            }, 8000);
+            CHECK(calma, "Rev2: pedir o histórico inteiro em loop é barrado pelo limite de pedidos");
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            c.DropBacklog();
+            c.tcp.SendJsonFrame({{"type", "fetch_history"}, {"guild_id", gid}, {"channel_id", tcid}, {"limit", 5}});
+            nlohmann::json h;
+            CHECK(c.WaitType("chat_history", 3000, &h) && h["messages"].size() == 5,
+                  "Rev2: página pequena do histórico continua saindo logo depois");
+        }
+
+        // 11. Imagem de perfil grande pedida em loop também esbarra no limite (custo pelo tamanho)
+        {
+            std::string raw(1024u * 1024u, '\0');
+            uint32_t x = 12345;
+            for (auto& ch : raw) { x = x * 1664525u + 1013904223u; ch = static_cast<char>(x >> 24); }
+            const std::string b64 = SoundClipBase64Encode(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+            uint64_t hv = 14695981039346656037ULL;
+            for (unsigned char ch : raw) { hv ^= ch; hv *= 1099511628211ULL; }
+            char hash[24];
+            std::snprintf(hash, sizeof(hash), "%016llx", static_cast<unsigned long long>(hv));
+            own.tcp.SendJsonFrame({{"type", "set_profile_media"}, {"kind", "avatar"}, {"hash", hash}, {"data_b64", b64}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(2500)); // balde do Caio volta a encher
+            c.DropBacklog();
+            bool calma = false;
+            int served = 0;
+            for (int i = 0; i < 100 && !calma; ++i) {
+                c.tcp.SendJsonFrame({{"type", "get_peer_media"}, {"hash", hash}});
+                nlohmann::json r;
+                if (!c.WaitFor([](const nlohmann::json& m) {
+                        const std::string t = m.value("type", std::string{});
+                        return t == "peer_media" || (t == "error" && m.value("message", std::string{}).find("rápido demais") != std::string::npos);
+                    }, 3000, &r)) break;
+                if (r.value("type", std::string{}) == "error") calma = true;
+                else if (r.value("data_b64", std::string{}).size() == b64.size()) ++served;
+            }
+            std::printf("  imagem de 1 MB servida %d vez(es) antes do limite\n", served);
+            CHECK(served >= 5 && calma, "Rev2: imagem grande pedida em loop é barrada pelo limite (custo pelo tamanho)");
+        }
+
+        // 13. Cargo só para membro do grupo (conta inventada não entra na lista de cargos)
+        {
+            uint64_t role_id = 0;
+            for (const auto& g : own.welcome["guilds"]) {
+                if (g.value("id", uint64_t{0}) != gid) continue;
+                for (const auto& r : g["roles"]) {
+                    if (!r.value("is_default", false)) { role_id = r.value("id", uint64_t{0}); break; }
+                }
+            }
+            own.DropBacklog();
+            own.tcp.SendJsonFrame({{"type", "assign_role"}, {"guild_id", gid}, {"target_account_id", 987654321ULL},
+                                   {"role_id", role_id}, {"assign", true}});
+            const bool denied = own.WaitFor([](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "error" &&
+                       m.value("message", std::string{}).find("não é membro") != std::string::npos;
+            }, 2000);
+            own.tcp.SendJsonFrame({{"type", "assign_role"}, {"guild_id", gid}, {"target_account_id", b_aid},
+                                   {"role_id", role_id}, {"assign", true}});
+            nlohmann::json ss;
+            bool member_ok = false, ghost = true;
+            if (own.WaitType("state_sync", 2000, &ss)) {
+                for (const auto& g : ss["guilds"]) {
+                    if (g.value("id", uint64_t{0}) != gid) continue;
+                    ghost = false;
+                    for (const auto& mr : g["member_roles"]) {
+                        if (mr.value("account_id", uint64_t{0}) == 987654321ULL) ghost = true;
+                        if (mr.value("account_id", uint64_t{0}) == b_aid) member_ok = true;
+                    }
+                }
+            }
+            CHECK(role_id != 0 && denied && member_ok && !ghost, "Rev2: cargo só é dado a quem é membro do grupo");
+        }
+
+        // 14. Sem permissão de mandar mensagens, também não edita as antigas
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2500)); // balde do Caio volta a encher (passo 11)
+            c.DropBacklog();
+            c.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "msg do caio"}});
+            nlohmann::json cm;
+            const bool sent = c.WaitFor(chat_with("msg do caio"), 3000, &cm);
+            const uint64_t mid = sent ? cm["message"].value("id", uint64_t{0}) : 0;
+            uint64_t everyone_id = 0;
+            uint32_t everyone_perms = 0;
+            for (const auto& g : own.welcome["guilds"]) {
+                if (g.value("id", uint64_t{0}) != gid) continue;
+                for (const auto& r : g["roles"]) {
+                    if (r.value("is_default", false)) {
+                        everyone_id = r.value("id", uint64_t{0});
+                        everyone_perms = r.value("permissions", 0u);
+                    }
+                }
+            }
+            own.tcp.SendJsonFrame({{"type", "update_role"}, {"guild_id", gid}, {"role_id", everyone_id},
+                                   {"permissions", everyone_perms & ~static_cast<uint32_t>(Perm_SendMessages)}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            c.DropBacklog();
+            c.tcp.SendJsonFrame({{"type", "edit_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"message_id", mid},
+                                 {"content", "editada silenciado"}});
+            const bool denied = c.WaitFor([](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "error" &&
+                       m.value("message", std::string{}).find("editar mensagens") != std::string::npos;
+            }, 2000);
+            own.tcp.SendJsonFrame({{"type", "update_role"}, {"guild_id", gid}, {"role_id", everyone_id}, {"permissions", everyone_perms}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            c.DropBacklog();
+            c.tcp.SendJsonFrame({{"type", "edit_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"message_id", mid},
+                                 {"content", "editada liberado"}});
+            const bool edited = c.WaitFor([](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "message_updated" &&
+                       m["message"].value("content", std::string{}) == "editada liberado";
+            }, 2000);
+            CHECK(mid != 0 && everyone_id != 0 && denied && edited, "Rev2: silenciado pelo cargo não edita mensagens antigas");
+        }
+
+        // 15. Teto de canais por grupo
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+            for (int i = 0; i < 110; ++i) {
+                own.tcp.SendJsonFrame({{"type", "create_channel"}, {"guild_id", gid}, {"name", "c" + std::to_string(i)}});
+                std::this_thread::sleep_for(std::chrono::milliseconds(80)); // abaixo do limite de pedidos
+            }
+            const bool capped = own.WaitFor([](const nlohmann::json& x) {
+                return x.value("type", std::string{}) == "error" &&
+                       x.value("message", std::string{}).find("canais por grupo") != std::string::npos;
+            }, 5000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            own.DropBacklog();
+            own.tcp.SendJsonFrame({{"type", "create_role"}, {"guild_id", gid}, {"name", "conta-canais"}});
+            nlohmann::json ss;
+            size_t nch = 0;
+            if (own.WaitType("state_sync", 3000, &ss)) {
+                for (const auto& g : ss["guilds"]) if (g.value("id", uint64_t{0}) == gid) nch = g["channels"].size();
+            }
+            CHECK(capped && nch == 100, "Rev2: no máximo 100 canais por grupo");
+        }
+
+        // 12. Arquivo enviado por quem já fechou o app (ou reconectou) sai com o nome certo, não "Jogador"
+        {
+            AudioTestClient d;
+            uint64_t d_aid = 0;
+            const bool d_ok = RegisterAudioTestAccount(d, server.TcpPort(), outbox, "dani@rev2.test", "dani_rev2", "Dani", d_aid);
+            d.tcp.SendJsonFrame({{"type", "file_upload_init"}, {"client_req_id", "dani1"}, {"guild_id", gid},
+                                 {"channel_id", tcid}, {"filename", "nota.txt"}, {"size_bytes", 5},
+                                 {"mime_type", "text/plain"}, {"caption", "do celular"}});
+            nlohmann::json ready;
+            const bool got_ready = d.WaitType("file_upload_ready", 3000, &ready) && ready.value("ok", false);
+            d.tcp.Close(); // fechou o app antes de o arquivo subir
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            bool acked = false;
+            if (got_ready) {
+                TcpSocket fs;
+                if (ConnectTls(fs, "127.0.0.1", server.TcpPort(), 2000)) {
+                    uint8_t hdr[72]{};
+                    const uint32_t magic = kTcpFileMagic;
+                    std::memcpy(hdr, &magic, 4);
+                    hdr[4] = 1;
+                    const std::string tok = ready.value("transfer_token", std::string{});
+                    std::memcpy(hdr + 8, tok.data(), std::min<size_t>(64, tok.size()));
+                    uint8_t ack[65]{};
+                    acked = fs.SendAll(hdr, sizeof(hdr)) && fs.SendAll("oi!!!", 5) && fs.RecvExact(ack, sizeof(ack), 5000) && ack[0] == 1;
+                }
+            }
+            nlohmann::json fm;
+            const bool seen = own.WaitFor([](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "chat_message" && m.contains("message") &&
+                       m["message"].value("content", std::string{}) == "do celular";
+            }, 3000, &fm);
+            const std::string author = seen ? fm["message"].value("author_name", std::string{}) : "";
+            if (author != "Dani") std::printf("    (autor do arquivo: \"%s\")\n", author.c_str());
+            CHECK(d_ok && got_ready && acked && seen && author == "Dani",
+                  "Rev2: arquivo de quem saiu no meio do envio aparece com o nome da conta");
+        }
+
+        server.Stop();
+    }
+    cleanup();
+}
+
+// Servidor leve: memória, CPU, banda, disco e chamadas ao Supabase na VM Micro (--server-leve-only)
+
+void TestServerLeveza() {
+    std::printf("\n=== Servidor leve (memória, CPU, banda e disco) ===\n");
+    WinsockGuard wsa;
+    const std::string st_file = "velox_test_leve_state.json";
+    auto cleanup = [&]() {
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(".", ec)) {
+            const std::string n = e.path().filename().string();
+            if (n.rfind(st_file, 0) == 0) std::filesystem::remove_all(e.path(), ec);
+        }
+    };
+    cleanup();
+    {
+        VeloxServer server;
+        server.SetAllowGuestsForTesting(true);
+        server.SetSingleGuildMode(true);
+        CHECK(server.Start(0, st_file, "LeveHub"), "Leve: servidor de teste sobe");
+        AudioTestClient a, b;
+        CHECK(ConnectAudioTestClient(a, server.TcpPort(), "Ana") && ConnectAudioTestClient(b, server.TcpPort(), "Beto"),
+              "Leve: dois clientes conectados");
+        uint64_t gid = 0, tcid = 0, vcid = 0;
+        for (const auto& g : a.welcome.value("guilds", nlohmann::json::array())) {
+            const GuildInfo gi = g.get<GuildInfo>();
+            gid = gi.id;
+            for (const auto& ch : gi.channels) {
+                if (ch.type == ChannelType::Text && tcid == 0) tcid = ch.id;
+                if (ch.type == ChannelType::Voice && vcid == 0) vcid = ch.id;
+            }
+            break;
+        }
+        CHECK(gid != 0 && tcid != 0 && vcid != 0, "Leve: grupo, canal de texto e de voz encontrados");
+        auto chat_with = [](const std::string& txt) {
+            return [txt](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "chat_message" && m.contains("message") &&
+                       m["message"].value("content", std::string{}) == txt;
+            };
+        };
+
+        // 1. Servidor dedicado não junta mensagens na fila da nuvem (só o app do PC esvazia essa fila)
+        {
+            a.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "fila"}});
+            CHECK(b.WaitFor(chat_with("fila"), 3000) && !server.HasDirtyCloudWork(),
+                  "Leve: servidor dedicado não guarda fila da nuvem que ninguém esvazia");
+        }
+
+        // 2. Quem acabou de entrar já recebeu tudo no welcome: o state_sync vai só para os outros
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            b.WaitType("nada", 100);
+            b.DropBacklog();
+            AudioTestClient n;
+            CHECK(ConnectAudioTestClient(n, server.TcpPort(), "Novata"), "Leve: terceira pessoa conecta");
+            const bool others = b.WaitType("state_sync", 2000);
+            const bool self_dup = n.WaitType("state_sync", 400);
+            CHECK(others && !self_dup, "Leve: welcome não é seguido de um state_sync repetido para a mesma pessoa");
+        }
+
+        // 3. Várias mudanças seguidas viram poucos state_sync, e o último traz tudo
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            b.WaitType("nada", 100);
+            b.DropBacklog();
+            for (int i = 0; i < 12; ++i) {
+                a.tcp.SendJsonFrame({{"type", "create_channel"}, {"guild_id", gid}, {"name", "rajada" + std::to_string(i)}});
+            }
+            int syncs = 0;
+            bool last_full = false;
+            nlohmann::json ss;
+            while (b.WaitType("state_sync", 700, &ss)) {
+                ++syncs;
+                last_full = ss.dump().find("rajada11") != std::string::npos;
+            }
+            CHECK(syncs >= 1 && syncs <= 4 && last_full, "Leve: rajada de mudanças vira poucos state_sync e o último está completo");
+        }
+
+        // 4. Internet lenta (~180 KB/s) recebendo uma imagem grande: não cai no meio e não atrasa os outros
+        {
+            AudioTestClient lento;
+            CHECK(ConnectAudioTestClient(lento, server.TcpPort(), "Lento"), "Leve: cliente lento conecta");
+            std::string raw(1300u * 1024u, '\0');
+            uint32_t x = 777;
+            for (auto& ch : raw) { x = x * 1664525u + 1013904223u; ch = static_cast<char>(x >> 24); }
+            const std::string b64 = SoundClipBase64Encode(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+            uint64_t hv = 14695981039346656037ULL;
+            for (unsigned char ch : raw) { hv ^= ch; hv *= 1099511628211ULL; }
+            char hash[24];
+            std::snprintf(hash, sizeof(hash), "%016llx", static_cast<unsigned long long>(hv));
+            a.tcp.SendJsonFrame({{"type", "set_profile_media"}, {"kind", "avatar"}, {"hash", hash}, {"data_b64", b64}});
+            CHECK(lento.WaitFor([&](const nlohmann::json& m) {
+                      return m.value("type", std::string{}) == "peer_update" && m["peer"].value("avatar_hash", std::string{}) == hash;
+                  }, 4000), "Leve: imagem de perfil aceita");
+            lento.tcp.SendJsonFrame({{"type", "get_peer_media"}, {"hash", hash}});
+            b.DropBacklog();
+            // Enquanto a imagem ocupa a fila dele, 5 mudanças no grupo: só a última precisa chegar
+            for (int i = 0; i < 5; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                a.tcp.SendJsonFrame({{"type", "create_channel"}, {"guild_id", gid}, {"name", "lento" + std::to_string(i)}});
+            }
+            b.WaitFor([](const nlohmann::json& m) { return m.dump().find("lento4") != std::string::npos; }, 2000);
+            const auto t0 = std::chrono::steady_clock::now();
+            uint32_t hdr[2]{};
+            bool ok = lento.tcp.RecvExact(hdr, sizeof(hdr), 5000);
+            std::string body(ok ? hdr[1] : 0, '\0');
+            size_t got = 0;
+            bool others_ok = false;
+            while (ok && got < body.size()) {
+                const size_t want = std::min<size_t>(18u * 1024u, body.size() - got);
+                ok = lento.tcp.RecvExact(body.data() + got, want, 5000);
+                got += want;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                if (!others_ok && got > 300u * 1024u) {
+                    a.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "rapido"}});
+                    others_ok = b.WaitFor(chat_with("rapido"), 500);
+                }
+            }
+            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("    imagem de %zu KB recebida devagar em %.1f s\n", body.size() / 1024u, secs);
+            CHECK(ok && secs > 5.5 && body.find(b64) != std::string::npos,
+                  "Leve: cliente lento recebe a imagem inteira sem cair (mais de 5 s num quadro só)");
+            CHECK(others_ok, "Leve: cliente lento não atrasa o chat dos outros");
+            int syncs = 0;
+            bool last_ok = false;
+            nlohmann::json ss;
+            while (ok && lento.WaitType("state_sync", 700, &ss)) {
+                ++syncs;
+                last_ok = ss.dump().find("lento4") != std::string::npos;
+            }
+            CHECK(syncs == 1 && last_ok, "Leve: fila de cliente lento guarda só o state_sync mais novo");
+        }
+
+        // 5. Aparelho que sumiu (nenhum pacote UDP há tempo demais) para de receber voz; volta no primeiro ping
+        {
+            Endpoint srv;
+            ResolveEndpoint("127.0.0.1", server.UdpPort(), srv, AF_UNSPEC);
+            a.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+            b.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            CHECK(UdpHelloBind(a, srv) && UdpHelloBind(b, srv), "Leve: UDP dos dois ligado");
+            uint32_t seq = 1;
+            auto voice_reaches_b = [&] {
+                b.DrainUdp(50);
+                const uint8_t body[40] = {1, 2, 3};
+                UdpAudioPacketHeader h{};
+                h.type = UdpPacketType::VoiceAudio;
+                h.flags = kAudioFlagSpeaking;
+                h.payload_len = sizeof(body);
+                h.sender_id = a.pid;
+                h.udp_token = a.tok;
+                h.seq = seq++;
+                uint8_t pkt[256];
+                const size_t pn = SerializeUdpAudioInto(h, body, sizeof(body), pkt, sizeof(pkt));
+                a.udp.SendTo(pkt, pn, srv);
+                uint8_t r[1600];
+                Endpoint from;
+                const int n = b.udp.RecvFrom(r, sizeof(r), from, 400);
+                return n > 0 && r[0] == static_cast<uint8_t>(UdpPacketType::VoiceAudio);
+            };
+            const bool before = voice_reaches_b();
+            server.SetUdpSilenceForTesting(600);
+            std::this_thread::sleep_for(std::chrono::milliseconds(800));
+            const bool silent = voice_reaches_b();
+            const bool back = UdpHelloBind(b, srv) && voice_reaches_b();
+            server.SetUdpSilenceForTesting(30000);
+            CHECK(before && !silent && back, "Leve: quem sumiu do UDP não recebe mídia e volta ao dar sinal");
+
+            // 6. Rajada de pedidos de quadro-chave vira um; depois de um tempo, um pedido novo passa
+            a.tcp.SendJsonFrame({{"type", "start_stream"}});
+            b.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", a.pid}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            auto plis = [&](int count) {
+                a.DrainUdp(50);
+                for (int i = 0; i < count; ++i) {
+                    UdpControlPacket p{UdpPacketType::VideoPli, b.pid, b.tok, a.pid, NowSteadyUs()};
+                    uint8_t w[kUdpControlPacketSize];
+                    SerializeUdpControl(p, w);
+                    b.udp.SendTo(w, sizeof(w), srv);
+                }
+                int got = 0;
+                uint8_t r[1600];
+                Endpoint from;
+                while (a.udp.RecvFrom(r, sizeof(r), from, 250) > 0) {
+                    if (r[0] == static_cast<uint8_t>(UdpPacketType::VideoPli)) ++got;
+                }
+                return got;
+            };
+            const int burst = plis(6);
+            const int again = plis(1);
+            CHECK(burst == 1 && again == 1, "Leve: rajada de pedidos de quadro-chave vira um só");
+            a.tcp.SendJsonFrame({{"type", "stop_stream"}});
+        }
+
+        // 7. Pedido que não muda nada não regrava o arquivo do servidor; mudança de verdade grava
+        {
+            const std::filesystem::path sp = "velox_test_leve_state.json";
+            const std::string marca = "gravar agora";
+            auto save_with = [&](const std::string& text) {
+                a.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", text}});
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+                while (std::chrono::steady_clock::now() < until) {
+                    std::ifstream f(sp, std::ios::binary);
+                    const std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                    f.close(); // no Windows, arquivo aberto não deixa o servidor trocar por cima
+                    if (all.find(text) != std::string::npos) return true;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                return false;
+            };
+            const bool w1 = save_with(marca);
+            std::error_code ec;
+            const auto t1 = std::filesystem::last_write_time(sp, ec);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            // Reagiu e tirou a reação logo em seguida: pede gravação, mas o conteúdo volta a ser o mesmo
+            nlohmann::json cm;
+            const uint64_t mid = a.WaitFor(chat_with(marca), 2000, &cm) ? cm["message"].value("id", uint64_t{0}) : 0;
+            for (int i = 0; i < 2; ++i) {
+                a.tcp.SendJsonFrame({{"type", "toggle_reaction"}, {"guild_id", gid}, {"channel_id", tcid},
+                                     {"message_id", mid}, {"emoji", "fogo"}});
+            }
+            const bool reacted = a.WaitType("message_updated", 2000) && a.WaitType("message_updated", 2000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+            const auto t2 = std::filesystem::last_write_time(sp, ec);
+            CHECK(w1 && reacted && t1 == t2 && save_with("mudou mesmo"), "Leve: estado igual não é gravado de novo no disco");
+        }
+
+        // 8. Sobras de envios interrompidos saem do disco; arquivo em uso, recente ou de outro programa fica
+        {
+            namespace fs = std::filesystem;
+            const fs::path d = "velox_test_leve_orfaos";
+            std::error_code ec;
+            fs::remove_all(d, ec);
+            fs::create_directories(d, ec);
+            auto mk = [&](const std::string& name, int hours_old) {
+                { std::ofstream f(d / name, std::ios::binary); f << "x"; }
+                fs::last_write_time(d / name, fs::file_time_type::clock::now() - std::chrono::hours(hours_old), ec);
+            };
+            const std::string i1(32, 'a'), i2(32, 'b'), i3(32, 'c'), i4(32, 'd');
+            mk(i1 + ".part", 5);
+            mk(i2 + ".part", 0);
+            mk(i1 + ".bin", 24 * 30);
+            mk(i3 + ".bin", 24 * 30);
+            mk(i4 + ".bin", 24);
+            mk("foto.bin", 24 * 30);
+            const size_t only_part = VeloxServer::CleanupOrphanUploads(d.string(), nullptr);
+            const std::unordered_set<std::string> known{i1};
+            const size_t with_bins = VeloxServer::CleanupOrphanUploads(d.string(), &known);
+            CHECK(only_part == 1 && with_bins == 1 && !fs::exists(d / (i1 + ".part")) && !fs::exists(d / (i3 + ".bin")) &&
+                      fs::exists(d / (i2 + ".part")) && fs::exists(d / (i1 + ".bin")) && fs::exists(d / (i4 + ".bin")) &&
+                      fs::exists(d / "foto.bin"),
+                  "Leve: só sobras antigas de envio são apagadas do disco");
+            fs::remove_all(d, ec);
+        }
+
+        auto file_stream = [&](const std::string& token, uint8_t dir, TcpSocket& fs) {
+            uint8_t hdr[72]{};
+            const uint32_t magic = kTcpFileMagic;
+            std::memcpy(hdr, &magic, 4);
+            hdr[4] = dir;
+            std::memcpy(hdr + 8, token.data(), std::min<size_t>(64, token.size()));
+            return token.size() == 64 && ConnectTls(fs, "127.0.0.1", server.TcpPort(), 2000) && fs.SendAll(hdr, sizeof(hdr));
+        };
+        auto upload = [&](const std::string& data) { // devolve o file_id (vazio = falhou)
+            nlohmann::json r;
+            a.tcp.SendJsonFrame({{"type", "file_upload_init"}, {"client_req_id", "leve"}, {"guild_id", gid}, {"channel_id", tcid},
+                                 {"filename", "dados.bin"}, {"size_bytes", data.size()}});
+            if (!a.WaitType("file_upload_ready", 3000, &r) || !r.value("ok", false)) return std::string{};
+            TcpSocket fs;
+            uint8_t ack[65]{};
+            if (!file_stream(r.value("transfer_token", std::string{}), 1, fs) || !fs.SendAll(data.data(), data.size()) ||
+                !fs.RecvExact(ack, sizeof(ack), 8000) || ack[0] != 1) {
+                return std::string{};
+            }
+            return r.value("file_id", std::string{});
+        };
+        auto download = [&](const std::string& file_id, double* secs) {
+            nlohmann::json r;
+            a.tcp.SendJsonFrame({{"type", "file_download_init"}, {"client_req_id", "leve"}, {"file_id", file_id}});
+            if (!a.WaitType("file_download_ready", 3000, &r) || !r.value("ok", false)) return std::string{};
+            TcpSocket fs;
+            uint8_t h[9]{};
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!file_stream(r.value("transfer_token", std::string{}), 2, fs) || !fs.RecvExact(h, sizeof(h), 5000) || h[0] != 1) {
+                return std::string{};
+            }
+            uint64_t n = 0;
+            std::memcpy(&n, h + 1, sizeof(n));
+            std::string out(static_cast<size_t>(std::min<uint64_t>(n, 64u * 1024u * 1024u)), '\0');
+            for (size_t off = 0; off < out.size();) {
+                const size_t want = std::min<size_t>(out.size() - off, 65536);
+                if (!fs.RecvExact(out.data() + off, want, 5000)) return std::string{};
+                off += want;
+            }
+            if (secs) *secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            return out;
+        };
+        std::string big(5u * 1024u * 1024u, '\0');
+        {
+            uint32_t x = 4242;
+            for (auto& ch : big) { x = x * 1664525u + 1013904223u; ch = static_cast<char>(x >> 24); }
+        }
+        std::string big_id;
+
+        // 9. O mesmo arquivo mandado duas vezes ocupa o disco uma vez só, e apagar uma mensagem não estraga a outra
+        {
+            const std::string f1 = upload(big);
+            nlohmann::json first_msg;
+            const bool m1 = a.WaitFor([&](const nlohmann::json& m) { return m.value("type", std::string{}) == "chat_message" &&
+                                                                            m.dump().find(f1) != std::string::npos; }, 3000, &first_msg);
+            big_id = upload(big);
+            std::error_code ec;
+            const auto bin = PathFromUtf8(GetServerFilesDirUtf8()) / (big_id + ".bin");
+            const bool shared = !big_id.empty() && std::filesystem::hard_link_count(bin, ec) == 2;
+            a.tcp.SendJsonFrame({{"type", "delete_message"}, {"guild_id", gid}, {"channel_id", tcid},
+                                 {"message_id", m1 ? first_msg["message"].value("id", uint64_t{0}) : 0}});
+            const bool del = a.WaitType("message_deleted", 3000);
+            CHECK(!f1.empty() && m1 && shared && del && std::filesystem::hard_link_count(bin, ec) == 1 && download(big_id, nullptr) == big,
+                  "Leve: arquivo repetido ocupa o disco uma vez e sobrevive a apagar a primeira mensagem");
+        }
+
+        // 10. Download não engole a rede enquanto há call; sem call, vai na velocidade toda
+        {
+            Endpoint srv;
+            ResolveEndpoint("127.0.0.1", server.UdpPort(), srv, AF_UNSPEC);
+            UdpHelloBind(a, srv);
+            double with_call = 0.0, alone = 0.0;
+            const bool ok1 = download(big_id, &with_call) == big;
+            a.tcp.SendJsonFrame({{"type", "leave_voice"}});
+            b.tcp.SendJsonFrame({{"type", "leave_voice"}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            const bool ok2 = download(big_id, &alone) == big;
+            std::printf("    download de 5 MB: %.2f s com call, %.2f s sem\n", with_call, alone);
+            CHECK(ok1 && ok2 && with_call > 1.1 && alone < with_call, "Leve: download fica limitado só enquanto há gente na call");
+        }
+
+        // 11. Cache de imagens cheio descarta a menos usada, não a mais antiga
+        {
+            auto put = [&](int i) {
+                const std::string raw = "imagem de teste numero " + std::to_string(i);
+                uint64_t hv = 14695981039346656037ULL;
+                for (unsigned char ch : raw) { hv ^= ch; hv *= 1099511628211ULL; }
+                char hash[24];
+                std::snprintf(hash, sizeof(hash), "%016llx", static_cast<unsigned long long>(hv));
+                a.tcp.SendJsonFrame({{"type", "set_profile_media"}, {"kind", "avatar"}, {"hash", hash},
+                                     {"data_b64", SoundClipBase64Encode(reinterpret_cast<const uint8_t*>(raw.data()), raw.size())}});
+                std::this_thread::sleep_for(std::chrono::milliseconds(130)); // 5 fichas cada; o balde repõe 40/s
+                return std::string(hash);
+            };
+            auto has = [&](const std::string& hash) {
+                nlohmann::json r;
+                a.tcp.SendJsonFrame({{"type", "get_peer_media"}, {"hash", hash}});
+                return a.WaitFor([&](const nlohmann::json& m) { return m.value("type", std::string{}) == "peer_media" &&
+                                                                       m.value("hash", std::string{}) == hash; }, 3000, &r) &&
+                       !r.value("data_b64", std::string{}).empty();
+            };
+            const std::string used = put(0), unused = put(1);
+            for (int i = 2; i < 120; ++i) put(i);
+            const bool h1 = has(used);
+            for (int i = 120; i < 135; ++i) put(i);
+            CHECK(h1 && has(used) && !has(unused), "Leve: imagem em uso não é descartada do cache");
+        }
+
+        // 12. Pedidos que não mudam nada não viram aviso para o grupo inteiro
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500)); // repõe as fichas
+            nlohmann::json cm;
+            a.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "igualzinha"}});
+            const bool sent = a.WaitFor(chat_with("igualzinha"), 3000, &cm) && b.WaitFor(chat_with("igualzinha"), 3000);
+            const uint64_t mid = sent ? cm["message"].value("id", uint64_t{0}) : 0;
+            auto updates = [&](const nlohmann::json& req) { // (quem pediu, os outros)
+                a.DropBacklog();
+                b.DropBacklog();
+                a.tcp.SendJsonFrame(req);
+                const bool self = a.WaitType("message_updated", 500);
+                return std::make_pair(self, b.WaitType("message_updated", 200));
+            };
+            const nlohmann::json base = {{"guild_id", gid}, {"channel_id", tcid}, {"message_id", mid}};
+            auto with = [&](nlohmann::json extra) { extra.update(base); return extra; };
+            const auto same = updates(with({{"type", "edit_message"}, {"content", "igualzinha"}}));
+            const auto diff = updates(with({{"type", "edit_message"}, {"content", "mudou"}}));
+            const auto pin1 = updates(with({{"type", "pin_message"}, {"pinned", true}}));
+            const auto pin2 = updates(with({{"type", "pin_message"}, {"pinned", true}}));
+            CHECK(sent && same.first && !same.second && diff.first && diff.second,
+                  "Leve: salvar a mensagem sem mudar não avisa o grupo");
+            CHECK(pin1.second && pin2.first && !pin2.second, "Leve: fixar o que já está fixado não avisa o grupo");
+            auto profile_seen = [&](const std::string& bio) {
+                b.DropBacklog();
+                a.tcp.SendJsonFrame({{"type", "update_profile"}, {"username", "Ana"}, {"bio", bio}});
+                return b.WaitFor([&](const nlohmann::json& m) { return m.value("type", std::string{}) == "peer_update" &&
+                                                                       m["peer"].value("id", 0u) == a.pid; }, 600);
+            };
+            const bool p1 = profile_seen("oi"), p2 = profile_seen("oi"), p3 = profile_seen("tchau");
+            CHECK(p1 && !p2 && p3, "Leve: reenviar o mesmo perfil não avisa todo mundo");
+            auto voice_seen = [&](const nlohmann::json& req) {
+                b.DropBacklog();
+                a.tcp.SendJsonFrame(req);
+                return b.WaitFor([&](const nlohmann::json& m) { return m.value("type", std::string{}) == "peer_update" &&
+                                                                       m["peer"].value("id", 0u) == a.pid; }, 500);
+            };
+            const nlohmann::json join = {{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}};
+            const bool j1 = voice_seen(join), j2 = voice_seen(join), s0 = voice_seen({{"type", "stop_stream"}});
+            const bool l1 = voice_seen({{"type", "leave_voice"}}), l2 = voice_seen({{"type", "leave_voice"}});
+            CHECK(j1 && !j2 && !s0 && l1 && !l2, "Leve: entrar/sair da call repetido não avisa todo mundo");
+        }
+
+        // 13. Token do Supabase vencido ou sem formato de JWT é recusado sem gastar chamada
+        {
+            auto jwt = [](const std::string& payload) {
+                std::string p = SoundClipBase64Encode(reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+                for (char& ch : p) { if (ch == '+') ch = '-'; else if (ch == '/') ch = '_'; }
+                while (!p.empty() && p.back() == '=') p.pop_back();
+                return "eyJhbGciOiJIUzI1NiJ9." + p + ".assinatura_de_teste";
+            };
+            const uint64_t now = 1800000000000ull;
+            CHECK(!VeloxServer::IsHopelessSupabaseToken(jwt("{\"exp\":1800003600}"), now) &&
+                      !VeloxServer::IsHopelessSupabaseToken(jwt("{\"exp\":1799999950}"), now) && // relógio um pouco adiantado
+                      !VeloxServer::IsHopelessSupabaseToken(jwt("{\"sub\":\"x\"}"), now) &&
+                      VeloxServer::IsHopelessSupabaseToken(jwt("{\"exp\":1799990000}"), now) &&
+                      VeloxServer::IsHopelessSupabaseToken("token qualquer que nao e um jwt", now) &&
+                      VeloxServer::IsHopelessSupabaseToken("", now),
+                  "Leve: só token vencido ou malformado é recusado sem consultar o Supabase");
+        }
+
+        // 14. Enxurrada de "falando/parou" de um cliente não vira enxurrada para os outros
+        {
+            AudioTestClient f;
+            CHECK(ConnectAudioTestClient(f, server.TcpPort(), "Flood"), "Leve: cliente da enxurrada conecta");
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            b.WaitType("nada", 200);
+            b.DropBacklog();
+            for (int i = 0; i < 4000; ++i) f.tcp.SendJsonFrame({{"type", "voice_state"}, {"speaking", i % 2 == 0}});
+            int got = 0;
+            while (b.WaitFor([&](const nlohmann::json& m) { return m.value("type", std::string{}) == "peer_update" &&
+                                                                   m["peer"].value("id", 0u) == f.pid; }, 600)) ++got;
+            std::printf("    4000 trocas de \"falando\" viraram %d avisos\n", got);
+            CHECK(got > 100 && got < 1800, "Leve: enxurrada de voice_state é contida");
+            a.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "segue normal"}});
+            CHECK(b.WaitFor(chat_with("segue normal"), 2000), "Leve: os outros seguem usando durante a enxurrada");
+        }
+
+        server.Stop();
+    }
+    cleanup();
+}
+
 } // namespace
 
 int RunRecursosTests(); // tests/recursos_tests.cpp
@@ -6573,6 +7493,18 @@ int main(int argc, char** argv) {
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "REVISÃO DO SERVIDOR OK" : "REVISÃO DO SERVIDOR COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
     }
+    if (argc >= 2 && std::string(argv[1]) == "--server-rev2-only") {
+        TestServerRev2();
+        CoUninitialize();
+        std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "REVISÃO 2 DO SERVIDOR OK" : "REVISÃO 2 DO SERVIDOR COM FALHAS", g_failures);
+        return (g_failures == 0) ? 0 : 1;
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--server-leve-only") {
+        TestServerLeveza();
+        CoUninitialize();
+        std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "SERVIDOR LEVE OK" : "SERVIDOR LEVE COM FALHAS", g_failures);
+        return (g_failures == 0) ? 0 : 1;
+    }
     if (argc >= 2 && std::string(argv[1]) == "--v2-only") {
         TestV2OptimizationsRosterAndChatFeatures();
         CoUninitialize();
@@ -6638,6 +7570,8 @@ int main(int argc, char** argv) {
     TestMusicBotServer();
     TestSoundboard();
     TestServerReviewHardening();
+    TestServerRev2();
+    TestServerLeveza();
     TestMobileDualSession();
     TestScreenShareCursor();
     g_failures += RunRecursosTests();

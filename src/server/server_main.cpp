@@ -9,6 +9,9 @@
 #include <cstdio>
 #include <string>
 #include <thread>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 namespace {
 std::atomic<bool> g_stop{false};
@@ -19,6 +22,13 @@ void HandleSignal(int) {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef __GLIBC__
+    // Cada pessoa tem duas threads, e a glibc dava a cada uma um bolsão de memória que não volta para o sistema. Com 2
+    // bolsões, e devolvendo blocos grandes (histórico, imagens, estado) assim que liberados, sobra RAM na VM de 1 GB
+    mallopt(M_ARENA_MAX, 2);
+    mallopt(M_MMAP_THRESHOLD, 256 * 1024);
+    mallopt(M_TRIM_THRESHOLD, 1024 * 1024);
+#endif
     uint16_t port = velox::kDefaultPort;
     std::string state_file = velox::GetServerStatePath();
     std::string server_name = "GABCORD Squad";
