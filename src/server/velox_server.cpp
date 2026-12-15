@@ -3706,6 +3706,9 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         auto it = media_blobs_.find(hash);
         if (it != media_blobs_.end()) {
             blob = it->second;
+            // Imagem grande custa mais no balde de fichas (1 ficha a cada 256 KB): até 3 MB por pedido em loop
+            // ocupavam a CPU e a banda da VM com um cliente só
+            session->rate_tokens -= static_cast<double>(blob.size()) / (256.0 * 1024.0);
         }
         SendToClient(session, nlohmann::json{
             {"type", "peer_media"},

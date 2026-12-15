@@ -6307,6 +6307,35 @@ void TestServerRev2() {
                   "Rev2: página pequena do histórico continua saindo logo depois");
         }
 
+        // 11. Imagem de perfil grande pedida em loop também esbarra no limite (custo pelo tamanho)
+        {
+            std::string raw(1024u * 1024u, '\0');
+            uint32_t x = 12345;
+            for (auto& ch : raw) { x = x * 1664525u + 1013904223u; ch = static_cast<char>(x >> 24); }
+            const std::string b64 = SoundClipBase64Encode(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+            uint64_t hv = 14695981039346656037ULL;
+            for (unsigned char ch : raw) { hv ^= ch; hv *= 1099511628211ULL; }
+            char hash[24];
+            std::snprintf(hash, sizeof(hash), "%016llx", static_cast<unsigned long long>(hv));
+            own.tcp.SendJsonFrame({{"type", "set_profile_media"}, {"kind", "avatar"}, {"hash", hash}, {"data_b64", b64}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(2500)); // balde do Caio volta a encher
+            c.DropBacklog();
+            bool calma = false;
+            int served = 0;
+            for (int i = 0; i < 100 && !calma; ++i) {
+                c.tcp.SendJsonFrame({{"type", "get_peer_media"}, {"hash", hash}});
+                nlohmann::json r;
+                if (!c.WaitFor([](const nlohmann::json& m) {
+                        const std::string t = m.value("type", std::string{});
+                        return t == "peer_media" || (t == "error" && m.value("message", std::string{}).find("rápido demais") != std::string::npos);
+                    }, 3000, &r)) break;
+                if (r.value("type", std::string{}) == "error") calma = true;
+                else if (r.value("data_b64", std::string{}).size() == b64.size()) ++served;
+            }
+            std::printf("  imagem de 1 MB servida %d vez(es) antes do limite\n", served);
+            CHECK(served >= 5 && calma, "Rev2: imagem grande pedida em loop é barrada pelo limite (custo pelo tamanho)");
+        }
+
         server.Stop();
     }
     cleanup();
