@@ -6119,6 +6119,13 @@ void TestServerRev2() {
                 }
             }
             CHECK(only_logged, "Rev2: conexão sem login não aparece na lista de pessoas");
+            // A saída de quem nunca logou não dispara state_sync para todo mundo
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            while (own.WaitType("state_sync", 100)) {}
+            own.DropBacklog();
+            mudo.tcp.Close();
+            sem_login.tcp.Close();
+            CHECK(!own.WaitType("state_sync", 700), "Rev2: queda de conexão sem login não manda state_sync para todos");
         }
 
         server.Stop();

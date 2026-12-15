@@ -2696,6 +2696,8 @@ void VeloxServer::HandleDisconnect(const std::shared_ptr<ClientSession>& session
     session->tcp.Close();
 
     std::lock_guard<std::mutex> lk(state_mtx_);
+    // Quem nunca fez login não aparecia para ninguém: a saída dele não precisa de state_sync para todos
+    const bool was_visible = session->authenticated || allow_guests_for_testing_;
     uint32_t pid = session->peer_id;
     uint64_t aid = session->account_id;
     uint32_t prev_watching = session->watching_streamer_id;
@@ -2730,7 +2732,7 @@ void VeloxServer::HandleDisconnect(const std::shared_ptr<ClientSession>& session
     if (prev_watching != 0) {
         NotifyStreamerViewerCountLocked(prev_watching);
     }
-    if (running_.load()) {
+    if (running_.load() && was_visible) {
         if (aid != 0) {
             auto ait = accounts_.find(aid);
             if (ait != accounts_.end()) {
@@ -2741,7 +2743,7 @@ void VeloxServer::HandleDisconnect(const std::shared_ptr<ClientSession>& session
         }
         BroadcastStateSyncLocked();
     }
-    Log("[Server] Desconectado: " + uname + " (#" + std::to_string(pid) + ")");
+    if (was_visible) Log("[Server] Desconectado: " + uname + " (#" + std::to_string(pid) + ")");
 }
 
 void VeloxServer::HandleAuthRegister(const std::shared_ptr<ClientSession>& session, const nlohmann::json& msg) {
