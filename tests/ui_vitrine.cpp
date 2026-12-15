@@ -411,6 +411,37 @@ struct UiVitrine {
         msg(12, "fechou então, até já!", 0);
     }
 
+    // Canal no teto da memória: 2000 mensagens, uma foto a cada 25 (16 fotos diferentes), para medir a leveza do feed
+    void CanalLongo() {
+        std::vector<std::string> fotos;
+        for (uint32_t i = 0; i < 16; ++i) {
+            fotos.push_back(GuardaFoto(FotoInventada(640, 360 + i * 8, 0x112233u + i * 0x0A0703u, 0xDD9955u - i * 0x050A08u)));
+        }
+        auto& ms = core.messages_[kCanalGeral];
+        const std::vector<ChatMessage> base = ms;
+        ms.clear();
+        const int64_t inicio = HojeAs(0, 10) - 40ll * 3600 * 1000;
+        for (uint64_t i = 0; i < 2000; ++i) {
+            ChatMessage m = base[static_cast<size_t>(i) % base.size()];
+            m.id = 200000 + i;
+            if (m.reply_to_id != 0) m.reply_to_id = m.id - 1;
+            m.timestamp_ms = inicio + static_cast<int64_t>(i) * 70000;
+            if (i % 25 == 0) {
+                ChatAttachment a;
+                a.file_id = "longo-" + std::to_string(i);
+                a.filename = "print-" + std::to_string(i) + ".png";
+                a.size_bytes = 300000 + i;
+                a.mime_type = "image/png";
+                a.is_image = true;
+                a.thumb_hash = fotos[static_cast<size_t>(i / 25) % fotos.size()];
+                m.attachments = {a};
+            }
+            ms.push_back(std::move(m));
+        }
+        core.InvalidateChannelMsgCacheLocked(kCanalGeral);
+        core.BumpStateVersion();
+    }
+
     void EntraNaCall(bool com_bot) {
         core.active_voice_guild_id_ = kGuild;
         core.active_voice_channel_id_ = kCanalVoz;
@@ -704,6 +735,19 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         v.core.status_message_ = "Restaurando conexão...";
     }, nullptr});
     cs.push_back({"chat", logado, nullptr});
+    const auto longo = [](UiVitrine& v) {
+        v.MontaLogado();
+        v.CanalLongo();
+    };
+    cs.push_back({"chat-longo", longo, nullptr});
+    cs.push_back({"chat-longo-meio", longo, [](UiVitrine& v, int q) {
+        if (q == 4) v.ui.jump_to_msg_id_ = 201003;
+    }});
+    cs.push_back({"chat-busca", longo, [](UiVitrine& v, int q) {
+        if (q != 2) return;
+        v.ui.show_chat_search_ = true;
+        std::snprintf(v.ui.buf_chat_search_, sizeof(v.ui.buf_chat_search_), "patch");
+    }});
     cs.push_back({"chat-digitando", [](UiVitrine& v) {
         v.MontaLogado();
         v.core.typing_state_[kCanalGeral].push_back({12, "Bia", NowSteadyMs() + 0x0FFFFFFFu});
