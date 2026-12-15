@@ -1174,11 +1174,15 @@ void AudioEngine::CaptureLoop() {
         int trailing_silence = 0;
         int muted_speech_frames = 0;
         bool was_muted = false;
+        bool dev_failed = false; // o aparelho deu erro (desconectado, driver travou): reabre com uma pausa curta
 
-        while (running_.load() && !restart_capture_.load() &&
+        while (!dev_failed && running_.load() && !restart_capture_.load() &&
                (call_active_.load() || mic_test_.load() || voice_note_recording_.load(std::memory_order_acquire))) {
             UINT32 pkt_len = 0;
-            if (FAILED(cap_client->GetNextPacketSize(&pkt_len))) break;
+            if (FAILED(cap_client->GetNextPacketSize(&pkt_len))) {
+                dev_failed = true;
+                break;
+            }
 
             if (pkt_len == 0) {
                 if (use_event && cap_event) {
@@ -1195,7 +1199,10 @@ void AudioEngine::CaptureLoop() {
                 UINT32 frames = 0;
                 DWORD buf_flags = 0;
                 hr = cap_client->GetBuffer(&data, &frames, &buf_flags, nullptr, nullptr);
-                if (FAILED(hr)) break;
+                if (FAILED(hr)) {
+                    dev_failed = true;
+                    break;
+                }
 
                 if ((buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
                     size_t target_frames = static_cast<size_t>(
@@ -1346,6 +1353,7 @@ void AudioEngine::CaptureLoop() {
 
                 if (FAILED(cap_client->GetNextPacketSize(&pkt_len))) {
                     pkt_len = 0;
+                    dev_failed = true;
                     break;
                 }
             }
@@ -1355,6 +1363,8 @@ void AudioEngine::CaptureLoop() {
         client->Stop();
         if (own_fmt && actual_fmt) CoTaskMemFree(actual_fmt);
         if (cap_event) CloseHandle(cap_event);
+        // Sem a pausa, um driver que falha logo depois do Start prendia a thread num ciclo de abrir/falhar a 100% de CPU
+        if (dev_failed && running_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
 
     capture_standby_.store(true, std::memory_order_release);
@@ -1470,9 +1480,13 @@ void AudioEngine::LoopbackLoop() {
             : "[Audio] Loopback de tela iniciado em modo legado (fallback).");
 
         pcm_accum.clear();
-        while (loopback_running_.load() && !restart_loopback_.load()) {
+        bool dev_failed = false;
+        while (!dev_failed && loopback_running_.load() && !restart_loopback_.load()) {
             UINT32 pkt_len = 0;
-            if (FAILED(cap_client->GetNextPacketSize(&pkt_len))) break;
+            if (FAILED(cap_client->GetNextPacketSize(&pkt_len))) {
+                dev_failed = true;
+                break;
+            }
             if (pkt_len == 0) {
                 if (use_event && loop_event) {
                     WaitForSingleObject(loop_event, 25);
@@ -1486,7 +1500,10 @@ void AudioEngine::LoopbackLoop() {
                 BYTE* data = nullptr;
                 UINT32 frames = 0;
                 DWORD buf_flags = 0;
-                if (FAILED(cap_client->GetBuffer(&data, &frames, &buf_flags, nullptr, nullptr))) break;
+                if (FAILED(cap_client->GetBuffer(&data, &frames, &buf_flags, nullptr, nullptr))) {
+                    dev_failed = true;
+                    break;
+                }
 
                 if ((buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
                     size_t target_frames = static_cast<size_t>(
@@ -1529,6 +1546,7 @@ void AudioEngine::LoopbackLoop() {
 
                 if (FAILED(cap_client->GetNextPacketSize(&pkt_len))) {
                     pkt_len = 0;
+                    dev_failed = true;
                     break;
                 }
             }
@@ -1537,6 +1555,7 @@ void AudioEngine::LoopbackLoop() {
         client->Stop();
         if (own_mix_fmt && mix_fmt) CoTaskMemFree(mix_fmt);
         if (loop_event) CloseHandle(loop_event);
+        if (dev_failed && loopback_running_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
 
     loopback_process_excluded_.store(false, std::memory_order_release);
@@ -1715,10 +1734,14 @@ void AudioEngine::RenderLoop() {
         DWORD task_idx = 0;
         HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
         uint32_t last_active_audio_ms = NowSteadyMs();
+        bool dev_failed = false; // a saída deu erro (fone desconectado, driver travou): reabre com uma pausa curta
 
         while (running_.load() && !restart_render_.load()) {
             UINT32 padding = 0;
-            if (FAILED(client->GetCurrentPadding(&padding))) break;
+            if (FAILED(client->GetCurrentPadding(&padding))) {
+                dev_failed = true;
+                break;
+            }
             UINT32 avail = (buf_frames > padding) ? (buf_frames - padding) : 0;
 
             if (avail < static_cast<UINT32>(kAudioFrameSamples)) {
@@ -1891,7 +1914,10 @@ void AudioEngine::RenderLoop() {
             }
 
             BYTE* out_buf = nullptr;
-            if (FAILED(render_client->GetBuffer(kAudioFrameSamples, &out_buf))) break;
+            if (FAILED(render_client->GetBuffer(kAudioFrameSamples, &out_buf))) {
+                dev_failed = true;
+                break;
+            }
             if (frame_had_audio) {
                 auto* dst = reinterpret_cast<float*>(out_buf);
                 for (int i = 0; i < kAudioFrameSamples * 2; ++i) {
@@ -1908,6 +1934,7 @@ void AudioEngine::RenderLoop() {
         if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
         client->Stop();
         if (ren_event) CloseHandle(ren_event);
+        if (dev_failed && running_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(150));
 
         // Ao entrar em standby fora de call, libera os decoders Opus dos peers antigos, preservando as preferências de volume/mute do usuário
         if (!call_active_.load()) {
