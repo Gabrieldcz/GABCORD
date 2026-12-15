@@ -82,6 +82,16 @@ public:
         return true;
     }
 
+    // Parou de processar quadros (ninguém assistindo): sem isto o último veredito valia para sempre, e a thread ociosa
+    // voltava para a prioridade alta a cada volta, no meio do jogo
+    void Pause() {
+        started_ = cpu_starved_ = false;
+        n_ = busy_ = 0;
+        work_sum_ = interval_sum_ = late_sum_ = 0.0f;
+        bad_windows_ = 0;
+        calm_since_ms_ = 0;
+    }
+
     // A thread não está conseguindo a CPU na hora marcada (jogo em prioridade alta)
     bool CpuStarved() const { return cpu_starved_; }
 
@@ -101,16 +111,19 @@ private:
 
 // Atraso de um quadro de câmera: quanto tempo depois de capturado ele chegou na thread, comparado com o melhor caso.
 // Olhar só o intervalo entre quadros enganaria: no escuro a webcam sozinha cai para 15 fps e o PC está folgado.
+// Até um quadro de atraso não conta: webcam que carimba a hora em passos de 16 ms parecia atrasada quase sempre, e a
+// câmera caía para 15 fps num PC folgado. Quem perde a CPU para o jogo atrasa bem mais que isso.
 class CaptureLag {
 public:
     float OnFrame(int64_t capture_ts_us, int64_t now_us) {
         if (has_ && capture_ts_us <= last_ts_us_) return 0.0f; // aparelho que não carimba a hora: não dá para saber
+        const int64_t normal = has_ ? std::clamp<int64_t>(capture_ts_us - last_ts_us_, 33333, 70000) : 33333;
         last_ts_us_ = capture_ts_us;
         const int64_t lag = now_us - capture_ts_us;
         // O melhor caso sobe devagar (0,1 ms por quadro) para acompanhar a deriva entre os relógios
         best_ = (!has_ || lag < best_) ? lag : best_ + 100;
         has_ = true;
-        return static_cast<float>(lag - std::min(best_, lag)) / 1000.0f;
+        return static_cast<float>(std::max<int64_t>(0, lag - best_ - normal)) / 1000.0f;
     }
 
 private:

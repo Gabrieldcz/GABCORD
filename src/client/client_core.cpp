@@ -2,7 +2,7 @@
 #include "client/profile_merge.hpp"
 #include "client/link_watchdog.hpp"
 #include "client/cloud_poll_policy.hpp"
-#include "audio/realtime_thread.hpp"
+#include "common/realtime_thread.hpp"
 #include "video/video_load_guard.hpp"
 #include "client/media_cache.hpp"
 #include "common/app_paths.hpp"
@@ -13,10 +13,6 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <psapi.h>
-
-#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
-#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -5612,7 +5608,10 @@ void ClientCore::UdpRecvLoop() {
         uint32_t pid = 0, tok = 0, watch_id = 0;
         Endpoint ep;
         {
-            std::lock_guard<std::mutex> lk(state_mtx_);
+            // A voz de todo mundo passa por esta thread: ela não espera a interface soltar o estado, tenta de novo na
+            // próxima volta
+            std::unique_lock<std::mutex> lk(state_mtx_, std::try_to_lock);
+            if (!lk.owns_lock()) return;
             connected = (conn_state_ == ConnectionState::Connected);
             pid = self_peer_id_;
             tok = udp_token_;
@@ -6044,6 +6043,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
             // Sem ninguém assistindo: dorme até alguém chegar (antes acordava ~28x/s)
             period_off();
             cpu_boost.Release();
+            load_guard.Pause();
             {
                 std::unique_lock<std::mutex> wlk(stream_wake_mtx_);
                 stream_wake_cv_.wait_for(wlk, std::chrono::milliseconds(1000), [&] {
@@ -6548,19 +6548,6 @@ void ClientCore::RestoreMediaAfterReconnect() {
 void ClientCore::HotkeyToggleMute() { SetMuted(!IsMuted()); }
 void ClientCore::HotkeyToggleDeafen() { SetDeafened(!IsDeafened()); }
 
-// O Windows 11 põe app minimizado ou coberto por um jogo em modo econômico: núcleo lento, relógio baixo e
-// espera de 1 ms virando 15 ms. Na call isso picota a voz, então pede para ficar fora; sem call, deixa economizar.
-static void SetProcessFullSpeed(bool on) {
-    PROCESS_POWER_THROTTLING_STATE st{};
-    st.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-    const ULONG flags = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
-    st.ControlMask = on ? flags : 0; // 0 = o Windows decide
-    if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof(st))) {
-        st.ControlMask = on ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0; // Windows 10 não conhece a opção do timer
-        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof(st));
-    }
-}
-
 void ClientCore::TickUi() {
     const uint32_t now_ms = NowSteadyMs();
 
@@ -6634,11 +6621,9 @@ void ClientCore::TickUi() {
     int hk_deafen = 0;
     int hk_leave = 0;
     bool is_auth_now = false;
-    bool in_call_now = false;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         is_auth_now = authenticated_;
-        in_call_now = active_voice_channel_id_ != 0;
         hk_mute = config_.hotkey_mute_vk;
         hk_deafen = config_.hotkey_deafen_vk;
         hk_leave = config_.hotkey_leave_call_vk;
@@ -6656,10 +6641,6 @@ void ClientCore::TickUi() {
             else ++it;
         }
         if (pruned_typing) BumpStateVersion();
-    }
-    if (call_qos_on_ != static_cast<int>(in_call_now)) {
-        call_qos_on_ = static_cast<int>(in_call_now);
-        SetProcessFullSpeed(in_call_now);
     }
     // Atalhos globais: toques contados pelo Raw Input (global_keys), então nenhum toque rápido se perde
     // mesmo com o TickUi espaçado na bandeja. Para acrescentar um atalho, veja src/common/global_keys.hpp.
@@ -6782,7 +6763,8 @@ std::shared_ptr<const ClientSnapshot> ClientCore::GetSnapshotPtr() const {
 
     auto s = std::make_shared<ClientSnapshot>();
     {
-        std::lock_guard<std::mutex> lk(state_mtx_);
+        // Se o jogo tirar a CPU da interface no meio desta cópia, a rede e o controle da call param junto
+        RealtimeLock lk(state_mtx_);
         s->conn_state = conn_state_;
         s->server_name = server_name_;
         s->status_message = status_message_;
@@ -6894,11 +6876,13 @@ std::shared_ptr<const ChannelMessageSnapshot> ClientCore::GetChannelMessagesPtr(
         s->loading = true;
         return s;
     }();
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    auto cit = cached_channel_msgs_.find(channel_id);
-    if (cit != cached_channel_msgs_.end() && cit->second) {
-        return cit->second;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auto cit = cached_channel_msgs_.find(channel_id);
+        if (cit != cached_channel_msgs_.end() && cit->second) return cit->second;
     }
+    // Mensagem nova: copiar um canal cheio (2000 mensagens) leva uns 0,6 ms com a trava na mão
+    RealtimeLock lk(state_mtx_);
     if (!messages_.count(channel_id)) return kLoadingSnap; // a resposta cria a entrada, mesmo com o canal vazio
     auto it = messages_.find(channel_id);
     if (it == messages_.end() || it->second.empty()) {

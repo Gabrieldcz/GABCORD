@@ -4,8 +4,11 @@
 // Por que Raw Input: antes os atalhos eram lidos com GetAsyncKeyState a cada TickUi. Com o app na
 // bandeja o TickUi roda a cada 45/150 ms, então um toque rápido podia cair entre duas leituras e
 // sumir; e o push-to-talk fazia uma chamada ao sistema a cada quadro de áudio. Com Raw Input
-// (RIDEV_INPUTSINK) o Windows entrega cada tecla para a janela mesmo com outro app em foco (jogo),
-// e aqui só se guarda o estado e conta os toques: nenhum toque se perde e ler o estado é um load atômico.
+// (RIDEV_INPUTSINK) o Windows entrega cada tecla mesmo com outro app em foco (jogo), e aqui só se guarda o
+// estado e conta os toques: nenhum toque se perde e ler o estado é um load atômico.
+//
+// As teclas chegam numa thread própria, de prioridade máxima e trabalho de microssegundos. Quando chegavam na
+// janela, um jogo em prioridade alta ocupando a CPU atrasava a interface, e com ela o mudo e o push-to-talk.
 //
 // Botões do mouse (VK_LBUTTON..VK_XBUTTON2) continuam por GetAsyncKeyState: registrar o mouse em
 // Raw Input faria a janela receber uma mensagem a cada movimento (1000/s num mouse gamer).
@@ -33,11 +36,9 @@
 namespace velox::global_keys {
 
 #ifdef _WIN32
-// Registra o teclado em Raw Input para a janela (recebe teclas com a janela em segundo plano).
-bool Register(HWND hwnd);
-void Unregister();
-// Chamar no WndProc em WM_INPUT (antes do DefWindowProc). Só lê o pacote: não aloca nada.
-void HandleRawInput(LPARAM lp);
+// Liga a thread das teclas. Quando uma tecla com consumidor (ConsumePress) é apertada, a janela recebe wake_msg.
+bool Start(HWND wake_hwnd, UINT wake_msg);
+void Stop();
 #endif
 
 // Raw Input ligado (com janela). Sem ele (testes, sem janela) tudo cai no GetAsyncKeyState.
@@ -51,5 +52,8 @@ void RevalidateStuckKeys();
 // Só para testes: simula o pacote de tecla do Raw Input (vk, apertada/solta) e liga o modo Raw Input sem janela.
 void InjectForTest(int vk, bool down);
 void SetActiveForTest(bool active);
+#ifdef _WIN32
+void SetWakeForTest(HWND wake_hwnd, UINT wake_msg); // como o Start, sem a thread das teclas
+#endif
 
 } // namespace velox::global_keys

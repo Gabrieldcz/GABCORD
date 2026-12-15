@@ -108,6 +108,9 @@ public:
     size_t MaxEntries() const { return max_entries_; }
     void SetFreezeAnimations(bool freeze) { freeze_animations_ = freeze; }
     bool HasActiveAnimatedEntries() const;
+    // GIFs pedidos desde o BeginFrame: quanto falta para o primeiro deles trocar de quadro (0xFFFFFFFF = nenhum)
+    void BeginFrame() { next_gif_change_ms_ = 0xFFFFFFFFu; }
+    uint32_t NextGifChangeMs() const { return next_gif_change_ms_; }
 
     bool HasEntry(const std::string& hash, bool is_banner) const;
     bool UploadFromBytes(const std::string& hash, bool is_banner, const std::vector<uint8_t>& raw_bytes);
@@ -142,6 +145,7 @@ private:
         std::vector<GpuFrame> frames;
     };
 
+    ID3D11ShaderResourceView* AnimatedSrv(const Entry& e, uint32_t now_ms) const;
     static std::string MakeKey(const std::string& hash, bool is_banner);
     static void ReleaseEntry(Entry& e);
     void EvictIfNeeded();
@@ -150,6 +154,7 @@ private:
     size_t max_entries_ = 36;
     bool freeze_animations_ = false;
     mutable uint64_t lru_clock_ = 0;
+    mutable uint32_t next_gif_change_ms_ = 0xFFFFFFFFu;
     std::unordered_map<std::string, Entry> entries_;
     std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> chat_sizes_;
 };

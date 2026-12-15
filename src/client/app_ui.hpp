@@ -52,6 +52,10 @@ public:
     void HandleDroppedFiles(const std::vector<std::string>& utf8_paths);
     bool WantsHighFps() const { return wants_high_fps_; }
     bool WantsActiveAnimation() const { return wants_active_anim_; }
+    // Mudou algo que a tela mostra desde o último Render (estado, alguém começou ou parou de falar)?
+    bool HasUndrawnChange() const;
+    // Quanto falta para a próxima mudança com hora marcada (0xFFFFFFFF = nenhuma)
+    uint32_t MsUntilRedrawDue() const;
 
 private:
     friend struct UiVitrine; // tests/ui_vitrine.cpp: abre cada tela para o PNG e a medida
@@ -135,6 +139,7 @@ private:
 
     void RefreshDevicesAndMonitors();
     void OpenShareModal();
+    void OpenSettings();
     void EnsureValidSelections(const ClientSnapshot& snap);
     void ShowToast(const std::string& msg, ToastKind kind = ToastKind::Info, uint32_t duration_ms = 2600);
     void ShowToast(const std::string& msg, uint32_t duration_ms);
@@ -209,6 +214,27 @@ private:
     bool show_stream_stats_ = false;
     bool wants_high_fps_ = false;
     bool wants_active_anim_ = false;
+    std::shared_ptr<const ClientSnapshot> drawn_snap_; // estado mostrado no último quadro
+    bool drawn_speaking_ = false;
+    // Lista de membros já separada em seções (dono, cargos em destaque, em call, online, offline)
+    struct MemberSection {
+        std::string title;
+        ImU32 title_col = 0;
+        bool is_offline = false;
+        std::vector<const PeerInfo*> peers; // apontam para snap ou offline
+    };
+    struct MemberListCache {
+        std::shared_ptr<const ClientSnapshot> snap;
+        const GuildInfo* guild = nullptr;
+        size_t online_count = 0;
+        std::vector<PeerInfo> offline;
+        std::vector<MemberSection> sections;
+    } member_list_;
+    void BuildMemberList(const ClientSnapshot& snap, const GuildInfo* active_guild);
+    bool AnyoneSpeaking(const ClientSnapshot& snap) const;
+    void AskRedrawIn(uint32_t ms); // vale para o próximo quadro; o menor pedido ganha
+    bool redraw_asked_ = false;
+    uint32_t redraw_due_ms_ = 0;
     uint32_t last_rendered_stream_key_ = 0;
     uint64_t last_active_voice_channel_id_ = 0; // detecta a saída da call por fora (expulso, queda, outro aparelho)
     uint32_t last_audio_topo_ver_ = 0;
@@ -404,6 +430,7 @@ private:
     ChatRows chat_rows_; // o que já foi calculado de cada mensagem do canal aberto
     std::shared_ptr<const ChannelMessageSnapshot> chat_rows_snap_; // segura a lista para o endereço não ser reaproveitado
     std::unordered_map<uint64_t, std::string> chat_drafts_; // texto meio digitado de cada canal
+    std::string drafts_owner_; // conta (profile_uuid) dona dos rascunhos
     bool focus_chat_input_ = false;
     uint64_t last_scrolled_channel_id_ = 0;
     size_t last_chat_msg_count_ = 0;

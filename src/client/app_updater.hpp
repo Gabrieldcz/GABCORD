@@ -5,6 +5,8 @@
 //  2. confere o SHA-256 recebido do servidor oficial pelo canal TLS com pin (arquivo adulterado é descartado);
 //  3. troca o exe em uso (renomeia o atual para .old), abre a versão nova e fecha a antiga.
 
+#include "common/auth_crypto.hpp"
+
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -32,6 +34,27 @@ private:
 bool DownloadVerifiedUpdate(const std::string& url, const std::string& expected_sha256,
                             const std::string& dest_path_utf8, std::atomic<int>& progress_pct,
                             std::string& err, UpdateDownloadCancel* cancel = nullptr);
+
+// O arquivo que está sendo baixado: fica como "destino.part" e só ganha o nome final depois de conferido (SHA-256) e
+// garantido no disco. Sem a garantia, queda de energia logo depois de atualizar deixava um GABCORD.exe do tamanho
+// certo e cheio de zeros, que não abre nunca mais. Sem Commit, o .part é apagado.
+class UpdateFile {
+public:
+    UpdateFile() = default;
+    ~UpdateFile() { Discard(); }
+    UpdateFile(const UpdateFile&) = delete;
+    UpdateFile& operator=(const UpdateFile&) = delete;
+
+    bool Open(const std::string& dest_utf8, std::string& err);
+    bool Write(const void* data, size_t len, std::string& err);
+    bool Commit(const std::string& expected_sha256, std::string& err);
+
+private:
+    void Discard();
+    void* file_ = nullptr;
+    std::wstring dest_, part_;
+    StreamingSha256 sha_;
+};
 
 // SHA-256 (hex minúsculo) de um arquivo do disco. false se não abriu.
 bool Sha256OfFile(const std::wstring& path, std::string& out_hex);

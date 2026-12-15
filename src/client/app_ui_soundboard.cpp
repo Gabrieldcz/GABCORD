@@ -120,9 +120,8 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
         sb_panel_closed_ms_ = 0;
         sb_add_mode_ = false;
         sb_popup_id_ = 0;
-        if (sb_panel_open_) {
-            sb_list_requested_guild_ = 0; // pede a lista de novo a cada abertura (é pequena; o áudio só baixa ao tocar)
-        }
+        sb_add_sending_ = false; // se a resposta se perdeu (conexão caiu), o botão de enviar ficava travado para sempre
+        if (sb_panel_open_) sb_list_requested_guild_ = 0; // pede a lista de novo a cada abertura (é pequena; o áudio só baixa ao tocar)
     }
     if (!sb_panel_open_) return;
 

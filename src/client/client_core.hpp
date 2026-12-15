@@ -576,7 +576,6 @@ private:
     mutable std::recursive_mutex config_mtx_;
     mutable std::mutex config_write_mtx_; // uma gravação do arquivo por vez
     BackgroundFileWriter file_writer_;
-    int call_qos_on_ = -1;                // -1 = ainda não pedido ao Windows; só a thread da interface usa
     uint32_t config_posted_ms_ = 0;       // só a thread da interface usa
     bool save_stuck_warned_ = false;      // só a thread da interface usa
     std::mutex config_edits_mtx_;

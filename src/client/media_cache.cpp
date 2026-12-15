@@ -1667,14 +1667,20 @@ ID3D11ShaderResourceView* MediaTextureCache::GetSrv(const std::string& hash, boo
         return e.frames[0].srv;
     }
 
-    uint32_t t = now_ms % e.total_duration_ms;
+    return AnimatedSrv(e, now_ms);
+}
+
+ID3D11ShaderResourceView* MediaTextureCache::AnimatedSrv(const Entry& e, uint32_t now_ms) const {
+    const uint32_t t = now_ms % e.total_duration_ms;
     uint32_t acc = 0;
     for (const auto& f : e.frames) {
         acc += f.delay_ms;
         if (t < acc) {
+            next_gif_change_ms_ = std::min(next_gif_change_ms_, acc - t);
             return f.srv;
         }
     }
+    next_gif_change_ms_ = std::min(next_gif_change_ms_, e.total_duration_ms - t);
     return e.frames.back().srv;
 }
 
@@ -1760,13 +1766,7 @@ ID3D11ShaderResourceView* MediaTextureCache::GetChatPreviewSrv(const std::string
     if (freeze_animations_ || e.frames.size() == 1 || e.total_duration_ms == 0) {
         return e.frames[0].srv;
     }
-    uint32_t t = now_ms % e.total_duration_ms;
-    uint32_t acc = 0;
-    for (const auto& f : e.frames) {
-        acc += f.delay_ms;
-        if (t < acc) return f.srv;
-    }
-    return e.frames.back().srv;
+    return AnimatedSrv(e, now_ms);
 }
 
 } // namespace velox

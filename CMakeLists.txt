@@ -17,6 +17,11 @@ if(WIN32)
     )
 endif()
 
+# Cada função na sua seção: o ligador joga fora as que ninguém usa (Mbed TLS, Opus e ImGui vêm inteiros)
+if(MINGW)
+    add_compile_options(-ffunction-sections -fdata-sections)
+endif()
+
 include(FetchContent)
 
 # nlohmann/json (compartilhado entre o desktop Windows e o servidor dedicado Linux)
@@ -151,7 +156,7 @@ if(WIN32)
         src/common/global_keys.cpp
     )
     target_include_directories(velox_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(velox_common PUBLIC mbedtls mbedx509 mbedcrypto nlohmann_json::nlohmann_json ws2_32 iphlpapi advapi32 bcrypt winhttp secur32 crypt32 shell32 ole32)
+    target_link_libraries(velox_common PUBLIC mbedtls mbedx509 mbedcrypto nlohmann_json::nlohmann_json ws2_32 iphlpapi advapi32 avrt bcrypt winhttp secur32 crypt32 shell32 ole32)
 else()
     find_package(OpenSSL REQUIRED)
     find_package(CURL REQUIRED)
@@ -272,7 +277,8 @@ target_link_libraries(GABCORD PRIVATE
     comdlg32
 )
 if(MINGW)
-    target_link_options(GABCORD PRIVATE -static)
+    # -s tira do executável a tabela de símbolos; os endereços de um [CRASH] se resolvem pelo GABCORD.map
+    target_link_options(GABCORD PRIVATE -static -s -Wl,--gc-sections -Wl,-Map,GABCORD.map)
 endif()
 gabcord_apply_warnings(GABCORD)
 
@@ -284,8 +290,10 @@ add_executable(gabcord_tests
     tests/queda.cpp
     tests/carga_tests.cpp
     tests/nucleo_tests.cpp
+    tests/filho_tests.cpp
     tests/rede_tests.cpp
     tests/ui_vitrine.cpp
+    tests/leveza_tests.cpp
     src/client/app_ui.cpp
     src/client/app_ui_soundboard.cpp
     src/client/app_ui_extras.cpp

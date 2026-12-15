@@ -1,3 +1,5 @@
+#include "supabase_local.hpp"
+
 #include "audio/audio_dsp.hpp"
 #include "audio/jitter_buffer.hpp"
 #include "audio/sound_effects.hpp"
@@ -18,6 +20,7 @@
 #include "common/global_keys.hpp"
 #include "common/app_version.hpp"
 #include "common/supabase_client.hpp"
+#include "common/realtime_thread.hpp"
 #include "server/velox_server.hpp"
 #include "video/camera_capture.hpp"
 #include "video/mf_decoder.hpp"
@@ -49,6 +52,7 @@ using namespace velox;
 namespace {
 
 int g_failures = 0;
+bool g_supabase_real = false; // --supabase-real
 
 #define CHECK(cond, msg) do { \
     if (!(cond)) { \
@@ -599,6 +603,8 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
     WinsockGuard wsa;
 
     // 1. Verificação do local de armazenamento no AppData + PBKDF2-HMAC-SHA256 via CNG e CSPRNG de 6 dígitos
+    const std::string dir_da_rodada = GetAppDataDirUtf8();
+    SetAppDataDirForTests(""); // só aqui: a pasta de verdade, sem gravar nada nela
     std::string app_dir = GetAppDataDirUtf8();
     CHECK(!app_dir.empty() && app_dir.find("GABCORD") != std::string::npos &&
           GetClientConfigPath().rfind(app_dir, 0) == 0 &&
@@ -606,6 +612,7 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
           GetAccountsPath().rfind(app_dir, 0) == 0 &&
           GetAuthConfigPath().rfind(app_dir, 0) == 0,
           "All app storage paths resolve cleanly inside %LOCALAPPDATA%\\GABCORD");
+    SetAppDataDirForTests(dir_da_rodada);
 
     std::string pwhash;
     CHECK(HashPasswordPbkdf2("SenhaForte123!", pwhash) &&
@@ -1812,8 +1819,11 @@ void TestEndToEndScreenShareBetweenPeers() {
 }
 
 void TestLiveCloudRelayEndToEnd() {
-    std::printf("\n=== 11. Outbound IPv6, IPv6 STUN & Live Cloud Relay (TLS 443) End-to-End ===\n");
+    std::printf("\n=== 11. Outbound IPv6, IPv6 STUN & Cloud Relay (%s) End-to-End ===\n",
+                g_supabase_real ? "Supabase de verdade, TLS 443" : "Supabase de mentira, local");
     WinsockGuard wsa;
+    SupabaseLocal nuvem;
+    CHECK(g_supabase_real || nuvem.Start(), "Supabase de mentira abre em 127.0.0.1");
 
     // 1. Seleção do IPv6 de saída e ida e volta do endpoint virtual de relay
     const std::string out_v6 = GetPreferredOutboundIPv6();
@@ -1883,6 +1893,10 @@ void TestLiveCloudRelayEndToEnd() {
     }
 
     AuthServerConfig auth_cfg; // URL do Supabase + chave publishable embutidas no GABCORD (não precisa de token de login do usuário!)
+    if (!g_supabase_real) {
+        auth_cfg.supabase_url = nuvem.Url();
+        auth_cfg.supabase_anon_key = "chave-de-teste";
+    }
     const std::string nonce_hex = GenerateRandomHexToken(16);
     uint64_t nlo = 0, nhi = 0;
     uint32_t sid = 0;
@@ -1896,7 +1910,7 @@ void TestLiveCloudRelayEndToEnd() {
     auto cli_bridge = std::make_shared<RudpPeer>();
     auto cli_relay = std::make_shared<SupabaseRelaySession>();
 
-    std::atomic<bool> got_pong{false};
+    std::atomic<bool> got_pong{false}, rx_prio{false}, pump_prio{false};
     std::atomic<uint32_t> relay_rtt_ms{0};
     std::mutex rel_cipher_mtx;
     std::shared_ptr<UdpCipher> rel_cipher;
@@ -1904,6 +1918,7 @@ void TestLiveCloudRelayEndToEnd() {
         auth_cfg, "", nonce_hex, sid,
         [&](const uint8_t* data, size_t len) {
             if (!data || len == 0) return;
+            rx_prio.store(ThisThreadIsRealtime());
             uint8_t dec[kMaxUdpDatagramBytes + 64];
             if (UdpCipher::IsEnvelope(data, len)) {
                 std::shared_ptr<UdpCipher> c;
@@ -1934,6 +1949,7 @@ void TestLiveCloudRelayEndToEnd() {
     bool br_ok = cli_joined && cli_bridge->StartClientBridge(
         sid, virt_ep,
         [&](const uint8_t* data, size_t len, const Endpoint&) {
+            pump_prio.store(ThisThreadIsRealtime());
             cli_relay->SendPacket(data, len);
         },
         bridge_port);
@@ -1986,7 +2002,8 @@ void TestLiveCloudRelayEndToEnd() {
     }
 
     // 4. Hello UDP ao vivo + RTT de Ping/Pong pelo Supabase Realtime TLS 443!
-    if (rel_pid != 0 && rel_tok != 0) {
+    const auto ping = [&] {
+        got_pong.store(false);
         UdpControlPacket p{};
         p.type = UdpPacketType::Ping;
         p.peer_id = rel_pid;
@@ -1998,9 +2015,12 @@ void TestLiveCloudRelayEndToEnd() {
         for (int i = 0; i < 60 && !got_pong.load(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-    }
+        return got_pong.load();
+    };
+    if (rel_pid != 0 && rel_tok != 0) ping();
     std::printf("  Measured live Cloud Relay (sa-east-1 TLS 443) Ping/Pong RTT: %u ms\n", relay_rtt_ms.load());
     CHECK(got_pong.load(), "Live UDP Ping/Pong succeeds over Supabase Realtime TLS 443 Cloud Relay");
+    CHECK(rx_prio.load() && pump_prio.load(), "Relay e túnel rodam na prioridade das threads de voz, acima do jogo");
 
     // 5. Repasse de áudio ao vivo pelo SFU de voz, do peer no Cloud Relay -> peer direto local!
     TcpSocket local_ctrl;
@@ -2102,6 +2122,14 @@ void TestLiveCloudRelayEndToEnd() {
     }
     CHECK(uack_ok && got_sha == want_sha,
           "512 KiB 'VLF1' file upload completes byte-for-byte over live TLS 443 Cloud Relay with exact SHA-256");
+
+    if (!g_supabase_real) {
+        nuvem.DropAll();
+        for (int i = 0; i < 100 && nuvem.Joins() < 4; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        bool voltou = false;
+        for (int i = 0; i < 3 && !voltou; ++i) voltou = ping();
+        CHECK(nuvem.Joins() == 4 && voltou, "Queda da nuvem: os dois lados voltam para a mesma sala sem derrubar a conexão");
+    }
 
     // Limpa a mensagem de teste e o arquivo armazenado no disco
     nlohmann::json cm_evt;
@@ -2304,6 +2332,9 @@ void TestV2OptimizationsRosterAndChatFeatures() {
             ID3D11ShaderResourceView* s_f1 = cache.GetSrv("h1", false, 100);
             CHECK(s_f0 != nullptr && s_f1 != nullptr && s_f0 != s_f1 && cache.HasActiveAnimatedEntries(),
                   "Animated GIF advances frames when unfrozen");
+            cache.BeginFrame();
+            CHECK(cache.NextGifChangeMs() == 0xFFFFFFFFu && cache.GetSrv("h1", false, 30) && cache.NextGifChangeMs() == 50u,
+                  "GIF na tela diz quanto falta para o próximo quadro; fora da tela não pede nada");
             cache.SetFreezeAnimations(true);
             ID3D11ShaderResourceView* s_frz = cache.GetSrv("h1", false, 100);
             CHECK(s_frz == s_f0 && !cache.HasActiveAnimatedEntries(),
@@ -3476,6 +3507,7 @@ void TestV28ChatActionsZeroCopyAndWakeup() {
 
     // Registra o client.json do usuário antes do teste para garantir que um ClientCore não inicializado NUNCA o sobrescreva
     const auto cfg_disk_path = PathFromUtf8(GetClientConfigPath());
+    if (!std::filesystem::exists(cfg_disk_path)) std::ofstream(cfg_disk_path, std::ios::binary) << "{\"username\":\"dono\"}";
     std::string cfg_before;
     bool had_cfg_before = false;
     {
@@ -7063,7 +7095,11 @@ int RunCargaFilho(int ms);
 void InstalaFiltroDeQueda(); // tests/queda.cpp
 int RunNucleoTests();   // tests/nucleo_tests.cpp
 int RunInterfaceTests(bool so_rapidos = false); // tests/ui_interacao.inl
+int RunFilhoArgs(int argc, char** argv); // tests/filho_tests.cpp
+int RunFilhoTests();     // tests/filho_tests.cpp
+int RunLoginNoNavegador(); // tests/nucleo_tests.cpp
 int RunUiVitrine(int argc, char** argv); // tests/ui_vitrine.cpp
+int RunLevezaTests();   // tests/leveza_tests.cpp
 int RunRedeArgs(int argc, char** argv);  // tests/rede_tests.cpp (-1 = argumento não é dele)
 // Revisão do app (rev-app): jitter buffer, drenagem, FEC do Opus e o resto das correções do cliente
 void TestAppRevisionFixes() {
@@ -7473,11 +7509,74 @@ static void RemoveLeftoverTestBackups() {
     }
 }
 
+// Pasta temporária só desta rodada: duas suítes ao mesmo tempo (uma por worktree) gravavam nos mesmos arquivos, e o
+// começo de uma apagava as cópias de segurança da outra. Os processos filhos herdam a pasta do pai.
+class PastaTempDaRodada {
+public:
+    PastaTempDaRodada() {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path geral = fs::temp_directory_path(ec);
+        const std::wstring prefixo = L"gabcord-testes-";
+        if ((geral.has_filename() ? geral : geral.parent_path()).filename().wstring().rfind(prefixo, 0) == 0) {
+            UsaDados(geral);
+            return;
+        }
+        for (const auto& e : fs::directory_iterator(geral, ec)) { // sobra de rodada que caiu ou foi fechada à força
+            const std::wstring n = e.path().filename().wstring();
+            if (n.rfind(prefixo, 0) != 0) continue;
+            HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, std::wcstoul(n.c_str() + prefixo.size(), nullptr, 10));
+            const bool viva = p && WaitForSingleObject(p, 0) == WAIT_TIMEOUT;
+            if (p) CloseHandle(p);
+            std::error_code ec2;
+            if (!viva) fs::remove_all(e.path(), ec2);
+        }
+        const fs::path minha = geral / (prefixo + std::to_wstring(GetCurrentProcessId()));
+        if (!fs::create_directories(minha, ec)) return;
+        SetEnvironmentVariableW(L"TMP", minha.c_str());
+        SetEnvironmentVariableW(L"TEMP", minha.c_str());
+        pasta_ = minha;
+        UsaDados(minha);
+    }
+    ~PastaTempDaRodada() {
+        std::error_code ec;
+        if (!pasta_.empty()) std::filesystem::remove_all(pasta_, ec);
+    }
+    PastaTempDaRodada(const PastaTempDaRodada&) = delete;
+    PastaTempDaRodada& operator=(const PastaTempDaRodada&) = delete;
+
+private:
+    // Log, anexos e colados dos testes também ficam aqui, e não na pasta de quem usa o GABCORD neste PC
+    static void UsaDados(const std::filesystem::path& temp) {
+        std::error_code ec;
+        std::filesystem::create_directories(temp / "dados", ec);
+        const auto u8 = (temp / "dados").u8string();
+        SetAppDataDirForTests(std::string(u8.begin(), u8.end()));
+    }
+
+    std::filesystem::path pasta_;
+};
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     InstalaFiltroDeQueda();
+    const PastaTempDaRodada temp;
+    // O Supabase de verdade só com --supabase-real (em qualquer posição): a suíte normal não gasta o plano grátis
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) != "--supabase-real") continue;
+        g_supabase_real = true;
+        std::rotate(argv + i, argv + i + 1, argv + argc);
+        --argc;
+        break;
+    }
+    AllowRealSupabaseForTests(g_supabase_real);
     RemoveLeftoverTestBackups();
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    if (const int rc = RunFilhoArgs(argc, argv); rc >= 0) {
+        CoUninitialize();
+        return rc;
+    }
 
     // Interface sem abrir o app: PNG de cada tela, medida de custo por quadro e comparação de duas pastas de PNG
     if (argc >= 2 && std::string(argv[1]).rfind("--ui-", 0) == 0) {
@@ -7501,12 +7600,24 @@ int main(int argc, char** argv) {
     }
 
     if (argc >= 2 && std::string(argv[1]) == "--nucleo-only") {
-        const int f = RunNucleoTests();
+        const int f = RunNucleoTests() + RunFilhoTests();
         CoUninitialize();
         std::printf("\n%s (%d falha(s))\n", f == 0 ? "NÚCLEO OK" : "NÚCLEO COM FALHAS", f);
         return f == 0 ? 0 : 1;
     }
 
+    // Login com Google no Edge de verdade (sem internet e sem conta): confere o script da página de volta
+    if (argc >= 2 && std::string(argv[1]) == "--login-navegador") {
+        const int f = RunLoginNoNavegador();
+        CoUninitialize();
+        return f == 0 ? 0 : 1;
+    }
+
+    if (argc >= 2 && std::string(argv[1]) == "--leveza-only") {
+        const int f = RunLevezaTests();
+        std::printf("%d FALHA(S)\n", f);
+        return f == 0 ? 0 : 1;
+    }
     if (argc >= 2 && std::string(argv[1]) == "--relay-only") {
         TestLiveCloudRelayEndToEnd();
         CoUninitialize();
@@ -7644,6 +7755,8 @@ int main(int argc, char** argv) {
     g_failures += RunRecursosTests();
     g_failures += RunNucleoTests();
     g_failures += RunInterfaceTests();
+    g_failures += RunFilhoTests();
+    g_failures += RunLevezaTests();
     TestRecursosServidor();
     TestAppRevisionFixes();
 
@@ -7652,6 +7765,7 @@ int main(int argc, char** argv) {
     RunHardwarePipelineBench(VideoCodec::HEVC, 3840, 2160, 120, 42000);
 
     CoUninitialize();
+    std::printf("\nPedidos ao Supabase de verdade barrados: %d\n", AllowRealSupabaseForTests(g_supabase_real));
 
     std::printf("\n========================================\n");
     if (g_failures == 0) {
