@@ -651,6 +651,9 @@ private:
     std::string pending_flash_title_;
     std::string pending_flash_body_;
     bool has_pending_flash_ = false;
+    bool friends_known_ = false; // a primeira lista depois de entrar não é novidade
+    // Troca a lista de amigos e avisa de pedido novo e de pedido aceito. Chamar com state_mtx_; true = algo mudou
+    bool ApplyFriendsLocked(std::vector<FriendEntry> friends, std::vector<FriendRequestEntry> requests);
 
     // Snapshot versionado sem cópia e cache de mensagens de chat por canal
     std::atomic<uint64_t> state_version_{1};

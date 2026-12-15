@@ -1,4 +1,5 @@
 #include "client/client_core.hpp"
+#include "client/friend_list.hpp"
 #include "client/profile_merge.hpp"
 #include "client/link_watchdog.hpp"
 #include "client/cloud_poll_policy.hpp"
@@ -512,21 +513,8 @@ void ClientCore::StartCloudFriendsLoop() {
                 }
                 if (fr.ok) {
                     std::lock_guard<std::mutex> lk(state_mtx_);
-                    const bool new_req = HasNewIncomingRequest(friend_requests_, fr.requests);
                     // Quase sempre volta tudo igual: só acorda a interface quando algo mudou
-                    const bool changed = fr.friends != friends_ || fr.requests != friend_requests_;
-                    friends_ = std::move(fr.friends);
-                    friend_requests_ = std::move(fr.requests);
-                    bool dnd_now = false;
-                    {
-                        std::lock_guard<std::recursive_mutex> ck(config_mtx_);
-                        dnd_now = (config_.presence_status == PresenceStatus::Dnd);
-                    }
-                    if (new_req && !dnd_now) {
-                        pending_flash_title_ = "GABCORD — Novo pedido de amizade";
-                        pending_flash_body_ = "Você recebeu uma nova solicitação de amizade.";
-                        has_pending_flash_ = true;
-                    }
+                    const bool changed = ApplyFriendsLocked(std::move(fr.friends), std::move(fr.requests));
                     if (changed) BumpStateVersion();
                 }
                 if (!saved_codes.empty() && (poll_now || last_srv_poll_ms == 0 || (now_ms - last_srv_poll_ms) >= 25000u)) {
@@ -615,6 +603,34 @@ void ClientCore::RecheckCloudFriendsPace() {
         cloud_friends_recheck_.store(true);
     }
     cloud_friends_wake_cv_.notify_all();
+}
+
+bool ClientCore::ApplyFriendsLocked(std::vector<FriendEntry> friends, std::vector<FriendRequestEntry> requests) {
+    const bool changed = friends != friends_ || requests != friend_requests_;
+    if (changed) {
+        const FriendNews news = DiffFriends(friends_, friend_requests_, friends, requests);
+        bool dnd = false;
+        {
+            std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+            dnd = config_.presence_status == PresenceStatus::Dnd;
+        }
+        if (!news.incoming.empty() && !dnd) {
+            // Com a janela fechada na bandeja vale também o pedido que chegou enquanto o app estava desligado
+            pending_flash_title_ = "GABCORD — Novo pedido de amizade";
+            pending_flash_body_ = news.incoming.size() == 1
+                                      ? news.incoming[0] + " quer ser seu amigo."
+                                      : std::to_string(news.incoming.size()) + " pessoas querem ser suas amigas.";
+            has_pending_flash_ = true;
+        }
+        if (friends_known_ && !dnd) {
+            for (const auto& n : news.incoming) pending_notifications_.push_back(n + " quer ser seu amigo. Veja em Amigos, Pendentes.");
+            for (const auto& n : news.accepted) pending_notifications_.push_back(n + " aceitou seu pedido de amizade.");
+        }
+        friends_ = std::move(friends);
+        friend_requests_ = std::move(requests);
+    }
+    friends_known_ = true;
+    return changed;
 }
 
 void ClientCore::SetFriendsViewOpen(bool open) {
@@ -3265,6 +3281,7 @@ void ClientCore::AuthLogout() {
         self_account_ = AccountProfile{};
         friends_.clear();
         friend_requests_.clear();
+        friends_known_ = false;
         EditConfig([](ClientConfig& c) {
             if (c.profile_uuid.empty()) c.profile_uuid = c.cached_cloud_uuid; // config de versão antiga
             c.session_token.clear();
@@ -4867,12 +4884,15 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
 
     if (type == "friends_sync") {
         std::lock_guard<std::mutex> lk(state_mtx_);
+        std::vector<FriendEntry> friends = friends_;
+        std::vector<FriendRequestEntry> requests = friend_requests_;
         if (msg.contains("friends") && msg["friends"].is_array()) {
-            friends_ = msg["friends"].get<std::vector<FriendEntry>>();
+            friends = msg["friends"].get<std::vector<FriendEntry>>();
         }
         if (msg.contains("requests") && msg["requests"].is_array()) {
-            friend_requests_ = msg["requests"].get<std::vector<FriendRequestEntry>>();
+            requests = msg["requests"].get<std::vector<FriendRequestEntry>>();
         }
+        ApplyFriendsLocked(std::move(friends), std::move(requests));
         BumpStateVersion();
         return;
     }

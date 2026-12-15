@@ -53,6 +53,27 @@ std::string FriendStatusText(const FriendRow& row) {
     return row.online ? "Online" : "Offline";
 }
 
+FriendNews DiffFriends(const std::vector<FriendEntry>& friends_before, const std::vector<FriendRequestEntry>& requests_before,
+                       const std::vector<FriendEntry>& friends, const std::vector<FriendRequestEntry>& requests) {
+    const auto find = [](const auto& v, uint64_t aid) {
+        return std::find_if(v.begin(), v.end(), [&](const auto& e) { return e.account_id == aid; });
+    };
+    const auto name = [](const auto& e) { return e.display_name.empty() ? "@" + e.handle : e.display_name; };
+    FriendNews n;
+    for (const auto& r : requests) {
+        if (!r.incoming) continue;
+        const auto old = find(requests_before, r.account_id);
+        if (old == requests_before.end() || !old->incoming) n.incoming.push_back(name(r));
+    }
+    for (const auto& f : friends) {
+        const auto asked = find(requests_before, f.account_id);
+        if (asked != requests_before.end() && !asked->incoming && find(friends_before, f.account_id) == friends_before.end()) {
+            n.accepted.push_back(name(f));
+        }
+    }
+    return n;
+}
+
 void FriendList::Sync(const SharedPart<FriendEntry>& friends) {
     if (friends_.Same(friends)) return;
     friends_ = friends; // segura a lista: os ponteiros de items_ continuam valendo

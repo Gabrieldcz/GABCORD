@@ -25,6 +25,14 @@ PeerInfo FriendAsPeer(const FriendRow& row);
 // "Em call", "Jogando CS2", "Ausente"... na ordem do que mais interessa
 std::string FriendStatusText(const FriendRow& row);
 
+// O que mudou entre duas listas e vale um aviso: quem pediu amizade e quem aceitou o pedido que você mandou
+struct FriendNews {
+    std::vector<std::string> incoming;
+    std::vector<std::string> accepted;
+};
+FriendNews DiffFriends(const std::vector<FriendEntry>& friends_before, const std::vector<FriendRequestEntry>& requests_before,
+                       const std::vector<FriendEntry>& friends, const std::vector<FriendRequestEntry>& requests);
+
 class FriendList {
 public:
     // Nomes sem acento e ordem alfabética, refeitos só quando a lista muda

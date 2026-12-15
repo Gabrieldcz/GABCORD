@@ -1193,6 +1193,15 @@ static void TestFriendList() {
     RCHECK(order() == "érica+ Zeca+ ", "Amigos: aba Online só com quem está online");
     rows = fl.Rows(peers, false, FoldSearchText("ÉR"));
     RCHECK(order() == "érica+ ", "Amigos: procura pelo nome");
+    std::vector<FriendRequestEntry> antes(2), agora(1);
+    antes[0].account_id = 13; antes[0].incoming = false;                                // pedi para a Ana
+    antes[1].account_id = 10; antes[1].incoming = true;                                 // o Zeca pediu e eu aceitei
+    agora[0].account_id = 77; agora[0].handle = "novata"; agora[0].incoming = true;     // pedido novo, sem nome
+    const FriendNews nv = DiffFriends({fr[1], fr[2]}, antes, fr, agora);
+    RCHECK(nv.accepted == std::vector<std::string>{"Ana"} && nv.incoming == std::vector<std::string>{"@novata"},
+           "Amigos: avisa quem pediu e quem aceitou, não quem eu aceitei");
+    const FriendNews nada = DiffFriends(fr, agora, fr, agora);
+    RCHECK(nada.accepted.empty() && nada.incoming.empty(), "Amigos: lista igual não avisa nada");
     rows = fl.Rows(peers, false, "conta3");
     RCHECK(order() == "Ana- ", "Amigos: procura pelo @usuário");
 }

@@ -3,6 +3,7 @@
 
 #include "rede_teste.hpp"
 
+#include "client/friend_list.hpp"
 #include "client/background_writer.hpp"
 #include "client/client_config.hpp"
 #include "client/cloud_poll_policy.hpp"
@@ -365,9 +366,11 @@ void TestNewIncomingRequest() {
         r.incoming = in;
         return r;
     };
-    NCHECK(!HasNewIncomingRequest({}, {req(1, false)}) && HasNewIncomingRequest({}, {req(1, true)}) &&
-               !HasNewIncomingRequest({req(1, true)}, {req(1, true), req(2, false)}) &&
-               HasNewIncomingRequest({req(1, true)}, {req(3, true)}),
+    auto novos = [](const std::vector<FriendRequestEntry>& antes, const std::vector<FriendRequestEntry>& agora) {
+        return DiffFriends({}, antes, {}, agora).incoming.size();
+    };
+    NCHECK(novos({}, {req(1, false)}) == 0 && novos({}, {req(1, true)}) == 1 &&
+               novos({req(1, true)}, {req(1, true), req(2, false)}) == 0 && novos({req(1, true)}, {req(3, true)}) == 1,
            "Amigos: aviso só para pedido recebido que é novo, mesmo quando outro saiu da lista");
 }
 
