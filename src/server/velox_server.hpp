@@ -279,6 +279,8 @@ private:
     void LeaveVoiceLocked(ClientSession& s);
     // except_peer_id: quem acabou de receber o welcome já tem o estado atual (0 = manda para todos)
     void BroadcastStateSyncLocked(uint32_t except_peer_id = 0);
+    void SendStateSyncNowLocked(uint32_t except_peer_id);
+    void FlushPendingStateSync(); // manda o state_sync adiado (chamado pela thread de manutenção)
     void BroadcastPeerUpdateLocked(const PeerInfo& peer);
     void BroadcastToGuildMembersLocked(uint64_t guild_id, const nlohmann::json& j, uint32_t exclude_peer_id = 0);
     bool UpsertGuildMemberLocked(StoredGuild& sg, const PeerInfo& info);
@@ -456,6 +458,9 @@ private:
     mutable std::mutex state_mtx_;
     bool single_guild_mode_ = false;
     uint32_t next_peer_id_ = 1;
+    uint32_t last_state_sync_ms_ = 0;              // último state_sync mandado para todos
+    std::atomic<bool> state_sync_pending_{false};  // há um state_sync adiado (várias mudanças seguidas viram um só)
+    uint32_t state_sync_pending_except_ = 0;
     uint64_t next_account_id_ = 1;
     uint64_t next_guild_id_ = 1;
     uint64_t next_channel_id_ = 1;

@@ -6533,6 +6533,24 @@ void TestServerLeveza() {
             CHECK(others && !self_dup, "Leve: welcome não é seguido de um state_sync repetido para a mesma pessoa");
         }
 
+        // 3. Várias mudanças seguidas viram poucos state_sync, e o último traz tudo
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            b.WaitType("nada", 100);
+            b.DropBacklog();
+            for (int i = 0; i < 12; ++i) {
+                a.tcp.SendJsonFrame({{"type", "create_channel"}, {"guild_id", gid}, {"name", "rajada" + std::to_string(i)}});
+            }
+            int syncs = 0;
+            bool last_full = false;
+            nlohmann::json ss;
+            while (b.WaitType("state_sync", 700, &ss)) {
+                ++syncs;
+                last_full = ss.dump().find("rajada11") != std::string::npos;
+            }
+            CHECK(syncs >= 1 && syncs <= 4 && last_full, "Leve: rajada de mudanças vira poucos state_sync e o último está completo");
+        }
+
         server.Stop();
     }
     cleanup();

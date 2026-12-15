@@ -57,6 +57,7 @@ double ControlMessageCost(const std::string& type) {
 
 constexpr uint64_t kMaxUploadBytes = 100ULL * 1024ULL * 1024ULL;     // anexo: até 100 MB por arquivo
 constexpr uint64_t kUploadDiskReserve = 1024ULL * 1024ULL * 1024ULL; // sempre sobra 1 GB livre no disco
+constexpr uint32_t kStateSyncMinGapMs = 150; // intervalo mínimo entre dois state_sync para todos
 constexpr uint32_t kBackupEveryMs = 10u * 60u * 1000u; // cópia .bak do último estado bom a cada 10 min
 
 // Lê um JSON do disco com cuidado: se o arquivo estiver corrompido, ele é renomeado para .corrupt-<ms>
@@ -1976,6 +1977,29 @@ std::vector<PeerInfo> VeloxServer::SnapshotPeersLocked() const {
 }
 
 void VeloxServer::BroadcastStateSyncLocked(uint32_t except_peer_id) {
+    // O primeiro sai na hora; os seguintes em menos de 150 ms viram um só. Quando a VM reinicia, todos reconectam
+    // juntos: eram N logins x N pessoas x estado inteiro, tudo com a trava do servidor na mão
+    const uint32_t now_ms = NowSteadyMs();
+    if (state_sync_pending_.load() || now_ms - last_state_sync_ms_ < kStateSyncMinGapMs) {
+        state_sync_pending_.store(true);
+        // O estado é montado na hora do envio: só quem recebeu o welcome da última mudança já está em dia
+        state_sync_pending_except_ = except_peer_id;
+        return;
+    }
+    SendStateSyncNowLocked(except_peer_id);
+}
+
+void VeloxServer::FlushPendingStateSync() {
+    if (!state_sync_pending_.load()) return;
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    if (!state_sync_pending_.load() || NowSteadyMs() - last_state_sync_ms_ < kStateSyncMinGapMs) return;
+    SendStateSyncNowLocked(state_sync_pending_except_);
+}
+
+void VeloxServer::SendStateSyncNowLocked(uint32_t except_peer_id) {
+    last_state_sync_ms_ = NowSteadyMs();
+    state_sync_pending_.store(false);
+    state_sync_pending_except_ = 0;
     // Quem enxerga o mesmo conjunto de servidores recebe exatamente o mesmo quadro: serializa uma vez por grupo
     const nlohmann::json peers = SnapshotPeersLocked();
     std::unordered_map<std::string, std::shared_ptr<const std::string>> by_view;
@@ -2192,6 +2216,7 @@ void VeloxServer::AcceptLoop() {
                 ReapRetiredWorkersLocked();
                 if (soundboard_index_dirty_) SaveSoundboardIndexLocked();
             }
+            FlushPendingStateSync();
             // Gravação do estado fora da trava (pedidos "já" saem em até ~100 ms; o resto com 1,5 s de atraso)
             FlushDeferredStateIfNeeded(false);
         }
