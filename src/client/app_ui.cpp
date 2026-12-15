@@ -7573,6 +7573,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                     core_->Config().audio.stream_output_volume = 0.0f;
                 }
                 core_->ApplyAudioConfig();
+                core_->SaveConfig();
             }
             ImGui::SameLine(0.0f, S(8.0f));
             ImGui::SetCursorPosY(std::round((bar_h - ImGui::GetFrameHeight()) * 0.5f));
@@ -7584,6 +7585,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                 if (stream_pct > 1.0f) saved_stream_vol_ = stream_pct / 100.0f;
                 core_->ApplyAudioConfig();
             }
+            if (ImGui::IsItemDeactivatedAfterEdit()) core_->SaveConfig(); // grava ao soltar, não a cada pixel arrastado
         }
 
         // Centro: controles circulares de call estilo Discord (quando a largura permite sem sobreposição)
