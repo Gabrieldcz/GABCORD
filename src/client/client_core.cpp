@@ -651,7 +651,7 @@ void ClientCore::StartCloudHostRendezvousLoop() {
         uint32_t last_pub_ms = 0;
         uint32_t last_poll_ms = 0;
         uint32_t last_dirty_ms = 0;
-        uint32_t dirty_backoff_until_ms = 0;
+        uint32_t dirty_backoff_until_ms = NowSteadyMs();
         bool waited_initial_stun = false;
         std::unordered_set<int64_t> handled_signals;
         std::unordered_set<std::string> cloud_bootstrapped_codes;
@@ -852,7 +852,10 @@ void ClientCore::StartCloudHostRendezvousLoop() {
             }
 
             // 1c. Flush incremental de durabilidade 24/7 na nuvem (~250ms de latência, sem nenhum impacto em áudio/vídeo/interface!)
-            if (now_ms >= dirty_backoff_until_ms && (now_ms - last_dirty_ms) >= 250u && local_server_.HasDirtyCloudWork()) {
+            // Diferença com sinal: o relógio de 32 bits volta a zero a cada ~49 dias de PC ligado e um
+            // "now >= prazo" ficaria travado até a próxima volta (a nuvem parava de receber o estado)
+            if (static_cast<int32_t>(now_ms - dirty_backoff_until_ms) >= 0 && (now_ms - last_dirty_ms) >= 250u &&
+                local_server_.HasDirtyCloudWork()) {
                 if (!FlushDirtyCloudWorkOnce(cfg_copy, tok, uuid)) {
                     dirty_backoff_until_ms = NowSteadyMs() + 2000u;
                 }
@@ -1319,7 +1322,7 @@ void ClientCore::OnSystemResume() {
             cloud_token_refresh_at_ms_ = 1; // Força a verificação imediata da saúde do token
         }
         if (reconnect_waiting_) {
-            next_reconnect_ms_ = 0;
+            next_reconnect_ms_ = NowSteadyMs(); // "agora" (com a conta à prova da volta do relógio, 0 não serve)
         }
         BumpStateVersion();
     }
@@ -1634,7 +1637,7 @@ void ClientCore::RetryAutoReconnectNow() {
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         target = reconnect_target_link_;
-        next_reconnect_ms_ = 0;
+        next_reconnect_ms_ = NowSteadyMs();
     }
     if (!target.empty()) {
         JoinByInviteLink(target, true);
@@ -6106,12 +6109,14 @@ void ClientCore::TickUi() {
     }
 
     // Reconexão leve em segundo plano enquanto espera o PC host de um amigo ficar online
+    // (prazo comparado pela diferença com sinal: com "now >= prazo", um prazo marcado logo antes do relógio
+    // de 32 bits voltar a zero deixava a reconexão parada por ~49 dias)
     {
         std::string retry_link;
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
             if (authenticated_ && reconnect_waiting_ && conn_state_ == ConnectionState::Disconnected &&
-                !reconnect_target_link_.empty() && now_ms >= next_reconnect_ms_) {
+                !reconnect_target_link_.empty() && static_cast<int32_t>(now_ms - next_reconnect_ms_) >= 0) {
                 retry_link = reconnect_target_link_;
                 next_reconnect_ms_ = now_ms + 15000; // trava de segurança; a falha remarca com a espera crescente
             }
