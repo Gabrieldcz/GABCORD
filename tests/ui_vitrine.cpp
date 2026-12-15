@@ -993,6 +993,14 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         v.ui.viewing_friends_ = true;
         v.ui.friends_tab_ = 2;
     }});
+    cs.push_back({"perfil-pedido", logado, [](UiVitrine& v, int q) { // quem pediu amizade, com o cartão aberto
+        if (q != 2) return;
+        PeerInfo p{};
+        p.account_id = 9500;
+        p.handle = "novato";
+        p.username = "Novato";
+        v.ui.OpenProfilePopout(p, false, ImVec2(500.0f * s_escala, 200.0f * s_escala), false);
+    }});
     const char* abas[] = {"config-voz", "config-perfil", "config-atalhos", "config-aparencia", "config-camera", "config-avisos"};
     for (int i = 0; i < 6; ++i) {
         cs.push_back({abas[i], logado, [i](UiVitrine& v, int q) {

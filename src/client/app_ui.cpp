@@ -915,23 +915,35 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
                 // Botão de adicionar amigo / status da amizade
                 if (peer.account_id != 0 && snap.authenticated) {
                     bool is_friend = false;
-                    bool is_pending = false;
+                    const FriendRequestEntry* pending = nullptr;
                     for (const auto& f : snap.friends) if (f.account_id == peer.account_id) { is_friend = true; break; }
-                    for (const auto& r : snap.friend_requests) if (r.account_id == peer.account_id) { is_pending = true; break; }
+                    for (const auto& r : snap.friend_requests) if (r.account_id == peer.account_id) { pending = &r; break; }
 
-                    if (!is_friend && !is_pending && !peer.handle.empty()) {
+                    if (!is_friend && !pending && !peer.handle.empty()) {
                         PushSuccessBtnStyle();
                         if (ImGui::Button("Adicionar amigo", ImVec2(inner_w, S(32.0f)))) {
                             core_->SendFriendRequest(peer.handle);
-                            ShowToast("Pedido de amizade enviado para @" + peer.handle, ToastKind::Success, 2600);
+                            ShowToast("Enviando pedido de amizade...", ToastKind::Info, 1600); // o resultado chega depois
                         }
                         if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                         PopSuccessBtnStyle();
                         ImGui::Dummy(ImVec2(0, S(4.0f)));
-                    } else if (is_pending) {
-                        ImGui::BeginDisabled();
-                        ImGui::Button("Pedido de amizade pendente", ImVec2(inner_w, S(30.0f)));
-                        ImGui::EndDisabled();
+                    } else if (!is_friend && pending && pending->incoming) {
+                        if (font_small_) ImGui::PushFont(font_small_);
+                        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "QUER SER SEU AMIGO");
+                        if (font_small_) ImGui::PopFont();
+                        const float half = (inner_w - S(6.0f)) * 0.5f;
+                        PushSuccessBtnStyle();
+                        if (ImGui::Button("Aceitar", ImVec2(half, S(32.0f)))) core_->RespondFriendRequest(peer.account_id, true);
+                        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                        PopSuccessBtnStyle();
+                        ImGui::SameLine(0, S(6.0f));
+                        if (ImGui::Button("Recusar", ImVec2(half, S(32.0f)))) core_->RespondFriendRequest(peer.account_id, false);
+                        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                        ImGui::Dummy(ImVec2(0, S(4.0f)));
+                    } else if (!is_friend && pending) {
+                        if (ImGui::Button("Cancelar pedido de amizade", ImVec2(inner_w, S(32.0f)))) core_->RespondFriendRequest(peer.account_id, false);
+                        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                         ImGui::Dummy(ImVec2(0, S(4.0f)));
                     }
                 }
