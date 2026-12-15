@@ -7000,6 +7000,34 @@ void TestServerEstado() {
     std::printf("\n=== Estado salvo: volta para a 1.8.1 e arquivo estragado ===\n");
     namespace fs = std::filesystem;
     WinsockGuard wsa;
+    {
+        // A mensagem é escrita à mão no arquivo de estado: tem que sair igual à da biblioteca. Campo novo em ChatMessage
+        // que não entrar em AppendChatMessageJson cai aqui (os campos vêm do JSON gravado pela 1.8.1 e dos casos abaixo)
+        std::vector<ChatMessage> casos(4);
+        casos[1].id = UINT64_MAX;
+        casos[1].channel_id = 7;
+        casos[1].author_account_id = 1ull << 60;
+        casos[1].author_color = 0xFFFFFF;
+        casos[1].author_name = "Jo\xC3\xA3o";
+        casos[1].content = "aspas \" barra \\ linha\n tab\t nulo" + std::string(1, '\0') + " \x7F emoji \xF0\x9F\x98\x80";
+        casos[1].timestamp_ms = -5;
+        casos[1].is_system = casos[1].edited = casos[1].pinned = true;
+        casos[2].content = "utf-8 ruim \xC3\x28 \xFF";
+        casos[2].reply_to_id = 9;
+        casos[2].reply_author = "a/b";
+        casos[2].reply_preview = "<oi>";
+        const auto salvo = LeJsonDoTeste(std::string(GABCORD_TEST_DATA) + "/estado_1_8_1.json");
+        if (salvo.contains("messages"))
+            for (const auto& canal : salvo["messages"])
+                for (const auto& m : canal) casos.push_back(m.get<ChatMessage>());
+        bool iguais = casos.size() > 4;
+        for (const auto& m : casos) {
+            std::string direto;
+            AppendChatMessageJson(direto, m);
+            iguais = iguais && direto == nlohmann::json(m).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        }
+        CHECK(iguais, "Estado: mensagem escrita direto sai igual byte a byte à da biblioteca");
+    }
     std::error_code ec;
     const fs::path dir = fs::absolute("velox_test_srv_estado");
     fs::remove_all(dir, ec);

@@ -1107,6 +1107,73 @@ bool VeloxServer::ApplyStateJson(const nlohmann::json& root, bool salvage) {
     }
 }
 
+// UTF-8 inválido vira U+FFFD em vez de lançar exceção (senão o estado nunca mais seria salvo)
+static std::string DumpCompact(const nlohmann::json& j) {
+    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
+static void AppendJsonString(std::string& out, const std::string& s) {
+    for (const unsigned char c : s) {
+        if (c < 0x20 || c > 0x7E || c == '"' || c == '\\') { // acento, emoji, aspas: a biblioteca cuida do escape
+            out += DumpCompact(s);
+            return;
+        }
+    }
+    out += '"';
+    out += s;
+    out += '"';
+}
+
+void AppendChatMessageJson(std::string& out, const ChatMessage& m) {
+    const auto num = [&out](const char* key, auto v) { out += key; out += std::to_string(v); };
+    const auto str = [&out](const char* key, const std::string& v) { out += key; AppendJsonString(out, v); };
+    const auto flag = [&out](const char* key, bool v) { out += key; out += v ? "true" : "false"; };
+    // Campos em ordem alfabética, como a biblioteca grava
+    out += "{\"attachments\":";
+    out += m.attachments.empty() ? "[]" : DumpCompact(m.attachments);
+    num(",\"author_account_id\":", m.author_account_id);
+    num(",\"author_color\":", m.author_color);
+    num(",\"author_id\":", m.author_id);
+    str(",\"author_name\":", m.author_name);
+    num(",\"channel_id\":", m.channel_id);
+    str(",\"content\":", m.content);
+    flag(",\"edited\":", m.edited);
+    num(",\"id\":", m.id);
+    flag(",\"is_system\":", m.is_system);
+    flag(",\"pinned\":", m.pinned);
+    out += ",\"reactions\":";
+    out += m.reactions.empty() ? "[]" : DumpCompact(m.reactions);
+    str(",\"reply_author\":", m.reply_author);
+    str(",\"reply_preview\":", m.reply_preview);
+    num(",\"reply_to_id\":", m.reply_to_id);
+    num(",\"timestamp_ms\":", m.timestamp_ms);
+    out += '}';
+}
+
+std::string VeloxServer::BuildStateTextLocked() const {
+    // As mensagens são quase o arquivo todo e vão direto para o texto: montar a árvore JSON de milhares delas a cada
+    // gravação segurava state_mtx_ (chat e controle parados) e ocupava dezenas de MB por alguns instantes
+    std::string out = DumpCompact(BuildStateJsonLocked());
+    out.pop_back(); // reabre o objeto para a última chave
+    out.reserve(last_state_bytes_ + last_state_bytes_ / 16 + 4096);
+    out += ",\"messages\":{";
+    bool first_channel = true;
+    for (const auto& [cid, dq] : channel_messages_) {
+        if (!first_channel) out += ',';
+        first_channel = false;
+        out += '"' + std::to_string(cid) + "\":[";
+        for (const auto& m : dq) {
+            AppendChatMessageJson(out, m);
+            out += ',';
+        }
+        if (!dq.empty()) out.pop_back();
+        out += ']';
+    }
+    out += "}}";
+    last_state_bytes_ = out.size();
+    return out;
+}
+
 nlohmann::json VeloxServer::BuildStateJsonLocked() const {
     nlohmann::json root;
     root["next_guild_id"] = next_guild_id_;
@@ -1124,14 +1191,6 @@ nlohmann::json VeloxServer::BuildStateJsonLocked() const {
         garr.push_back(std::move(item));
     }
     root["guilds"] = std::move(garr);
-
-    nlohmann::json msgs = nlohmann::json::object();
-    for (const auto& [cid, dq] : channel_messages_) {
-        nlohmann::json arr = nlohmann::json::array();
-        for (const auto& m : dq) arr.push_back(m);
-        msgs[std::to_string(cid)] = std::move(arr);
-    }
-    root["messages"] = std::move(msgs);
 
     nlohmann::json farr = nlohmann::json::array();
     for (const auto& [fid, rec] : stored_files_) {
@@ -1159,12 +1218,6 @@ nlohmann::json VeloxServer::BuildStateJsonLocked() const {
     return root;
 }
 
-std::string VeloxServer::DumpStateJson(const nlohmann::json& root) {
-    // JSON compacto corta ~40% do tamanho do arquivo de estado e da CPU de serialização em relação a dump(2).
-    // UTF-8 inválido vira U+FFFD em vez de lançar exceção (senão o estado nunca mais seria salvo)
-    return root.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-}
-
 void VeloxServer::SaveStateLocked() {
     // Não grava aqui dentro da trava: pede a gravação logo (sem o atraso de 1,5 s); a thread de manutenção
     // serializa rapidinho na trava e grava no disco fora dela (FlushDeferredStateIfNeeded)
@@ -1177,7 +1230,7 @@ void VeloxServer::SaveStateNowLocked() {
     // Gravação síncrona: só na subida e no desligamento
     if (state_file_.empty()) return;
     try {
-        std::string payload = DumpStateJson(BuildStateJsonLocked());
+        std::string payload = BuildStateTextLocked();
         state_dirty_ = false;
         state_flush_asap_ = false;
         if (!WriteStateFileToDisk(state_file_, payload)) {
@@ -1213,15 +1266,15 @@ void VeloxServer::MarkStateDirtyLocked() {
 
 void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
     if (state_file_.empty()) return;
-    nlohmann::json root;
-    std::string target_file;
+    std::string payload, target_file;
+    uint32_t t0 = 0;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         if (!state_dirty_) return;
-        const uint32_t now_ms = NowSteadyMs();
+        const uint32_t now_ms = t0 = NowSteadyMs();
         if (!force && !state_flush_asap_ && (now_ms - state_dirty_since_ms_) < state_flush_gap_ms_) return;
         try {
-            root = BuildStateJsonLocked();
+            payload = BuildStateTextLocked();
             target_file = state_file_;
             state_dirty_ = false;
             state_flush_asap_ = false;
@@ -1233,16 +1286,8 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
             return;
         }
     }
-    const uint32_t t0 = NowSteadyMs();
-    // Vira texto e vai para o disco totalmente FORA de state_mtx_ para chat e controle nunca travarem!
-    std::string payload;
-    try {
-        payload = DumpStateJson(root);
-    } catch (const std::exception&) {
-        payload.clear(); // sem memória agora: continua sujo e tenta de novo, sem derrubar o servidor
-    }
-    root = nullptr; // a árvore ocupa várias vezes o tamanho do texto: solta antes de gravar
-    if (payload.empty() || !WriteStateFileToDisk(target_file, payload)) {
+    // O disco fica totalmente FORA de state_mtx_ para chat e controle nunca travarem!
+    if (!WriteStateFileToDisk(target_file, payload)) {
         std::lock_guard<std::mutex> lk(state_mtx_);
         MarkStateDirtyLocked(); // continua sujo: tenta de novo daqui a 1,5 s
         if (ShouldNotifyLegacyClient("log:state-write", 60u * 1000u)) {
