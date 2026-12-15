@@ -796,6 +796,7 @@ private:
         VideoReassembler reassembler;
         std::deque<AssembledVideoFrame> queue;
         bool wait_keyframe = false; // fila transbordou: descarta até o próximo quadro-chave
+        uint32_t last_pli_ms = 0;   // último pedido de quadro-chave feito por causa disso
     };
     std::mutex cam_rx_mtx_;
     std::condition_variable cam_rx_cv_;
