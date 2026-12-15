@@ -4475,10 +4475,10 @@ void AppUI::RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h) 
         }
         ImGui::SetCursorPos(ImVec2(inner_w - S(84.0f), vby));
         bool live = snap.local_streaming;
-        char live_tip[64];
+        char live_tip[128];
         const uint32_t live_viewers = core_->RemoteStreamViewers();
-        if (live_viewers == 0) std::snprintf(live_tip, sizeof(live_tip), "Parar transmissão · ninguém assistindo");
-        else std::snprintf(live_tip, sizeof(live_tip), "Parar transmissão · %u assistindo", live_viewers);
+        if (live_viewers == 0) std::snprintf(live_tip, sizeof(live_tip), "Parar transmissão · ninguém assistindo\nBotão direito: mudar a qualidade");
+        else std::snprintf(live_tip, sizeof(live_tip), "Parar transmissão · %u assistindo\nBotão direito: mudar a qualidade", live_viewers);
         if (icons::IconButton("##dock_share", ImVec2(vbsz, vbsz),
                               live ? IM_COL32(218, 55, 60, 56) : kColActiveRow, kColHoverRow,
                               [this, live](ImDrawList* d, ImVec2 c, bool h) {
@@ -4491,6 +4491,7 @@ void AppUI::RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h) 
                 OpenShareModal();
             }
         }
+        if (live && ImGui::IsItemClicked(ImGuiMouseButton_Right)) OpenShareModal();
 
         ImGui::SetCursorPos(ImVec2(inner_w - S(44.0f), vby));
         if (icons::IconButton("##dock_hangup", ImVec2(vbsz, vbsz), IM_COL32(218, 55, 60, 42), IM_COL32(218, 55, 60, 230),
@@ -7831,7 +7832,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
         const float csz = S(42.0f);
         const float cgap = S(10.0f);
         const float center_w = csz * 6.0f + cgap * 5.0f;
-        const bool narrow_bar = cw < (snap.local_preview ? S(132.0f) : S(314.0f)) + center_w + S(162.0f) + S(44.0f);
+        const bool narrow_bar = cw < (snap.local_preview ? S(180.0f) : S(314.0f)) + center_w + S(162.0f) + S(44.0f);
 
         // Esquerda: tela cheia + pílula de estatísticas + mute e volume opcionais do stream remoto
         ImGui::SetCursorPos(ImVec2(S(14.0f), by));
@@ -7855,6 +7856,17 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             icons::ShowItemTooltip("Estatísticas da transmissão", "Mostrar ou ocultar FPS, resolução e bitrate em tempo real");
         }
         if (stats_on) PopPrimaryBtnStyle();
+
+        if (snap.local_preview) {
+            ImGui::SameLine(0.0f, S(8.0f));
+            ImGui::SetCursorPosY(by);
+            if (icons::IconButton("##st_qual", ImVec2(bsz, bsz), kColCardBg, kColHoverRow,
+                                  [this](ImDrawList* d, ImVec2 c, bool) {
+                                      icons::DrawGear(d, c, S(18.0f), kColTextPrimary);
+                                  }, "Mudar a qualidade sem parar", S(9.0f), kColBorderElev)) {
+                OpenShareModal();
+            }
+        }
 
         if (!snap.local_preview) {
             ImGui::SameLine(0.0f, S(8.0f));
@@ -7896,7 +7908,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
 
         // Centro: controles circulares de call estilo Discord (quando a largura permite sem sobreposição)
         const float stop_w = narrow_bar ? S(92.0f) : S(162.0f);
-        const float left_reserve = snap.local_preview ? S(132.0f) : (narrow_bar ? S(180.0f) : S(314.0f));
+        const float left_reserve = snap.local_preview ? S(180.0f) : (narrow_bar ? S(180.0f) : S(314.0f));
         if (cw >= left_reserve + center_w + stop_w + S(44.0f)) {
             const float cx0 = std::max(left_reserve + S(12.0f), std::round((cw - center_w) * 0.5f));
             const float cy = std::round((bar_h - csz) * 0.5f);
@@ -9445,7 +9457,7 @@ void AppUI::RenderScreenShareModal(const ClientSnapshot& snap) {
                 draft_stream_.bitrate_kbps = static_cast<uint32_t>(mbps * 1000.0f);
             }
             ImGui::Dummy(ImVec2(0, S(4.0f)));
-            ImGui::Checkbox("Mostrar minha tela no palco da call (prévia local)", &draft_stream_.local_preview);
+            if (!snap.local_streaming) ImGui::Checkbox("Mostrar minha tela no palco da call (prévia local)", &draft_stream_.local_preview);
             ImGui::EndChild();
             ImGui::PopStyleVar(2);
             ImGui::PopStyleColor(2);
@@ -9480,11 +9492,13 @@ void AppUI::RenderScreenShareModal(const ClientSnapshot& snap) {
         if (font_semibold_) ImGui::PushFont(font_semibold_);
         ImGui::BeginDisabled(monitors_.empty() || snap.active_voice_channel_id == 0);
         const bool start_clicked = ImGui::Button(snap.active_voice_channel_id == 0 ? "Entre em uma call para transmitir"
-                                                                                  : "Iniciar transmissão", ImVec2(start_w, S(42.0f)));
+                                                : snap.local_streaming ? "Aplicar na transmissão" : "Iniciar transmissão", ImVec2(start_w, S(42.0f)));
         ImGui::EndDisabled();
         if (start_clicked) {
             std::string why;
-            if (core_->StartScreenShare(draft_stream_, &why)) {
+            if (snap.local_streaming && core_->ChangeScreenShare(draft_stream_)) {
+                ImGui::CloseCurrentPopup();
+            } else if (core_->StartScreenShare(draft_stream_, &why)) {
                 viewing_voice_stage_ = true;
                 ImGui::CloseCurrentPopup();
             } else {

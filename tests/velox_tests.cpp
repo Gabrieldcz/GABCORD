@@ -4372,6 +4372,81 @@ void TestCameraCalls() {
             }
             return pred();
         };
+        // Trocar a qualidade com a transmissão no ar: quem assiste continua assistindo e recebe no tamanho novo
+        if (!ScreenCapture::EnumerateMonitors().empty()) {
+            ClientCore eva;
+            eva.Config().username = "EvaTela";
+            eva.ConnectAsync("127.0.0.1", tcp_port, "");
+            wait_until([&] {
+                auto s = eva.GetSnapshotPtr();
+                return s->conn_state == ConnectionState::Connected && !s->guilds.empty();
+            }, 10000);
+            eva.JoinVoiceChannel(gid, v1);
+            wait_until([&] { return eva.GetSnapshotPtr()->active_voice_channel_id == v1; }, 3000);
+            StreamSettings ss;
+            ss.preset = ResolutionPreset::FHD_1080p;
+            ss.fps = 30;
+            ss.bitrate_kbps = 4000;
+            ss.capture_system_audio = false;
+            ss.local_preview = false;
+            CHECK(eva.StartScreenShare(ss), "Transmissão começa no servidor do teste");
+            const uint32_t eva_id = eva.GetSnapshotPtr()->self_peer_id;
+            auto info_com = [&](uint32_t altura) {
+                return [eva_id, altura](const nlohmann::json& m) {
+                    if (m.value("type", std::string{}) != "peer_update" || !m.contains("peer")) return false;
+                    const PeerInfo p = m["peer"].get<PeerInfo>();
+                    return p.id == eva_id && p.streaming && (altura == 0 || p.stream_info.height == altura);
+                };
+            };
+            wait_msg(A.tcp, info_com(0), nullptr, 3000);
+            A.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", eva_id}});
+            VideoReassembler re;
+            MfVideoDecoder dec;
+            uint32_t alt = 0, dec_alt = 0, ultimo = 0;
+            bool em_ordem = true;
+            auto recebe = [&] {
+                uint8_t pkt[kMaxUdpDatagramBytes];
+                Endpoint de;
+                for (int n = 0; n < 400; ++n) {
+                    const int len = A.udp.RecvFrom(pkt, sizeof(pkt), de);
+                    UdpVideoFragmentHeader vh{};
+                    if (len <= 0) break;
+                    if (!DeserializeUdpVideoFragmentHeader(pkt, static_cast<size_t>(len), vh) || vh.kind == kVideoKindCamera) continue;
+                    AssembledVideoFrame af;
+                    bool pli = false;
+                    if (!re.PushFragment(vh, pkt + kUdpVideoFragmentHeaderSize, static_cast<size_t>(len) - kUdpVideoFragmentHeaderSize,
+                                         NowSteadyMs(), af, pli)) continue;
+                    em_ordem = em_ordem && af.frame_id > ultimo;
+                    ultimo = af.frame_id;
+                    if (af.height != alt) {
+                        if (!af.keyframe) continue;
+                        dec.Shutdown();
+                        dec.Init(af.codec, af.width, af.height);
+                        alt = af.height;
+                    }
+                    std::vector<DecodedNv12Frame> saiu;
+                    dec.Decode(af.bitstream.data(), af.bitstream.size(), static_cast<uint64_t>(af.timestamp_ms) * 10000ULL, saiu);
+                    if (!saiu.empty()) dec_alt = saiu.back().height;
+                }
+            };
+            if (!wait_until([&] { recebe(); return dec_alt != 0; }, 8000)) {
+                std::printf("  [AVISO] sem captura de tela nesta máquina: troca ao vivo não testada\n");
+            } else {
+                const uint32_t antes = dec_alt;
+                ss.preset = ResolutionPreset::HD_720p;
+                CHECK(eva.ChangeScreenShare(ss), "Troca de qualidade aceita com a transmissão no ar");
+                const uint32_t t0 = NowSteadyMs();
+                const bool mudou = wait_until([&] { recebe(); return dec_alt != antes; }, 8000);
+                std::printf("  transmissão: altura %u -> %u em %u ms\n", antes, dec_alt, NowSteadyMs() - t0);
+                CHECK(mudou && dec_alt < antes && em_ordem, "Quem assiste passa a receber no tamanho novo sem pedir de novo");
+                CHECK(eva.GetSnapshotPtr()->local_streaming && eva.RemoteStreamViewers() >= 1u, "Ninguém caiu da transmissão na troca");
+                CHECK(wait_msg(A.tcp, info_com(720), nullptr, 3000), "Os outros veem a qualidade nova");
+            }
+            A.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", 0}});
+            eva.StopScreenShare();
+            CHECK(!eva.ChangeScreenShare(ss), "Sem transmissão, não há o que trocar");
+        }
+
         ClientCore lonely;
         CHECK(!lonely.StartCamera() && !lonely.CameraThreadRunning() && !lonely.IsCameraOn(),
               "Fora de uma call a câmera não liga e nenhum thread de câmera é criado");

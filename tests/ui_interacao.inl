@@ -617,6 +617,24 @@ int UiVitrine::TestaInteracao(Alvo& a) {
         UCHECK(!Sessao::PopupAberto() && s.Core().config_.username == nome + " JR", "Perfil: fechar de novo descarta");
     }
 
+    // Mudar a qualidade com a transmissão no ar (pela engrenagem do palco e pelo botão direito do painel da voz)
+    {
+        const std::vector<Cena> cenas = Cenas();
+        Sessao s(a, *std::find_if(cenas.begin(), cenas.end(), [](const Cena& c) { return std::strcmp(c.nome, "transmitindo") == 0; }));
+        UCHECK(s.Clica("##dock_share", "", 1), "Transmissão: botão direito no painel da voz");
+        s.Quadros(4);
+        UCHECK(Sessao::PopupDeCima() == "Compartilhar tela", "Transmissão: botão direito abre as opções sem encerrar");
+        s.Tecla(ImGuiKey_Escape);
+        s.Quadros(4);
+        UCHECK(s.Clica("##st_qual"), "Transmissão: engrenagem no palco");
+        s.Quadros(4);
+        s.Clica("720p");
+        UCHECK(s.Clica("Aplicar na transmissão"), "Transmissão: o botão diz que aplica, não que inicia");
+        s.Quadros(4);
+        UCHECK(!Sessao::PopupAberto() && s.Core().streaming_active_.load() && s.Core().stream_change_pending_.load(),
+               "Transmissão: aplicar troca a qualidade e continua no ar");
+    }
+
     // Janela mínima: acompanha a escala e nunca passa do monitor
     {
         HWND w = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 50, 50, 840, 560, nullptr, nullptr, nullptr, nullptr);

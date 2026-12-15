@@ -302,6 +302,8 @@ public:
     // Conexão pelo retransmissor da nuvem: a transmissão sai limitada a 60 FPS e 3,8 Mbps
     bool IsRelayConnection() const { return relay_mode_.load(std::memory_order_relaxed); }
     void StopScreenShare();
+    // Troca qualidade, monitor ou som com a transmissão no ar, sem tirar quem está assistindo
+    bool ChangeScreenShare(const StreamSettings& settings);
     void WatchStream(uint32_t streamer_id); // 0 = parar de assistir
     void SetWindowVisible(bool visible);
     void ReleaseHiddenMemory(); // solta da RAM o que é fácil de refazer (janela escondida)
@@ -795,6 +797,9 @@ private:
     std::mutex stream_ctl_mtx_;
     std::mutex stream_wake_mtx_;            // acorda a thread do stream ociosa (espectador chegou, prévia, parou)
     std::condition_variable stream_wake_cv_;
+    StreamSettings stream_change_;          // pedido de troca ao vivo (protegido por stream_wake_mtx_)
+    std::atomic<bool> stream_change_pending_{false};
+    void StartStreamAudio();
     void WakeStreamThread(); // liga/desliga do compartilhamento (interface e thread TCP podem chamar ao mesmo tempo)
     void StopScreenShareLocked();
     // Câmera/compartilhamento ligados quando a conexão caiu: religa sozinho depois de voltar à call

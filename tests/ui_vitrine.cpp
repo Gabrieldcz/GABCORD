@@ -924,6 +924,15 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         v.ui.viewing_voice_stage_ = true;
         if (q > 0 && q < 3) v.QuadroDeTela();
     }});
+    cs.push_back({"transmitindo", [](UiVitrine& v) {
+        v.MontaLogado();
+        v.EntraNaCall(false);
+        v.core.streaming_active_.store(true);
+        v.core.local_preview_enabled_.store(true);
+    }, [](UiVitrine& v, int q) {
+        v.ui.viewing_voice_stage_ = true;
+        if (q > 0 && q < 3) v.QuadroDeTela();
+    }});
     cs.push_back({"call-tela-cheia", [](UiVitrine& v) {
         v.MontaLogado();
         v.EntraNaCall(false);
@@ -1161,6 +1170,7 @@ static int ConfereLayoutDasCenas(const std::string& so_esta) {
         {"compartilhar-avancado", "compartilhar-tela", ">  Opções avançadas (codec, bitrate, prévia)"},
         {"soundboard-adicionar", "soundboard", "+ Adicionar som"},
         {"dados-da-transmissao", "call-tela", "Dados##st_stats"},
+        {"trocar-qualidade", "transmitindo", "##st_qual"},
         {"chat-ao-lado-da-call", "call", "##top_vchat"},
         {"chat-ao-lado-da-tela", "call-tela", "##top_vchat"},
     };
