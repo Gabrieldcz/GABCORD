@@ -2,6 +2,9 @@
 // Rodam junto com a suíte toda ou sozinhos com --nucleo-only. Nenhum deles fala com a internet.
 
 #include "common/app_version.hpp"
+#include "common/protocol.hpp"
+
+#include <nlohmann/json.hpp>
 
 #include <cstdio>
 #include <string>
@@ -38,6 +41,38 @@ void TestCompareVersionsHuge() {
            "Versão: comparação normal continua igual");
 }
 
+bool IsValidUtf8(const std::string& s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        const size_t n = c < 0x80u ? 1u : (c >> 5) == 6u ? 2u : (c >> 4) == 14u ? 3u : (c >> 3) == 30u ? 4u : 0u;
+        if (n == 0 || i + n > s.size()) return false;
+        for (size_t k = 1; k < n; ++k) {
+            if ((static_cast<unsigned char>(s[i + k]) & 0xC0u) != 0x80u) return false;
+        }
+        i += n;
+    }
+    return true;
+}
+
+void TestPeerInfoUtf8Cut() {
+    // 95 letras + "ã" (2 bytes): o corte antigo em 96 bytes partia o "ã" no meio
+    std::string act(95, 'a');
+    act += "\xC3\xA3 jogando";
+    std::string title(199, 't');
+    title += "\xE2\x80\x93 m\xC3\xBAsica";
+    nlohmann::json j = {{"peer_id", 7}, {"username", "x"}, {"activity", act},
+                        {"np", {{"title", title}, {"by", std::string(63, 'b') + "\xC3\xA9"}}}};
+    PeerInfo p = j.get<PeerInfo>();
+    NCHECK(IsValidUtf8(p.activity) && p.activity.size() <= 96 && p.activity == std::string(95, 'a'),
+           "PeerInfo: atividade cortada sem partir acento");
+    NCHECK(IsValidUtf8(p.np_title) && p.np_title.size() <= 200 && IsValidUtf8(p.np_by) && p.np_by.size() <= 64,
+           "PeerInfo: música tocando cortada sem partir caractere");
+    bool dump_ok = true;
+    try { (void)nlohmann::json(p.activity + p.np_title + p.np_by).dump(); } catch (...) { dump_ok = false; }
+    NCHECK(dump_ok, "PeerInfo: texto cortado ainda vira JSON sem exceção");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -46,5 +81,6 @@ int RunNucleoTests() {
     g_nuc_failures = 0;
     TestUpdateVersionString();
     TestCompareVersionsHuge();
+    TestPeerInfoUtf8Cut();
     return g_nuc_failures;
 }

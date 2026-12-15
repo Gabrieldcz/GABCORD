@@ -5057,7 +5057,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
             update_version_ = ver;
             update_url_ = url;
             update_sha_ = sha;
-            update_notes_ = msg.value("notes", std::string{}).substr(0, 300);
+            update_notes_ = TruncateUtf8(msg.value("notes", std::string{}), 300);
             BumpStateVersion();
         }
         // Atualiza sozinho assim que o servidor avisa: baixa, confere e reabre na versão nova

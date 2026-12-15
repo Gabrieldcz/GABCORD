@@ -4,6 +4,7 @@
 
 #include "client/client_core.hpp"
 #include "common/global_keys.hpp"
+#include "common/app_paths.hpp"
 #include "common/chat_extras.hpp"
 
 #include <windows.h>
@@ -105,7 +106,7 @@ std::string ClientCore::NotificationBodyFor(const ChatMessage& cm) const {
     if (IsStreamerMode()) return "Nova menção no chat (modo streamer: texto escondido)";
     std::string body = MaskSpoilers(cm.content);
     for (char& c : body) if (c == '\r' || c == '\n') c = ' ';
-    if (body.size() > 140) body = body.substr(0, 137) + "...";
+    if (body.size() > 140) body = TruncateUtf8(body, 137) + "...";
     return body;
 }
 
