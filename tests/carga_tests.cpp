@@ -5,6 +5,7 @@
 #include "audio/audio_dsp.hpp"
 #include "audio/realtime_thread.hpp"
 #include "audio/wasapi_audio.hpp"
+#include "video/video_load_guard.hpp"
 
 #include <winsock2.h>
 #include <windows.h>
@@ -17,6 +18,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -197,6 +199,42 @@ AudioEngine::Health RodaCenario(const char* nome, int ms, bool com_jogo) {
     return h;
 }
 
+// Laço de vídeo a 30 fps como o da captura de tela e da câmera (abaixo do normal, ~2 ms de conta por quadro)
+int QuadrosDeVideo(int ms, bool protegido) {
+    Jogo jogo(ms + 3000);
+    std::atomic<int> quadros{0};
+    std::atomic<bool> vivo{true};
+    std::thread video([&] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        VideoLoadGuard guard;
+        StarvationBoost boost;
+        auto tick = std::chrono::steady_clock::now();
+        while (vivo.load()) {
+            guard.Evaluate(GetTickCount());
+            if (protegido) boost.Update(guard.CpuStarved());
+            std::this_thread::sleep_until(tick);
+            const auto agora = std::chrono::steady_clock::now();
+            const float atraso = std::chrono::duration<float, std::milli>(agora - tick).count();
+            tick += std::chrono::milliseconds(33);
+            if (tick < agora - std::chrono::milliseconds(50)) tick = agora + std::chrono::milliseconds(33);
+            volatile double x = 1.0;
+            while (std::chrono::steady_clock::now() - agora < std::chrono::milliseconds(2)) x = x * 1.0000001 + 0.1;
+            guard.OnFrame(2.0f, atraso, false, 33.0f);
+            ++quadros;
+        }
+    });
+    const int prio = GetThreadPriority(GetCurrentThread());
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500)); // o jogo toma a CPU e a proteção percebe
+    quadros.store(0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    const int n = quadros.load();
+    SetThreadPriority(GetCurrentThread(), prio);
+    vivo.store(false);
+    video.join();
+    return n;
+}
+
 } // namespace
 
 // Processo filho: um laço por núcleo, sem dormir, até o tempo acabar
@@ -233,6 +271,11 @@ int RunCargaTests(int ms) {
            "Com a CPU tomada, pelo menos 98% do que foi falado toca do pacote de verdade");
     CCHECK(carga.voice_backlog_max <= 6, "Com a CPU tomada, a voz não acumula mais que 120 ms de fila");
     CCHECK(carga.render_underruns <= 1, "Com a CPU tomada, a saída não seca");
+    const int sem = QuadrosDeVideo(ms / 2, false);
+    const int com = QuadrosDeVideo(ms / 2, true);
+    const int alvo = ms / 2 / 33;
+    std::printf("  vídeo a 30 fps com o jogo comendo tudo: %d de %d quadros sem proteção, %d com proteção\n", sem, alvo, com);
+    CCHECK(com * 10 >= alvo * 9, "Com a CPU tomada, a captura de vídeo continua a 30 fps em vez de congelar");
     WSACleanup();
     return g_carga_failures;
 }

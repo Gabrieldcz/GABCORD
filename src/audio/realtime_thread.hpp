@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <avrt.h>
 
+#include <memory>
 #include <mutex>
 
 namespace velox {
@@ -98,6 +99,21 @@ private:
     std::mutex& m_;
     int prev_priority_ = THREAD_PRIORITY_NORMAL;
     bool raised_ = false;
+};
+
+// Vídeo roda abaixo da prioridade normal para não tirar quadro do jogo. Mas com um jogo em prioridade Alta isso
+// vira zero: a imagem congela para quem assiste. Quando a thread prova que não está recebendo a CPU na hora,
+// sobe para a faixa de tempo real (o gasto dela é de poucos ms por quadro) até alguém chamar Release.
+class StarvationBoost {
+public:
+    void Update(bool starved) {
+        if (starved && !scope_) scope_ = std::make_unique<RealtimeThreadScope>(RealtimeThreadScope::Use::Network);
+    }
+    void Release() { scope_.reset(); }
+    bool Active() const { return scope_ != nullptr; }
+
+private:
+    std::unique_ptr<RealtimeThreadScope> scope_;
 };
 
 } // namespace velox

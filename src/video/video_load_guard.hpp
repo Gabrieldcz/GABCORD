@@ -33,7 +33,7 @@ public:
         work_sum_ += work_ms;
         interval_sum_ += std::max(1.0f, interval_ms);
         if (encoder_busy) ++busy_;
-        if (late_ms > std::max(20.0f, interval_ms)) ++late_;
+        if (late_ms > 5.0f) late_sum_ += late_ms; // até 5 ms é a folga normal do timer
     }
 
     // Chamar sempre que quiser; avalia uma janela por segundo. true = o degrau mudou
@@ -47,13 +47,15 @@ public:
         const float n = static_cast<float>(n_);
         const float load = work_sum_ / interval_sum_;
         const float busy = static_cast<float>(busy_) / n;
-        const float late = static_cast<float>(late_) / n;
-        cpu_starved_ = late > 0.3f;
+        // Fatia do tempo em que a thread queria rodar e não conseguiu (contar quadros atrasados engana: num PC
+        // afogado ela roda vários seguidos quando enfim ganha a CPU)
+        const float late = late_sum_ / static_cast<float>(now_ms - window_ms_);
+        cpu_starved_ = late > 0.25f;
         const bool over = load > 0.75f || busy > 0.15f || cpu_starved_;
         const bool calm = load < 0.45f && busy_ == 0 && late < 0.05f;
         window_ms_ = now_ms;
-        n_ = busy_ = late_ = 0;
-        work_sum_ = interval_sum_ = 0.0f;
+        n_ = busy_ = 0;
+        work_sum_ = interval_sum_ = late_sum_ = 0.0f;
 
         if (over) {
             calm_since_ms_ = 0;
@@ -89,8 +91,8 @@ private:
     bool started_ = false;
     bool cpu_starved_ = false;
     uint32_t window_ms_ = 0;
-    uint32_t n_ = 0, busy_ = 0, late_ = 0;
-    float work_sum_ = 0.0f, interval_sum_ = 0.0f;
+    uint32_t n_ = 0, busy_ = 0;
+    float work_sum_ = 0.0f, interval_sum_ = 0.0f, late_sum_ = 0.0f;
     int bad_windows_ = 0;
     uint32_t calm_since_ms_ = 0;
     uint32_t last_up_ms_ = 0;

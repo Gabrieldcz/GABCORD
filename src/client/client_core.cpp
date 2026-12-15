@@ -5610,6 +5610,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
 
     // PC sem folga: baixa fps e depois resolução sozinho, e volta quando sobra (nada de fila acumulando)
     VideoLoadGuard load_guard;
+    StarvationBoost cpu_boost;
     uint32_t applied_scale_pct = 100;
     auto reopen_at = [&](uint32_t w, uint32_t h) -> bool {
         encoder.Shutdown();
@@ -5626,7 +5627,12 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
     };
 
     while (streaming_active_.load()) {
-        if (load_guard.Evaluate(NowSteadyMs())) {
+        const bool guard_changed = load_guard.Evaluate(NowSteadyMs());
+        if (load_guard.CpuStarved() && !cpu_boost.Active()) {
+            AppendAppLog("[Stream] Jogo em prioridade alta segurando a CPU: captura da tela subiu de prioridade.");
+            cpu_boost.Update(true);
+        }
+        if (guard_changed) {
             AppendAppLog("[Stream] Folga do PC mudou: degrau " + std::to_string(load_guard.level()) + " (" +
                          std::to_string(load_guard.FpsCap(effective_max_fps)) + " fps, " +
                          std::to_string(load_guard.ScalePct()) + "% da resolução).");
@@ -5676,6 +5682,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
         if (!has_viewers && !want_preview) {
             // Sem ninguém assistindo: dorme até alguém chegar (antes acordava ~28x/s)
             period_off();
+            cpu_boost.Release();
             {
                 std::unique_lock<std::mutex> wlk(stream_wake_mtx_);
                 stream_wake_cv_.wait_for(wlk, std::chrono::milliseconds(1000), [&] {
