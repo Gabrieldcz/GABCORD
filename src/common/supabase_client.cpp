@@ -185,6 +185,9 @@ SbHttpResp SupabaseHttp(const AuthServerConfig& cfg,
         res.error = "WinHttpOpenRequest falhou.";
         return res;
     }
+    // Pede a resposta compactada e deixa o WinHTTP abrir: lista de amigos e mensagens encolhem bastante
+    DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
+    WinHttpSetOption(hReq, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
 
     BOOL sent = WinHttpSendRequest(hReq, whdrs.c_str(), static_cast<DWORD>(whdrs.size()),
                                    body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data()),
