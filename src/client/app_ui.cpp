@@ -5250,7 +5250,23 @@ std::string AppUI::RenderChatText(ChatRow& row, const ChatMessage& m, float max_
             dl->AddLine(ImVec2(p.x, uy), ImVec2(p.x + r.w, uy), col, 1.0f);
         }
     }
-    ImGui::Dummy(ImVec2(width, l.height));
+    float height = l.height;
+    if (m.edited) {
+        // "(editada)" logo depois do texto, como no Discord; se não couber na última linha, desce para a de baixo
+        ImFont* f_tag = font_small_ ? font_small_ : f_reg;
+        const char* tag = "(editada)";
+        const float tw = f_tag->CalcTextSizeA(f_tag->FontSize, FLT_MAX, 0.0f, tag).x;
+        ImVec2 tp(o.x, o.y + height);
+        const bool block_last = !l.boxes.empty() && l.boxes.back().code && l.boxes.back().y1 + S(8.0f) > height;
+        if (!l.runs.empty() && !block_last) {
+            const ChatRun& r = l.runs.back();
+            const float x = r.x + r.w + pill_pad(r) + S(6.0f);
+            if (x + tw <= width) tp = ImVec2(o.x + x, o.y + r.y + (fs - f_tag->FontSize) * 0.8f);
+        }
+        if (tp.y >= o.y + height) height += f_tag->FontSize + S(2.0f);
+        dl->AddText(f_tag, f_tag->FontSize, tp, kColTextMuted, tag);
+    }
+    ImGui::Dummy(ImVec2(width, height));
 
     if (hot_link < 0) return {};
     const std::string url = l.links[static_cast<size_t>(hot_link)];
@@ -5908,7 +5924,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                     }
                 }
             }
-            if (m.edited) {
+            if (m.edited && row.is_poll) {
                 ImGui::SetCursorPosX(S(68.0f));
                 if (font_small_) ImGui::PushFont(font_small_);
                 ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "(editada)");
