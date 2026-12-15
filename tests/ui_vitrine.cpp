@@ -777,6 +777,28 @@ int UiVitrine::Testa() {
     confere(mesma_conta, "Rascunho: a mesma conta volta e encontra o que estava escrevendo");
     confere(outra_conta, "Rascunho: outra conta no mesmo PC não vê o texto da anterior, mesmo com a sessão expirada");
 
+    bool fechou = false, solto = false, botao_fecha = false;
+    UiVitrine::Roda(alvo, {"soundboard", [](UiVitrine& v) {
+        v.MontaLogado();
+        v.EntraNaCall(true);
+    }, [&](UiVitrine& v, int q) {
+        const auto clica = [q](int quando, float x, float y) { // mexe, aperta e solta
+            if (q == quando) UiVitrine::Mouse(x, y);
+            if (q == quando + 1 || q == quando + 2) ImGui::GetIO().AddMouseButtonEvent(0, q == quando + 1);
+        };
+        if (q == 1) v.ui.viewing_voice_stage_ = true;
+        if (q == 2) v.ui.sb_panel_open_ = v.ui.sb_add_mode_ = v.ui.sb_add_sending_ = true; // som enviado, resposta não veio
+        if (q == 8) fechou = v.ui.sb_panel_open_;
+        clica(9, 560.0f, 560.0f);
+        if (q == 14) fechou = fechou && !v.ui.sb_panel_open_;
+        clica(26, 1044.0f, 744.0f);
+        if (q == 31) solto = v.ui.sb_panel_open_ && !v.ui.sb_add_mode_ && !v.ui.sb_add_sending_;
+        clica(32, 1044.0f, 744.0f);
+        if (q == 38) botao_fecha = solto && !v.ui.sb_panel_open_;
+    }}, 1.0f, 0, nullptr, nullptr);
+    confere(fechou, "Soundboard: clicar fora fecha o painel");
+    confere(solto, "Soundboard: envio sem resposta não trava o botão de enviar na abertura seguinte");
+    confere(botao_fecha, "Soundboard: o botão também fecha o painel");
     return falhas;
 }
 
