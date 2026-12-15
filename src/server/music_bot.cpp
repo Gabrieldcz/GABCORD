@@ -98,6 +98,7 @@ ParsedBotCommand ParseBotCommand(const std::string& content) {
     else if (name == "tocando" || name == "np" || name == "agora") out.cmd = BotCmd::NowPlaying;
     else if (name == "remover" || name == "remove" || name == "tirar") out.cmd = BotCmd::Remove;
     else if (name == "limpar" || name == "clear") out.cmd = BotCmd::Clear;
+    else if (name == "repetir" || name == "loop") out.cmd = BotCmd::Repeat;
     else if (name == "ajuda" || name == "help" || name == "comandos") out.cmd = BotCmd::Help;
     else return ParsedBotCommand{}; // "/qualquercoisa" é só uma mensagem normal
 
@@ -193,7 +194,8 @@ std::string MusicBotHelpText() {
            "/pular - próxima música   /parar - para tudo e o bot sai\n"
            "/volume <0-200> - volume do bot para todos   /fila - mostra a fila\n"
            "/tocando - que música é essa e em que ponto está\n"
-           "/remover <número> - tira uma música da fila   /limpar - esvazia a fila";
+           "/remover <número> - tira uma música da fila   /limpar - esvazia a fila\n"
+           "/repetir - liga ou desliga repetir a música atual";
 }
 
 std::string FriendlyYtDlpError(const std::string& err) {

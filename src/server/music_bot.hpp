@@ -28,7 +28,8 @@ enum class BotCmd : uint8_t {
     Help,
     NowPlaying,
     Remove,
-    Clear
+    Clear,
+    Repeat
 };
 
 struct ParsedBotCommand {

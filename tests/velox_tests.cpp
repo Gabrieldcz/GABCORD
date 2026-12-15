@@ -5325,6 +5325,21 @@ void TestMusicBotServer() {
     for (int i = 0; i < 40 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     CHECK(idle_left && server.ActiveMusicBotCount() == 0, "Bot: sai sozinho quando a fila acaba e fica ocioso");
 
+    // /repetir: a mesma música volta sozinha, sem anunciar de novo, até desligar
+    a.DropBacklog();
+    const int opens_before = opens.load();
+    say(a, "/play musica curta");
+    say(a, "/repetir");
+    const bool rep_on = a.WaitBotChat("Vou repetir", 3000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+    const int replays = opens.load() - opens_before;
+    say(a, "/repetir");
+    const bool rep_off = a.WaitBotChat("Não repito mais", 3000) && a.WaitBotChat("A fila acabou", 6000);
+    int announces = 0;
+    while (a.WaitBotChat("Tocando agora", 0)) ++announces;
+    CHECK(rep_on && replays >= 3 && rep_off && announces == 1, "Bot: /repetir toca de novo sem encher o chat e desliga");
+    for (int i = 0; i < 40 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
     // Fonte que falha: mensagem amigável no chat
     a.DropBacklog();
     say(a, "/play falha total");

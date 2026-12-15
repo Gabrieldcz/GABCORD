@@ -21,6 +21,7 @@ struct VeloxServer::MusicBot {
         std::string target;       // link do YouTube ou "ytsearch1:..."
         std::string label;        // o que a pessoa digitou (até saber o título)
         std::string requested_by;
+        bool again = false;       // repetição (/repetir): não anuncia de novo no chat
     };
 
     uint64_t guild_id = 0;
@@ -40,6 +41,7 @@ struct VeloxServer::MusicBot {
     bool paused = false;
     bool skip = false;
     bool stop = false;
+    bool repeat = false; // /repetir: a música atual volta a tocar quando acaba
     int volume_pct = 100;
     bool speaking = false;
 
@@ -344,7 +346,17 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
             else {
                 bot->skip = true;
                 bot->paused = false;
+                bot->repeat = false;
                 answer = "Pulando: " + (bot->current_title.empty() ? std::string("música atual") : bot->current_title);
+            }
+            break;
+        case BotCmd::Repeat:
+            // Logo depois do /play a música ainda está na fila: vale para ela
+            if (!bot->has_current && bot->queue.empty() && !bot->repeat) answer = "Não tem nada tocando.";
+            else {
+                bot->repeat = !bot->repeat;
+                answer = bot->repeat ? "Vou repetir essa música até alguém usar /repetir ou /pular."
+                                     : "Não repito mais: depois dessa, segue a fila.";
             }
             break;
         case BotCmd::Remove:
@@ -610,7 +622,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
                     bot->current_title = title;
                 }
                 announced = true;
-                BotPostChat(bot, "Tocando agora: " + title + "  (pedido por " + cur.requested_by + ")");
+                if (!cur.again) BotPostChat(bot, "Tocando agora: " + title + "  (pedido por " + cur.requested_by + ")");
                 BotBroadcastPeer(bot);
             }
         }
@@ -682,7 +694,8 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
                 std::string next_target;
                 {
                     std::lock_guard<std::mutex> lk(bot->mtx);
-                    if (!bot->queue.empty()) next_target = bot->queue.front().target;
+                    if (bot->repeat) next_target = cur.target;
+                    else if (!bot->queue.empty()) next_target = bot->queue.front().target;
                 }
                 if (!next_target.empty() && next_target != prefetched) {
                     prefetched = next_target;
@@ -705,6 +718,14 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
                 }
                 BotPostChat(bot, e);
                 Log("[Bot] Música sem áudio: " + cur.target);
+            }
+            // Só repete o que tocou de verdade (pelo menos 0,2 s): música com erro não vira laço
+            if (frames_sent >= 10) {
+                std::lock_guard<std::mutex> lk(bot->mtx);
+                if (bot->repeat && !bot->stop) {
+                    cur.again = true;
+                    bot->queue.push_front(cur);
+                }
             }
             end_track();
             continue;
