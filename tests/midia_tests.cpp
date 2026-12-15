@@ -1101,6 +1101,26 @@ void TestOnsetBurstLatency() {
     MCHECK(com_pausa == 3 && d1 == 2 && d2 == 0 && sem_pausa == 5, "Fila de voz: o atraso do começo da frase é devolvido nas pausas, sem cortar fala");
 }
 
+void TestEncoderSameCall() {
+    // Tela parada: o próximo quadro só vem 280 ms depois, então o quadro-chave tem que sair na própria chamada
+    MfVideoEncoder enc;
+    if (!enc.Init(VideoCodec::H264, 1280, 720, 60, 4000, nullptr, true)) {
+        MCHECK(false, "Vídeo: encoder H.264 abre");
+        return;
+    }
+    std::vector<uint8_t> nv12(1280 * 720 * 3 / 2, 110);
+    int na_hora = 0;
+    for (int i = 0; i < 10; ++i) {
+        std::vector<EncodedVideoFrame> out;
+        const uint64_t pts = static_cast<uint64_t>(i) * 2800000ull;
+        enc.EncodeCpuNv12(nv12.data(), 1280, pts, 166666, true, out);
+        for (const auto& f : out) na_hora += (f.keyframe && f.pts_100ns == pts) ? 1 : 0;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    std::printf("  %s: %d de 10 quadros-chave na mesma chamada\n", enc.EncoderName().c_str(), na_hora);
+    MCHECK(na_hora >= 9, "Vídeo: o quadro-chave sai do encoder na hora, sem esperar o quadro seguinte");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -1142,6 +1162,7 @@ int RunMidiaTests() {
     TestDecoderOpensWithBusyCore();
     TestCameraGridBitrate();
     TestOnsetBurstLatency();
+    TestEncoderSameCall();
     return g_midia_failures;
 }
 
