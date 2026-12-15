@@ -29,6 +29,9 @@ enum class ToastKind : uint8_t {
     Error   = 2
 };
 
+// Menor janela em que tudo cabe, em pixels da tela. Cresce com a escala do Windows e o zoom do app, sem passar do monitor
+SIZE MinWindowSize(HWND hwnd);
+
 class AppUI {
 public:
     AppUI() = default;
@@ -188,6 +191,7 @@ private:
 
     // Soundboard
     bool sb_panel_open_ = false;
+    unsigned int sb_popup_id_ = 0; // painel que já foi aberto (0 = abrir no próximo quadro)
     uint32_t sb_panel_closed_ms_ = 0; // quando o painel fechou (o clique fora que fecha não pode reabrir pelo botão)
     bool sb_add_mode_ = false;
     // Gravando o atalho global de um som do soundboard
@@ -287,15 +291,14 @@ private:
     bool force_scroll_bottom_ = false;
     bool open_edit_channel_modal_ = false;
     uint64_t edit_channel_id_ = 0;
-    char buf_edit_ch_name_[64]{};
-    char buf_edit_ch_topic_[128]{};
-    char buf_quick_status_[96]{};
+    char buf_edit_ch_name_[37]{};
+    char buf_edit_ch_topic_[121]{};
+    char buf_quick_status_[65]{};
     bool open_quick_switcher_ = false;
     bool focus_quick_switcher_ = false;
     char buf_quick_switch_[128]{};
     int auth_focus_view_ = -1; // tela de login que já recebeu o foco: 0 entrar, 1 criar conta, 2 código
     bool cfg_nav_scrolls_ = false; // as abas das configurações não couberam na altura no quadro anterior
-    int modal_child_popup_frame_ = 0; // último quadro em que havia uma lista/confirmação aberta sobre um modal
     float auth_card_h_ = 0.0f; // altura real do cartão de login no quadro anterior
     bool stream_audio_muted_ = false;
     float saved_stream_vol_ = 0.85f;
@@ -314,6 +317,10 @@ private:
     bool open_auth_cfg_modal_ = false;
     bool auto_open_invite_on_connect_ = false;
     bool settings_was_open_ = false;
+    bool perfil_avisado_ = false; // já avisou que o perfil mudou e não foi salvo: fechar de novo descarta
+    void CarregaCamposDoPerfil();
+    bool PerfilMudou() const;
+    void SalvaPerfil();
     uint32_t copied_btn_until_ms_ = 0;
     uint32_t modal_ignore_outside_until_ms_ = 0;
 
@@ -350,7 +357,7 @@ private:
     char buf_auth_email_[128]{};
     char buf_auth_password_[128]{};
     char buf_auth_password2_[128]{};
-    char buf_auth_name_[64]{};
+    char buf_auth_name_[33]{};
     char buf_auth_handle_[40]{};
     char buf_auth_code_[16]{};
 
@@ -372,7 +379,8 @@ private:
     RoleInfo draft_role_sent_{};          // último estado enviado ao servidor (salvamento automático)
     uint32_t draft_role_sent_ms_ = 0;
     uint32_t role_saved_flash_ms_ = 0;
-    char buf_role_name_[48]{};
+    char buf_role_name_[33]{};
+    char buf_ban_search_[64]{};
 
     // Estado do card de popout de perfil de usuário estilo Discord
     bool profile_popout_just_opened_ = false;
@@ -384,15 +392,16 @@ private:
     float profile_popout_last_h_ = 330.0f;
 
     // Buffers dos formulários
-    char buf_username_[64]{};
-    char buf_custom_status_[96]{};
-    char buf_bio_[256]{};
+    // Do tamanho que o servidor aceita (mais o zero do fim): com folga, o que passava era cortado sem aviso
+    char buf_username_[33]{};
+    char buf_custom_status_[65]{};
+    char buf_bio_[241]{};
     char buf_join_link_[512]{};
-    char buf_new_server_name_[64]{};
+    char buf_new_server_name_[41]{};
     int new_server_color_idx_ = 0;
     int input_host_port_ = kDefaultPort;
 
-    char buf_channel_name_[64]{};
+    char buf_channel_name_[37]{};
     int new_channel_type_ = 0;
 
     char buf_chat_input_[2048]{};

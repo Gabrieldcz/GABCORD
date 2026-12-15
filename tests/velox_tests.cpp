@@ -1483,22 +1483,26 @@ void RunHardwarePipelineBench(VideoCodec codec, uint32_t width, uint32_t height,
             ID3D11Texture2D* nv12 = vproc.ProcessBgraToNv12(src_bgra);
             if (!nv12) break;
 
-            eframes.clear();
             bool ok = false;
-            if (enc.UsesD3D11Input()) {
-                ok = enc.EncodeD3D11Texture(nv12, static_cast<uint64_t>(i) * dur, dur, (i == 0), eframes);
-            } else {
-                uint32_t stride = 0;
-                if (vproc.ReadbackNv12ToCpu(nv12, cpu_nv12, stride)) {
-                    ok = enc.EncodeCpuNv12(cpu_nv12.data(), stride, static_cast<uint64_t>(i) * dur, dur, (i == 0), eframes);
+            // Com a placa disputada o encoder pode levar mais de 50 ms para aceitar um quadro: tenta de novo, como o app
+            const auto limite = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            do {
+                if (enc.UsesD3D11Input()) {
+                    ok = enc.EncodeD3D11Texture(nv12, static_cast<uint64_t>(i) * dur, dur, (i == 0), eframes);
+                } else {
+                    uint32_t stride = 0;
+                    if (vproc.ReadbackNv12ToCpu(nv12, cpu_nv12, stride)) {
+                        ok = enc.EncodeCpuNv12(cpu_nv12.data(), stride, static_cast<uint64_t>(i) * dur, dur, (i == 0), eframes);
+                    }
                 }
-            }
+                for (auto& ef : eframes) { // também os que saíram numa tentativa recusada
+                    total_encoded++;
+                    total_bytes += ef.data.size();
+                    all_encoded.push_back(std::move(ef));
+                }
+                eframes.clear();
+            } while (!ok && std::chrono::steady_clock::now() < limite);
             if (!ok) break;
-            for (auto& ef : eframes) {
-                total_encoded++;
-                total_bytes += ef.data.size();
-                all_encoded.push_back(std::move(ef));
-            }
         }
         auto enc_t1 = std::chrono::steady_clock::now();
         double enc_s = std::chrono::duration<double>(enc_t1 - enc_t0).count();
@@ -4418,6 +4422,85 @@ void TestCameraCalls() {
             }
             return pred();
         };
+        // Trocar a qualidade com a transmissão no ar: quem assiste continua assistindo e recebe no tamanho novo
+        if (!ScreenCapture::EnumerateMonitors().empty()) {
+            ClientCore eva;
+            eva.Config().username = "EvaTela";
+            eva.ConnectAsync("127.0.0.1", tcp_port, "");
+            wait_until([&] {
+                auto s = eva.GetSnapshotPtr();
+                return s->conn_state == ConnectionState::Connected && !s->guilds.empty();
+            }, 10000);
+            eva.JoinVoiceChannel(gid, v1);
+            wait_until([&] { return eva.GetSnapshotPtr()->active_voice_channel_id == v1; }, 3000);
+            StreamSettings ss;
+            ss.preset = ResolutionPreset::FHD_1080p;
+            ss.fps = 30;
+            ss.bitrate_kbps = 4000;
+            ss.capture_system_audio = false;
+            ss.local_preview = false;
+            CHECK(eva.StartScreenShare(ss), "Transmissão começa no servidor do teste");
+            const uint32_t eva_id = eva.GetSnapshotPtr()->self_peer_id;
+            auto info_com = [&](uint32_t altura) {
+                return [eva_id, altura](const nlohmann::json& m) {
+                    if (m.value("type", std::string{}) != "peer_update" || !m.contains("peer")) return false;
+                    const PeerInfo p = m["peer"].get<PeerInfo>();
+                    return p.id == eva_id && p.streaming && (altura == 0 || p.stream_info.height == altura);
+                };
+            };
+            wait_msg(A.tcp, info_com(0), nullptr, 3000);
+            A.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", eva_id}});
+            VideoReassembler re;
+            MfVideoDecoder dec;
+            uint32_t alt = 0, dec_alt = 0, ultimo = 0, chaves = 0;
+            bool em_ordem = true;
+            auto recebe = [&] {
+                uint8_t pkt[kMaxUdpDatagramBytes];
+                Endpoint de;
+                for (int n = 0; n < 400; ++n) {
+                    const int len = A.udp.RecvFrom(pkt, sizeof(pkt), de);
+                    UdpVideoFragmentHeader vh{};
+                    if (len <= 0) break;
+                    if (!DeserializeUdpVideoFragmentHeader(pkt, static_cast<size_t>(len), vh) || vh.kind == kVideoKindCamera) continue;
+                    AssembledVideoFrame af;
+                    bool pli = false;
+                    if (!re.PushFragment(vh, pkt + kUdpVideoFragmentHeaderSize, static_cast<size_t>(len) - kUdpVideoFragmentHeaderSize,
+                                         NowSteadyMs(), af, pli)) continue;
+                    em_ordem = em_ordem && af.frame_id > ultimo;
+                    ultimo = af.frame_id;
+                    if (af.keyframe) ++chaves;
+                    if (af.height != alt) {
+                        if (!af.keyframe) continue;
+                        dec.Shutdown();
+                        dec.Init(af.codec, af.width, af.height);
+                        alt = af.height;
+                    }
+                    std::vector<DecodedNv12Frame> saiu;
+                    dec.Decode(af.bitstream.data(), af.bitstream.size(), static_cast<uint64_t>(af.timestamp_ms) * 10000ULL, saiu);
+                    if (!saiu.empty()) dec_alt = saiu.back().height;
+                }
+            };
+            if (!wait_until([&] { recebe(); return dec_alt != 0; }, 8000)) {
+                std::printf("  [AVISO] sem captura de tela nesta máquina: troca ao vivo não testada\n");
+            } else {
+                wait_until([&] { recebe(); return false; }, 900); // passa do reforço do começo da transmissão
+                const uint32_t antes = dec_alt;
+                ss.preset = ResolutionPreset::HD_720p;
+                CHECK(eva.ChangeScreenShare(ss), "Troca de qualidade aceita com a transmissão no ar");
+                const uint32_t t0 = NowSteadyMs();
+                const bool mudou = wait_until([&] { recebe(); return dec_alt != antes; }, 8000);
+                std::printf("  transmissão: altura %u -> %u em %u ms\n", antes, dec_alt, NowSteadyMs() - t0);
+                CHECK(mudou && dec_alt < antes && em_ordem, "Quem assiste passa a receber no tamanho novo sem pedir de novo");
+                chaves = 0; // quem perdeu pacotes do primeiro quadro-chave não espera até o próximo (5,5 s)
+                CHECK(wait_until([&] { recebe(); return chaves > 0; }, 2500), "Depois da troca sai um quadro-chave de reforço");
+                CHECK(eva.GetSnapshotPtr()->local_streaming && eva.RemoteStreamViewers() >= 1u, "Ninguém caiu da transmissão na troca");
+                CHECK(wait_msg(A.tcp, info_com(720), nullptr, 3000), "Os outros veem a qualidade nova");
+            }
+            A.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", 0}});
+            eva.StopScreenShare();
+            CHECK(!eva.ChangeScreenShare(ss), "Sem transmissão, não há o que trocar");
+        }
+
         ClientCore lonely;
         CHECK(!lonely.StartCamera() && !lonely.CameraThreadRunning() && !lonely.IsCameraOn(),
               "Fora de uma call a câmera não liga e nenhum thread de câmera é criado");
@@ -4471,13 +4554,15 @@ void TestCameraCalls() {
             std::vector<EncodedVideoFrame> encoded;
             std::vector<std::vector<uint8_t>> packets;
             uint32_t fid = 1;
+            bool chave_entrou = false;
             // Os 12 primeiros quadros chegam com um jogo ocupando todos os núcleos: a thread que decodifica demora mais de
             // 3 quadros para ter a vez. Só o primeiro é quadro-chave: jogado fora, a câmera ficaria preta até o próximo
             std::vector<std::vector<uint8_t>> burst;
             for (uint32_t i = 0; i < 12; ++i) {
                 FillSyntheticNv12(nv12, W, H, i);
                 encoded.clear();
-                enc.EncodeCpuNv12(nv12.data(), W, static_cast<uint64_t>(i) * 333333ULL, 333333ULL, i == 0, encoded);
+                // Placa ocupada recusa o quadro: o pedido de quadro-chave vale até um entrar, como na câmera do app
+                if (enc.EncodeCpuNv12(nv12.data(), W, static_cast<uint64_t>(i) * 333333ULL, 333333ULL, !chave_entrou, encoded)) chave_entrou = true;
                 for (auto& ef : encoded) {
                     if (ef.data.empty() || !VideoPacketizer::Packetize(A.id, A.tok, fid++, VideoCodec::H264, ef.keyframe, W, H, NowSteadyMs(),
                                                                        ef.data.data(), ef.data.size(), packets, kVideoKindCamera)) continue;
@@ -7586,6 +7671,7 @@ int RunCargaTests(int ms);  // tests/carga_tests.cpp
 int RunCargaFilho(int ms);
 void InstalaFiltroDeQueda(); // tests/queda.cpp
 int RunNucleoTests();   // tests/nucleo_tests.cpp
+int RunInterfaceTests(bool so_rapidos = false); // tests/ui_interacao.inl
 int RunFilhoArgs(int argc, char** argv); // tests/filho_tests.cpp
 int RunFilhoTests();     // tests/filho_tests.cpp
 int RunLoginNoNavegador(); // tests/nucleo_tests.cpp
@@ -8302,6 +8388,7 @@ int main(int argc, char** argv) {
     g_failures += RunRecursosTests();
     g_failures += RunTextoTests();
     g_failures += RunNucleoTests();
+    g_failures += RunInterfaceTests();
     g_failures += RunFilhoTests();
     g_failures += RunLevezaTests();
     TestRecursosServidor();

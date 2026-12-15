@@ -4493,6 +4493,80 @@ void ClientCore::SetDeafened(bool deafened) {
     });
 }
 
+// Monitor que existe, tamanho de saída e limites de quadros e bitrate
+static StreamSettings ResolveStream(const StreamSettings& settings) {
+    StreamSettings resolved = settings;
+    auto monitors = ScreenCapture::EnumerateMonitors();
+    uint32_t nat_w = 1920, nat_h = 1080;
+    if (!monitors.empty()) {
+        int idx = std::clamp(resolved.monitor_index, 0, static_cast<int>(monitors.size()) - 1);
+        resolved.monitor_index = idx;
+        nat_w = monitors[static_cast<size_t>(idx)].width;
+        nat_h = monitors[static_cast<size_t>(idx)].height;
+    }
+    ResolvePresetDimensions(resolved.preset, nat_w, nat_h, resolved.width, resolved.height);
+    resolved.fps = std::clamp(resolved.fps, 15u, 120u);
+    resolved.bitrate_kbps = std::clamp(resolved.bitrate_kbps, 1500u, 80000u);
+    return resolved;
+}
+
+void ClientCore::StartStreamAudio() {
+    struct StreamRoute {
+        uint32_t pid = 0, tok = 0;
+        Endpoint ep;
+    };
+    audio_.StartLoopbackCapture([this, route = StreamRoute{}](const uint8_t* opus, size_t len, uint32_t seq, bool) mutable {
+        if (!net_running_.load() || !streaming_active_.load()) return;
+        // Bloqueio com zero espectadores: pula totalmente o envio do áudio do jogo quando ninguém está assistindo o stream!
+        if (remote_stream_viewers_.load(std::memory_order_relaxed) == 0) return;
+        // Mesma regra do microfone: nunca espera a trava do estado na thread de som
+        if (std::unique_lock<std::mutex> lk(state_mtx_, std::try_to_lock); lk.owns_lock()) {
+            route.pid = self_peer_id_;
+            route.tok = udp_token_;
+            route.ep = server_udp_ep_;
+        }
+        const uint32_t pid = route.pid, tok = route.tok;
+        const Endpoint& ep = route.ep;
+        if (!ep.valid) return;
+        UdpAudioPacketHeader hdr{};
+        hdr.type = UdpPacketType::StreamAudio;
+        hdr.flags = 1;
+        hdr.payload_len = static_cast<uint16_t>(len);
+        hdr.sender_id = pid;
+        hdr.udp_token = tok;
+        hdr.seq = seq;
+        hdr.timestamp_ms = NowSteadyMs();
+        uint8_t pkt[kMaxUdpDatagramBytes];
+        const size_t pkt_len = SerializeUdpAudioInto(hdr, opus, len, pkt, sizeof(pkt));
+        if (pkt_len > 0) {
+            SendUdpSafe(pkt, pkt_len, ep);
+        }
+    });
+}
+
+bool ClientCore::ChangeScreenShare(const StreamSettings& settings) {
+    std::lock_guard<std::mutex> ctl(stream_ctl_mtx_);
+    if (!streaming_active_.load()) return false;
+    StreamSettings next = ResolveStream(settings);
+    bool had_audio = false;
+    EditConfig([&](ClientConfig& c) {
+        had_audio = c.stream.capture_system_audio;
+        c.stream.capture_system_audio = next.capture_system_audio;
+    });
+    if (next.capture_system_audio != had_audio) {
+        if (next.capture_system_audio) StartStreamAudio();
+        else audio_.StopLoopbackCapture();
+    }
+    {
+        // Quem reabre o encoder é a própria thread da transmissão, entre um quadro e outro
+        std::lock_guard<std::mutex> lk(stream_wake_mtx_);
+        stream_change_ = next;
+        stream_change_pending_.store(true);
+        stream_wake_cv_.notify_all();
+    }
+    return true;
+}
+
 bool ClientCore::StartScreenShare(const StreamSettings& settings, std::string* why) {
     std::lock_guard<std::mutex> ctl(stream_ctl_mtx_);
     StopScreenShareLocked();
@@ -4516,18 +4590,7 @@ bool ClientCore::StartScreenShare(const StreamSettings& settings, std::string* w
         }
     }
 
-    StreamSettings resolved = settings;
-    auto monitors = ScreenCapture::EnumerateMonitors();
-    uint32_t nat_w = 1920, nat_h = 1080;
-    if (!monitors.empty()) {
-        int idx = std::clamp(resolved.monitor_index, 0, static_cast<int>(monitors.size()) - 1);
-        resolved.monitor_index = idx;
-        nat_w = monitors[static_cast<size_t>(idx)].width;
-        nat_h = monitors[static_cast<size_t>(idx)].height;
-    }
-    ResolvePresetDimensions(resolved.preset, nat_w, nat_h, resolved.width, resolved.height);
-    resolved.fps = std::clamp(resolved.fps, 15u, 120u);
-    resolved.bitrate_kbps = std::clamp(resolved.bitrate_kbps, 1500u, 80000u);
+    StreamSettings resolved = ResolveStream(settings);
 
     {
         EditConfig([resolved](ClientConfig& c) { c.stream = resolved; });
@@ -4548,6 +4611,7 @@ bool ClientCore::StartScreenShare(const StreamSettings& settings, std::string* w
     }
 
     remote_stream_viewers_.store(0, std::memory_order_relaxed);
+    stream_change_pending_.store(false);
     streaming_active_.store(true);
     local_preview_enabled_.store(resolved.local_preview);
     force_keyframe_.store(true);
@@ -4562,37 +4626,7 @@ bool ClientCore::StartScreenShare(const StreamSettings& settings, std::string* w
     });
 
     if (resolved.capture_system_audio) {
-        struct StreamRoute {
-            uint32_t pid = 0, tok = 0;
-            Endpoint ep;
-        };
-        audio_.StartLoopbackCapture([this, route = StreamRoute{}](const uint8_t* opus, size_t len, uint32_t seq, bool) mutable {
-            if (!net_running_.load() || !streaming_active_.load()) return;
-            // Bloqueio com zero espectadores: pula totalmente o envio do áudio do jogo quando ninguém está assistindo o stream!
-            if (remote_stream_viewers_.load(std::memory_order_relaxed) == 0) return;
-            // Mesma regra do microfone: nunca espera a trava do estado na thread de som
-            if (std::unique_lock<std::mutex> lk(state_mtx_, std::try_to_lock); lk.owns_lock()) {
-                route.pid = self_peer_id_;
-                route.tok = udp_token_;
-                route.ep = server_udp_ep_;
-            }
-            const uint32_t pid = route.pid, tok = route.tok;
-            const Endpoint& ep = route.ep;
-            if (!ep.valid) return;
-            UdpAudioPacketHeader hdr{};
-            hdr.type = UdpPacketType::StreamAudio;
-            hdr.flags = 1;
-            hdr.payload_len = static_cast<uint16_t>(len);
-            hdr.sender_id = pid;
-            hdr.udp_token = tok;
-            hdr.seq = seq;
-            hdr.timestamp_ms = NowSteadyMs();
-            uint8_t pkt[kMaxUdpDatagramBytes];
-            const size_t pkt_len = SerializeUdpAudioInto(hdr, opus, len, pkt, sizeof(pkt));
-            if (pkt_len > 0) {
-                SendUdpSafe(pkt, pkt_len, ep);
-            }
-        });
+        StartStreamAudio();
     }
 
     stream_thread_ = std::thread(&ClientCore::StreamCaptureLoop, this, resolved);
@@ -6052,8 +6086,8 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
         return;
     }
 
-    const uint32_t user_max_fps = std::clamp(settings.fps, 15u, 120u);
-    const uint32_t user_max_kbps = std::clamp(settings.bitrate_kbps, 1000u, 80000u);
+    uint32_t user_max_fps = std::clamp(settings.fps, 15u, 120u);
+    uint32_t user_max_kbps = std::clamp(settings.bitrate_kbps, 1000u, 80000u);
     const bool init_relay = relay_mode_.load(std::memory_order_relaxed);
     uint32_t effective_max_kbps = init_relay ? std::min(user_max_kbps, 3800u) : user_max_kbps;
     uint32_t effective_max_fps = init_relay ? std::min(user_max_fps, 60u) : user_max_fps;
@@ -6100,7 +6134,44 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
     uint32_t pli_window_base = 0;
     int clean_net_ticks = 0;
     bool sent_followup_kf = false;
+    auto followup_base_tp = stream_start_tp; // o reforço sai 450 ms depois do começo ou da última troca de qualidade
     auto next_tick = stat_t0;
+    int open_monitor = settings.monitor_index;
+    bool viewer_needs_h264 = false;
+
+    // Reabre captura, escala e encoder com outras opções. A numeração dos quadros continua, então quem assiste
+    // só vê a imagem mudar de tamanho no próximo quadro-chave
+    auto reopen = [&](const StreamSettings& s) {
+        encoder.Shutdown();
+        vproc.Shutdown();
+        if (s.monitor_index != open_monitor) {
+            capture.Shutdown();
+            open_monitor = -1;
+            if (!capture.Init(s.monitor_index)) return false;
+            open_monitor = s.monitor_index;
+        }
+        vproc_in_w = capture.Width();
+        vproc_in_h = capture.Height();
+        ResolvePresetDimensions(s.preset, vproc_in_w, vproc_in_h, out_w, out_h);
+        if (!vproc.Init(capture.Device(), capture.Context(), vproc_in_w, vproc_in_h, out_w, out_h)) return false;
+        user_max_fps = std::clamp(s.fps, 15u, 120u);
+        user_max_kbps = std::clamp(s.bitrate_kbps, 1000u, 80000u);
+        const bool relay = relay_mode_.load(std::memory_order_relaxed);
+        effective_max_kbps = relay ? std::min(user_max_kbps, 3800u) : user_max_kbps;
+        effective_max_fps = relay ? std::min(user_max_fps, 60u) : user_max_fps;
+        cur_bitrate_kbps = applied_bitrate_kbps = effective_max_kbps;
+        cur_target_fps = effective_max_fps;
+        if (!encoder.Init(viewer_needs_h264 ? VideoCodec::H264 : s.codec, out_w, out_h, effective_max_fps,
+                          cur_bitrate_kbps, capture.Device())) return false;
+        active_codec = encoder.ActiveCodec();
+        force_keyframe_.store(true);
+        sent_followup_kf = false;
+        followup_base_tp = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lk(telem_mtx_);
+        telem_.encoder_name = encoder.EncoderName();
+        telem_.codec_label = VideoCodecLabel(active_codec);
+        return true;
+    };
 
     // PC sem folga: baixa fps e depois resolução sozinho, e volta quando sobra (nada de fila acumulando)
     VideoLoadGuard load_guard;
@@ -6122,6 +6193,29 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
     };
 
     while (streaming_active_.load()) {
+        if (stream_change_pending_.exchange(false)) {
+            StreamSettings next;
+            {
+                std::lock_guard<std::mutex> lk(stream_wake_mtx_);
+                next = stream_change_;
+            }
+            if (reopen(next)) {
+                settings = next;
+                EditConfig([next](ClientConfig& c) { c.stream = next; });
+                SendControl({{"type", "start_stream"}, {"stream_info", next}}); // já no ar: só atualiza o que os outros veem
+            } else if (reopen(settings)) {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                pending_notifications_.push_back("Não consegui usar essa qualidade. A transmissão segue como estava.");
+                BumpStateVersion();
+            } else {
+                report_err("Não consegui reabrir a captura: " + capture.LastError() + " " + encoder.LastError());
+                break;
+            }
+            load_guard = VideoLoadGuard{}; // a medida de folga era da qualidade anterior
+            applied_scale_pct = 100;
+            next_tick = std::chrono::steady_clock::now();
+        }
+
         const bool guard_changed = load_guard.Evaluate(NowSteadyMs());
         priority.Working(NowSteadyMs());
         if (load_guard.CpuStarved()) priority.Starved();
@@ -6155,6 +6249,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
             active_codec != VideoCodec::H264) {
             const VideoCodec prev_codec = active_codec;
             priority.Idle();
+            viewer_needs_h264 = true;
             encoder.Shutdown();
             if (encoder.Init(VideoCodec::H264, out_w, out_h, cur_target_fps, cur_bitrate_kbps, capture.Device())) {
                 active_codec = encoder.ActiveCodec();
@@ -6187,7 +6282,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
             {
                 std::unique_lock<std::mutex> wlk(stream_wake_mtx_);
                 stream_wake_cv_.wait_for(wlk, std::chrono::milliseconds(1000), [&] {
-                    return !streaming_active_.load() ||
+                    return !streaming_active_.load() || stream_change_pending_.load() ||
                            remote_stream_viewers_.load(std::memory_order_relaxed) > 0 ||
                            (local_preview_enabled_.load(std::memory_order_relaxed) &&
                             window_visible_.load(std::memory_order_relaxed) &&
@@ -6235,7 +6330,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
 
         const uint32_t now_ms = NowSteadyMs();
         if (!sent_followup_kf && has_viewers &&
-            std::chrono::duration_cast<std::chrono::milliseconds>(now - stream_start_tp).count() >= 450) {
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - followup_base_tp).count() >= 450) {
             sent_followup_kf = true;
             force_keyframe_.store(true);
         }

@@ -92,6 +92,14 @@ if(WIN32)
     # Emojis acima de U+FFFF (😀 🔥 👍...) precisam de ImWchar de 32 bits
     target_compile_definitions(velox_imgui PUBLIC IMGUI_USE_WCHAR32)
 
+    # O mesmo ImGui com os ganchos de teste: avisa cada botão e campo desenhado (nome, posição, janela), para os
+    # testes clicarem e digitarem como uma pessoa. Só o gabcord_tests usa; o GABCORD.exe fica com o de cima.
+    get_target_property(gabcord_imgui_fontes velox_imgui SOURCES)
+    add_library(velox_imgui_testes STATIC EXCLUDE_FROM_ALL ${gabcord_imgui_fontes})
+    target_include_directories(velox_imgui_testes PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+    target_link_libraries(velox_imgui_testes PUBLIC d3d11 dxgi dwmapi)
+    target_compile_definitions(velox_imgui_testes PUBLIC IMGUI_USE_WCHAR32 IMGUI_ENABLE_TEST_ENGINE)
+
     # 3. Xiph/Mozilla RNNoise v0.1.1 (supressão de ruído por rede neural GRU embutida e VAD neural)
     FetchContent_Declare(
         rnnoise
@@ -316,7 +324,7 @@ target_link_libraries(GABCORD PRIVATE version)
 
 target_compile_definitions(gabcord_tests PRIVATE GABCORD_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/dados")
 target_link_libraries(gabcord_tests PRIVATE
-    velox_imgui
+    velox_imgui_testes
     velox_common
     velox_server_core
     velox_audio

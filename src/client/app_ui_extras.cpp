@@ -82,16 +82,15 @@ void AppUI::RenderConfirmModal(int host) {
     const float bw = (ImGui::GetContentRegionAvail().x - S(10.0f)) * 0.5f;
     bool do_it = false;
     if (ImGui::Button("Cancelar##cf_no", ImVec2(bw, S(36.0f)))) should_close = true;
-    // Quem chegou no "Cancelar" pelo Tab e aperta Enter quer cancelar
-    const bool on_cancel = ImGui::IsItemFocused() && ImGui::GetIO().NavVisible;
+
     if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     ImGui::SameLine(0, S(10.0f));
     ui::PushDangerBtn();
     if (ImGui::Button((confirm_btn_ + "##cf_yes").c_str(), ImVec2(bw, S(36.0f)))) do_it = true;
     if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     ui::PopDangerBtn();
-    // Enter confirma (o foco começa no modal, então não dispara por engano vindo do chat)
-    if (!ImGui::IsWindowAppearing() && !on_cancel && !should_close && ImGui::IsKeyPressed(ImGuiKey_Enter, false)) do_it = true;
+    // Enter sozinho não confirma: banir, excluir servidor e sair da conta passam por aqui, e quem estava digitando
+    // confirmaria sem ler. Pelo teclado, Tab até o botão e Enter (o ImGui aciona o botão destacado).
 
     if (do_it) {
         auto act = std::move(confirm_action_);
@@ -153,7 +152,7 @@ void AppUI::RenderBotNowPlayingCard(const PeerInfo& bot, const ClientSnapshot& s
     const std::string title = bot.np_title.empty() ? std::string("Carregando...") : bot.np_title;
     const float inner = w - S(16.0f);
     ImGui::TextUnformatted(TruncateToWidth(title, inner).c_str());
-    if (ImGui::IsItemHovered() && ImGui::CalcTextSize(title.c_str()).x > inner) ImGui::SetTooltip("%s", title.c_str());
+    if (ImGui::IsItemHovered() && ImGui::CalcTextSize(title.c_str()).x > inner) icons::ShowItemTooltip(title.c_str());
     if (font_small_) ImGui::PushFont(font_small_);
     std::string sub = bot.np_by.empty() ? std::string{} : ("pedido por " + bot.np_by);
     if (bot.np_queue > 0) sub += (sub.empty() ? "" : " · ") + std::to_string(bot.np_queue) + " na fila";
@@ -187,8 +186,8 @@ void AppUI::RenderBotNowPlayingCard(const PeerInfo& bot, const ClientSnapshot& s
     ImGui::AlignTextToFramePadding();
     ImGui::Text("Som %d%%", vol);
     ImGui::EndDisabled();
-    if (!can_ctl && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_ChildWindows)) {
-        ImGui::SetTooltip("Entre na call do GABBOT para controlar a música");
+    if (!can_ctl && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
+        icons::ShowTooltip("Entre na call do GABBOT para controlar a música");
     }
     ImGui::EndChild();
     ImGui::PopStyleVar(2);
@@ -212,7 +211,7 @@ void AppUI::RenderCallPingButton() {
     ImGui::PopStyleColor(3);
     if (ImGui::IsItemHovered()) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        ImGui::SetTooltip("Avisa quem está online e fora da call (uma vez a cada 2 minutos)");
+        icons::ShowItemTooltip("Avisa quem está online e fora da call (uma vez a cada 2 minutos)");
     }
     if (font_small_) ImGui::PopFont();
 }
@@ -543,7 +542,8 @@ float AppUI::RenderComposerSuggestions(ImVec2 input_min, float max_w) {
     const bool two_lines = composer_sugs_[0].insert[0] == '/'; // comando: uso em cima, explicação embaixo
     const float row_h = two_lines ? S(40.0f) : S(30.0f);
     const float pop_h = static_cast<float>(composer_sugs_.size()) * row_h + S(12.0f);
-    const float pop_w = std::min(S(420.0f), std::max(S(240.0f), max_w));
+    const float sobra = ImGui::GetIO().DisplaySize.x - input_min.x - S(8.0f); // na menor janela a lista passava da borda
+    const float pop_w = std::min({S(420.0f), std::max(S(240.0f), max_w), sobra});
     ImGui::SetNextWindowPos(ImVec2(input_min.x, input_min.y - pop_h - S(6.0f)), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(pop_w, pop_h), ImGuiCond_Always);
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::ColorConvertU32ToFloat4(pal.card_bg));
@@ -575,9 +575,9 @@ float AppUI::RenderComposerSuggestions(ImVec2 input_min, float max_w) {
             const float x = p.x + S(8.0f);
             const ImU32 col = s.online ? pal.text_primary : pal.text_muted;
             if (two_lines) {
-                d->AddText(ImVec2(x, p.y + S(3.0f)), col, s.title.c_str());
+                d->AddText(ImVec2(x, p.y + S(3.0f)), col, TruncateToWidth(s.title, rw - S(16.0f)).c_str());
                 if (font_small_) ImGui::PushFont(font_small_);
-                d->AddText(ImVec2(x, p.y + S(21.0f)), pal.text_muted, s.detail.c_str());
+                d->AddText(ImVec2(x, p.y + S(21.0f)), pal.text_muted, TruncateToWidth(s.detail, rw - S(16.0f)).c_str());
                 if (font_small_) ImGui::PopFont();
             } else {
                 const std::string t = TruncateToWidth(s.title, rw * 0.6f);
@@ -684,7 +684,7 @@ void AppUI::RenderUnsentBanner(ImVec2 input_min, float max_w) {
     ClientCore::FailedSend f;
     if (!core_->PeekFailedSend(f)) return;
     const ui::Palette pal = ui::Pal();
-    const float pop_w = std::min(S(460.0f), std::max(S(260.0f), max_w));
+    const float pop_w = std::min({S(460.0f), std::max(S(260.0f), max_w), ImGui::GetIO().DisplaySize.x - input_min.x - S(8.0f)});
     ImGui::SetNextWindowPos(ImVec2(input_min.x, input_min.y - S(8.0f)), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
     ImGui::SetNextWindowSize(ImVec2(pop_w, 0), ImGuiCond_Always);
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::ColorConvertU32ToFloat4(pal.card_bg));

@@ -7,6 +7,9 @@
 //   gabcord_tests.exe --ui-diff <pastaA> <pastaB>        compara PNGs de mesmo nome e diz quanto mudou
 //   gabcord_tests.exe --ui-cenas                         lista as cenas
 //   gabcord_tests.exe --ui-dia [segundos]                dia de uso com servidor e dois clientes (300 s)
+//   gabcord_tests.exe --ui-interacao [rapido]            mouse e teclado de mentira em cada tela (roda na suíte)
+//   gabcord_tests.exe --ui-layout [cena]                 botão ou texto cortado ou sobreposto (roda na suíte)
+//   gabcord_tests.exe --ui-itens <cena> [escala]         nome e posição de cada botão e campo da cena
 //
 // [cena] aceita um pedaço do nome ("chat" pega chat, chat-call...). Para criar uma cena nova, acrescente em Cenas().
 
@@ -42,6 +45,7 @@
 #include <functional>
 #include <memory>
 #include <new>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -800,14 +804,14 @@ struct UiVitrine {
     }
 
     // Uma janela montada que fica de pé entre um passo e outro (o Roda desenha, salva e desmonta)
-    struct Sessao {
+    struct SessaoParada {
         Alvo& a;
         ImGuiContext* ig;
         std::unique_ptr<UiVitrine> v;
         uint32_t ultimo_quadro = 0, ultimo_tick = 0;
         int quadros = 0;
 
-        Sessao(Alvo& alvo, const std::function<void(UiVitrine&)>& monta) : a(alvo), ig(ImGui::CreateContext()) {
+        SessaoParada(Alvo& alvo, const std::function<void(UiVitrine&)>& monta) : a(alvo), ig(ImGui::CreateContext()) {
             s_escala = 1.0f;
             a.Tamanho(1320, 780);
             ImGuiIO& io = ImGui::GetIO();
@@ -822,9 +826,9 @@ struct UiVitrine {
             ImGui_ImplDX11_CreateDeviceObjects();
             io.AddMousePosEvent(-1000.0f, -1000.0f);
         }
-        Sessao(const Sessao&) = delete;
-        Sessao& operator=(const Sessao&) = delete;
-        ~Sessao() {
+        SessaoParada(const SessaoParada&) = delete;
+        SessaoParada& operator=(const SessaoParada&) = delete;
+        ~SessaoParada() {
             v->ui.Shutdown();
             v.reset();
             ImGui_ImplDX11_Shutdown();
@@ -886,6 +890,14 @@ struct UiVitrine {
             return vista == Tela();
         }
     };
+    // ---- Testes com mouse e teclado e verificação de layout (ui_interacao.inl) ----
+    struct Sessao;
+    static int TestaInteracao(Alvo& a);
+    static int VarreCenas(Alvo& a);
+    static int ListaItens(Alvo& a, const Cena& c, float escala);
+    void Estica();
+    static void ConfereLayout(Alvo& a, const Cena& c, float escala, std::vector<std::string>& achados, const std::string& cliques = {});
+    static void ConfereQuadro(Sessao& s, Alvo& a, float escala, std::vector<std::string>& achados, std::set<std::string>& ja);
 };
 
 float UiVitrine::s_escala = 1.0f;
@@ -969,7 +981,7 @@ int UiVitrine::TestaJanelaParada(Alvo& a) {
         std::printf("\n");
         if (!ok) ++falhas;
     };
-    Sessao s(a, [](UiVitrine& v) { v.MontaLogado(); });
+    SessaoParada s(a, [](UiVitrine& v) { v.MontaLogado(); });
     UiVitrine& v = *s.v;
     ClientCore& c = v.core;
     s.Assenta();
@@ -1310,7 +1322,7 @@ int UiVitrine::DiaDeUso(int segundos) {
         c.decode_running_.store(true);
         c.decode_thread_ = std::thread(&ClientCore::VideoDecodeLoop, &c);
     };
-    Sessao s(alvo, [&](UiVitrine& v) { prepara(v.core, "Ana"); });
+    SessaoParada s(alvo, [&](UiVitrine& v) { prepara(v.core, "Ana"); });
     UiVitrine& v = *s.v;
     ClientCore& ana = v.core;
     ClientCore bia;
@@ -1804,6 +1816,15 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         v.ui.viewing_voice_stage_ = true;
         if (q > 0 && q < 3) v.QuadroDeTela();
     }});
+    cs.push_back({"transmitindo", [](UiVitrine& v) {
+        v.MontaLogado();
+        v.EntraNaCall(false);
+        v.core.streaming_active_.store(true);
+        v.core.local_preview_enabled_.store(true);
+    }, [](UiVitrine& v, int q) {
+        v.ui.viewing_voice_stage_ = true;
+        if (q > 0 && q < 3) v.QuadroDeTela();
+    }});
     cs.push_back({"call-tela-cheia", [](UiVitrine& v) {
         v.MontaLogado();
         v.EntraNaCall(false);
@@ -1844,6 +1865,21 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         if (q == 2) v.ui.sb_panel_open_ = true;
     }});
     cs.push_back({"amigos", logado, [](UiVitrine& v, int) { v.ui.viewing_friends_ = true; }});
+    cs.push_back({"amigos-muitos", logado, [](UiVitrine& v, int q) {
+        v.ui.viewing_friends_ = true;
+        v.ui.friends_tab_ = 1;
+        if (q > 0) return;
+        for (uint64_t i = 0; i < 14; ++i) {
+            FriendEntry f;
+            f.account_id = 9600 + i;
+            f.handle = "amigo" + std::to_string(i);
+            f.display_name = (i == 3 ? "Úrsula Antônia" : "Amigo " + std::to_string(i));
+            f.accent_color = 0x5865F2;
+            v.core.friends_.push_back(f);
+            v.core.guilds_.front().bans.push_back({9800 + i, "fora" + std::to_string(i), i == 3 ? "Zé Ruído" : "Banido " + std::to_string(i), ""});
+        }
+        v.core.BumpStateVersion();
+    }});
     cs.push_back({"amigos-menu", logado, [](UiVitrine& v, int q) { // clique direito num amigo
         v.ui.viewing_friends_ = true;
         Mouse(600.0f, 208.0f);
@@ -1918,7 +1954,13 @@ bool CenaPedida(const char* nome, const std::string& filtro) {
     return filtro.empty() || filtro == "todas" || std::string(nome).find(filtro) != std::string::npos;
 }
 
-int SalvaTudo(const std::string& pasta, const std::string& filtro, const std::string& so_escala) {
+// `filtro` aceita no fim "+" (nomes no tamanho máximo) e "-" (menor janela do app): "chat+", "chat-", "chat+-"
+int SalvaTudo(const std::string& pasta, std::string filtro, const std::string& so_escala) {
+    std::string extra;
+    while (!filtro.empty() && (filtro.back() == '+' || filtro.back() == '-')) {
+        extra.insert(0, 1, filtro.back());
+        filtro.pop_back();
+    }
     UiVitrine::Alvo alvo;
     if (!alvo.Cria()) {
         std::fprintf(stderr, "Sem D3D11.\n");
@@ -1928,11 +1970,13 @@ int SalvaTudo(const std::string& pasta, const std::string& filtro, const std::st
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     int falhas = 0, feitas = 0;
-    for (const auto& c : UiVitrine::Cenas()) {
+    for (auto c : UiVitrine::Cenas()) {
         if (!CenaPedida(c.nome, filtro)) continue;
+        if (extra.find('-') != std::string::npos) { c.w = 840; c.h = 560; }
+        if (extra.find('+') != std::string::npos) c.monta = [m = c.monta](UiVitrine& v) { if (m) m(v); v.Estica(); };
         for (int e : {100, 125, 150}) {
             if (!so_escala.empty() && std::to_string(e) != so_escala) continue;
-            const std::filesystem::path arq = dir / (std::string(c.nome) + "_" + std::to_string(e) + ".png");
+            const std::filesystem::path arq = dir / (c.nome + extra + "_" + std::to_string(e) + ".png");
             const bool ok = UiVitrine::Roda(alvo, c, static_cast<float>(e) / 100.0f, 0, nullptr, &arq);
             std::printf("  %s %s_%d.png\n", ok ? "[ok]   " : "[FALHA]", c.nome, e);
             ++feitas;
@@ -2011,6 +2055,80 @@ int Compara(const std::string& a, const std::string& b) {
 
 } // namespace velox
 
+static int ConfereLayoutDasCenas(const std::string& so_esta);
+#include "ui_interacao.inl"
+#include "ui_layout.inl"
+
+// Todas as cenas em 100, 125 e 150%, no tamanho normal e na menor janela que o app aceita, com os nomes de exemplo e
+// com tudo no tamanho máximo
+static int ConfereLayoutDasCenas(const std::string& so_esta) {
+    using namespace velox;
+    UiVitrine::Alvo alvo;
+    if (!alvo.Cria()) return 1;
+    size_t total = 0;
+    auto cenas = UiVitrine::Cenas();
+    // Painéis e janelas que só aparecem depois de um ou mais cliques a partir de uma cena ("botão|botão")
+    static const struct { const char *nome, *cena, *cliques; } kAbertas[] = {
+        {"fixadas", "chat", "##hdr_pin"},
+        {"arquivos", "chat", "##hdr_files"},
+        {"busca-no-canal", "chat", "##hdr_srch"},
+        {"ajuda-de-formatacao", "chat", "##fmt_help"},
+        {"menu-do-servidor", "chat", "dir:##guild_icon"},
+        {"menu-do-canal", "chat", "dir:##tch"},
+        {"menu-da-call", "call", "dir:##vch"},
+        {"menu-da-pessoa", "chat", "dir:##mem_btn"},
+        {"menu-na-call", "call", "dir:##vp"},
+        {"menu-do-status", "chat", "dir:##dock_self_prof"},
+        {"menu-do-arquivo", "chat", "dir:##att_info"},
+        {"meu-cartao", "chat", "##dock_self_prof"},
+        {"criar-cargo", "cargos", "+ Criar cargo"},
+        {"editar-cargo", "cargos", "##r_sel"},
+        {"banidos", "cargos", "Banidos (1)"},
+        {"atribuir-cargo", "perfil", "##add_role_pop"},
+        {"adicionar-amigo", "amigos", "Adicionar amigo/+ Amigo"},
+        {"amigos-todos", "amigos", "Todos"},
+        {"compartilhar-avancado", "compartilhar-tela", ">  Opções avançadas (codec, bitrate, prévia)"},
+        {"soundboard-adicionar", "soundboard", "+ Adicionar som"},
+        {"dados-da-transmissao", "call-tela", "Dados##st_stats"},
+        {"trocar-qualidade", "transmitindo", "##st_qual"},
+        {"chat-ao-lado-da-call", "call", "##top_vchat"},
+        {"chat-ao-lado-da-tela", "call-tela", "##top_vchat"},
+    };
+    std::vector<std::string> cliques(cenas.size());
+    for (const auto& ab : kAbertas) {
+        for (size_t i = 0; i < cliques.size(); ++i) {
+            if (std::string(cenas[i].nome) != ab.cena || !cliques[i].empty()) continue;
+            auto c = cenas[i];
+            c.nome = ab.nome;
+            cenas.push_back(c);
+            cliques.push_back(ab.cliques);
+            break;
+        }
+    }
+    for (size_t i = 0; i < cenas.size(); ++i) {
+        const auto& cena = cenas[i];
+        if (!so_esta.empty() && so_esta != cena.nome) continue;
+        for (const bool comprido : {false, true}) {
+            for (const bool pequena : {false, true}) {
+                auto c = cena;
+                if (pequena) { c.w = 840; c.h = 560; }
+                if (comprido) c.monta = [m = cena.monta](UiVitrine& v) { if (m) m(v); v.Estica(); };
+                for (const int pct : {100, 125, 150}) {
+                    std::vector<std::string> achados;
+                    UiVitrine::ConfereLayout(alvo, c, static_cast<float>(pct) / 100.0f, achados, cliques[i]);
+                    total += achados.size();
+                    for (const auto& x : achados) {
+                        std::printf("%s%s %.0fx%.0f %d%%: %s\n", c.nome, comprido ? " (nomes compridos)" : "", static_cast<double>(c.w),
+                                    static_cast<double>(c.h), pct, x.c_str());
+                    }
+                }
+            }
+        }
+    }
+    std::printf("%zu problema(s) de layout\n", total);
+    return static_cast<int>(total);
+}
+
 int RunUiVitrine(int argc, char** argv) {
     using namespace velox;
     SetConsoleOutputCP(CP_UTF8);
@@ -2040,6 +2158,12 @@ int RunUiVitrine(int argc, char** argv) {
         rc = UiVitrine::DiaDeUso(p1.empty() ? 300 : std::max(1, std::atoi(p1.c_str())));
     } else if (modo == "--ui-png" && !p1.empty()) {
         rc = SalvaTudo(p1, p2, p3);
+    } else if (modo == "--ui-interacao") {
+        rc = RunInterfaceTests(p1 == "rapido") == 0 ? 0 : 1;
+    } else if (modo == "--ui-layout") {
+        rc = ConfereLayoutDasCenas(p1) == 0 ? 0 : 1;
+    } else if (modo == "--ui-itens") {
+        rc = ListaItensDaCena(p1, p2);
     } else if (modo == "--ui-bench") {
         rc = Mede(p1, p2.empty() ? 400 : std::max(10, std::atoi(p2.c_str())));
     } else {
