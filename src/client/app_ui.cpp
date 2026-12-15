@@ -2128,7 +2128,10 @@ void AppUI::HandleDroppedFiles(const std::vector<std::string>& utf8_paths) {
         ShowToast("Faça login primeiro para enviar arquivos.", ToastKind::Error);
         return;
     }
-    if (snap.conn_state != ConnectionState::Connected || selected_guild_id_ == 0 || selected_text_channel_id_ == 0) {
+    // Na tela de Amigos o canal escolhido antes fica escondido: soltar um arquivo ali enviava para ele sem
+    // a pessoa ver para onde
+    if (snap.conn_state != ConnectionState::Connected || selected_guild_id_ == 0 || selected_text_channel_id_ == 0 ||
+        viewing_friends_) {
         ShowToast("Entre em um canal de texto para enviar arquivos.", ToastKind::Error);
         return;
     }
