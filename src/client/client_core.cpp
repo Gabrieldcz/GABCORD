@@ -3460,6 +3460,17 @@ void ClientCore::StopAllFileTransfers() {
     }
 }
 
+void ClientCore::FailWaitingFileTransfers(const std::string& why) {
+    std::lock_guard<std::mutex> lk(transfer_mtx_);
+    for (auto& t : file_transfers_) {
+        if (t->done.load() || t->worker.joinable()) continue;
+        t->info.active = false;
+        t->info.failed = true;
+        t->info.error = why;
+        t->done.store(true);
+    }
+}
+
 std::string ClientCore::UploadChatFile(uint64_t guild_id, uint64_t channel_id,
                                        const std::string& local_path, const std::string& caption) {
     if (!net_running_.load() || guild_id == 0 || channel_id == 0 || local_path.empty()) return {};
@@ -3542,7 +3553,7 @@ std::string ClientCore::UploadChatFile(uint64_t guild_id, uint64_t channel_id,
         has_file_transfers_.store(true, std::memory_order_release);
     }
 
-    SendControl({
+    const bool sent = SendControl({
         {"type", "file_upload_init"},
         {"client_req_id", req_id},
         {"guild_id", guild_id},
@@ -3556,6 +3567,8 @@ std::string ClientCore::UploadChatFile(uint64_t guild_id, uint64_t channel_id,
         {"thumb_hash", thumb_hash},
         {"thumb_b64", thumb_b64}
     });
+    // A conexão caiu entre o clique e o envio: sem pedido no servidor, a resposta nunca viria
+    if (!sent) FailWaitingFileTransfers("Sem conexão com o servidor para enviar o arquivo.");
     return req_id;
 }
 
@@ -3606,11 +3619,13 @@ std::string ClientCore::DownloadChatFile(const ChatAttachment& att, const std::s
         has_file_transfers_.store(true, std::memory_order_release);
     }
 
-    SendControl({
-        {"type", "file_download_init"},
-        {"client_req_id", req_id},
-        {"file_id", att.file_id}
-    });
+    if (!SendControl({
+            {"type", "file_download_init"},
+            {"client_req_id", req_id},
+            {"file_id", att.file_id}
+        })) {
+        FailWaitingFileTransfers("Sem conexão com o servidor para baixar o arquivo.");
+    }
     return req_id;
 }
 
@@ -4324,6 +4339,9 @@ void ClientCore::TcpRecvLoop() {
     }
 
     if (net_running_.load()) {
+        // Pedidos de arquivo ainda sem resposta morrem com a conexão (o servidor novo não conhece o pedido):
+        // sem isso ficavam "enviando..." para sempre na lista
+        FailWaitingFileTransfers("A conexão caiu antes de o servidor responder. Tente de novo.");
         // Lembra o que estava ligado para religar quando a reconexão devolver o usuário à call
         const bool had_stream = streaming_active_.load();
         const bool had_camera = (camera_mode_.load() == kCameraModeCall);
