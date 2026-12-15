@@ -119,8 +119,8 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
         sb_panel_open_ = just_closed ? false : !sb_panel_open_;
         sb_panel_closed_ms_ = 0;
         sb_add_mode_ = false;
+        sb_popup_id_ = 0;
         if (sb_panel_open_) {
-            ImGui::OpenPopup("##soundboard_panel");
             sb_list_requested_guild_ = 0; // pede a lista de novo a cada abertura (é pequena; o áudio só baixa ao tocar)
         }
     }
@@ -144,12 +144,18 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
     ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(kSbBorder));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(14.0f), S(12.0f)));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, S(12.0f));
-    if (!ImGui::IsPopupOpen("##soundboard_panel")) ImGui::OpenPopup("##soundboard_panel");
+    // Abre uma vez (ou de novo quando o botão muda de lugar, como ao entrar na tela cheia). Reabrir sempre que o painel
+    // estivesse fechado desfazia o Esc e o clique fora: o ImGui fechava e ele voltava no mesmo quadro.
+    if (const ImGuiID popup_id = ImGui::GetID("##soundboard_panel"); popup_id != sb_popup_id_) {
+        ImGui::OpenPopup(popup_id);
+        sb_popup_id_ = popup_id;
+    }
     const bool visible = ImGui::BeginPopup("##soundboard_panel", ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove);
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
     if (!visible) {
         sb_panel_open_ = false;
+        sb_popup_id_ = 0;
         sb_add_mode_ = false;
         sb_panel_closed_ms_ = static_cast<uint32_t>(ImGui::GetTime() * 1000.0);
         if (sb_panel_closed_ms_ == 0) sb_panel_closed_ms_ = 1;

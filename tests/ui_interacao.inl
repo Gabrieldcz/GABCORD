@@ -472,6 +472,24 @@ int UiVitrine::TestaInteracao(Alvo& a) {
         UCHECK(vezes == 2, "Tem certeza: Tab até o botão vermelho e Enter confirma (de propósito)");
     }
 
+    // Soundboard: o botão abre e fecha; Esc e clique fora fecham (e continua fechado)
+    {
+        Sessao s(a, Cena{"soundboard", em_call, [](UiVitrine& v, int q) { if (q == 0) v.ui.viewing_voice_stage_ = true; }});
+        for (int jeito = 0; jeito < 3; ++jeito) {
+            static const char* const kJeito[] = {"Esc", "clicar fora", "clicar no botão de novo"};
+            s.Clica("##vc_soundboard");
+            s.Quadros(4);
+            UCHECK(Sessao::PopupAberto(), "Soundboard: o botão abre o painel");
+            if (jeito == 0) s.Tecla(ImGuiKey_Escape);
+            else if (jeito == 1) s.ClicaEm(ImVec2(700.0f, 60.0f));
+            else s.Clica("##vc_soundboard");
+            s.Quadros(6);
+            UCHECK(!Sessao::PopupAberto() && !s.Ui().sb_panel_open_, (std::string("Soundboard: fecha com ") + kJeito[jeito]).c_str());
+            Sleep(20);
+            s.Quadros(15);
+        }
+    }
+
     // Busca rápida: digita e entra no canal
     {
         Sessao s(a, Cena{"busca", logado, nullptr});

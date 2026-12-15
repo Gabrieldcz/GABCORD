@@ -179,6 +179,7 @@ private:
 
     // Soundboard
     bool sb_panel_open_ = false;
+    unsigned int sb_popup_id_ = 0; // painel que já foi aberto (0 = abrir no próximo quadro)
     uint32_t sb_panel_closed_ms_ = 0; // quando o painel fechou (o clique fora que fecha não pode reabrir pelo botão)
     bool sb_add_mode_ = false;
     // Gravando o atalho global de um som do soundboard
