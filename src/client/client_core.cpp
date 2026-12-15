@@ -3501,10 +3501,12 @@ void ClientCore::SendTypingIndicator(uint64_t guild_id, uint64_t channel_id) {
 
 void ClientCore::RequestHistory(uint64_t guild_id, uint64_t channel_id, bool tail_only) {
     bool have_local = false;
-    if (tail_only) {
+    {
         std::lock_guard<std::mutex> lk(state_mtx_);
         auto it = messages_.find(channel_id);
         have_local = it != messages_.end() && !it->second.empty();
+        // Canal com mensagens só porque chegaram ao vivo ainda não tem o histórico: esse pede tudo
+        if (!tail_only && !history_has_more_.count(channel_id)) have_local = false;
     }
     if (have_local) {
         // Já tem o canal na memória: só as 100 últimas (pega novas, editadas e apagadas recentes)
