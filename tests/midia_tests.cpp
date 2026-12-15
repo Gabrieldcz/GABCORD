@@ -2,6 +2,7 @@
 // Rodam junto com a suíte toda ou com --audio-only.
 
 #include "audio/audio_dsp.hpp"
+#include "audio/sound_effects.hpp"
 #include "audio/soundboard.hpp"
 #include "audio/voice_note.hpp"
 #include "video/mf_decoder.hpp"
@@ -168,6 +169,39 @@ void TestSoftwareEncoderKeyframes() {
     MCHECK(!dec_ok || decoded >= 20, "Encoder de software: o que sai decodifica");
 }
 
+void TestSoundCueBurstDoesNotStack() {
+    // 5 avisos de mensagem no mesmo instante soam como um só, não 5x mais alto
+    auto peak_of = [](int plays) {
+        SoundEffectsMixer mix;
+        for (int i = 0; i < plays; ++i) mix.Play(SoundCue::MessageNotify, 1.0f);
+        std::vector<float> out(static_cast<size_t>(kAudioFrameSamples) * 2);
+        float peak = 0.0f;
+        for (int f = 0; f < 10; ++f) {
+            std::fill(out.begin(), out.end(), 0.0f);
+            mix.MixInto(out.data(), static_cast<size_t>(kAudioFrameSamples), 1.0f);
+            for (float v : out) peak = std::fmax(peak, std::fabs(v));
+        }
+        return peak;
+    };
+    const float one = peak_of(1);
+    const float five = peak_of(5);
+    MCHECK(one > 0.05f && five <= one * 1.01f, "Sons da call: rajada do mesmo aviso não empilha volume");
+
+    // Depois dos primeiros 60 ms, tocar de novo é um segundo aviso de verdade
+    SoundEffectsMixer mix;
+    mix.Play(SoundCue::PeerJoin, 1.0f);
+    std::vector<float> out(static_cast<size_t>(kAudioFrameSamples) * 2);
+    for (int f = 0; f < 4; ++f) mix.MixInto(out.data(), static_cast<size_t>(kAudioFrameSamples), 1.0f);
+    mix.Play(SoundCue::PeerJoin, 1.0f);
+    const size_t total = mix.CueFrameCount(SoundCue::PeerJoin);
+    size_t frames_left = 0;
+    while (mix.HasActiveVoices() && frames_left < 48000) {
+        mix.MixInto(out.data(), static_cast<size_t>(kAudioFrameSamples), 1.0f);
+        frames_left += static_cast<size_t>(kAudioFrameSamples);
+    }
+    MCHECK(frames_left + 4u * kAudioFrameSamples > total, "Sons da call: aviso repetido depois de 60 ms toca de novo");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -179,5 +213,6 @@ int RunMidiaTests() {
     TestDspResumeAfterMute();
     TestEncoderReopenCycles();
     TestSoftwareEncoderKeyframes();
+    TestSoundCueBurstDoesNotStack();
     return g_midia_failures;
 }
