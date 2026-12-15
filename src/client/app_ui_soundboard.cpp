@@ -220,7 +220,7 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
         if (font_small_) ImGui::PushFont(font_small_);
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSbTextMuted), "EMOJI");
         if (font_small_) ImGui::PopFont();
-        const float esz = S(30.0f);
+        const float esz = std::floor((panel_w - S(28.0f) - S(2.0f) * 11.0f) / 12.0f); // 12 por linha, até a borda do painel
         for (size_t i = 0; i < kSoundboardEmojiCount; ++i) {
             if (i % 12 != 0) ImGui::SameLine(0, S(2.0f));
             ImGui::PushID(static_cast<int>(i));
