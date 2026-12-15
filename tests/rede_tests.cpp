@@ -6,6 +6,9 @@
 // Processo 3: o "jogo": threads em prioridade alta ocupando todos os núcleos que o processo 2 pode usar.
 //   Os dois ficam presos em dois núcleos para a prova não travar o PC de quem roda.
 //
+// --resistencia [voltas]: conecta, entra na call, troca de canal, conversa e desconecta centenas de vezes e compara
+//   memória, handles e threads do começo e do fim.
+//
 // Nada aqui fala com a internet nem com o Supabase.
 
 #include "rede_teste.hpp"
@@ -19,6 +22,8 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <mmsystem.h>
+#include <psapi.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <atomic>
@@ -816,12 +821,144 @@ int RunRedeRuim() {
     return g_rede_failures;
 }
 
+// ---------------------------------------------------------------------------
+// --resistencia
+// ---------------------------------------------------------------------------
+
+struct Recursos {
+    double mb = 0;
+    DWORD handles = 0;
+    int threads = 0;
+};
+
+Recursos MedeRecursos() {
+    Recursos r;
+    _heapmin(); // devolve ao Windows o que já foi liberado: sem isto a folga do alocador parece vazamento
+    PROCESS_MEMORY_COUNTERS_EX pm{};
+    pm.cb = sizeof(pm);
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof(pm));
+    r.mb = static_cast<double>(pm.PrivateUsage) / (1024.0 * 1024.0);
+    GetProcessHandleCount(GetCurrentProcess(), &r.handles);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        THREADENTRY32 te{};
+        te.dwSize = sizeof(te);
+        for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+            if (te.th32OwnerProcessID == GetCurrentProcessId()) ++r.threads;
+        }
+        CloseHandle(snap);
+    }
+    return r;
+}
+
+int RunResistencia(int voltas) {
+    std::printf("\n=== Resistência: %d voltas de conectar, entrar na call, trocar de canal, conversar e sair ===\n", voltas);
+    WinsockGuard wsa;
+    timeBeginPeriod(1);
+    std::error_code ec;
+    const auto dir = std::filesystem::temp_directory_path(ec) / ("gabcord_resist_" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::create_directories(dir, ec);
+    SetAppDataDirForTests(dir.string());
+    VeloxServer srv;
+    srv.SetAllowGuestsForTesting(true);
+    srv.SetSingleGuildMode(true);
+    if (!srv.Start(0, (dir / "estado.json").string(), "Resistencia", 0x5865F2, true)) {
+        RCHECK(false, "Servidor de teste no ar");
+        return g_rede_failures;
+    }
+    InviteLinkData d;
+    d.custom_host = "127.0.0.1";
+    d.port = srv.TcpPort();
+    d.server_name = "Resistencia";
+    const std::string link = EncodeInviteLink(d);
+
+    uint64_t gid = 0, tch = 0;
+    std::vector<uint64_t> vozes;
+    int falhas = 0, n_msg = 0;
+    auto volta = [&](ClientCore& c, bool cai) {
+        auto tick = [&] { c.TickUi(); };
+        c.JoinByInviteLink(link);
+        const bool ok = Ate([&] {
+            auto s = c.GetSnapshotPtr();
+            return s->conn_state == ConnectionState::Connected && !s->guilds.empty();
+        }, 8000, tick);
+        if (!ok) {
+            ++falhas;
+            std::printf("    falhou: %s\n", c.GetSnapshotPtr()->status_message.c_str());
+            c.Disconnect();
+            return;
+        }
+        auto s = c.GetSnapshotPtr();
+        gid = s->guilds[0].id;
+        vozes.clear();
+        for (const auto& ch : s->guilds[0].channels) {
+            if (ch.type == ChannelType::Voice) vozes.push_back(ch.id);
+            if (ch.type == ChannelType::Text) tch = ch.id;
+        }
+        uint32_t seq = 1;
+        for (uint64_t v : vozes) {
+            c.JoinVoiceChannel(gid, v);
+            for (int i = 0; i < 3; ++i) {
+                uint8_t q[80]{};
+                RedeTeste::Voz(c, q, sizeof(q), ++seq);
+                tick();
+                Sleep(2);
+            }
+        }
+        const std::string txt = "mensagem " + std::to_string(++n_msg);
+        c.SendChatMessage(gid, tch, txt);
+        if (!Ate([&] {
+                for (const auto& m : c.GetChannelMessagesPtr(tch)->messages) if (m.content == txt) return true;
+                return false;
+            }, 5000, tick)) ++falhas;
+        if (!cai) c.LeaveVoiceChannel(); // metade das vezes cai com a call aberta
+        c.Disconnect();
+    };
+    auto compara = [&](const char* nome, const Recursos& a, const Recursos& b, double mb_max) {
+        std::printf("  %-28s memoria %.1f -> %.1f MB, handles %lu -> %lu, threads %d -> %d\n", nome, a.mb, b.mb,
+                    static_cast<unsigned long>(a.handles), static_cast<unsigned long>(b.handles), a.threads, b.threads);
+        RCHECK(b.threads <= a.threads + 1, "Resistência: nenhuma thread ficou para trás");
+        RCHECK(b.handles <= a.handles + 12, "Resistência: nenhum handle ficou para trás");
+        RCHECK(b.mb <= a.mb + mb_max, "Resistência: a memória não cresce com o uso");
+    };
+
+    {
+        ClientCore c;
+        c.Config().username = "Ana";
+        for (int i = 0; i < 60; ++i) volta(c, i % 2 == 0); // aquece: caches, pools do Windows e histórico do canal
+        const Recursos a = MedeRecursos();
+        const uint32_t t0 = NowSteadyMs();
+        for (int i = 0; i < voltas; ++i) volta(c, i % 2 == 0);
+        std::printf("  %d voltas em %.1f s\n", voltas, (NowSteadyMs() - t0) / 1000.0);
+        Sleep(500);
+        compara("mesmo cliente", a, MedeRecursos(), 6.0);
+    }
+    {
+        auto vida = [&](int i) {
+            ClientCore c;
+            c.Config().username = "Beto";
+            volta(c, i % 2 == 0);
+        };
+        for (int i = 0; i < 10; ++i) vida(i);
+        const Recursos a = MedeRecursos();
+        for (int i = 0; i < voltas / 3; ++i) vida(i);
+        Sleep(500);
+        compara("abrir e fechar o cliente", a, MedeRecursos(), 6.0);
+    }
+    RCHECK(falhas == 0, "Resistência: toda volta conectou e recebeu a própria mensagem");
+    srv.Stop();
+    std::filesystem::remove_all(dir, ec);
+    std::printf("\n%s (%d falha(s))\n", g_rede_failures == 0 ? "RESISTÊNCIA OK" : "RESISTÊNCIA COM FALHAS", g_rede_failures);
+    return g_rede_failures;
+}
+
 } // namespace
 
 // Devolve -1 quando o argumento não é deste arquivo
 int RunRedeArgs(int argc, char** argv) {
     const std::string a = argc >= 2 ? argv[1] : "";
     if (a == "--rede-ruim") return RunRedeRuim() == 0 ? 0 : 1;
+    if (a == "--resistencia") return RunResistencia(argc >= 3 ? std::max(1, std::atoi(argv[2])) : 300) == 0 ? 0 : 1;
     if (a == "--rede-clientes" && argc >= 3) {
         WinsockGuard wsa;
         return RunClientes(static_cast<uint16_t>(std::atoi(argv[2])));
