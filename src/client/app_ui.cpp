@@ -3285,7 +3285,13 @@ void AppUI::RenderServerRail(const ClientSnapshot& snap) {
         viewing_friends_ = true;
         viewing_voice_stage_ = false;
     }
-    if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        size_t pedidos = 0;
+        for (const auto& r : snap.friend_requests) if (r.incoming) ++pedidos;
+        const std::string sub = pedidos == 0 ? std::string() : pedidos == 1 ? "1 pedido de amizade" : std::to_string(pedidos) + " pedidos de amizade";
+        icons::ShowItemTooltip("Amigos", sub.c_str(), nullptr, 0, true);
+    }
     if (viewing_friends_) {
         float ph = S(34.0f);
         dl->AddRectFilled(ImVec2(hp.x - pad_x, hp.y + (sz - ph) * 0.5f),
