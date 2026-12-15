@@ -6108,6 +6108,17 @@ void TestServerRev2() {
             };
             CHECK(c1 && c2 && expirou && !mudo.WaitFor(leaked, 600) && !sem_login.WaitFor(leaked, 300),
                   "Rev2: conexão sem login não recebe chat, lista de grupos nem de pessoas");
+            // ...e também não aparece como "JogadorN" na lista de pessoas de quem está logado
+            own.DropBacklog();
+            own.tcp.SendJsonFrame({{"type", "create_channel"}, {"guild_id", gid}, {"name", "rev2-extra"}});
+            nlohmann::json ss;
+            bool only_logged = own.WaitType("state_sync", 3000, &ss) && ss.contains("peers");
+            if (only_logged) {
+                for (const auto& p : ss["peers"]) {
+                    if (!IsBotPeerId(p.value("id", 0u)) && p.value("account_id", uint64_t{0}) == 0) only_logged = false;
+                }
+            }
+            CHECK(only_logged, "Rev2: conexão sem login não aparece na lista de pessoas");
         }
 
         server.Stop();

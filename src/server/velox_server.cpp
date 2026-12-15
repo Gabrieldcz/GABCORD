@@ -1965,7 +1965,8 @@ std::vector<PeerInfo> VeloxServer::SnapshotPeersLocked() const {
     std::vector<PeerInfo> out;
     out.reserve(sessions_.size());
     for (const auto& [id, s] : sessions_) {
-        if (s->alive.load()) {
+        // Quem ainda não fez login não aparece como "JogadorN" na lista de todo mundo
+        if (ReceivesBroadcastsLocked(*s)) {
             out.push_back(s->info);
         }
     }
