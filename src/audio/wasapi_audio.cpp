@@ -1565,6 +1565,11 @@ int AudioEngine::DecodeJitterFrame(PeerPlaybackState& st, float* out, size_t tar
     int decoded = 0;
     if (pkt) {
         decoded = st.decoder.Decode(pkt, static_cast<int>(len), out, kAudioFrameSamples, false);
+        if (decoded != kAudioFrameSamples) {
+            // Pacote corrompido ou com duração diferente de 20 ms: em vez de um buraco de silêncio
+            // (estalo), o PLC do Opus inventa a continuação do som
+            decoded = st.decoder.Decode(nullptr, 0, out, kAudioFrameSamples, false);
+        }
         st.jitter_buf.Erase(st.next_seq);
         st.next_seq++;
         st.consecutive_missing = 0;
@@ -1574,7 +1579,8 @@ int AudioEngine::DecodeJitterFrame(PeerPlaybackState& st, float* out, size_t tar
         const uint8_t* next_pkt = st.jitter_buf.Find(st.next_seq + 1, nlen);
         if (next_pkt) {
             decoded = st.decoder.Decode(next_pkt, static_cast<int>(nlen), out, kAudioFrameSamples, true);
-        } else {
+        }
+        if (decoded != kAudioFrameSamples) {
             decoded = st.decoder.Decode(nullptr, 0, out, kAudioFrameSamples, false);
         }
         st.next_seq++;
