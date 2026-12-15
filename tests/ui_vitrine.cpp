@@ -776,6 +776,16 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         v.ui.show_chat_search_ = true;
         std::snprintf(v.ui.buf_chat_search_, sizeof(v.ui.buf_chat_search_), "patch");
     }});
+    cs.push_back({"canal-vazio", [logado](UiVitrine& v) {
+        logado(v);
+        v.core.messages_[kCanalGeral].clear();
+        v.core.cached_channel_msgs_.clear();
+    }, nullptr});
+    cs.push_back({"canal-carregando", [logado](UiVitrine& v) {
+        logado(v);
+        v.core.messages_.erase(kCanalGeral);
+        v.core.cached_channel_msgs_.clear();
+    }, nullptr});
     // Resultado da busca com o mouse em cima, e a conversa depois de "Ver na conversa"
     cs.push_back({"chat-busca-mouse", longo, [](UiVitrine& v, int q) {
         if (q == 2) {
