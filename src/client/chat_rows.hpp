@@ -21,6 +21,7 @@ struct ChatRow {
     std::vector<std::string> links;        // até 3 links clicáveis do texto
     std::vector<std::string> links_masked; // os que aparecem com o spoiler ainda fechado
     float height = -1.0f;     // altura no feed, medida quando foi desenhada (-1 = ainda não medida)
+    float old_height = -1.0f; // altura antes de a mensagem mudar (para não mexer no que está sendo lido)
     bool height_grouped = false; // a altura vale para a mensagem com (false) ou sem (true) avatar e nome em cima
     bool match = true;        // passa no filtro da busca aberta
     bool search_ready = false;

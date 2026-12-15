@@ -96,6 +96,10 @@ bool ChatRows::Sync(const std::vector<ChatMessage>& msgs, uint64_t channel_id, c
             rows_[i] = std::move(old_rows[it->second]);
             old_at.erase(it); // id repetido (não deveria) não pega a linha já movida
         } else {
+            if (it != old_at.end()) {
+                rows_[i].old_height = old_rows[it->second].height;
+                rows_[i].height_grouped = old_rows[it->second].height_grouped;
+            }
             FillFresh(rows_[i], msgs[i]);
             rows_[i].mentions_self = MentionsSelf(msgs[i], self_handle_, self_username_);
         }

@@ -5705,6 +5705,9 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     const float view_bottom = view_top + feed_h;
     const float view_margin = feed_h * 0.5f;
 
+    // Quanto as mensagens acima da parte visível cresceram neste quadro (foto que chegou, edição, reação)
+    float grew_above = 0.0f;
+
     ImGui::PushID("##msg_rows");
     for (size_t mi = 0; mi < msgs.size(); ++mi) {
         const auto& m = msgs[mi];
@@ -6501,7 +6504,11 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
         ImGui::PopID();
 
-        row.height = ImGui::GetCursorPosY() - row_y0;
+        const float new_row_h = ImGui::GetCursorPosY() - row_y0;
+        const float known_h = row.height >= 0.0f ? row.height : row.old_height;
+        if (known_h >= 0.0f && row.height_grouped == grouped && row_y0 + known_h <= view_top) grew_above += new_row_h - known_h;
+        row.old_height = -1.0f;
+        row.height = new_row_h;
         row.height_grouped = grouped;
         prev_author = row.author_key;
         prev_ts = m.timestamp_ms;
@@ -6553,6 +6560,9 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                ImGui::GetScrollY() >= last_feed_scroll_max_ - S(70.0f)) {
         // A foto da última mensagem chegou, alguém reagiu ou apareceu o "digitando": continua no fim da conversa
         ImGui::SetScrollHereY(1.0f);
+    } else if (!chat_at_bottom_ && std::fabs(grew_above) > 0.5f) {
+        // Uma foto carregou (ou alguém editou) acima do que está na tela: o texto que você lê não sai do lugar
+        ImGui::SetScrollY(std::max(0.0f, ImGui::GetScrollY() + grew_above));
     }
     last_feed_content_h_ = feed_content_h;
     last_feed_h_ = feed_h;

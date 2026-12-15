@@ -223,6 +223,7 @@ void TestChatRowsHeights() {
     RCHECK(!CanSkipChatRow(rows[0], true, 100.0f, 1000.0f, 1500.0f, 100.0f), "Leveza: mudou o agrupamento, mede de novo");
     msgs[1].reactions.push_back({"like", {1}});
     rows.Sync(msgs, 7, &s2);
+    RCHECK(rows[1].old_height == 40.0f, "Leveza: mensagem que mudou lembra a altura de antes");
     RCHECK(rows[0].height == 40.0f && rows[1].height < 0.0f, "Leveza: reação nova só invalida a altura dela");
     rows.SetLayoutKey(700.0f, 16.0f);
     RCHECK(rows[0].height < 0.0f, "Leveza: mudar a largura invalida as alturas");
