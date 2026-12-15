@@ -91,6 +91,15 @@ void TestPollQuickCheck() {
            "Enquete: reconhece só mensagem que começa com /enquete (com espaço antes também)");
 }
 
+void TestTypingText() {
+    RCHECK(FormatTypingText({}).empty() && FormatTypingText({"Ana"}) == "Ana está digitando",
+           "Digitando: ninguém e uma pessoa");
+    RCHECK(FormatTypingText({"Ana", "Ana"}) == "Ana está digitando", "Digitando: mesma pessoa em dois aparelhos conta uma vez");
+    RCHECK(FormatTypingText({"Ana", "Bia", "Caio"}) == "Ana, Bia e Caio estão digitando",
+           "Digitando: três nomes aparecem");
+    RCHECK(FormatTypingText({"A", "B", "C", "D"}) == "Várias pessoas estão digitando", "Digitando: quatro ou mais");
+}
+
 void TestSpoilers() {
     auto parts = SplitSpoilers("o ||Bruno|| ganhou ||de novo||!");
     RCHECK(parts.size() == 5 && !parts[0].spoiler && parts[1].spoiler && parts[1].text == "Bruno" &&
@@ -300,6 +309,7 @@ int RunRecursosTests() {
     TestPollParser();
     TestSpoilers();
     TestEllipsize();
+    TestTypingText();
     TestPollQuickCheck();
     TestMentionToken();
     TestChatLinks();

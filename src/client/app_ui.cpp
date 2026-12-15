@@ -5296,12 +5296,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     std::string typing_text;
     {
         auto tit = snap.typing_users.find(active_text_ch->id);
-        if (tit != snap.typing_users.end() && !tit->second.empty()) {
-            const auto& ulist = tit->second;
-            if (ulist.size() == 1) typing_text = ulist[0] + " está digitando";
-            else if (ulist.size() == 2) typing_text = ulist[0] + " e " + ulist[1] + " estão digitando";
-            else typing_text = "Várias pessoas estão digitando";
-        }
+        if (tit != snap.typing_users.end() && !tit->second.empty()) typing_text = FormatTypingText(tit->second);
     }
     const float typing_bar_h = typing_text.empty() ? 0.0f : S(26.0f);
     // Shift+Enter quebra linha: o campo cresce até 5 linhas a mais

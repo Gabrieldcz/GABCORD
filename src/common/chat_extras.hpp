@@ -133,6 +133,13 @@ const std::vector<SlashCommandInfo>& SlashCommands();
 std::vector<SlashCommandInfo> FilterSlashCommands(const std::string& typed);
 
 // ---------------------------------------------------------------------------
+// "Fulano está digitando"
+// ---------------------------------------------------------------------------
+// "" (ninguém), "A está digitando", "A e B estão digitando", "A, B e C estão digitando" ou
+// "Várias pessoas estão digitando". Nomes repetidos (mesma conta no PC e no celular) contam uma vez.
+std::string FormatTypingText(const std::vector<std::string>& names);
+
+// ---------------------------------------------------------------------------
 // Som e balão de uma mensagem recebida
 // ---------------------------------------------------------------------------
 enum ChannelNotifyMode : int {

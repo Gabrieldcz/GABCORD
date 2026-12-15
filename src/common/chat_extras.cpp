@@ -504,6 +504,22 @@ std::vector<SlashCommandInfo> FilterSlashCommands(const std::string& typed) {
 }
 
 // ---------------------------------------------------------------------------
+// Digitando
+// ---------------------------------------------------------------------------
+
+std::string FormatTypingText(const std::vector<std::string>& names) {
+    std::vector<std::string> u;
+    for (const auto& n : names) {
+        if (!n.empty() && std::find(u.begin(), u.end(), n) == u.end()) u.push_back(n);
+    }
+    if (u.empty()) return {};
+    if (u.size() == 1) return u[0] + " está digitando";
+    if (u.size() == 2) return u[0] + " e " + u[1] + " estão digitando";
+    if (u.size() == 3) return u[0] + ", " + u[1] + " e " + u[2] + " estão digitando";
+    return "Várias pessoas estão digitando";
+}
+
+// ---------------------------------------------------------------------------
 // Notificação de mensagem
 // ---------------------------------------------------------------------------
 
