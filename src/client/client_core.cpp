@@ -75,20 +75,26 @@ void ClientCore::Initialize() {
     // A sondagem dos codecs de hardware do Media Foundation fica adiada, sob demanda, via EnsureVideoCodecCapsProbed()
     // para a inicialização nunca puxar MFPlat.DLL / Windows.Media.dll / D3D10Warp.dll nem threads de trabalho do MF!
 
-    audio_.Start(config_.audio, [this](const uint8_t* opus, size_t len, uint32_t seq, bool speaking) {
-        if (!net_running_.load()) return;
+    // Para onde mandar a voz. A thread do microfone não espera a trava do estado (a interface e a gravação das
+    // configurações em disco podem segurá-la por muito tempo): se estiver ocupada, usa o destino do quadro anterior
+    struct VoiceRoute {
+        bool connected = false;
         uint32_t pid = 0, tok = 0;
         uint64_t vch = 0;
         Endpoint ep;
-        {
-            std::lock_guard<std::mutex> lk(state_mtx_);
-            if (conn_state_ != ConnectionState::Connected) return;
-            pid = self_peer_id_;
-            tok = udp_token_;
-            vch = active_voice_channel_id_;
-            ep = server_udp_ep_;
+    };
+    audio_.Start(config_.audio, [this, route = VoiceRoute{}](const uint8_t* opus, size_t len, uint32_t seq, bool speaking) mutable {
+        if (!net_running_.load()) return;
+        if (std::unique_lock<std::mutex> lk(state_mtx_, std::try_to_lock); lk.owns_lock()) {
+            route.connected = conn_state_ == ConnectionState::Connected;
+            route.pid = self_peer_id_;
+            route.tok = udp_token_;
+            route.vch = active_voice_channel_id_;
+            route.ep = server_udp_ep_;
         }
-        if (vch == 0 || !ep.valid) return;
+        const uint32_t pid = route.pid, tok = route.tok;
+        const Endpoint& ep = route.ep;
+        if (!route.connected || route.vch == 0 || !ep.valid) return;
 
         UdpAudioPacketHeader hdr{};
         hdr.type = UdpPacketType::VoiceAudio;
@@ -4158,18 +4164,22 @@ bool ClientCore::StartScreenShare(const StreamSettings& settings) {
     });
 
     if (resolved.capture_system_audio) {
-        audio_.StartLoopbackCapture([this](const uint8_t* opus, size_t len, uint32_t seq, bool) {
+        struct StreamRoute {
+            uint32_t pid = 0, tok = 0;
+            Endpoint ep;
+        };
+        audio_.StartLoopbackCapture([this, route = StreamRoute{}](const uint8_t* opus, size_t len, uint32_t seq, bool) mutable {
             if (!net_running_.load() || !streaming_active_.load()) return;
             // Bloqueio com zero espectadores: pula totalmente o envio do áudio do jogo quando ninguém está assistindo o stream!
             if (remote_stream_viewers_.load(std::memory_order_relaxed) == 0) return;
-            uint32_t pid = 0, tok = 0;
-            Endpoint ep;
-            {
-                std::lock_guard<std::mutex> lk(state_mtx_);
-                pid = self_peer_id_;
-                tok = udp_token_;
-                ep = server_udp_ep_;
+            // Mesma regra do microfone: nunca espera a trava do estado na thread de som
+            if (std::unique_lock<std::mutex> lk(state_mtx_, std::try_to_lock); lk.owns_lock()) {
+                route.pid = self_peer_id_;
+                route.tok = udp_token_;
+                route.ep = server_udp_ep_;
             }
+            const uint32_t pid = route.pid, tok = route.tok;
+            const Endpoint& ep = route.ep;
             if (!ep.valid) return;
             UdpAudioPacketHeader hdr{};
             hdr.type = UdpPacketType::StreamAudio;

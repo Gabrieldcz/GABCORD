@@ -1264,7 +1264,7 @@ void AudioEngine::CaptureLoop() {
                     if (sv != cfg_version) {
                         const RealtimeLock lk(settings_mtx_);
                         cfg = settings_;
-                        cb = voice_cb_;
+                        if (!cb) cb = voice_cb_; // nunca muda depois do Start; recopiar perderia o destino guardado nele
                         cfg_version = sv;
                     }
                     if (cfg.voice_bitrate_kbps != active_bitrate_kbps) {
@@ -1440,6 +1440,11 @@ void AudioEngine::LoopbackLoop() {
     pcm_accum.reserve(kAudioFrameSamples * 2 * 4);
     std::vector<uint8_t> opus_out(1200);
     CaptureConvertState conv_state;
+    PacketCallback cb; // definido antes de a thread nascer; copiar a cada quadro alocava memória e perdia o estado dele
+    {
+        const RealtimeLock lk(loopback_cb_mtx_);
+        cb = loopback_cb_;
+    }
 
     while (loopback_running_.load()) {
         restart_loopback_.store(false);
@@ -1595,11 +1600,6 @@ void AudioEngine::LoopbackLoop() {
                         --trailing_silence;
                     }
                     if (send_frame) {
-                        PacketCallback cb;
-                        {
-                            const RealtimeLock lk(loopback_cb_mtx_);
-                            cb = loopback_cb_;
-                        }
                         if (cb) {
                             int encoded = encoder.Encode(pcm_accum.data(), kAudioFrameSamples,
                                                          opus_out.data(), static_cast<int>(opus_out.size()));
