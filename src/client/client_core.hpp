@@ -676,6 +676,10 @@ private:
     std::mutex cloud_friends_wake_mtx_;            // a thread de amigos dorme até o próximo prazo
     std::condition_variable cloud_friends_wake_cv_;
     CloudThread cloud_friends_thread_;
+    // Pedido, resposta e remoção de amizade em andamento; só a thread da interface mexe na lista
+    std::vector<std::unique_ptr<CloudThread>> friend_jobs_;
+    void RunFriendJob(std::function<void()> fn);
+    void StopFriendJobs();
     std::atomic<bool> cloud_host_running_{false};
     std::atomic<bool> cloud_host_publish_now_{false};
     std::atomic<bool> host_is_failover_{false};

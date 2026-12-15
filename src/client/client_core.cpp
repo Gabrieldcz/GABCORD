@@ -220,6 +220,7 @@ void ClientCore::Shutdown() {
     // Login ainda em andamento primeiro: quando dá certo ele mesmo abre a thread de amigos
     google_oauth_thread_.Join();
     cloud_auth_thread_.Join();
+    StopFriendJobs();
     StopCloudFriendsLoop();
     StopAllCamera(true);
     StopScreenShare();
@@ -3214,6 +3215,7 @@ void ClientCore::AuthLogout() {
     // Espera o login em andamento: terminando depois daqui, ele entrava de novo na conta que acabou de sair
     google_oauth_thread_.Join();
     cloud_auth_thread_.Join();
+    StopFriendJobs();
     StopCloudFriendsLoop();
     LeaveVoiceChannel();
     if (net_running_.load()) {
@@ -3276,6 +3278,17 @@ void ClientCore::UpdateAuthConfig(const AuthServerConfig& cfg) {
     local_server_.SetAuthConfig(cfg);
 }
 
+void ClientCore::RunFriendJob(std::function<void()> fn) {
+    std::erase_if(friend_jobs_, [](const std::unique_ptr<CloudThread>& j) { return j->Done(); });
+    friend_jobs_.push_back(std::make_unique<CloudThread>());
+    friend_jobs_.back()->Start(std::move(fn));
+}
+
+void ClientCore::StopFriendJobs() {
+    for (auto& j : friend_jobs_) j->Join();
+    friend_jobs_.clear();
+}
+
 void ClientCore::SendFriendRequest(const std::string& handle_or_email) {
     if (handle_or_email.empty()) return;
     AuthServerConfig sb_cfg;
@@ -3287,7 +3300,7 @@ void ClientCore::SendFriendRequest(const std::string& handle_or_email) {
         sb_uuid = self_account_.cloud_uuid;
     }
     if (sb_cfg.HasSupabaseConfigured() && !sb_tok.empty() && !sb_uuid.empty()) {
-        std::thread([this, sb_cfg, sb_tok, sb_uuid, handle_or_email]() {
+        RunFriendJob([this, sb_cfg, sb_tok, sb_uuid, handle_or_email]() {
             std::string msg;
             bool ok = SupabaseSendFriendRequest(sb_cfg, sb_tok, sb_uuid, handle_or_email, msg);
             if (!msg.empty()) {
@@ -3295,7 +3308,7 @@ void ClientCore::SendFriendRequest(const std::string& handle_or_email) {
                 pending_notifications_.push_back(msg);
             }
             if (ok) RefreshCloudFriendsAsync();
-        }).detach();
+        });
         return;
     }
     SendControl({{"type", "friend_request"}, {"target", handle_or_email}});
@@ -3314,14 +3327,14 @@ void ClientCore::RespondFriendRequest(uint64_t account_id, bool accept) {
         }
     }
     if (sb_cfg.HasSupabaseConfigured() && !sb_tok.empty() && !sb_uuid.empty() && !other_uuid.empty()) {
-        std::thread([this, sb_cfg, sb_tok, sb_uuid, other_uuid, accept]() {
+        RunFriendJob([this, sb_cfg, sb_tok, sb_uuid, other_uuid, accept]() {
             std::string err;
             if (!SupabaseRespondFriendRequest(sb_cfg, sb_tok, sb_uuid, other_uuid, accept, err) && !err.empty()) {
                 std::lock_guard<std::mutex> lk(state_mtx_);
                 pending_notifications_.push_back(err);
             }
             RefreshCloudFriendsAsync();
-        }).detach();
+        });
         return;
     }
     SendControl({{"type", "friend_respond"}, {"account_id", account_id}, {"accept", accept}});
@@ -3340,14 +3353,14 @@ void ClientCore::RemoveFriend(uint64_t account_id) {
         }
     }
     if (sb_cfg.HasSupabaseConfigured() && !sb_tok.empty() && !sb_uuid.empty() && !other_uuid.empty()) {
-        std::thread([this, sb_cfg, sb_tok, sb_uuid, other_uuid]() {
+        RunFriendJob([this, sb_cfg, sb_tok, sb_uuid, other_uuid]() {
             std::string err;
             if (!SupabaseRemoveFriend(sb_cfg, sb_tok, sb_uuid, other_uuid, err) && !err.empty()) {
                 std::lock_guard<std::mutex> lk(state_mtx_);
                 pending_notifications_.push_back(err);
             }
             RefreshCloudFriendsAsync();
-        }).detach();
+        });
         return;
     }
     SendControl({{"type", "friend_remove"}, {"account_id", account_id}});

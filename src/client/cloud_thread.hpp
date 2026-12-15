@@ -37,6 +37,8 @@ public:
         });
     }
 
+    bool Done() const { return done_.load(std::memory_order_acquire); }
+
     void Join(uint32_t grace_ms = kGraceMs) {
         if (!thread_.joinable() || thread_.get_id() == std::this_thread::get_id()) return;
         const ULONGLONG t0 = GetTickCount64();

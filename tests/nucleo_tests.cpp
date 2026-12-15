@@ -600,6 +600,28 @@ void TestLogoutForgetsFailedSend() {
     NCHECK(had && !c.PeekFailedSend(f), "Conta: mensagem que falhou não fica para a próxima conta reenviar");
 }
 
+void TestShutdownDuringFriendRequest() {
+    std::atomic<int> dentro{0};
+    SetSupabaseMockForTests([&](const std::string&, const std::string& p, const std::string&) {
+        if (p.find("find_profile_by_handle") != std::string::npos) {
+            ++dentro;
+            Sleep(300);
+            --dentro;
+        }
+        return SupabaseMockReply{200, "[]", 0};
+    });
+    {
+        ClientCore c;
+        RedeTeste::Entra(c, ContaDeTeste("b2", "Beto"));
+        c.SendFriendRequest("ana");
+        for (int i = 0; i < 100 && dentro == 0; ++i) Sleep(5);
+        const bool comecou = dentro > 0;
+        c.Shutdown();
+        NCHECK(comecou && dentro == 0, "Amigos: fechar o app espera o pedido de amizade (a thread usava o núcleo já destruído)");
+    }
+    SetSupabaseMockForTests({});
+}
+
 void TestProfileMerge() {
     ClientConfig c;
     c.username = "Ana";
@@ -727,6 +749,7 @@ int RunNucleoTests() {
     TestShutdownDuringLogin();
     TestConfigEditOrder();
     TestLogoutForgetsFailedSend();
+    TestShutdownDuringFriendRequest();
     TestProfileMerge();
     TestProfileMediaPerAccount();
     TestPendingProfileIsPushed();
