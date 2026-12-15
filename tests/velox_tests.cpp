@@ -6069,11 +6069,12 @@ void TestServerRev2() {
         VeloxServer server;
         server.SetAuthConfig(acfg);
         CHECK(server.Start(0, st_file, "Rev2Hub"), "Rev2: servidor de teste sobe");
-        AudioTestClient own, b;
-        uint64_t own_aid = 0, b_aid = 0;
+        AudioTestClient own, b, c;
+        uint64_t own_aid = 0, b_aid = 0, c_aid = 0;
         const bool reg = RegisterAudioTestAccount(own, server.TcpPort(), outbox, "dono@rev2.test", "dono_rev2", "Dono", own_aid) &&
-                         RegisterAudioTestAccount(b, server.TcpPort(), outbox, "bia@rev2.test", "bia_rev2", "Bia", b_aid);
-        CHECK(reg, "Rev2: duas contas registradas");
+                         RegisterAudioTestAccount(b, server.TcpPort(), outbox, "bia@rev2.test", "bia_rev2", "Bia", b_aid) &&
+                         RegisterAudioTestAccount(c, server.TcpPort(), outbox, "caio@rev2.test", "caio_rev2", "Caio", c_aid);
+        CHECK(reg, "Rev2: três contas registradas");
         uint64_t gid = 0, tcid = 0, vcid = 0;
         for (const auto& g : own.welcome.value("guilds", nlohmann::json::array())) {
             const GuildInfo gi = g.get<GuildInfo>();
@@ -6212,6 +6213,32 @@ void TestServerRev2() {
                 else if (r.value("error", std::string{}).find("em andamento") != std::string::npos) ++refused;
             }
             CHECK(oks == 16 && refused == 4, "Rev2: no máximo 16 envios de arquivo pendentes por sessão");
+        }
+
+        // 7. Pedido de quadro-chave só de quem está assistindo a transmissão
+        {
+            b.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+            b.tcp.SendJsonFrame({{"type", "start_stream"}});
+            CHECK(own.WaitFor([&](const nlohmann::json& m) {
+                      return peer_upd_of(b.pid)(m) && m["peer"].value("streaming", false);
+                  }, 3000),
+                  "Rev2: Bia começa a transmitir");
+            b.DropBacklog();
+            c.tcp.SendJsonFrame({{"type", "request_keyframe"}, {"streamer_id", b.pid}});
+            c.tcp.SendJsonFrame({{"type", "stream_codec_fallback"}, {"streamer_id", b.pid}, {"codec", 0}});
+            const bool leaked = b.WaitFor([](const nlohmann::json& m) {
+                const std::string t = m.value("type", std::string{});
+                return t == "keyframe_requested" || t == "stream_codec_fallback";
+            }, 600);
+            own.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", b.pid}});
+            const bool on_watch = b.WaitType("keyframe_requested", 2000);
+            own.tcp.SendJsonFrame({{"type", "request_keyframe"}, {"streamer_id", b.pid}});
+            const bool on_request = b.WaitType("keyframe_requested", 2000);
+            CHECK(!leaked && on_watch && on_request, "Rev2: só quem assiste pede quadro-chave ou troca de codec ao streamer");
+            own.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", 0}});
+            b.tcp.SendJsonFrame({{"type", "stop_stream"}});
+            b.tcp.SendJsonFrame({{"type", "leave_voice"}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
         }
 
         server.Stop();

@@ -4900,6 +4900,9 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
 
     if (type == "request_keyframe") {
         uint32_t target_id = msg.value("streamer_id", 0u);
+        // Só quem está assistindo a transmissão pede quadro-chave (cada pedido força um quadro grande no streamer;
+        // antes qualquer pessoa, até de outro grupo, podia pedir em loop)
+        if (target_id == 0 || session->watching_streamer_id != target_id) return;
         auto sit = sessions_.find(target_id);
         if (sit != sessions_.end() && sit->second->alive.load() && sit->second->info.streaming) {
             SendToClient(sit->second, nlohmann::json{
@@ -4912,6 +4915,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
 
     if (type == "stream_codec_fallback") {
         uint32_t target_id = msg.value("streamer_id", 0u);
+        if (target_id == 0 || session->watching_streamer_id != target_id) return; // idem: só quem assiste
         uint8_t codec = static_cast<uint8_t>(msg.value("codec", static_cast<int>(VideoCodec::H264)));
         auto sit = sessions_.find(target_id);
         if (sit != sessions_.end() && sit->second->alive.load() && sit->second->info.streaming) {
@@ -5100,6 +5104,8 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
                         // Pedido de quadro-chave da câmera: só entre quem está no mesmo canal de voz e com a câmera ligada
                         if (cam && (!r.camera_on || r.voice_channel_id == 0 ||
                                     r.voice_channel_id != sender->voice_channel_id)) break;
+                        // Da tela: só quem está assistindo essa transmissão
+                        if (!cam && (!r.streaming || sender->watching_streamer_id != r.peer_id)) break;
                         pli_target = r.udp_ep;
                         pli_cipher = r.cipher;
                         break;
