@@ -50,6 +50,7 @@ public:
     bool WantsActiveAnimation() const { return wants_active_anim_; }
 
 private:
+    friend struct UiVitrine; // tests/ui_vitrine.cpp: abre cada tela para o PNG e a medida
     float S(float px) const;
     bool BeginCleanModal(const char* name, ImVec2 unscaled_size, bool& out_should_close,
                          bool allow_esc = true, bool dynamic_height = false, bool no_scrollbar = false);
