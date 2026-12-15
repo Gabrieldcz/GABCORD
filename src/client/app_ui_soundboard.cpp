@@ -278,6 +278,19 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
                         vk == VK_MENU || vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_LCONTROL || vk == VK_RCONTROL ||
                         vk == VK_LMENU || vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN) continue;
                     if (GetAsyncKeyState(vk) & 0x8000) {
+                        // Tecla que já é atalho de voz (mutar, ensurdecer, sair, apertar para falar) faria as duas coisas
+                        const auto& cfg = core_->Config();
+                        const char* taken_by = nullptr;
+                        if (vk == cfg.hotkey_mute_vk) taken_by = "Silenciar microfone";
+                        else if (vk == cfg.hotkey_deafen_vk) taken_by = "Ensurdecer áudio";
+                        else if (vk == cfg.hotkey_leave_call_vk) taken_by = "Sair da call";
+                        else if (cfg.audio.dsp.use_push_to_talk && vk == cfg.audio.ptt_virtual_key) taken_by = "Apertar para falar";
+                        if (taken_by) {
+                            ShowToast(VirtualKeyName(vk) + " já é o atalho de \"" + taken_by + "\". Escolha outra tecla.",
+                                      ToastKind::Error, 3200);
+                            sb_capture_ignore_until_ = now_ui + 400; // espera soltar antes de ler de novo
+                            break;
+                        }
                         SoundboardHotkey hk;
                         hk.vk = vk;
                         hk.guild_id = sb_capture_gid_;
