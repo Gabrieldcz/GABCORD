@@ -7,6 +7,7 @@
 #include "audio/voice_note.hpp"
 #include "audio/realtime_thread.hpp"
 #include "audio/recent_voice_table.hpp"
+#include "audio/render_queue.hpp"
 #include "video/mf_decoder.hpp"
 #include "video/mf_encoder.hpp"
 
@@ -300,6 +301,22 @@ void TestRecentVoiceTable() {
     MCHECK(basico && cheia, "Quem está falando: consulta sem trava, com colisão e tabela cheia");
 }
 
+void TestRenderQueuePolicy() {
+    RenderQueuePolicy q;
+    const bool base = q.TargetMs() == 60;
+    q.OnUnderrun(1000);
+    q.OnUnderrun(1030); // a mesma parada vista de novo
+    const bool um = q.TargetMs() == 80;
+    for (uint32_t t = 2000; t < 12000; t += 1000) q.OnUnderrun(t);
+    const bool teto = q.TargetMs() == 160;
+    q.OnFrame(11000 + 19000);
+    const bool segura = q.TargetMs() == 160;
+    uint32_t t = 11000;
+    for (; t < 11000 + 5 * 20000 + 1000; t += 20) q.OnFrame(t);
+    MCHECK(base && um && teto && segura && q.TargetMs() == 60,
+           "Fila da saída: cresce quando seca, tem teto e volta a 60 ms com o PC calmo");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -317,6 +334,7 @@ int RunMidiaTests() {
     TestRealtimeThreadScope();
     TestRealtimeLock();
     TestRecentVoiceTable();
+    TestRenderQueuePolicy();
     return g_midia_failures;
 }
 

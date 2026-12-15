@@ -3,6 +3,7 @@
 #include "audio/audio_dsp.hpp"
 #include "audio/jitter_buffer.hpp"
 #include "audio/recent_voice_table.hpp"
+#include "audio/render_queue.hpp"
 #include "audio/sound_effects.hpp"
 #include "audio/soundboard.hpp"
 
@@ -149,6 +150,7 @@ public:
     struct Health {
         uint32_t render_frames = 0;     // quadros de 20 ms entregues à saída
         uint32_t render_underruns = 0;  // vezes em que a fila da saída secou (buraco audível)
+        uint32_t render_queue_ms = 0;   // fila que a saída está mantendo agora (cresce quando o PC engasga)
         uint32_t render_max_gap_ms = 0; // maior espera entre dois quadros entregues
         uint32_t voice_ok = 0;          // quadros de voz tocados do pacote de verdade
         uint32_t voice_concealed = 0;   // quadros inventados (PLC/FEC) por falta do pacote
@@ -229,6 +231,7 @@ private:
             voice_missing{0}, voice_backlog_max{0}, capture_frames{0}, capture_glitches{0};
     };
     HealthCounters health_;
+    std::atomic<uint32_t> render_queue_ms_{RenderQueuePolicy::kBaseMs};
 
     std::thread capture_thread_;
     std::thread render_thread_;

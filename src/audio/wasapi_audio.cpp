@@ -1036,6 +1036,7 @@ AudioEngine::Health AudioEngine::GetHealth() const {
     Health h;
     h.render_frames = health_.render_frames.load(std::memory_order_relaxed);
     h.render_underruns = health_.render_underruns.load(std::memory_order_relaxed);
+    h.render_queue_ms = render_queue_ms_.load(std::memory_order_relaxed);
     h.render_max_gap_ms = health_.render_max_gap_ms.load(std::memory_order_relaxed);
     h.voice_ok = health_.voice_ok.load(std::memory_order_relaxed);
     h.voice_concealed = health_.voice_concealed.load(std::memory_order_relaxed);
@@ -1665,6 +1666,9 @@ void AudioEngine::RenderLoop() {
     std::vector<float> mix_stereo(static_cast<size_t>(kAudioFrameSamples) * 2, 0.0f);
     std::vector<float> decode_mono(static_cast<size_t>(kAudioFrameSamples), 0.0f);
     std::vector<float> decode_stereo(static_cast<size_t>(kAudioFrameSamples) * 2, 0.0f);
+    // O buffer do aparelho tem espaço para a fila máxima; quanto dele é usado quem decide é a RenderQueuePolicy
+    constexpr REFERENCE_TIME kRenderBufferHns = static_cast<REFERENCE_TIME>(RenderQueuePolicy::kMaxMs + 40) * 10000;
+    RenderQueuePolicy queue; // fora do laço: trocar de fone não esquece que este PC precisa de mais folga
 
     // Registra uma vez o IMMNotificationClient COM para hot-plug ao vivo de USB / Bluetooth na captura, na renderização e no loopback
     ComPtr<IMMDeviceEnumerator> hotplug_enum;
@@ -1739,7 +1743,7 @@ void AudioEngine::RenderLoop() {
 
         if (ren_event) {
             hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                    600000, 0, &desired.Format, nullptr);
+                                    kRenderBufferHns, 0, &desired.Format, nullptr);
             if (SUCCEEDED(hr) && SUCCEEDED(client->SetEventHandle(ren_event))) {
                 use_event = true;
             } else {
@@ -1753,7 +1757,7 @@ void AudioEngine::RenderLoop() {
             }
         }
         if (FAILED(hr)) {
-            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 600000, 0, &desired.Format, nullptr);
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, kRenderBufferHns, 0, &desired.Format, nullptr);
         }
         if (FAILED(hr)) {
             if (ren_event) CloseHandle(ren_event);
@@ -1783,8 +1787,15 @@ void AudioEngine::RenderLoop() {
                 dev_failed = true;
                 break;
             }
-            UINT32 avail = (buf_frames > padding) ? (buf_frames - padding) : 0;
-            if (wrote_any && padding == 0) health_.render_underruns.fetch_add(1, std::memory_order_relaxed);
+            const uint32_t pad_now_ms = NowSteadyMs();
+            if (wrote_any && padding == 0) {
+                health_.render_underruns.fetch_add(1, std::memory_order_relaxed);
+                queue.OnUnderrun(pad_now_ms);
+            }
+            queue.OnFrame(pad_now_ms);
+            render_queue_ms_.store(queue.TargetMs(), std::memory_order_relaxed);
+            const UINT32 queue_frames = std::min<UINT32>(buf_frames, queue.TargetMs() * (kAudioSampleRate / 1000));
+            UINT32 avail = (queue_frames > padding) ? (queue_frames - padding) : 0;
 
             if (avail < static_cast<UINT32>(kAudioFrameSamples)) {
                 if (use_event && ren_event) {
