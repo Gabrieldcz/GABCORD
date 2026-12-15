@@ -74,6 +74,8 @@ VoiceDsp::VoiceDsp() {
     eq_presence_ = MakePeakingEq(3200.0, 0.85, 2.0);
     eq_deess_ = MakeHighShelf(7500.0, 0.85, -1.2);
     work_buf_.reserve(kAudioFrameSamples);
+    onset_.reserve(static_cast<size_t>(kAudioFrameSamples) * kMaxOnsetFrames);
+    for (auto& p : past_) p.pcm.reserve(kAudioFrameSamples);
     rnnoise_ = rnnoise_create(nullptr);
     Reset();
 }
@@ -103,11 +105,33 @@ void VoiceDsp::Reset() {
     noise_floor_db_ = -62.0f;
     effective_vad_db_ = -42.0f;
     agc_gain_ = 1.0f;
+    agc_applied_ = 1.0f;
     comp_env_ = 0.0f;
     limiter_gain_ = 1.0f;
+    past_count_ = 0;
+    onset_.clear();
+    level_min_blocks_ = 0;
+    level_min_frames_ = 0;
+    level_min_head_ = 0;
+}
+
+bool VoiceDsp::IsSteadyHum(float level_db) {
+    if (level_min_frames_ == 0) level_min_[level_min_head_] = level_db;
+    level_min_[level_min_head_] = std::min(level_min_[level_min_head_], level_db);
+    if (++level_min_frames_ >= 25) {
+        level_min_frames_ = 0;
+        level_min_head_ = (level_min_head_ + 1) % level_min_.size();
+        level_min_blocks_ = std::min<int>(level_min_blocks_ + 1, static_cast<int>(level_min_.size()));
+    }
+    if (level_min_blocks_ < static_cast<int>(level_min_.size())) return false;
+    const float floor_db = *std::min_element(level_min_.begin(), level_min_.end());
+    // Som alto fica de fora: um grito comprido também é constante e tem que sair
+    return level_db < -30.0f && level_db < floor_db + 6.0f;
 }
 
 void VoiceDsp::ResumeAfterMute() {
+    past_count_ = 0; // o que foi dito no mudo nunca pode sair como "começo de frase"
+    onset_.clear();
     // O estado dos filtros também é de antes do mudo: sem zerar, ele "toca" o rabo da fala antiga
     hpf_.Reset();
     eq_mud_.Reset();
@@ -123,6 +147,7 @@ void VoiceDsp::ResumeAfterMute() {
 
 void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& cfg,
                             bool ptt_pressed, float& out_level_db, bool& out_voice_active) {
+    onset_.clear();
     if (!samples || count == 0) {
         out_level_db = -90.0f;
         out_voice_active = false;
@@ -238,6 +263,7 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
                         : std::clamp(cfg.vad_threshold_db, -70.0f, -10.0f);
     effective_vad_db_ = open_db;
 
+    const bool steady_hum = ns_mode > 0 && IsSteadyHum(out_level_db);
     bool trigger = false;
     if (cfg.use_push_to_talk) {
         trigger = ptt_pressed;
@@ -264,11 +290,13 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
                               (out_level_db >= std::max(-28.0f, open_db + 10.0f));
                 }
             }
+            if (steady_hum) trigger = false;
         } else {
             trigger = energy_ok;
         }
     }
 
+    const bool was_closed = !gate_open_ && gate_gain_ <= 0.0f;
     if (trigger) {
         gate_open_ = true;
         float hold_ms = std::clamp(cfg.vad_hold_ms, 80.0f, 1500.0f);
@@ -300,7 +328,10 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
                                       (rms > 0.004f);
         if (confirmed_speech) {
             constexpr float kTargetRms = 0.126f; // loudness de broadcast encorpado em -18 dBFS
-            float desired = std::clamp(kTargetRms / rms, 0.40f, 2.80f);
+            // Com a supressão ligada o ruído já saiu e a rede neural confirma que é fala: dá para subir até 15 dB e
+            // microfone baixo deixa de soar longe. Sem ela, subir tanto traria o chiado junto.
+            const float max_gain = (ns_mode > 0) ? 5.60f : 2.80f;
+            float desired = std::clamp(kTargetRms / rms, 0.40f, max_gain);
             float coeff = (desired < agc_gain_) ? 0.16f : 0.025f;
             agc_gain_ += coeff * (desired - agc_gain_);
         }
@@ -308,8 +339,40 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
         agc_gain_ = 1.0f;
     }
 
+    // Frase começando: devolve os quadros guardados em que a fala já vinha surgindo. Com push-to-talk não: o que
+    // foi dito antes de apertar a tecla não é para sair.
+    if (was_closed && !cfg.use_push_to_talk && count == static_cast<size_t>(kAudioFrameSamples)) {
+        if (gate_open_) {
+            const int limit = std::min({onset_allowed_, past_count_, kMaxOnsetFrames});
+            int take = 0;
+            for (int back = 1; back <= limit; ++back) {
+                const PastFrame& p = past_[(past_head_ + past_.size() - static_cast<size_t>(back)) % past_.size()];
+                if (p.level_db > noise_floor_db_ + 5.0f || p.vad > 0.10f) take = back;
+            }
+            for (int back = take; back >= 1; --back) {
+                const PastFrame& p = past_[(past_head_ + past_.size() - static_cast<size_t>(back)) % past_.size()];
+                onset_.insert(onset_.end(), p.pcm.begin(), p.pcm.end());
+            }
+            if (!onset_.empty()) ApplyDynamics(onset_.data(), onset_.size(), 1.0f);
+            past_count_ = 0;
+        } else {
+            PastFrame& p = past_[past_head_];
+            p.pcm.assign(samples, samples + count);
+            p.level_db = out_level_db;
+            p.vad = ns_mode > 0 ? neural_vad : 0.0f;
+            past_head_ = (past_head_ + 1) % past_.size();
+            past_count_ = std::min(past_count_ + 1, kMaxOnsetFrames);
+        }
+    } else {
+        past_count_ = 0;
+    }
+
+    ApplyDynamics(samples, count, gate_open_ ? 1.0f : 0.0f);
+    out_voice_active = gate_open_ || (gate_gain_ > 0.01f);
+}
+
+void VoiceDsp::ApplyDynamics(float* samples, size_t count, float target_gate) {
     // 8. Envelope suave do gate + compressor vocal 3:1 com soft-knee + limitador de pico transparente por envelope
-    const float target_gate = gate_open_ ? 1.0f : 0.0f;
     // ataque rápido de 4ms sem clique (192 amostras), release suave e natural de 55ms (2640 amostras)
     const float gate_step = (target_gate > gate_gain_) ? (1.0f / 192.0f) : (1.0f / 2640.0f);
 
@@ -320,6 +383,8 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
     constexpr float kLimCeiling = 0.891f;           // teto de pico real em -1.0 dBFS
     constexpr float kLimRelease = 1.0f - 0.99968f;  // ~65ms
 
+    // Ganho novo em rampa ao longo do quadro: de uma vez, cada ajuste era um degrau na onda a cada 20 ms de fala
+    const float agc_step = (agc_gain_ - agc_applied_) / static_cast<float>(count);
     for (size_t i = 0; i < count; ++i) {
         if (gate_gain_ < target_gate) {
             gate_gain_ = std::min(target_gate, gate_gain_ + gate_step);
@@ -327,7 +392,8 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
             gate_gain_ = std::max(target_gate, gate_gain_ - gate_step);
         }
 
-        float v = samples[i] * agc_gain_;
+        agc_applied_ += agc_step;
+        float v = samples[i] * agc_applied_;
 
         // Compressor vocal 3:1 com soft-knee (segura os gritos repentinos de clutch no CS2 sem chiado)
         float av = std::fabs(v);
@@ -353,8 +419,6 @@ void VoiceDsp::ProcessFrame(float* samples, size_t count, const VoiceDspConfig& 
 
         samples[i] = std::clamp(std::isfinite(v) ? v : 0.0f, -0.98f, 0.98f);
     }
-
-    out_voice_active = gate_open_ || (gate_gain_ > 0.01f);
 }
 
 OpusCodec::~OpusCodec() {

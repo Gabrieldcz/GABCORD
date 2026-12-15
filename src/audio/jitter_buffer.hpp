@@ -155,8 +155,18 @@ struct JitterDrainPolicy {
         }
         if (buffered <= target + 2) {
             over_since_ms = 0;
+            // Dois quadros de sobra parados ali (o começo da frase chega em rajada): 40 ms de atraso à toa até a pessoa
+            // parar de falar. Devolve na primeira pausa entre palavras, sem nunca cortar som.
+            if (buffered < target + 2 || far_above > 6) {
+                spare_since_ms_ = 0;
+            } else if (spare_since_ms_ == 0) {
+                spare_since_ms_ = now_ms | 1u;
+            } else if (now_ms - spare_since_ms_ >= 200u) {
+                return kDropIfQuiet;
+            }
             return kNone;
         }
+        spare_since_ms_ = 0;
         if (over_since_ms == 0) {
             over_since_ms = (now_ms == 0) ? 1u : now_ms;
             return kNone;
@@ -171,12 +181,14 @@ struct JitterDrainPolicy {
     void OnDropped(uint32_t now_ms) {
         ++dropped_total;
         last_drop_ms_ = now_ms;
+        spare_since_ms_ = 0;
         const uint32_t v = now_ms - 800u;
         over_since_ms = (v == 0) ? 1u : v;
     }
 
     void Reset() {
         over_since_ms = 0;
+        spare_since_ms_ = 0;
         recovering_ = false;
     }
 
@@ -202,6 +214,7 @@ struct JitterDrainPolicy {
 
 private:
     uint32_t last_drop_ms_ = 0;
+    uint32_t spare_since_ms_ = 0;
     bool recovering_ = false;
 };
 

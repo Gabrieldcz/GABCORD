@@ -176,8 +176,8 @@ void ClientCore::SendCameraPli(uint32_t sender_id) {
 
 void ClientCore::CameraCaptureLoop(int mode, CameraSettings settings) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    // Abaixo do normal, como o compartilhamento de tela: a câmera nunca rouba CPU de um jogo aberto
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    // Como o compartilhamento de tela: abre na frente da fila e depois nunca rouba CPU de um jogo aberto
+    VideoThreadPriority priority;
 
     uint32_t want_w = 1280, want_h = 720;
     CameraPresetSize(settings.preset, want_w, want_h);
@@ -210,7 +210,9 @@ void ClientCore::CameraCaptureLoop(int mode, CameraSettings settings) {
     std::vector<std::vector<uint8_t>> packets;
     bool enc_ready = false;
     uint32_t enc_w = 0, enc_h = 0;
-    uint32_t target_kbps = 0, cur_kbps = 0;
+    uint32_t full_kbps = 0, target_kbps = 0, cur_kbps = 0;
+    int cameras_in_call = 1;
+    bool screen_shared = false;
     uint32_t frame_id = 1;
     uint64_t last_frame_us = 0;
     const uint64_t start_us = NowSteadyUs();
@@ -222,22 +224,30 @@ void ClientCore::CameraCaptureLoop(int mode, CameraSettings settings) {
     uint32_t stat_t0_ms = NowSteadyMs();
     // PC sem folga: menos quadros por segundo (a resolução vem do aparelho) e prioridade se o jogo segurar a CPU
     VideoLoadGuard load_guard(false);
-    StarvationBoost cpu_boost;
     CaptureLag cam_lag;
 
     while (opened && still_wanted()) {
         if (load_guard.Evaluate(NowSteadyMs())) {
             AppendAppLog("[Camera] Folga do PC mudou: " + std::to_string(load_guard.FpsCap(fps)) + " fps.");
         }
-        cpu_boost.Update(load_guard.CpuStarved());
+        priority.Working(NowSteadyMs());
+        if (load_guard.CpuStarved()) priority.Starved();
+        if (load_guard.TakeProbe()) priority.Probe();
         if (mode == kCameraModeCall) {
             if (!net_running_.load()) break;
             std::lock_guard<std::mutex> lk(state_mtx_);
             if (active_voice_channel_id_ == 0 || conn_state_ != ConnectionState::Connected) break;
+            cameras_in_call = 1;
+            screen_shared = false;
+            for (const auto& p : peers_) {
+                if (p.voice_channel_id != active_voice_channel_id_) continue;
+                if (p.camera_on && p.id != self_peer_id_) ++cameras_in_call;
+                screen_shared = screen_shared || p.streaming;
+            }
         }
 
         int64_t ts_100ns = 0;
-        const auto r = cam.ReadFrame(nv12, ts_100ns, 250);
+        const auto r = cam.ReadFrameOrReopen(nv12, ts_100ns, 250);
         if (r == CameraCapture::ReadResult::Error) {
             err = cam.LastError();
             break;
@@ -277,7 +287,7 @@ void ClientCore::CameraCaptureLoop(int mode, CameraSettings settings) {
             if (enc_ready && (now_ms - no_viewers_since_ms) >= 5000u) {
                 enc.Shutdown();
                 enc_ready = false;
-                cpu_boost.Release();
+                priority.Idle();
                 load_guard.Pause();
             }
             continue;
@@ -286,9 +296,11 @@ void ClientCore::CameraCaptureLoop(int mode, CameraSettings settings) {
 
         const bool in_relay = relay_mode_.load(std::memory_order_relaxed);
         if (!enc_ready || enc_w != cw || enc_h != ch) {
-            target_kbps = CameraBitrateKbps(cw, ch, fps);
+            full_kbps = CameraBitrateKbps(cw, ch, fps);
+            target_kbps = CameraKbpsForGrid(full_kbps, cameras_in_call, screen_shared);
             cur_kbps = in_relay ? std::min(target_kbps, 900u) : target_kbps;
             // Sempre H.264: todo Windows decodifica, e câmera não precisa do ganho do HEVC
+            priority.Idle(); // abrir o encoder também é na frente da fila
             if (!enc.Init(VideoCodec::H264, cw, ch, fps, cur_kbps, nullptr)) {
                 err = "Encoder de vídeo da câmera falhou: " + enc.LastError();
                 break;
@@ -306,6 +318,11 @@ void ClientCore::CameraCaptureLoop(int mode, CameraSettings settings) {
         // Controle de taxa simples (AIMD): pedido de quadro-chave = perda na rede -> desce 20%;
         // 4 s sem perda -> sobe 8% até o alvo. No Relay TLS 443 o teto é menor.
         {
+            // Entrou ou saiu câmera da grade: o alvo muda junto, e quem estava no alvo já vai direto para o novo
+            const uint32_t grid_kbps = CameraKbpsForGrid(full_kbps, cameras_in_call, screen_shared);
+            const bool at_target = cur_kbps >= target_kbps;
+            const bool target_changed = grid_kbps != target_kbps;
+            target_kbps = grid_kbps;
             const uint32_t plis = camera_pli_count_.load(std::memory_order_relaxed);
             const uint32_t cap_kbps = in_relay ? std::min(target_kbps, 900u) : target_kbps;
             const uint32_t floor_kbps = std::max(300u, target_kbps * 35u / 100u);
@@ -320,6 +337,7 @@ void ClientCore::CameraCaptureLoop(int mode, CameraSettings settings) {
                 last_pli_seen = plis;
                 last_rate_change_ms = now_ms;
             }
+            if (target_changed && at_target) next = cap_kbps;
             next = std::min(next, cap_kbps);
             if (next != cur_kbps && enc.SetBitrate(next)) {
                 cur_kbps = next;
@@ -492,9 +510,7 @@ void ClientCore::StopCameraDecodeLocked() {
 
 void ClientCore::CameraDecodeLoop() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    // Prioridade baixa só depois da primeira imagem: com o PC todo ocupado, abrir o decodificador já abaixo da normal
-    // deixava a câmera preta de 4 a 12 segundos
-    bool opening = true;
+    VideoThreadPriority priority;
 
     struct PeerDecoder {
         std::unique_ptr<MfVideoDecoder> dec;
@@ -564,16 +580,13 @@ void ClientCore::CameraDecodeLoop() {
                 continue;
             }
             if (n_dec > 0) {
-                if (opening) {
-                    opening = false;
-                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
                 std::lock_guard<std::mutex> lk(cam_frames_mtx_);
                 auto it = cam_frames_.find(id);
                 if (it == cam_frames_.end()) it = cam_frames_.emplace(id, TakeFreeCamFrameLocked()).first;
                 std::swap(it->second, decoded[n_dec - 1]); // o quadro velho volta para o pool do decodificador
             }
         }
+        if (!work.empty()) priority.Working(NowSteadyMs());
         work.clear();
 
         // A cada 1 s solta decodificador/remontagem de quem desligou a câmera ou saiu do canal
@@ -612,6 +625,7 @@ void ClientCore::CameraDecodeLoop() {
             if (d.dec) ++active;
         }
         cam_decoder_count_.store(active);
+        if (active == 0) priority.Idle();
     }
 
     decoders.clear();

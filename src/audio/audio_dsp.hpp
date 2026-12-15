@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -78,6 +79,14 @@ public:
     void ProcessFrame(float* samples, size_t count, const VoiceDspConfig& cfg,
                       bool ptt_pressed, float& out_level_db, bool& out_voice_active);
 
+    // Começo de frase: o gate só tem certeza de que é fala depois que ela começou, e até lá o "f", o "s" ou a vogal
+    // fraca do início já passaram. Com isto ligado, ao abrir o gate o DSP devolve em OnsetFrames() até 'max_frames'
+    // quadros de 20 ms de ANTES (já limpos, com a mesma entrada suave), para quem transmite mandar na frente do atual.
+    // Quem recebe já espera uns 40 ms para começar a tocar, então quase tudo cabe nessa espera. 0 = desligado.
+    void AllowOnset(int max_frames) { onset_allowed_ = max_frames; }
+    static constexpr int kMaxOnsetFrames = 4;
+    const std::vector<float>& OnsetFrames() const { return onset_; } // vazio quando o gate não abriu neste quadro
+
     float LastNeuralVadProb() const { return last_neural_vad_; }
     float EffectiveVadThresholdDb() const { return effective_vad_db_; }
 
@@ -124,10 +133,57 @@ private:
     float noise_floor_db_ = -62.0f;
     float effective_vad_db_ = -42.0f;
 
+    // Som que fica 4 s sem variar de nível não é fala (fala tem pausa e consoante fraca o tempo todo): é zumbido de
+    // fonte, ventoinha, ar-condicionado. A rede neural confunde zumbido com vogal e o microfone ficava aberto.
+    bool IsSteadyHum(float level_db);
+    std::array<float, 8> level_min_{}; // menor nível de cada meio segundo
+    size_t level_min_head_ = 0;
+    int level_min_frames_ = 0;         // quadros no meio segundo atual
+    int level_min_blocks_ = 0;
+
+    // AGC + compressor + gate + limitador em sequência (passos 7 e 8)
+    void ApplyDynamics(float* samples, size_t count, float target_gate);
+
+    // Últimos quadros com o gate fechado, para devolver o começo da frase
+    struct PastFrame {
+        std::vector<float> pcm;
+        float level_db = -90.0f;
+        float vad = 0.0f;
+    };
+    std::array<PastFrame, kMaxOnsetFrames> past_{};
+    size_t past_head_ = 0;  // onde entra o próximo
+    int past_count_ = 0;
+    int onset_allowed_ = 0;
+    std::vector<float> onset_;
+
     // Estado do AGC travado na fala + compressor vocal soft-knee + limitador por envelope
     float agc_gain_ = 1.0f;
+    float agc_applied_ = 1.0f; // ganho na última amostra do quadro anterior: o novo entra em rampa
     float comp_env_ = 0.0f;
     float limiter_gain_ = 1.0f;
+};
+
+// Pausa entre palavras e o resto do gate ainda aberto: ~20% dos quadros de voz saem abaixo de -52 dBFS (inaudível) e
+// custavam quase o mesmo que fala, porque o Opus gasta o bitrate pedido até em silêncio. Do segundo quadro quieto em
+// diante basta o mínimo; o primeiro quadro com som já volta ao bitrate cheio.
+class QuietFrameSaver {
+public:
+    static constexpr int kQuietBps = 24000;
+    int Bitrate(const float* pcm, size_t count, int full_bps) {
+        double energy = 0.0;
+        float peak = 0.0f;
+        for (size_t i = 0; i < count; ++i) {
+            energy += static_cast<double>(pcm[i]) * pcm[i];
+            peak = std::fmax(peak, std::fabs(pcm[i]));
+        }
+        // -52 dBFS de média e nenhum pico acima de -40 dBFS (estalo curto é som, não pausa)
+        const bool quiet = count > 0 && energy < 6.3e-6 * static_cast<double>(count) && peak < 0.01f;
+        quiet_frames_ = quiet ? std::min(quiet_frames_ + 1, 1000) : 0;
+        return quiet_frames_ >= 2 ? std::min(kQuietBps, full_bps) : full_bps;
+    }
+
+private:
+    int quiet_frames_ = 0;
 };
 
 class OpusCodec {

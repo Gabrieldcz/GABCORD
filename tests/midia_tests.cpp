@@ -12,7 +12,11 @@
 #include "audio/dsp_guard.hpp"
 #include "d3d11.h"
 #include "d3d10.h"
+#include "audio/echo_canceller.hpp"
+#include "audio/capture_converter.hpp"
+#include "audio/device_fallback.hpp"
 #include "video/mf_decoder.hpp"
+#include "video/camera_capture.hpp"
 #include "video/video_processor.hpp"
 #include "video/keyframe_pacer.hpp"
 #include "video/video_load_guard.hpp"
@@ -636,6 +640,509 @@ void TestShareGuardReal() {
     MCHECK(abertos == 2, "Tela: quem assiste abre a imagem depois da troca de resolução");
 }
 
+void TestKeyframeRequestMerger() {
+    KeyframeRequestMerger m;
+    int kfs = 0;
+    // 3 pessoas pedindo a cada 1 s, cada pedido por UDP e, 15 ms depois, por TCP
+    for (uint32_t s = 0; s < 4; ++s) {
+        for (uint32_t p = 0; p < 3; ++p) {
+            kfs += m.OnRequest(5000 + s * 1000 + p * 30) ? 1 : 0;
+            kfs += m.OnRequest(5000 + s * 1000 + p * 30 + 15) ? 1 : 0;
+        }
+    }
+    MCHECK(kfs == 4, "Quadro-chave: pedido repetido por UDP e TCP vale um só, e várias pessoas juntas também");
+}
+
+// Fala de mentira: 120 ms de "fff" fraco subindo e depois vogal (pulso glotal a 130 Hz por três formantes)
+std::vector<float> FalaSintetica(size_t silencio, size_t vogal, float nivel, double tom = 130.0) {
+    std::vector<float> v(silencio, 0.0f);
+    uint32_t r = 12345;
+    const auto ruido = [&] { r = r * 1664525u + 1013904223u; return static_cast<float>(static_cast<int32_t>(r)) / 2147483648.0f; };
+    for (size_t i = 0; i < 5760; ++i) v.push_back(ruido() * nivel * 0.08f * static_cast<float>(i) / 5760.0f);
+    const double f[3] = {700.0, 1220.0, 2600.0}, bw[3] = {90.0, 110.0, 160.0};
+    double z1[3]{}, z2[3]{}, fase = 0.0;
+    for (size_t i = 0; i < vogal; ++i) {
+        fase = std::fmod(fase + tom * (1.0 + 0.15 * std::sin(static_cast<double>(i) / 3000.0)) / 48000.0, 1.0); // com entonação
+        const double pulso = fase < 0.08 ? 1.0 : -0.08;
+        double y = 0.0;
+        for (int k = 0; k < 3; ++k) {
+            const double raio = std::exp(-3.14159265 * bw[k] / 48000.0);
+            const double o = pulso * (1.0 - raio) + 2.0 * raio * std::cos(6.2831853 * f[k] / 48000.0) * z1[k] - raio * raio * z2[k];
+            z2[k] = z1[k];
+            z1[k] = o;
+            y += o;
+        }
+        const double entra = std::min(1.0, static_cast<double>(i) / 960.0);
+        v.push_back(static_cast<float>(y * entra) * nivel * 0.35f + ruido() * nivel * 0.002f);
+    }
+    v.resize((v.size() + kAudioFrameSamples - 1) / kAudioFrameSamples * kAudioFrameSamples, 0.0f);
+    return v;
+}
+
+void TestPhraseOnset() {
+    const size_t silencio = 48000;
+    const auto roda = [&](VoiceDspConfig cfg, int onset, bool mudo_antes, bool ptt_tarde) {
+        std::vector<float> in = FalaSintetica(silencio, 24000, 1.0f);
+        VoiceDsp d;
+        size_t primeiro = in.size(); // primeira amostra de entrada que foi transmitida
+        float maior_salto = 0.0f;
+        std::vector<float> saida;
+        for (size_t i = 0; i + kAudioFrameSamples <= in.size(); i += kAudioFrameSamples) {
+            float db = 0.0f;
+            bool ativo = false;
+            d.AllowOnset(onset);
+            const bool tecla = ptt_tarde && i >= silencio + 7680;
+            if (mudo_antes && i == silencio + 1920) d.ResumeAfterMute();
+            d.ProcessFrame(&in[i], kAudioFrameSamples, cfg, tecla, db, ativo);
+            saida.insert(saida.end(), d.OnsetFrames().begin(), d.OnsetFrames().end());
+            if (!ativo) continue;
+            if (primeiro == in.size()) primeiro = i - d.OnsetFrames().size();
+            saida.insert(saida.end(), &in[i], &in[i] + kAudioFrameSamples);
+        }
+        if (!saida.empty()) maior_salto = std::fabs(saida[0]);
+        return std::pair<double, float>((static_cast<double>(primeiro) - static_cast<double>(silencio)) / 48.0, maior_salto);
+    };
+    VoiceDspConfig cfg;
+    const auto antes = roda(cfg, 0, false, false);
+    const auto depois = roda(cfg, VoiceDsp::kMaxOnsetFrames, false, false);
+    VoiceDspConfig sem = cfg;
+    sem.noise_suppression_enabled = false;
+    const auto antes_sem = roda(sem, 0, false, false);
+    const auto depois_sem = roda(sem, VoiceDsp::kMaxOnsetFrames, false, false);
+    std::printf("  começo da frase perdido: %.0f ms -> %.0f ms (sem supressão: %.0f -> %.0f)\n", antes.first, depois.first,
+                antes_sem.first, depois_sem.first);
+    MCHECK(antes.first >= 40.0 && antes_sem.first >= 20.0 && depois.first <= 1.0 && depois_sem.first <= 1.0 && depois.second < 0.01f,
+           "Voz: o começo fraco da frase é transmitido, entrando suave");
+    const auto mudo = roda(cfg, VoiceDsp::kMaxOnsetFrames, true, false);
+    VoiceDspConfig ptt = cfg;
+    ptt.use_push_to_talk = true;
+    const auto tecla = roda(ptt, VoiceDsp::kMaxOnsetFrames, false, true);
+    std::printf("  saindo do mudo aos 40 ms: %.0f ms; tecla aos 160 ms: %.0f ms\n", mudo.first, tecla.first);
+    MCHECK(mudo.first >= 40.0 && tecla.first >= 160.0, "Voz: o que foi dito no mudo ou antes do push-to-talk nunca sai");
+}
+
+void TestAgcRamp() {
+    // Seno que muda de nível: o AGC corrige a cada 20 ms e a emenda entre quadros não pode ter quina
+    VoiceDsp d;
+    VoiceDspConfig cfg;
+    cfg.noise_suppression_enabled = false;
+    cfg.voice_clarity_eq_enabled = false;
+    cfg.high_pass_enabled = false;
+    std::vector<float> v;
+    const double niveis[4] = {0.5, 0.05, 0.3, 0.03};
+    for (const double n : niveis) {
+        for (int i = 0; i < 48000; ++i) v.push_back(static_cast<float>(n * std::sin(6.283185307179586 * 200.0 * i / 48000.0)));
+    }
+    for (size_t i = 0; i < v.size(); i += kAudioFrameSamples) {
+        float db = 0.0f;
+        bool ativo = false;
+        d.ProcessFrame(&v[i], kAudioFrameSamples, cfg, false, db, ativo);
+    }
+    const auto quina = [&](size_t j) { return std::fabs(v[j + 1] - 2.0f * v[j] + v[j - 1]); };
+    float pior = 0.0f;
+    for (size_t i = kAudioFrameSamples * 4; i < v.size(); i += kAudioFrameSamples) {
+        float dentro = 0.0f;
+        for (size_t j = i + 10; j < i + 250; ++j) dentro = std::fmax(dentro, quina(j));
+        pior = std::fmax(pior, std::fmax(quina(i), quina(i - 1)) - dentro);
+    }
+    MCHECK(pior < 0.0001f, "AGC: o ganho muda em rampa, sem degrau entre um quadro e outro");
+}
+
+void TestSteadyHum() {
+    // Zumbido de rede (120 + 240 Hz) com um chiadinho: a rede neural acha que é vogal. Depois, frases por cima dele.
+    const auto roda = [](bool com_fala, int& abertos_fim, int& abertos_fala, int& total_fala) {
+        VoiceDsp d;
+        VoiceDspConfig cfg;
+        std::vector<float> v(48000 * 12, 0.0f);
+        uint32_t r = 99;
+        for (size_t i = 0; i < v.size(); ++i) {
+            r = r * 1664525u + 1013904223u;
+            const double t = static_cast<double>(i) / 48000.0;
+            v[i] = static_cast<float>(0.020 * std::sin(6.2831853 * 120.0 * t) + 0.010 * std::sin(6.2831853 * 240.0 * t)) +
+                   0.001f * static_cast<float>(static_cast<int32_t>(r)) / 2147483648.0f;
+        }
+        if (com_fala) {
+            const std::vector<float> fala = FalaSintetica(0, 24000, 1.0f);
+            for (size_t ini = 48000 * 7; ini + fala.size() < v.size(); ini += 48000) {
+                for (size_t i = 0; i < fala.size(); ++i) v[ini + i] += fala[i];
+            }
+        }
+        abertos_fim = abertos_fala = total_fala = 0;
+        for (size_t i = 0; i < v.size(); i += kAudioFrameSamples) {
+            float db = 0.0f;
+            bool ativo = false;
+            d.ProcessFrame(&v[i], kAudioFrameSamples, cfg, false, db, ativo);
+            if (i >= 48000 * 6) abertos_fim += ativo ? 1 : 0;
+            // miolo da vogal: de 200 a 560 ms depois do começo de cada frase
+            const size_t na_frase = i % 48000;
+            if (i >= 48000 * 7 && i < 48000 * 11 && na_frase >= 9600 && na_frase < 26880) {
+                ++total_fala;
+                abertos_fala += ativo ? 1 : 0;
+            }
+        }
+    };
+    int fim = 0, fala = 0, total = 0;
+    roda(false, fim, fala, total);
+    int fim2 = 0, fala2 = 0, total2 = 0;
+    roda(true, fim2, fala2, total2);
+    std::printf("  zumbido constante: %d de 300 quadros abertos; fala por cima: %d de %d\n", fim, fala2, total2);
+    MCHECK(fim == 0 && total2 > 0 && fala2 == total2, "Voz: zumbido constante não segura o microfone aberto, fala por cima passa");
+}
+
+void TestQuietFrames() {
+    // Frases com pausas: passa pelo DSP e compara o gasto e o som com e sem a economia nas pausas
+    std::vector<float> v;
+    for (int f = 0; f < 6; ++f) {
+        const std::vector<float> fala = FalaSintetica(9600, 24000, 1.0f);
+        v.insert(v.end(), fala.begin(), fala.end());
+    }
+    VoiceDsp d;
+    VoiceDspConfig cfg;
+    std::vector<char> vai;
+    for (size_t i = 0; i < v.size(); i += kAudioFrameSamples) {
+        float db = 0.0f;
+        bool ativo = false;
+        d.ProcessFrame(&v[i], kAudioFrameSamples, cfg, false, db, ativo);
+        vai.push_back(ativo ? 1 : 0);
+    }
+    const auto roda = [&](bool economiza, std::vector<float>& saida) {
+        OpusCodec enc, dec;
+        enc.InitEncoder(1, 96000, false);
+        dec.InitDecoder(1);
+        QuietFrameSaver q;
+        size_t bytes = 0;
+        std::vector<uint8_t> pac(1500);
+        std::vector<float> pcm(kAudioFrameSamples);
+        for (size_t k = 0; k < vai.size(); ++k) {
+            if (!vai[k]) continue;
+            const float* quadro = &v[k * kAudioFrameSamples];
+            const int bps = q.Bitrate(quadro, kAudioFrameSamples, 96000);
+            enc.SetBitrate(economiza ? bps : 96000);
+            const int n = enc.Encode(quadro, kAudioFrameSamples, pac.data(), 1500);
+            bytes += static_cast<size_t>(std::max(n, 0));
+            dec.Decode(pac.data(), n, pcm.data(), kAudioFrameSamples, false);
+            saida.insert(saida.end(), pcm.begin(), pcm.end());
+        }
+        return bytes;
+    };
+    std::vector<float> cheio, leve;
+    const size_t antes = roda(false, cheio), depois = roda(true, leve);
+    double dif = 0.0, sinal = 0.0;
+    for (size_t i = 0; i < cheio.size(); ++i) {
+        dif += (cheio[i] - leve[i]) * static_cast<double>(cheio[i] - leve[i]);
+        sinal += cheio[i] * static_cast<double>(cheio[i]);
+    }
+    const double snr = 10.0 * std::log10(sinal / (dif + 1e-12));
+    std::printf("  voz com pausas: %zu -> %zu bytes (%.0f%% menos), diferença %.0f dB abaixo da voz\n", antes, depois,
+                100.0 - 100.0 * static_cast<double>(depois) / static_cast<double>(antes), snr);
+    MCHECK(depois < antes * 93 / 100 && snr > 25.0, "Voz: as pausas gastam o mínimo de banda, sem mudar a fala");
+}
+
+void TestEchoCanceller() {
+    // Sala de mentira: o que sai da caixa volta 45 ms depois com 60 ms de reverberação, a -8 dB, e a caixa distorce
+    const size_t total = 48000 * 20;
+    std::vector<float> longe;
+    while (longe.size() < total) {
+        const std::vector<float> f = FalaSintetica(4800, 19200, 0.8f, 100.0 + static_cast<double>(longe.size() / 4800 * 37 % 90));
+        longe.insert(longe.end(), f.begin(), f.end());
+    }
+    longe.resize(total);
+    uint32_t r = 7;
+    const auto ruido = [&] { r = r * 1664525u + 1013904223u; return static_cast<float>(static_cast<int32_t>(r)) / 2147483648.0f; };
+    std::vector<float> sala(2880);
+    double energia = 0.0;
+    for (size_t i = 0; i < sala.size(); ++i) {
+        sala[i] = ruido() * std::exp(-static_cast<float>(i) / 600.0f);
+        energia += sala[i] * static_cast<double>(sala[i]);
+    }
+    for (float& x : sala) x *= static_cast<float>(0.4 / std::sqrt(energia));
+    std::vector<float> eco(total, 0.0f), perto(total, 0.0f);
+    for (size_t i = 0; i < total; ++i) {
+        const float x = std::tanh(2.0f * longe[i]) * 0.5f * (i > total * 3 / 4 ? 0.4f : 1.0f); // no fim abaixam a caixa
+        if (std::fabs(x) < 1e-5f) continue;
+        for (size_t j = 0; j < sala.size() && i + 2160 + j < total; ++j) eco[i + 2160 + j] += x * sala[j];
+    }
+    const std::vector<float> fala = FalaSintetica(0, 24000, 1.0f, 215.0);
+    for (size_t ini = 48000 * 10; ini + fala.size() < 48000 * 14; ini += 72000) {
+        for (size_t i = 0; i < fala.size(); ++i) perto[ini + i] += fala[i];
+    }
+    auto aec = std::make_unique<EchoCanceller>();
+    std::vector<float> saida(total);
+    for (size_t i = 0; i < total; ++i) saida[i] = eco[i] + perto[i] + 0.0005f * ruido();
+    const std::vector<float> mic = saida;
+    for (size_t i = 0; i < total; i += kAudioFrameSamples) aec->Process(&saida[i], &longe[i], true);
+    const auto tira = [&](int de, int ate) {
+        double a = 1e-12, b = 1e-12;
+        for (size_t i = 48000u * static_cast<size_t>(de); i < 48000u * static_cast<size_t>(ate); ++i) {
+            a += eco[i] * static_cast<double>(eco[i]);
+            b += (saida[i] - perto[i]) * static_cast<double>(saida[i] - perto[i]);
+        }
+        return 10.0 * std::log10(a / b);
+    };
+    double voz = 0.0, corr = 0.0;
+    for (size_t i = 48000 * 10; i < 48000 * 14; ++i) {
+        voz += perto[i] * static_cast<double>(perto[i]);
+        corr += perto[i] * static_cast<double>(saida[i]);
+    }
+    std::printf("  eco tirado: %.0f dB (4 a 10 s), %.0f dB com fala por cima, %.0f dB depois de mexer no volume; voz mantida %.0f%%\n",
+                tira(4, 10), tira(10, 14), tira(18, 20), 100.0 * corr / voz);
+    MCHECK(tira(4, 10) > 20.0 && tira(18, 20) > 15.0, "Eco: a voz dos outros some do microfone com caixa de som");
+    MCHECK(tira(10, 14) > 6.0 && corr / voz > 0.85, "Eco: falar por cima não corta a voz de quem está deste lado");
+
+    // Sem nada na saída o microfone passa intacto, e a referência parada não devolve som velho
+    auto quieto = std::make_unique<EchoCanceller>();
+    const std::vector<float> zero(kAudioFrameSamples, 0.0f);
+    std::vector<float> igual = fala;
+    for (size_t i = 0; i < igual.size(); i += kAudioFrameSamples) quieto->Process(&igual[i], zero.data(), true);
+    EchoReference ref;
+    std::vector<float> st(kAudioFrameSamples * 2, 0.25f), lido(kAudioFrameSamples);
+    for (int k = 0; k < 4; ++k) ref.Write(st.data(), kAudioFrameSamples);
+    const bool inteiro = ref.Read(lido.data(), kAudioFrameSamples) && lido[0] == 0.25f;
+    bool parado = false;
+    for (int k = 0; k < 12; ++k) parado = ref.Read(lido.data(), kAudioFrameSamples);
+    ref.Write(nullptr, kAudioFrameSamples);
+    MCHECK(igual == fala && inteiro && !parado && lido[0] == 0.0f, "Eco: sem som na saída o microfone passa intacto");
+}
+
+void TestCaptureConverter() {
+    const auto formato = [](int taxa, int canais, DWORD mascara) {
+        WAVEFORMATEXTENSIBLE f{};
+        f.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+        f.Format.nChannels = static_cast<WORD>(canais);
+        f.Format.nSamplesPerSec = static_cast<DWORD>(taxa);
+        f.Format.wBitsPerSample = 32;
+        f.Format.nBlockAlign = static_cast<WORD>(canais * 4);
+        f.Format.nAvgBytesPerSec = static_cast<DWORD>(taxa * canais * 4);
+        f.Format.cbSize = 22;
+        f.dwChannelMask = mascara;
+        f.SubFormat.Data1 = WAVE_FORMAT_IEEE_FLOAT;
+        return f;
+    };
+    const auto nivel = [](const std::vector<float>& v, size_t de, size_t passo) { // RMS * raiz(2) = amplitude do seno
+        double e = 0.0;
+        size_t n = 0;
+        for (size_t i = v.size() / 4 / passo * passo + de; i < v.size() * 3 / 4; i += passo, ++n) e += v[i] * static_cast<double>(v[i]);
+        return std::sqrt(2.0 * e / static_cast<double>(std::max<size_t>(1, n)));
+    };
+    const auto tom = [&](int taxa, double hz) {
+        const WAVEFORMATEXTENSIBLE f = formato(taxa, 1, 0x4);
+        CaptureConverter c;
+        std::vector<float> in(static_cast<size_t>(taxa)), out;
+        for (size_t i = 0; i < in.size(); ++i) in[i] = static_cast<float>(0.5 * std::sin(6.283185307179586 * hz * static_cast<double>(i) / taxa));
+        const size_t pacote = static_cast<size_t>(taxa / 100);
+        for (size_t i = 0; i + pacote <= in.size(); i += pacote) {
+            c.Convert(reinterpret_cast<const uint8_t*>(&in[i]), static_cast<uint32_t>(pacote), &f.Format, 1, out);
+        }
+        return nivel(out, 0, 1) / 0.5;
+    };
+    bool passa = true, filtra = true;
+    for (const int taxa : {44100, 88200, 96000, 192000}) {
+        for (const double hz : {300.0, 6000.0, 16000.0}) passa = passa && std::fabs(tom(taxa, hz) - 1.0) < 0.02;
+    }
+    for (const int taxa : {88200, 96000, 192000}) filtra = filtra && tom(taxa, 30000.0) < 0.001;
+    MCHECK(passa && filtra, "Microfone e tela a 44,1/96/192 kHz: agudos inteiros e nenhum apito do que passa de 24 kHz");
+
+    // 5.1 com a voz só no canal do centro e os passos só atrás à esquerda
+    const WAVEFORMATEXTENSIBLE f51 = formato(48000, 6, 0x3F);
+    std::vector<float> in(48000 * 6, 0.0f), out;
+    for (size_t i = 0; i < 48000; ++i) {
+        in[i * 6 + 2] = 0.4f * static_cast<float>(std::sin(static_cast<double>(i) * 0.10));
+        in[i * 6 + 4] = 0.4f * static_cast<float>(std::sin(static_cast<double>(i) * 0.03));
+    }
+    CaptureConverter c51;
+    c51.Convert(reinterpret_cast<const uint8_t*>(in.data()), 48000, &f51.Format, 2, out);
+    const double esq = nivel(out, 0, 2), dir = nivel(out, 1, 2);
+    MCHECK(std::fabs(dir - 0.283) < 0.01 && std::fabs(esq - 0.4) < 0.01, "Transmissão de tela com saída 5.1: centro e fundo entram no som");
+
+    // Pacotes marcados como silêncio a 44,1 kHz contam o tempo certo e a volta do som não estala
+    const WAVEFORMATEXTENSIBLE f44 = formato(44100, 1, 0x4);
+    CaptureConverter c44;
+    std::vector<float> seno(441), tudo;
+    for (int k = 0; k < 300; ++k) {
+        for (size_t i = 0; i < 441; ++i) seno[i] = 0.5f * static_cast<float>(std::sin(6.283185307179586 * 100.0 * static_cast<double>(i) / 44100.0));
+        const bool mudo = (k / 10) % 2 == 1;
+        c44.Convert(mudo ? nullptr : reinterpret_cast<const uint8_t*>(seno.data()), 441, &f44.Format, 1, tudo);
+    }
+    float salto = 0.0f;
+    for (size_t i = 1; i < tudo.size(); ++i) salto = std::fmax(salto, std::fabs(tudo[i] - tudo[i - 1]));
+    MCHECK(tudo.size() > 143900 && tudo.size() <= 144000 && salto < 0.02f, "Silêncio marcado pelo aparelho não atrasa nem estala a 44,1 kHz");
+}
+
+void TestOneSidedMic() {
+    WAVEFORMATEX f{};
+    f.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+    f.nChannels = 2;
+    f.nSamplesPerSec = 48000;
+    f.wBitsPerSample = 32;
+    f.nBlockAlign = 8;
+    f.nAvgBytesPerSec = 48000 * 8;
+    const auto roda = [&](bool direito_vivo, int segunda_frase) { // amplitude do miolo e do começo da segunda frase
+        CaptureConverter c;
+        std::vector<float> in(960), out;
+        for (int k = 0; k < 400; ++k) {
+            const bool fala = (k % 200) < 100;
+            for (size_t i = 0; i < 480; ++i) {
+                const float s = static_cast<float>(std::sin(static_cast<double>(i) * 6.283185307179586 / 48.0));
+                in[i * 2] = fala ? 0.3f * s : 0.0005f * s;
+                in[i * 2 + 1] = direito_vivo ? in[i * 2] : 0.0004f * s;
+            }
+            c.Convert(reinterpret_cast<const uint8_t*>(in.data()), 480, &f, 1, out);
+        }
+        float pico = 0.0f;
+        const size_t de = static_cast<size_t>(segunda_frase) * 480;
+        for (size_t i = de; i < de + 480; ++i) pico = std::fmax(pico, std::fabs(out[i]));
+        return pico;
+    };
+    MCHECK(roda(false, 50) > 0.29f && roda(false, 200) > 0.29f && std::fabs(roda(true, 50) - 0.3f) < 0.01f,
+           "Microfone em interface com um canal mudo não perde 6 dB, nem no começo da frase");
+}
+
+void TestBusyDevice() {
+    BusyDevicePolicy p;
+    const std::string fone = "fone";
+    uint32_t t = 1000;
+    for (int i = 0; i < BusyDevicePolicy::kTries; ++i, t += 400) {
+        MCHECK(!p.Avoid(fone), "Aparelho preso: insiste um pouco no escolhido antes de trocar");
+        p.OnOpenFailed(fone, false, t);
+    }
+    MCHECK(p.Avoid(fone) && !p.Avoid("outro") && !p.Avoid(""), "Aparelho preso por outro programa: cai no padrão do Windows");
+    p.OnOpened(fone, true);
+    MCHECK(p.Avoid(fone) && !p.ProbeDue(t + 1000) && p.ProbeDue(t + 9000) && !p.ProbeDue(t + 9001), "Aparelho preso: confere de tempos em tempos se soltou");
+    p.OnOpenFailed(fone, true, t);
+    MCHECK(!p.Avoid(fone), "Nem o padrão abriu: volta a tentar o escolhido");
+    for (int i = 0; i < BusyDevicePolicy::kTries; ++i) p.OnOpenFailed(fone, false, t);
+    p.OnOpened(fone, false);
+    MCHECK(!p.Avoid(fone), "O escolhido abriu: esquece as falhas");
+
+    DeviceProbe probe;
+    std::atomic<int> chamadas{0};
+    for (int i = 0; i < 50 && !probe.TakeFree(); ++i) {
+        probe.Start([&chamadas] { return ++chamadas >= 3; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    MCHECK(chamadas.load() >= 3, "A conferência do aparelho roda em outra thread e avisa quando ele solta");
+}
+
+void TestReopenKeepsLevel() {
+    // Microfone baixo: depois de reabrir o mesmo aparelho a voz tem que voltar no volume em que estava
+    const auto volume_da_frase = [](VoiceDsp& d) {
+        std::vector<float> v = FalaSintetica(0, 24000, 0.25f);
+        double e = 0.0;
+        for (size_t i = 0; i < v.size(); i += kAudioFrameSamples) {
+            float db = 0.0f;
+            bool ativo = false;
+            d.ProcessFrame(&v[i], kAudioFrameSamples, VoiceDspConfig{}, false, db, ativo);
+        }
+        for (size_t i = v.size() / 2; i < v.size(); ++i) e += v[i] * static_cast<double>(v[i]);
+        return 10.0 * std::log10(e / static_cast<double>(v.size() / 2) + 1e-12);
+    };
+    VoiceDsp d;
+    for (int i = 0; i < 12; ++i) volume_da_frase(d);
+    const double firme = volume_da_frase(d);
+    d.ResumeAfterMute();
+    const double reaberto = volume_da_frase(d);
+    d.Reset();
+    const double do_zero = volume_da_frase(d);
+    std::printf("  primeira frase depois de reabrir o microfone: %.1f dB (antes %.1f, zerando tudo %.1f)\n", reaberto, firme, do_zero);
+    MCHECK(std::fabs(reaberto - firme) < 1.5 && do_zero < firme - 3.0, "Reabrir o mesmo microfone mantém o volume automático");
+}
+
+void TestDecoderOpensWithBusyCore() {
+    // Só a primeira abertura de cada processo passa pelo passo lento: precisa de um processo novo
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --decoder-frio";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        MCHECK(false, "Vídeo: processo do teste do decoder");
+        return;
+    }
+    WaitForSingleObject(pi.hProcess, 30000);
+    DWORD ms = 99999;
+    GetExitCodeProcess(pi.hProcess, &ms);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    std::printf("  abrir o primeiro decoder com um núcleo tomado: %lu ms\n", static_cast<unsigned long>(ms));
+    MCHECK(ms < 1500, "Vídeo: a primeira transmissão abre na hora mesmo com um jogo ocupando um núcleo");
+}
+
+void TestCameraGridBitrate() {
+    const uint32_t cheio = CameraBitrateKbps(1280, 720, 30);
+    MCHECK(CameraKbpsForGrid(cheio, 1, false) == cheio && CameraKbpsForGrid(cheio, 2, false) == cheio, "Câmera: com uma ou duas pessoas vai no bitrate cheio");
+    MCHECK(CameraKbpsForGrid(cheio, 3, false) < cheio && CameraKbpsForGrid(cheio, 5, false) <= cheio * 6 / 10 &&
+           CameraKbpsForGrid(cheio, 1, true) <= cheio * 6 / 10 && CameraKbpsForGrid(350, 6, true) == 350,
+           "Câmera: na grade cheia ou com tela transmitida gasta 40% menos, sem passar do piso");
+}
+
+void TestOnsetBurstLatency() {
+    // Frase que começa com 4 quadros guardados + o atual de uma vez; pausa curta entre palavras a cada 500 ms
+    const auto roda = [](bool tudo_alto, uint32_t& descartes) {
+        JitterDrainPolicy p;
+        const size_t alvo = 2;
+        size_t fila = 5;
+        uint32_t t = 1000;
+        for (int k = 0; k < 100; ++k, t += 20) {
+            const bool quieto = !tudo_alto && (k % 25) >= 21;
+            const auto a = p.Check(fila, alvo, t, 4000);
+            if (a == JitterDrainPolicy::kDropNow || (a == JitterDrainPolicy::kDropIfQuiet && quieto)) {
+                p.OnDropped(t);
+                --fila;
+            }
+            --fila; // toca um
+            ++fila; // chega um
+        }
+        descartes = p.dropped_total;
+        return fila;
+    };
+    uint32_t d1 = 0, d2 = 0;
+    const size_t com_pausa = roda(false, d1), sem_pausa = roda(true, d2);
+    MCHECK(com_pausa == 3 && d1 == 2 && d2 == 0 && sem_pausa == 5, "Fila de voz: o atraso do começo da frase é devolvido nas pausas, sem cortar fala");
+}
+
+void TestEncoderSameCall() {
+    // Tela parada: o próximo quadro só vem 280 ms depois, então o quadro-chave tem que sair na própria chamada
+    MfVideoEncoder enc;
+    if (!enc.Init(VideoCodec::H264, 1280, 720, 60, 4000, nullptr, true)) {
+        MCHECK(false, "Vídeo: encoder H.264 abre");
+        return;
+    }
+    std::vector<uint8_t> nv12(1280 * 720 * 3 / 2, 110);
+    int na_hora = 0;
+    for (int i = 0; i < 10; ++i) {
+        std::vector<EncodedVideoFrame> out;
+        const uint64_t pts = static_cast<uint64_t>(i) * 2800000ull;
+        enc.EncodeCpuNv12(nv12.data(), 1280, pts, 166666, true, out);
+        for (const auto& f : out) na_hora += (f.keyframe && f.pts_100ns == pts) ? 1 : 0;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    std::printf("  %s: %d de 10 quadros-chave na mesma chamada\n", enc.EncoderName().c_str(), na_hora);
+    MCHECK(na_hora >= 9, "Vídeo: o quadro-chave sai do encoder na hora, sem esperar o quadro seguinte");
+}
+
+void TestCpuUsageWatch() {
+    using W = CpuUsageWatch;
+    const uint64_t seg = 10000000ull * 8; // um segundo em 8 núcleos
+    MCHECK(W::Judge(seg / 2, seg, 8) == W::State::Spare && W::Judge(seg / 10, seg, 8) == W::State::Spare &&
+           W::Judge(seg / 50, seg, 8) == W::State::Full && W::Judge(0, seg, 8) == W::State::Full,
+           "Vídeo: só passa na frente do jogo quando não sobra CPU nenhuma");
+    MCHECK(W::Judge(0, 0, 8) == W::State::Unknown && W::Judge(0, seg / 100, 8) == W::State::Unknown,
+           "Vídeo: medida curta demais da CPU não decide nada");
+    int abrindo = 0, depois = 0;
+    bool cheia = false;
+    std::thread([&] {
+        VideoThreadPriority p;
+        abrindo = GetThreadPriority(GetCurrentThread());
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        p.Working(1000);
+        depois = GetThreadPriority(GetCurrentThread());
+        cheia = p.Boosted();
+    }).join();
+    MCHECK(abrindo == THREAD_PRIORITY_TIME_CRITICAL && (cheia || depois == THREAD_PRIORITY_BELOW_NORMAL),
+           "Vídeo: abre na frente da fila e, com CPU sobrando, fica abaixo do jogo");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -664,6 +1171,21 @@ int RunMidiaTests() {
     TestKeyframePacer();
     TestSoundResample();
     TestShareGuardReal();
+    TestKeyframeRequestMerger();
+    TestPhraseOnset();
+    TestAgcRamp();
+    TestSteadyHum();
+    TestQuietFrames();
+    TestEchoCanceller();
+    TestCaptureConverter();
+    TestOneSidedMic();
+    TestBusyDevice();
+    TestReopenKeepsLevel();
+    TestDecoderOpensWithBusyCore();
+    TestCameraGridBitrate();
+    TestOnsetBurstLatency();
+    TestEncoderSameCall();
+    TestCpuUsageWatch();
     return g_midia_failures;
 }
 
@@ -672,4 +1194,29 @@ int RunEncoderReopenStress(int ciclos) {
     g_midia_failures = 0;
     TestEncoderReopenCycles(ciclos);
     return g_midia_failures;
+}
+
+// Processo filho do TestDecoderOpensWithBusyCore: devolve quantos ms o primeiro decoder levou para abrir
+int RunDecoderFrio() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::atomic<bool> vivo{true};
+    std::thread jogo([&] { // um núcleo tomado por uma thread de prioridade maior, como um jogo em prioridade Alta
+        SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR{1} << (std::max(2u, std::thread::hardware_concurrency()) - 1));
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        const auto limite = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        volatile double x = 1.0;
+        while (vivo.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < limite) {
+            for (int k = 0; k < 2000; ++k) x = x * 1.0000001 + 0.1;
+        }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const int antes = GetThreadPriority(GetCurrentThread());
+    MfVideoDecoder d;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = d.Init(VideoCodec::H264, 640, 360, false);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    const bool voltou = GetThreadPriority(GetCurrentThread()) == antes;
+    vivo.store(false);
+    jogo.join();
+    return ok && voltou ? static_cast<int>(ms) : 50000;
 }

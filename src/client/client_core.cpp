@@ -85,8 +85,7 @@ void ClientCore::Initialize() {
         SendVoiceFrame(opus, len, seq, speaking);
     });
 
-    decode_running_.store(true);
-    decode_thread_ = std::thread(&ClientCore::VideoDecodeLoop, this);
+    StartVideoDecodeThread();
 
     // Modo de servidor oficial único 24/7: migra qualquer favorito legado de host local ou de servidor desatualizado
     // direto para o GABCORD Squad em Vinhedo, para todo usuário SEMPRE cair exatamente na mesma sala!
@@ -154,6 +153,11 @@ void ClientCore::Initialize() {
                (!cfg_copy.auth_server_host.empty() || cfg_copy.HasEmailProvider() || cfg_copy.HasGoogleOAuth())) {
         EnsureAuthBackendConnected();
     }
+}
+
+void ClientCore::StartVideoDecodeThread() {
+    if (decode_running_.exchange(true)) return;
+    decode_thread_ = std::thread(&ClientCore::VideoDecodeLoop, this);
 }
 
 void ClientCore::SendVoiceFrame(const uint8_t* opus, size_t len, uint32_t seq, bool speaking) {
@@ -4722,7 +4726,8 @@ void ClientCore::SetWindowVisible(bool visible) {
         force_keyframe_.store(true);
         WakeStreamThread();
     }
-    if (!prev && visible) RequestStreamKeyframeThrottled(); // escondido não decodifica: a imagem volta no quadro-chave
+    // O quadro-chave para a imagem voltar quem pede é SetStreamVideoVisible, quando a tela da call aparece de fato.
+    // Pedido aqui ele podia chegar antes disso, ser jogado fora, e o segundo pedido ficava preso nos 600 ms
 }
 
 void ClientCore::SetStreamVideoVisible(bool visible) {
@@ -5517,8 +5522,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
     }
 
     if (type == "keyframe_requested") {
-        force_keyframe_.store(true);
-        pli_rx_count_.fetch_add(1, std::memory_order_relaxed);
+        OnStreamKeyframeRequested();
         return;
     }
 
@@ -5703,8 +5707,7 @@ void ClientCore::UdpRecvLoop() {
                 HandleCameraPli();
                 return;
             }
-            force_keyframe_.store(true);
-            pli_rx_count_.fetch_add(1, std::memory_order_relaxed);
+            OnStreamKeyframeRequested();
             return;
         }
 
@@ -5777,9 +5780,8 @@ void ClientCore::UdpRecvLoop() {
                                          now_ms, frame, need_pli)) {
                 EnqueueVideoForDecode(std::move(frame));
             }
-            if (need_pli && stream_video_visible_.load(std::memory_order_relaxed)) {
-                SendVideoPli(watch_id);
-            }
+            // Pelo mesmo limite de 600 ms do decodificador: uma perda só gerava dois pedidos, um de cada lado
+            if (need_pli && stream_video_visible_.load(std::memory_order_relaxed)) RequestStreamKeyframeThrottled();
         }
     };
 
@@ -5820,8 +5822,8 @@ void ClientCore::UdpRecvLoop() {
             const uint32_t ref_dec = (dec_ms != 0) ? dec_ms : start_ms;
             const bool stalled_rx = (ref_rx != 0 && (now_ms - ref_rx) >= 1100u);
             // Janela escondida não decodifica de propósito: isso não é travamento
-            const bool stalled_dec = window_visible_.load(std::memory_order_relaxed) &&
-                                     (ref_dec != 0 && (now_ms - ref_dec) >= 1500u);
+            const bool on_screen = stream_video_visible_.load(std::memory_order_relaxed);
+            const bool stalled_dec = on_screen && (ref_dec != 0 && (now_ms - ref_dec) >= 1500u);
             if (stalled_rx || stalled_dec) {
                 last_watch_recovery_ms = now_ms;
                 if (stalled_rx && ep.valid && pid != 0) {
@@ -5834,7 +5836,7 @@ void ClientCore::UdpRecvLoop() {
                     SerializeUdpControl(hello, out);
                     SendUdpSafe(out, sizeof(out), ep);
                 }
-                SendVideoPli(watch_id);
+                if (on_screen) RequestStreamKeyframeThrottled(); // ninguém vendo: um quadro-chave só gastaria rede
             }
         }
 
@@ -5922,6 +5924,12 @@ void ClientCore::UdpRecvLoop() {
     }
 }
 
+void ClientCore::OnStreamKeyframeRequested() {
+    if (!kf_request_merger_.OnRequest(NowSteadyMs())) return;
+    force_keyframe_.store(true);
+    pli_rx_count_.fetch_add(1, std::memory_order_relaxed);
+}
+
 void ClientCore::RequestStreamKeyframeThrottled() {
     const uint32_t now = NowSteadyMs();
     const uint32_t last = last_decode_pli_ms_.load(std::memory_order_relaxed);
@@ -5944,13 +5952,6 @@ void ClientCore::EnqueueVideoForDecode(AssembledVideoFrame&& frame) {
         // Teto apertado de 3 quadros mantém a latência do espectador mínima; keyframes IDR novos descartam na hora os quadros velhos
         const uint32_t now_ms = NowSteadyMs();
         bool drop = false;
-        // Minimizado, na bandeja ou coberto por um jogo em tela cheia: ninguém vê, então não gasta CPU/GPU
-        // decodificando. Ao voltar, o primeiro quadro que chegar pede um quadro-chave e a imagem segue dali.
-        if (!window_visible_.load(std::memory_order_relaxed)) {
-            decode_queue_.clear();
-            decode_wait_keyframe_ = true;
-            return;
-        }
         if (frame.keyframe) {
             decode_queue_.clear();
             decode_wait_keyframe_ = false;
@@ -5979,8 +5980,10 @@ void ClientCore::EnqueueVideoForDecode(AssembledVideoFrame&& frame) {
 
 void ClientCore::StreamCaptureLoop(StreamSettings settings) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    // Prioridade menor que a dos jogos (ex.: CS2) para o compartilhamento de tela NUNCA roubar quadros de CPU do jogo ativo!
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    // Abre captura e encoder na frente da fila (~0,3 s de CPU, uma vez só): na prioridade baixa, com todos os núcleos
+    // ocupados, isso levava mais de 20 s e quem assistia ficava com a tela vazia. Depois de aberta, a prioridade é menor
+    // que a dos jogos (ex.: CS2) para o compartilhamento de tela NUNCA roubar quadros de CPU do jogo ativo!
+    VideoThreadPriority priority;
     // Timer de 1 ms do Windows só enquanto codifica (ele deixa o sistema inteiro acordando mais vezes)
     bool timer_1ms = false;
     auto period_on = [&]() { if (!timer_1ms) { timeBeginPeriod(1); timer_1ms = true; } };
@@ -6101,9 +6104,10 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
 
     // PC sem folga: baixa fps e depois resolução sozinho, e volta quando sobra (nada de fila acumulando)
     VideoLoadGuard load_guard;
-    StarvationBoost cpu_boost;
     uint32_t applied_scale_pct = 100;
+    bool boost_logged = false;
     auto reopen_at = [&](uint32_t w, uint32_t h) -> bool {
+        priority.Idle(); // reabrir acontece justo com o PC afogado: também na frente da fila
         encoder.Shutdown();
         if (!vproc.Init(capture.Device(), capture.Context(), vproc_in_w, vproc_in_h, w, h) ||
             !encoder.Init(active_codec, w, h, effective_max_fps, cur_bitrate_kbps, capture.Device())) {
@@ -6119,9 +6123,12 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
 
     while (streaming_active_.load()) {
         const bool guard_changed = load_guard.Evaluate(NowSteadyMs());
-        if (load_guard.CpuStarved() && !cpu_boost.Active()) {
-            AppendAppLog("[Stream] Jogo em prioridade alta segurando a CPU: captura da tela subiu de prioridade.");
-            cpu_boost.Update(true);
+        priority.Working(NowSteadyMs());
+        if (load_guard.CpuStarved()) priority.Starved();
+        if (load_guard.TakeProbe()) priority.Probe();
+        if (priority.Boosted() && !boost_logged) {
+            boost_logged = true;
+            AppendAppLog("[Stream] CPU toda ocupada: captura da tela subiu de prioridade.");
         }
         if (guard_changed) {
             AppendAppLog("[Stream] Folga do PC mudou: degrau " + std::to_string(load_guard.level()) + " (" +
@@ -6147,6 +6154,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
         if (fallback_h264_requested_.exchange(false, std::memory_order_acq_rel) &&
             active_codec != VideoCodec::H264) {
             const VideoCodec prev_codec = active_codec;
+            priority.Idle();
             encoder.Shutdown();
             if (encoder.Init(VideoCodec::H264, out_w, out_h, cur_target_fps, cur_bitrate_kbps, capture.Device())) {
                 active_codec = encoder.ActiveCodec();
@@ -6174,7 +6182,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
         if (!has_viewers && !want_preview) {
             // Sem ninguém assistindo: dorme até alguém chegar (antes acordava ~28x/s)
             period_off();
-            cpu_boost.Release();
+            priority.Idle();
             load_guard.Pause();
             {
                 std::unique_lock<std::mutex> wlk(stream_wake_mtx_);
@@ -6435,7 +6443,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
 
 void ClientCore::VideoDecodeLoop() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    VideoThreadPriority priority;
 
     MfVideoDecoder decoder;
     bool dec_ready = false;
@@ -6453,9 +6461,7 @@ void ClientCore::VideoDecodeLoop() {
         {
             std::unique_lock<std::mutex> lk(decode_q_mtx_);
             if (!dec_ready) {
-                // Prioridade baixa só depois da primeira imagem (abaixo): com o PC todo ocupado, abrir o decodificador
-                // já abaixo da normal deixava a transmissão preta por vários segundos
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                priority.Idle();
                 // Standby profundo sem nenhum despertar quando não há decoder de vídeo ativo!
                 decode_q_cv_.wait(lk, [&] {
                     return !decode_running_.load() || !decode_queue_.empty();
@@ -6537,6 +6543,7 @@ void ClientCore::VideoDecodeLoop() {
                                                static_cast<uint64_t>(frame.timestamp_ms) * 10000ULL, decoded, n_dec);
         auto t1 = std::chrono::steady_clock::now();
         float dec_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
+        priority.Working(NowSteadyMs());
 
         if (!dec_ok) {
             // Quadro quebrado: não decodifica mais nada até o próximo quadro-chave
@@ -6550,9 +6557,6 @@ void ClientCore::VideoDecodeLoop() {
         }
 
         if (n_dec > 0) {
-            if (GetThreadPriority(GetCurrentThread()) != THREAD_PRIORITY_BELOW_NORMAL) {
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
             last_video_decoded_ms_.store(NowSteadyMs(), std::memory_order_relaxed);
             auto& latest = decoded[n_dec - 1];
             uint32_t w = latest.width;

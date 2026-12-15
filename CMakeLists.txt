@@ -284,6 +284,8 @@ add_executable(gabcord_tests
     tests/midia_tests.cpp
     tests/queda.cpp
     tests/carga_tests.cpp
+    tests/chamada_tests.cpp
+    tests/resistencia_tests.cpp
     tests/nucleo_tests.cpp
     tests/filho_tests.cpp
     tests/rede_tests.cpp

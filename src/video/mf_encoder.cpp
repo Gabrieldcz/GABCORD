@@ -439,7 +439,8 @@ void MfVideoEncoder::PumpAsyncEvents(uint32_t max_wait_ms, bool wait_for_need_in
             continue;
         }
 
-        if (!wait_for_need_input || pending_need_input_ > 0) {
+        // Esperando a saída do quadro que acabou de entrar, ou espaço para o próximo
+        if (wait_for_need_input ? pending_need_input_ > 0 : in_flight_ <= 0) {
             break;
         }
         if (std::chrono::steady_clock::now() >= deadline) {
@@ -558,8 +559,9 @@ bool MfVideoEncoder::SubmitSample(IMFSample* sample, bool force_keyframe,
             return false;
         }
         ++in_flight_;
-        // Puxa a saída imediata (NVENC em baixa latência normalmente termina em 1-4ms)
-        PumpAsyncEvents(2, false, out_frames);
+        // Espera a saída deste quadro, até um terço do tempo de um quadro. Sem esperar ele só saía junto com o seguinte:
+        // 16 ms de atraso a mais a 60 fps, e até 280 ms num quadro-chave com a tela parada (por isso ele espera mais)
+        PumpAsyncEvents(force_keyframe ? 60u : std::max(4u, 333u / fps_), false, out_frames);
         return true;
     } else {
         apply_force_kf();

@@ -20,6 +20,11 @@ const char* CameraPresetLabel(int preset);
 // Bitrate modesto para a câmera (~1,2 Mbps em 720p30)
 uint32_t CameraBitrateKbps(uint32_t width, uint32_t height, uint32_t fps);
 
+// Bitrate conforme o tamanho em que a câmera é vista. Com várias câmeras, ou com uma tela sendo transmitida, cada uma
+// vira um cartão pequeno na grade e a imagem cheia é jogada fora na redução. Medido a 720p: a 60% do bitrate o cartão
+// (690 px) ainda fica com 43 dB, mais que os 42 dB do bitrate cheio em tela inteira.
+uint32_t CameraKbpsForGrid(uint32_t full_kbps, int cameras_in_call, bool screen_shared);
+
 class CameraReaderCallback;
 
 // Captura de câmera pelo Media Foundation (IMFSourceReader assíncrono).
@@ -46,6 +51,10 @@ public:
     // Espera o próximo quadro por até timeout_ms. out_nv12 sai compacto (stride = Width()).
     ReadResult ReadFrame(std::vector<uint8_t>& out_nv12, int64_t& out_ts_100ns, uint32_t timeout_ms);
 
+    // Como ReadFrame, mas um erro não desiste na hora: reabre por até 6 s. Logo depois de fechar, ou quando outro
+    // programa acabou de largar a câmera, o driver abre e recusa o primeiro quadro; cabo USB com mau contato idem.
+    ReadResult ReadFrameOrReopen(std::vector<uint8_t>& out_nv12, int64_t& out_ts_100ns, uint32_t timeout_ms);
+
     uint32_t Width() const { return width_; }
     uint32_t Height() const { return height_; }
     uint32_t Fps() const { return fps_; }
@@ -70,6 +79,11 @@ private:
     std::string device_name_;
     std::string input_format_;
     std::string last_error_;
+
+    std::string open_id_; // pedido do último Open, para reabrir igual
+    uint32_t open_w_ = 0, open_h_ = 0, open_fps_ = 0;
+    uint32_t failing_since_ms_ = 0;
+    std::string failing_name_; // câmera que falhou: só ela pode ser reaberta
 };
 
 } // namespace velox

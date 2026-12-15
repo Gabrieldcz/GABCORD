@@ -6,6 +6,7 @@
 // 1,2 s, 2,4 s... até 4,8 s entre as tentativas, e esquece depois de 10 s sem transbordar.
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 
 namespace velox {
@@ -34,6 +35,26 @@ private:
     uint32_t last_request_ms_ = 0;
     uint32_t overflow_ms_ = 0;
     uint32_t hold_ms_ = 0;
+};
+
+// Lado de quem transmite. Cada pedido chega duas vezes (por UDP, rápido, e por TCP, garantido) e várias pessoas
+// pedem juntas quando a rede engasga: um quadro-chave atende todo mundo. Thread-safe: UDP e TCP são threads diferentes.
+class KeyframeRequestMerger {
+public:
+    static constexpr uint32_t kWindowMs = 250;
+
+    // true = pedido novo, que precisa de um quadro-chave; false = o mesmo pedido de agora há pouco
+    bool OnRequest(uint32_t now_ms) {
+        const uint32_t now = now_ms | 1u; // 0 = ainda nenhum
+        uint32_t last = last_ms_.load(std::memory_order_relaxed);
+        do {
+            if (last != 0 && now - last < kWindowMs) return false;
+        } while (!last_ms_.compare_exchange_weak(last, now, std::memory_order_relaxed));
+        return true;
+    }
+
+private:
+    std::atomic<uint32_t> last_ms_{0};
 };
 
 } // namespace velox

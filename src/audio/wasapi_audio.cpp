@@ -1,4 +1,6 @@
 #include "audio/wasapi_audio.hpp"
+#include "audio/capture_converter.hpp"
+#include "audio/device_fallback.hpp"
 #include "common/realtime_thread.hpp"
 #include "audio/voice_note.hpp"
 #include "common/app_paths.hpp"
@@ -292,129 +294,25 @@ bool OpenEndpointDevice(IMMDeviceEnumerator* enumerator, EDataFlow flow, const s
     return SUCCEEDED(enumerator->GetDefaultAudioEndpoint(flow, eConsole, out_dev)) && *out_dev;
 }
 
-struct CaptureConvertState {
-    double phase = 0.0; // posição de leitura relativa ao começo do próximo pacote (-1 = última amostra do anterior)
-    float ch0_rms = 0.01f;
-    float ch1_rms = 0.01f;
-    float last[2] = {0.0f, 0.0f}; // última amostra do pacote anterior: a interpolação emenda sem degrau
-    bool has_last = false;
-    std::vector<float> tmp; // Buffer de rascunho reaproveitado -> zero alocação no heap a cada callback de 10ms do WASAPI!
-    void Reset() {
-        phase = 0.0;
-        ch0_rms = 0.01f;
-        ch1_rms = 0.01f;
-        has_last = false;
+// O aparelho aceita abrir agora? (some e volta em modo exclusivo de outro programa)
+bool EndpointOpens(const std::string& device_id) {
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool ok = false;
+    {
+        ComPtr<IMMDeviceEnumerator> enumerator;
+        ComPtr<IMMDevice> device;
+        ComPtr<IAudioClient> client;
+        WAVEFORMATEX* fmt = nullptr;
+        ok = SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                        reinterpret_cast<void**>(enumerator.Addr()))) &&
+             SUCCEEDED(enumerator->GetDevice(Utf8ToWide(device_id).c_str(), device.Addr())) && device.ptr &&
+             SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.Addr()))) &&
+             SUCCEEDED(client->GetMixFormat(&fmt)) && fmt &&
+             SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 200000, 0, fmt, nullptr));
+        if (fmt) CoTaskMemFree(fmt);
     }
-};
-
-// Converte um buffer em qualquer formato de mixagem do WASAPI para as amostras float de destino.
-// Mantém a fase de reamostragem contínua entre pacotes e detecta interfaces USB de um canal só
-// (ex.: Focusrite/Behringer que anunciam 2 canais com o R mudo) para o microfone não perder -6 dB!
-void ConvertCapturedAudio(const uint8_t* src, UINT32 num_frames, const WAVEFORMATEX* fmt,
-                          int target_channels, std::vector<float>& dst,
-                          CaptureConvertState* state = nullptr) {
-    if (!src || num_frames == 0 || !fmt) return;
-    int src_ch = fmt->nChannels;
-    if (src_ch <= 0) return;
-
-    bool is_float = (fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
-    if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->cbSize >= 22) {
-        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt);
-        is_float = (std::memcmp(&ext->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, sizeof(GUID)) == 0);
-    }
-
-    auto read_sample = [&](UINT32 i, int c) -> float {
-        if (is_float && fmt->wBitsPerSample == 32) {
-            const auto* fp = reinterpret_cast<const float*>(src + (i * src_ch + c) * 4);
-            return std::isfinite(*fp) ? *fp : 0.0f;
-        } else if (fmt->wBitsPerSample == 16) {
-            const auto* sp = reinterpret_cast<const int16_t*>(src + (i * src_ch + c) * 2);
-            return static_cast<float>(*sp) / 32768.0f;
-        } else if (fmt->wBitsPerSample == 24) {
-            const uint8_t* bp = src + (i * src_ch + c) * 3;
-            int32_t v = (bp[0]) | (bp[1] << 8) | (static_cast<int8_t>(bp[2]) << 16);
-            return static_cast<float>(v) / 8388608.0f;
-        } else if (fmt->wBitsPerSample == 32) {
-            const auto* ip = reinterpret_cast<const int32_t*>(src + (i * src_ch + c) * 4);
-            return static_cast<float>(*ip) / 2147483648.0f;
-        }
-        return 0.0f;
-    };
-
-    // Detecta de forma limpa interfaces de microfone USB estéreo com um canal morto
-    int mono_pick = -1; // -1 = média de todos os canais, 0 = só L, 1 = só R
-    if (target_channels == 1 && src_ch == 2 && state) {
-        double s0 = 0.0, s1 = 0.0;
-        for (UINT32 i = 0; i < num_frames; ++i) {
-            float l = read_sample(i, 0);
-            float r = read_sample(i, 1);
-            s0 += static_cast<double>(l) * l;
-            s1 += static_cast<double>(r) * r;
-        }
-        float r0 = static_cast<float>(std::sqrt(s0 / static_cast<double>(num_frames)));
-        float r1 = static_cast<float>(std::sqrt(s1 / static_cast<double>(num_frames)));
-        state->ch0_rms = 0.92f * state->ch0_rms + 0.08f * r0;
-        state->ch1_rms = 0.92f * state->ch1_rms + 0.08f * r1;
-        if (state->ch0_rms > 0.002f && state->ch1_rms < state->ch0_rms * 0.05f) mono_pick = 0;
-        else if (state->ch1_rms > 0.002f && state->ch0_rms < state->ch1_rms * 0.05f) mono_pick = 1;
-    }
-
-    std::vector<float> local_tmp;
-    std::vector<float>& tmp = state ? state->tmp : local_tmp;
-    tmp.resize(static_cast<size_t>(num_frames) * static_cast<size_t>(target_channels));
-
-    for (UINT32 i = 0; i < num_frames; ++i) {
-        if (target_channels == 1) {
-            if (mono_pick == 0) {
-                tmp[i] = read_sample(i, 0);
-            } else if (mono_pick == 1) {
-                tmp[i] = read_sample(i, 1);
-            } else {
-                float sum = 0.0f;
-                for (int c = 0; c < src_ch; ++c) sum += read_sample(i, c);
-                tmp[i] = sum / static_cast<float>(src_ch);
-            }
-        } else {
-            float l = read_sample(i, 0);
-            float r = (src_ch >= 2) ? read_sample(i, 1) : l;
-            tmp[i * 2] = l;
-            tmp[i * 2 + 1] = r;
-        }
-    }
-
-    if (fmt->nSamplesPerSec == static_cast<DWORD>(kAudioSampleRate)) {
-        dst.insert(dst.end(), tmp.begin(), tmp.end());
-    } else {
-        // Interpolação linear contínua entre pacotes: a posição -1 é a última amostra do pacote anterior,
-        // então o trecho entre dois pacotes é interpolado de verdade (antes repetia a última amostra = degrau/estalo)
-        const double step = static_cast<double>(fmt->nSamplesPerSec) / static_cast<double>(kAudioSampleRate);
-        const bool has_last = state && state->has_last;
-        double pos = state ? state->phase : 0.0;
-        if (!has_last && pos < 0.0) pos = 0.0;
-        const double end = static_cast<double>(num_frames - 1);
-        while (pos < end) {
-            const double fl = std::floor(pos);
-            const long long i0 = static_cast<long long>(fl);
-            const float frac = static_cast<float>(pos - fl);
-            for (int c = 0; c < target_channels; ++c) {
-                const float a = (i0 < 0) ? state->last[c] : tmp[static_cast<size_t>(i0) * target_channels + c];
-                const float b = tmp[static_cast<size_t>(i0 + 1) * target_channels + c];
-                dst.push_back(a + (b - a) * frac);
-            }
-            pos += step;
-        }
-        if (state) {
-            state->phase = pos - static_cast<double>(num_frames); // fica em [-1, 0): continua no próximo pacote
-            if (state->phase < -1.0) state->phase = -1.0;
-            for (int c = 0; c < target_channels && c < 2; ++c) {
-                state->last[c] = tmp[static_cast<size_t>(num_frames - 1) * target_channels + c];
-            }
-            state->has_last = true;
-        } else if (num_frames > 0) {
-            // Sem estado: fecha o pacote com a última amostra (comportamento antigo)
-            for (int c = 0; c < target_channels; ++c) dst.push_back(tmp[static_cast<size_t>(num_frames - 1) * target_channels + c]);
-        }
-    }
+    if (SUCCEEDED(co)) CoUninitialize();
+    return ok;
 }
 
 // IMMNotificationClient COM para hot-plug instantâneo e sem cortes de dispositivos de áudio USB / Bluetooth
@@ -1074,6 +972,7 @@ void AudioEngine::CaptureLoop() {
 
     // Inicializado sob demanda na primeira call de voz / teste de microfone, para que a inicialização ociosa não aloque nada de heap de RNNoise/Opus!
     std::unique_ptr<VoiceDsp> dsp;
+    std::string dsp_device_id; // microfone em que o DSP se ajustou
     std::unique_ptr<OpusCodec> encoder;
     int active_bitrate_kbps = 96;
     uint32_t seq = 1;
@@ -1086,6 +985,9 @@ void AudioEngine::CaptureLoop() {
     DspGuard guard; // corta qualidade do microfone quando o PC não dá conta de tratar 20 ms em bem menos que 20 ms
     int guard_level = DspGuard::kFull;
     VoiceDspConfig dsp_cfg;
+
+    BusyDevicePolicy busy_device; // aparelho escolhido preso por outro programa: usa o padrão até ele soltar
+    DeviceProbe busy_probe;
 
     while (running_.load()) {
         // Standby com zero CPU: fora de call de voz, sem teste de microfone e sem gravar mensagem de voz, libera a captura WASAPI por completo!
@@ -1134,19 +1036,32 @@ void AudioEngine::CaptureLoop() {
         ComPtr<IAudioClient> client;
         ComPtr<IAudioCaptureClient> cap_client;
         bool cap_fell_back = false;
+        const bool avoid = busy_device.Avoid(dev_id);
 
         if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                     __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Addr()))) ||
-            !OpenEndpointDevice(enumerator.ptr, eCapture, dev_id, device.Addr(), &cap_fell_back) ||
+            !OpenEndpointDevice(enumerator.ptr, eCapture, avoid ? std::string() : dev_id, device.Addr(), &cap_fell_back) ||
             FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.Addr())))) {
             SetOpenedDevice(true, std::string(), !dev_id.empty());
+            busy_device.OnOpenFailed(dev_id, cap_fell_back || avoid, NowSteadyMs());
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
             continue;
         }
+        cap_fell_back = cap_fell_back || avoid;
         SetOpenedDevice(true, EndpointIdOf(device.ptr), cap_fell_back);
         ApplyCaptureCategory(client.ptr, echo_cancel);
 
-        WAVEFORMATEXTENSIBLE desired = MakeFloatFormat(kAudioSampleRate, 1);
+        // Aparelho de 2 canais é lido em 2 canais mesmo para voz: em mono quem faz a média é o Windows, e numa
+        // interface com um canal mudo (Focusrite, Behringer) o microfone já chegava 6 dB mais baixo, sem como descobrir
+        int capture_channels = 1;
+        {
+            WAVEFORMATEX* native = nullptr;
+            if (SUCCEEDED(client->GetMixFormat(&native)) && native) {
+                if (native->nChannels == 2) capture_channels = 2;
+                CoTaskMemFree(native);
+            }
+        }
+        WAVEFORMATEXTENSIBLE desired = MakeFloatFormat(kAudioSampleRate, capture_channels);
         WAVEFORMATEX* actual_fmt = nullptr;
         bool own_fmt = false;
         bool use_event = false;
@@ -1165,6 +1080,7 @@ void AudioEngine::CaptureLoop() {
                 client.Reset();
                 if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.Addr())))) {
                     CloseHandle(cap_event);
+                    busy_device.OnOpenFailed(dev_id, cap_fell_back, NowSteadyMs());
                     std::this_thread::sleep_for(std::chrono::milliseconds(400));
                     continue;
                 }
@@ -1200,17 +1116,38 @@ void AudioEngine::CaptureLoop() {
             FAILED(client->Start())) {
             if (own_fmt && actual_fmt) CoTaskMemFree(actual_fmt);
             if (cap_event) CloseHandle(cap_event);
+            busy_device.OnOpenFailed(dev_id, cap_fell_back, NowSteadyMs());
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
             continue;
         }
 
+        busy_device.OnOpened(dev_id, cap_fell_back);
         auto realtime = std::make_unique<RealtimeThreadScope>(RealtimeThreadScope::Use::Audio);
 
         pcm_accum.clear();
-        dsp->Reset();
-        CaptureConvertState conv_state{};
+        // Mesmo microfone de antes (o driver piscou, entrou em outra call, mexeu na opção de eco): mantém o volume
+        // automático e o ruído de fundo já medidos. Zerar fazia quem tem microfone baixo recomeçar 15 dB abaixo.
+        const std::string opened_id = EndpointIdOf(device.ptr);
+        if (!opened_id.empty() && opened_id == dsp_device_id) {
+            dsp->ResumeAfterMute();
+        } else {
+            dsp->Reset();
+            dsp_device_id = opened_id;
+        }
+        CaptureConverter converter;
         int trailing_silence = 0;
         int muted_speech_frames = 0;
+        QuietFrameSaver quiet_saver;
+        // O cancelamento do Windows depende do driver e muitas vezes não faz nada; o nosso tira o que sobrar
+        std::unique_ptr<EchoCanceller> echo_canceller;
+        std::vector<float> echo_frame;
+        if (echo_cancel) {
+            echo_canceller = std::make_unique<EchoCanceller>();
+            echo_frame.resize(kAudioFrameSamples);
+            echo_ref_.Unsync();
+        }
+        echo_ref_on_.store(echo_cancel, std::memory_order_relaxed);
+        int unsent_frames = 0; // quadros seguidos que ficaram sem transmitir (gate fechado)
         uint32_t burst_frames = 0; // quadros tratados sem a fila do aparelho esvaziar (= atraso acumulado)
         bool was_muted = false;
         bool first_packet = true; // o primeiro pacote depois do Start sempre vem marcado como descontínuo
@@ -1218,6 +1155,11 @@ void AudioEngine::CaptureLoop() {
 
         while (!dev_failed && running_.load() && !restart_capture_.load() &&
                (call_active_.load() || mic_test_.load() || voice_note_recording_.load(std::memory_order_acquire))) {
+            if (busy_device.ProbeDue(NowSteadyMs())) busy_probe.Start([dev_id] { return EndpointOpens(dev_id); });
+            if (busy_probe.TakeFree()) { // o escolhido soltou: volta para ele
+                busy_device.Clear();
+                restart_capture_.store(true);
+            }
             UINT32 pkt_len = 0;
             if (FAILED(cap_client->GetNextPacketSize(&pkt_len))) {
                 dev_failed = true;
@@ -1250,13 +1192,7 @@ void AudioEngine::CaptureLoop() {
                 }
                 first_packet = false;
 
-                if ((buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
-                    size_t target_frames = static_cast<size_t>(
-                        static_cast<uint64_t>(frames) * kAudioSampleRate / std::max<DWORD>(1, actual_fmt->nSamplesPerSec));
-                    pcm_accum.insert(pcm_accum.end(), target_frames, 0.0f);
-                } else {
-                    ConvertCapturedAudio(data, frames, actual_fmt, 1, pcm_accum, &conv_state);
-                }
+                converter.Convert((buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : data, frames, actual_fmt, 1, pcm_accum);
                 cap_client->ReleaseBuffer(frames);
 
                 size_t rd = 0; // quadros saem do começo sem mover a fila a cada 20 ms; compacta uma vez no fim
@@ -1272,7 +1208,6 @@ void AudioEngine::CaptureLoop() {
                     }
                     if (cfg.voice_bitrate_kbps != active_bitrate_kbps) {
                         active_bitrate_kbps = cfg.voice_bitrate_kbps;
-                        encoder->SetBitrate(active_bitrate_kbps * 1000);
                     }
                     // Ajusta dinamicamente a redundância do FEC in-band do Opus conforme a perda de rede ao vivo / estado do Relay
                     {
@@ -1308,6 +1243,10 @@ void AudioEngine::CaptureLoop() {
                     bool voice_active = false;
                     const bool rec_voice_note = voice_note_recording_.load(std::memory_order_acquire);
                     bool is_muted = !rec_voice_note && (muted_.load() || deafened_.load());
+                    if (echo_canceller) { // também no mudo, para não ter de reaprender a sala ao voltar
+                        const bool whole = echo_ref_.Read(echo_frame.data(), kAudioFrameSamples);
+                        echo_canceller->Process(frame, echo_frame.data(), whole);
+                    }
                     if (is_muted) {
                         // Detector leve de "falando enquanto mutado" (nunca transmite nenhum pacote!)
                         if (muted_.load() && !deafened_.load()) {
@@ -1337,6 +1276,8 @@ void AudioEngine::CaptureLoop() {
                         if (was_muted) dsp->ResumeAfterMute();
                         dsp_cfg = cfg.dsp;
                         if (guard_level >= DspGuard::kNoDenoise) dsp_cfg.noise_suppression_enabled = false;
+                        // Só oferece o que ainda não foi transmitido, e só na call (gravação e teste seguem em linha)
+                        dsp->AllowOnset((!rec_voice_note && call_active_.load()) ? unsent_frames : 0);
                         dsp->ProcessFrame(frame, kAudioFrameSamples, dsp_cfg,
                                           ptt_down, level_db, voice_active);
                     }
@@ -1386,7 +1327,19 @@ void AudioEngine::CaptureLoop() {
                         }
                     }
 
+                    unsent_frames = (should_send || is_muted) ? 0 : std::min(unsent_frames + 1, VoiceDsp::kMaxOnsetFrames);
+                    if (should_send && cb && !is_muted) {
+                        // Começo da frase que passou antes de o gate abrir: vai na frente, em pacotes seguidos
+                        const std::vector<float>& onset = dsp->OnsetFrames();
+                        if (!onset.empty()) encoder->SetBitrate(active_bitrate_kbps * 1000);
+                        for (size_t off = 0; off + kAudioFrameSamples <= onset.size(); off += kAudioFrameSamples) {
+                            const int encoded = encoder->Encode(onset.data() + off, kAudioFrameSamples,
+                                                                opus_out.data(), static_cast<int>(opus_out.size()));
+                            if (encoded > 0) cb(opus_out.data(), static_cast<size_t>(encoded), seq++, true);
+                        }
+                    }
                     if (should_send && cb) {
+                        encoder->SetBitrate(quiet_saver.Bitrate(frame, kAudioFrameSamples, active_bitrate_kbps * 1000));
                         int encoded = encoder->Encode(frame, kAudioFrameSamples,
                                                       opus_out.data(), static_cast<int>(opus_out.size()));
                         if (encoded > 0) {
@@ -1440,7 +1393,7 @@ void AudioEngine::LoopbackLoop() {
     std::vector<float> pcm_accum;
     pcm_accum.reserve(kAudioFrameSamples * 2 * 4);
     std::vector<uint8_t> opus_out(1200);
-    CaptureConvertState conv_state;
+    CaptureConverter converter;
     PacketCallback cb; // definido antes de a thread nascer; copiar a cada quadro alocava memória e perdia o estado dele
     {
         const RealtimeLock lk(loopback_cb_mtx_);
@@ -1449,7 +1402,7 @@ void AudioEngine::LoopbackLoop() {
 
     while (loopback_running_.load()) {
         restart_loopback_.store(false);
-        conv_state.Reset();
+        converter.Reset();
         std::string render_id;
         {
             const RealtimeLock lk(settings_mtx_);
@@ -1567,13 +1520,7 @@ void AudioEngine::LoopbackLoop() {
                     break;
                 }
 
-                if ((buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
-                    size_t target_frames = static_cast<size_t>(
-                        static_cast<uint64_t>(frames) * kAudioSampleRate / std::max<DWORD>(1, mix_fmt->nSamplesPerSec));
-                    pcm_accum.insert(pcm_accum.end(), target_frames * 2, 0.0f);
-                } else {
-                    ConvertCapturedAudio(data, frames, mix_fmt, 2, pcm_accum, &conv_state);
-                }
+                converter.Convert((buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : data, frames, mix_fmt, 2, pcm_accum);
                 cap_client->ReleaseBuffer(frames);
 
                 const size_t stereo_frame_floats = static_cast<size_t>(kAudioFrameSamples) * 2;
@@ -1736,6 +1683,9 @@ void AudioEngine::RenderLoop() {
         return false;
     };
 
+    BusyDevicePolicy busy_device; // aparelho escolhido preso por outro programa: usa o padrão até ele soltar
+    DeviceProbe busy_probe;
+
     while (running_.load()) {
         // Standby com zero CPU: fora de call e sem sons/áudio pendentes, para a renderização WASAPI por completo!
         if (!needs_render()) {
@@ -1762,15 +1712,18 @@ void AudioEngine::RenderLoop() {
         ComPtr<IAudioClient> client;
         ComPtr<IAudioRenderClient> render_client;
         bool ren_fell_back = false;
+        const bool avoid = busy_device.Avoid(dev_id);
 
         if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                     __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Addr()))) ||
-            !OpenEndpointDevice(enumerator.ptr, eRender, dev_id, device.Addr(), &ren_fell_back) ||
+            !OpenEndpointDevice(enumerator.ptr, eRender, avoid ? std::string() : dev_id, device.Addr(), &ren_fell_back) ||
             FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.Addr())))) {
             SetOpenedDevice(false, std::string(), !dev_id.empty());
+            busy_device.OnOpenFailed(dev_id, ren_fell_back || avoid, NowSteadyMs());
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
             continue;
         }
+        ren_fell_back = ren_fell_back || avoid;
         SetOpenedDevice(false, EndpointIdOf(device.ptr), ren_fell_back);
 
         WAVEFORMATEXTENSIBLE desired = MakeFloatFormat(kAudioSampleRate, 2);
@@ -1788,6 +1741,7 @@ void AudioEngine::RenderLoop() {
                 client.Reset();
                 if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.Addr())))) {
                     CloseHandle(ren_event);
+                    busy_device.OnOpenFailed(dev_id, ren_fell_back, NowSteadyMs());
                     std::this_thread::sleep_for(std::chrono::milliseconds(400));
                     continue;
                 }
@@ -1799,6 +1753,7 @@ void AudioEngine::RenderLoop() {
         }
         if (FAILED(hr)) {
             if (ren_event) CloseHandle(ren_event);
+            busy_device.OnOpenFailed(dev_id, ren_fell_back, NowSteadyMs());
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
             continue;
         }
@@ -1808,10 +1763,12 @@ void AudioEngine::RenderLoop() {
         if (FAILED(client->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(render_client.Addr()))) ||
             FAILED(client->Start())) {
             if (ren_event) CloseHandle(ren_event);
+            busy_device.OnOpenFailed(dev_id, ren_fell_back, NowSteadyMs());
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
             continue;
         }
 
+        busy_device.OnOpened(dev_id, ren_fell_back);
         auto realtime = std::make_unique<RealtimeThreadScope>(RealtimeThreadScope::Use::Audio);
         uint32_t last_active_audio_ms = NowSteadyMs();
         bool dev_failed = false; // a saída deu erro (fone desconectado, driver travou): reabre com uma pausa curta
@@ -1820,6 +1777,11 @@ void AudioEngine::RenderLoop() {
         float applied_master_vol = -1.0f; // volume geral do último quadro (mudança vira rampa); < 0 = ainda nenhum
 
         while (running_.load() && !restart_render_.load()) {
+            if (busy_device.ProbeDue(NowSteadyMs())) busy_probe.Start([dev_id] { return EndpointOpens(dev_id); });
+            if (busy_probe.TakeFree()) { // o escolhido soltou: volta para ele
+                busy_device.Clear();
+                restart_render_.store(true);
+            }
             UINT32 padding = 0;
             if (FAILED(client->GetCurrentPadding(&padding))) {
                 dev_failed = true;
@@ -2044,10 +2006,12 @@ void AudioEngine::RenderLoop() {
                     dst[i * 2 + 1] = SoftClipSample(mix_stereo[i * 2 + 1] * g, 0.90f, 0.99f);
                 }
                 applied_master_vol = master_vol;
+                if (echo_ref_on_.load(std::memory_order_relaxed)) echo_ref_.Write(dst, kAudioFrameSamples);
                 render_client->ReleaseBuffer(kAudioFrameSamples, 0);
             } else {
                 applied_master_vol = master_vol; // em silêncio a mudança não se ouve: a próxima fala já sai no valor novo
                 // Dica de quadro silencioso com zero CPU para o Windows Audio Engine (pula o loop float de 1920 amostras!)
+                if (echo_ref_on_.load(std::memory_order_relaxed)) echo_ref_.Write(nullptr, kAudioFrameSamples);
                 render_client->ReleaseBuffer(kAudioFrameSamples, AUDCLNT_BUFFERFLAGS_SILENT);
             }
         }
