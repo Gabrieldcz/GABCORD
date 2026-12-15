@@ -225,6 +225,6 @@ int RunFilhoTests() {
     g_filho_failures = 0;
     TestShutdownSavesEverything();
     TestUpdateReachesDiskFirst();
-    FCHECK(RodaFilho(EsteExe(), L"--ui-testes", 60000) == 0, "Interface: testes da tela (--ui-testes)");
+    FCHECK(RodaFilho(EsteExe(), L"--ui-testes", 150000) == 0, "Interface: testes da tela (--ui-testes)");
     return g_filho_failures;
 }

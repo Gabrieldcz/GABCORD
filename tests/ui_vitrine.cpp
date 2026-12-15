@@ -11,6 +11,7 @@
 
 #include "client/app_ui.hpp"
 #include "client/client_core.hpp"
+#include "client/frame_pacing.hpp"
 #include "client/media_cache.hpp"
 #include "common/app_paths.hpp"
 #include "common/auth_crypto.hpp"
@@ -33,6 +34,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -566,6 +568,8 @@ struct UiVitrine {
     };
     static std::vector<Cena> Cenas();
     static int Testa();
+    struct Alvo;
+    static int TestaJanelaParada(Alvo& a);
 
     static float s_escala;
     // Posição em pixels de 100%
@@ -651,6 +655,7 @@ struct UiVitrine {
         int atlas_w = 0, atlas_h = 0;
         double fontes_ms = 0;
         bool quer_animar = false, quer_video = false;
+        bool nao_sossega = false; // parada, pede o próximo quadro na hora: redesenharia sem parar
     };
 
     // Área dos triângulos, já recortada, dividida pela área da tela
@@ -774,6 +779,7 @@ struct UiVitrine {
                 med->fontes_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1e3 / static_cast<double>(f.QuadPart);
                 med->quer_animar = v->ui.WantsActiveAnimation();
                 med->quer_video = v->ui.WantsHighFps();
+                med->nao_sossega = v->ui.MsUntilRedrawDue() == 0;
             }
             v->ui.Shutdown();
         }
@@ -781,6 +787,90 @@ struct UiVitrine {
         ImGui::DestroyContext(ig);
         return ok;
     }
+
+    // Uma janela montada que fica de pé entre um passo e outro (o Roda desenha, salva e desmonta)
+    struct Sessao {
+        Alvo& a;
+        ImGuiContext* ig;
+        std::unique_ptr<UiVitrine> v;
+        uint32_t ultimo_quadro = 0, ultimo_tick = 0;
+        int quadros = 0;
+
+        Sessao(Alvo& alvo, const std::function<void(UiVitrine&)>& monta) : a(alvo), ig(ImGui::CreateContext()) {
+            s_escala = 1.0f;
+            a.Tamanho(1320, 780);
+            ImGuiIO& io = ImGui::GetIO();
+            io.DisplaySize = ImVec2(1320.0f, 780.0f);
+            io.IniFilename = nullptr;
+            ImGui_ImplDX11_Init(a.dev, a.ctx);
+            v = std::make_unique<UiVitrine>();
+            if (monta) monta(*v);
+            v->ui.Init(nullptr, a.dev, a.ctx, &v->core);
+            v->AparelhosInventados();
+            v->ui.ApplyThemeAndFonts(1.0f);
+            ImGui_ImplDX11_CreateDeviceObjects();
+            io.AddMousePosEvent(-1000.0f, -1000.0f);
+        }
+        Sessao(const Sessao&) = delete;
+        Sessao& operator=(const Sessao&) = delete;
+        ~Sessao() {
+            v->ui.Shutdown();
+            v.reset();
+            ImGui_ImplDX11_Shutdown();
+            ImGui::DestroyContext(ig);
+        }
+        void Desenha() {
+            const uint32_t agora = NowSteadyMs();
+            const float dt = ultimo_quadro ? std::clamp(static_cast<float>(agora - ultimo_quadro) / 1000.0f, 0.001f, 1.0f) : 0.03f;
+            Quadro(a, *v, {"", nullptr, nullptr}, quadros++, dt, nullptr, nullptr);
+            ultimo_quadro = ultimo_tick = NowSteadyMs();
+        }
+        // Faz o que o laço do aplicativo faz com a janela parada (sem mouse nem teclado): só desenha quando alguém
+        // pede. Volta quando não há mais nada pedido para os próximos 150 ms, ou no fim do prazo.
+        int Laco(uint32_t prazo_ms, bool ate_parar, bool em_foco = true) {
+            const uint32_t ini = NowSteadyMs();
+            const int antes = quadros;
+            while (NowSteadyMs() - ini < prazo_ms) {
+                const uint32_t agora = NowSteadyMs();
+                FramePace p;
+                p.changed = v->ui.HasUndrawnChange();
+                p.video = v->ui.WantsHighFps();
+                p.animating = v->ui.WantsActiveAnimation();
+                p.due_in_ms = v->ui.MsUntilRedrawDue();
+                p.focused = em_foco;
+                p.since_input_ms = 60000;
+                p.since_draw_ms = agora - ultimo_quadro;
+                const uint32_t espera = MsUntilNextFrame(p);
+                if (espera == 0) {
+                    Desenha();
+                    continue;
+                }
+                if (ate_parar && espera > 150 && !p.animating) break;
+                if (agora - ultimo_tick >= UiTickMs(false, false)) {
+                    ultimo_tick = agora;
+                    v->core.TickUi();
+                    continue;
+                }
+                Sleep(std::min<DWORD>(espera, 10));
+            }
+            return quadros - antes;
+        }
+        void Assenta() {
+            for (int i = 0; i < 8; ++i) Desenha();
+            Laco(3000, true);
+        }
+        std::vector<uint8_t> Tela() {
+            std::vector<uint8_t> bgr;
+            a.Le(bgr);
+            return bgr;
+        }
+        // A tela que ficou é a mesma que apareceria se a janela fosse redesenhada à força?
+        bool EmDia() {
+            const auto vista = Tela();
+            for (int i = 0; i < 4; ++i) Desenha();
+            return vista == Tela();
+        }
+    };
 };
 
 float UiVitrine::s_escala = 1.0f;
@@ -842,6 +932,261 @@ int UiVitrine::Testa() {
     confere(fechou, "Soundboard: clicar fora fecha o painel");
     confere(solto, "Soundboard: envio sem resposta não trava o botão de enviar na abertura seguinte");
     confere(botao_fecha, "Soundboard: o botão também fecha o painel");
+
+    std::string inquietas;
+    for (const auto& cena : Cenas()) {
+        Medida m;
+        UiVitrine::Roda(alvo, cena, 1.0f, 3, &m, nullptr);
+        if (m.nao_sossega && !m.quer_animar && !m.quer_video) inquietas += std::string(" ") + cena.nome;
+    }
+    confere(inquietas.empty(), ("Nenhuma tela parada pede quadro sem parar" + inquietas).c_str());
+    return falhas + TestaJanelaParada(alvo);
+}
+
+// A janela só redesenha quando alguém pede: tudo que muda sem mouse nem teclado tem de pedir o próprio quadro.
+// Cada caso muda uma coisa, deixa só o laço do aplicativo trabalhar e confere a tela que ficou.
+int UiVitrine::TestaJanelaParada(Alvo& a) {
+    std::printf("\n  Janela parada, sem mexer no mouse:\n");
+    int falhas = 0;
+    const auto confere = [&](bool ok, const char* nome, const char* fmt = "", auto... v) {
+        std::printf("  %s %s", ok ? "[PASS]" : "[FAIL]", nome);
+        if constexpr (sizeof...(v) > 0) { std::printf(" ("); std::printf(fmt, v...); std::printf(")"); }
+        std::printf("\n");
+        if (!ok) ++falhas;
+    };
+    Sessao s(a, [](UiVitrine& v) { v.MontaLogado(); });
+    UiVitrine& v = *s.v;
+    ClientCore& c = v.core;
+    s.Assenta();
+    confere(s.EmDia(), "Nada mudou: a tela fica como está");
+    s.Laco(3000, true);
+    const int ociosos = s.Laco(2000, false);
+    confere(ociosos <= 6, "Nada mudou: no máximo 2 quadros por segundo", "%d em 2 s", ociosos);
+
+    // Muda, deixa o laço trabalhar e confere: mudou mesmo, ficou em dia e foi rápido
+    const auto caso = [&](const char* nome, const std::function<void()>& muda, uint32_t teto_ms = 400, bool se_mexe = false) {
+        s.Laco(3000, true);
+        const auto antes = s.Tela();
+        const uint32_t t0 = NowSteadyMs();
+        muda();
+        const int q = s.Laco(teto_ms, true);
+        const uint32_t levou = NowSteadyMs() - t0;
+        const bool mudou = antes != s.Tela();
+        const bool em_dia = se_mexe ? q >= 8 : s.EmDia(); // o que se mexe nunca fica igual: conta os quadros
+        confere(mudou && em_dia, nome, "%d quadro(s) em %u ms%s%s", q, static_cast<unsigned>(levou), mudou ? "" : "; a tela não mudou",
+                em_dia ? "" : "; ficou desatualizada");
+    };
+    uint64_t id = 900000;
+    const auto mensagem = [&](const std::string& texto) {
+        ChatMessage m;
+        m.id = ++id;
+        m.channel_id = kCanalGeral;
+        m.author_id = 12;
+        m.author_account_id = 9012;
+        m.author_name = "Bia";
+        m.author_color = 0xE11D48;
+        m.content = texto;
+        m.timestamp_ms = HojeAs(12, 0);
+        return m;
+    };
+    const auto chega = [&](const ChatMessage& m) { c.HandleControlMessage({{"type", "chat_message"}, {"message", m}}); };
+
+    caso("Mensagem nova aparece e a conversa desce", [&] { chega(mensagem("cheguei\ne trouxe\nvárias linhas\npara descer")); });
+    caso("Mensagem em outro canal acende o canal", [&] {
+        ChatMessage m = mensagem("aqui do lado");
+        m.channel_id = 7003;
+        chega(m);
+    });
+    caso("Alguém começou a digitar", [&] {
+        c.HandleControlMessage({{"type", "typing_indicator"}, {"channel_id", kCanalGeral}, {"peer_id", 14}, {"username", "Luna"}});
+    }, 400, true);
+    {
+        for (auto& [cid, lista] : c.typing_state_) for (auto& e : lista) e.expires_ms = NowSteadyMs() + 300;
+        const int q = s.Laco(1500, false);
+        confere(c.GetSnapshotPtr()->typing_users.empty() && !v.ui.WantsActiveAnimation() && s.EmDia(),
+                "O \"digitando\" some sozinho", "%d quadros", q);
+    }
+    caso("Reação nova", [&] {
+        ChatMessage m = mensagem("cheguei\ne trouxe\nvárias linhas\npara descer");
+        m.id = 900001;
+        m.reactions = {{"like", {9012, 9014}}};
+        c.HandleControlMessage({{"type", "message_updated"}, {"message", m}});
+    });
+
+    // Foto: a mensagem chega primeiro, a foto vem depois pela rede e abre em outra thread
+    const auto foto = FotoInventada(640, 420, 0x336699, 0xEE8844);
+    const std::string foto_hash = ComputeMediaHashHex(foto.data(), foto.size());
+    const auto com_foto = [&](const char* nome, const std::string& hash) {
+        ChatMessage m = mensagem("");
+        ChatAttachment at;
+        at.file_id = nome;
+        at.filename = nome;
+        at.size_bytes = 1000;
+        at.mime_type = "image/png";
+        at.is_image = true;
+        at.thumb_hash = hash;
+        m.attachments = {at};
+        return m;
+    };
+    const auto midia = [&](const std::string& hash, const std::vector<uint8_t>& bytes) {
+        c.HandleControlMessage({{"type", "peer_media"}, {"hash", hash}, {"data_b64", MediaBase64Encode(bytes.data(), bytes.size())}});
+    };
+    caso("Mensagem com foto que ainda não chegou", [&] { chega(com_foto("nova.png", foto_hash)); });
+    caso("A foto chega, abre em outra thread e aparece", [&] { midia(foto_hash, foto); }, 1500);
+
+    // GIF de dois quadros (80 ms e 120 ms): anda no ritmo dele
+    const std::vector<uint8_t> gif = {
+        'G','I','F','8','9','a', 0x02,0x00, 0x02,0x00, 0x91, 0x00, 0x00,
+        0xFF,0x00,0x00,  0x00,0xFF,0x00,  0x00,0x00,0xFF,  0x00,0x00,0x00,
+        0x21,0xFF,0x0B,'N','E','T','S','C','A','P','E','2','.','0',0x03,0x01,0x00,0x00,0x00,
+        0x21,0xF9,0x04,0x04,0x08,0x00,0x00,0x00, 0x2C,0x00,0x00,0x00,0x00,0x02,0x00,0x02,0x00,0x00, 0x02,0x02,0x84,0x51,0x00,
+        0x21,0xF9,0x04,0x04,0x0C,0x00,0x00,0x00, 0x2C,0x00,0x00,0x00,0x00,0x02,0x00,0x02,0x00,0x00, 0x02,0x02,0x8C,0x53,0x00,
+        0x3B};
+    const std::string gif_hash = ComputeMediaHashHex(gif.data(), gif.size());
+    chega(com_foto("dancinha.gif", gif_hash));
+    midia(gif_hash, gif);
+    s.Laco(600, false);
+    {
+        int trocas = 0;
+        auto ultima = s.Tela();
+        const uint32_t ini = NowSteadyMs();
+        while (NowSteadyMs() - ini < 1000) {
+            if (s.Laco(20, false) == 0) continue;
+            auto t = s.Tela();
+            if (t != ultima) ++trocas;
+            ultima = std::move(t);
+        }
+        confere(trocas >= 7, "GIF anda sozinho", "%d trocas de quadro em 1 s", trocas);
+    }
+    for (int i = 0; i < 12; ++i) chega(mensagem("empurra o GIF para fora da tela\nmais uma linha\ne outra"));
+    s.Laco(400, false);
+    confere(v.ui.media_cache_.NextGifChangeMs() == 0xFFFFFFFFu, "GIF fora da tela não pede quadro");
+
+    // Aviso que vem de outra thread: aparece, e some na hora certa
+    caso("Aviso sem conexão aparece", [&] { std::thread([&] { c.SendAction({{"type", "teste"}}); }).join(); });
+    {
+        const auto com_aviso = s.Tela();
+        const uint32_t ini = NowSteadyMs();
+        while (v.ui.toast_until_ms_ > NowSteadyMs() && NowSteadyMs() - ini < 6000) s.Laco(50, false);
+        s.Laco(120, false);
+        confere(com_aviso != s.Tela() && s.EmDia(), "O aviso some sozinho na hora certa");
+    }
+
+    // Barra de envio: os bytes andam na thread do envio
+    auto tr = std::make_shared<ClientCore::ActiveTransfer>();
+    tr->info.transfer_id = "t1";
+    tr->info.filename = "clipe.mp4";
+    tr->info.channel_id = kCanalGeral;
+    tr->info.active = tr->info.is_upload = true;
+    tr->info.total_bytes = 10000000;
+    {
+        std::lock_guard<std::mutex> lk(c.transfer_mtx_);
+        c.file_transfers_.push_back(tr);
+        c.has_file_transfers_.store(true);
+    }
+    c.BumpStateVersion();
+    s.Laco(200, false);
+    {
+        std::thread envio([&] {
+            for (int i = 1; i <= 100; ++i) {
+                Sleep(10);
+                std::lock_guard<std::mutex> lk(c.transfer_mtx_);
+                tr->info.bytes_done = static_cast<uint64_t>(i) * 90000;
+            }
+        });
+        const int q = s.Laco(1000, false);
+        envio.join();
+        s.Laco(200, false);
+        confere(q >= 7 && q <= 40 && s.EmDia(), "A barra de envio anda sem tranco", "%d quadros em 1 s", q);
+    }
+    {
+        std::lock_guard<std::mutex> lk(c.transfer_mtx_);
+        c.file_transfers_.clear();
+        c.has_file_transfers_.store(false);
+    }
+    c.BumpStateVersion();
+    s.Laco(400, false);
+
+    caso("Mudo pelo atalho global", [&] { c.HotkeyToggleMute(); });
+    caso("Ensurdecido pelo atalho global", [&] { c.HotkeyToggleDeafen(); });
+    caso("Servidor novo na barra da esquerda", [&] {
+        std::lock_guard<std::mutex> lk(c.state_mtx_);
+        GuildInfo g;
+        g.id = 5002;
+        g.name = "Outro grupo";
+        c.guilds_.push_back(g);
+        c.BumpStateVersion();
+    });
+    caso("Pular até uma mensagem: a faixa aparece", [&] {
+        v.ui.jump_to_msg_id_ = c.messages_[kCanalGeral].back().id - 8;
+        c.BumpStateVersion();
+    });
+    {
+        const uint32_t ini = NowSteadyMs();
+        while (static_cast<int32_t>(v.ui.flash_msg_until_ms_ - NowSteadyMs()) > 0 && NowSteadyMs() - ini < 3000) s.Laco(20, false);
+        s.Laco(80, false);
+        confere(s.EmDia(), "A faixa da mensagem some na hora certa");
+    }
+
+    // Dica: o mouse parou em cima e ninguém mexe mais
+    caso("Dica ao parar o mouse em cima", [&] {
+        Mouse(38.0f, 112.0f);
+        s.Desenha(); // o movimento do mouse pede um quadro
+    });
+    Mouse(-1000.0f, -1000.0f);
+    s.Desenha();
+
+    caso("Chamado para a call", [&] {
+        c.HandleControlMessage({{"type", "call_invite"}, {"guild_id", kGuild}, {"channel_id", kCanalVoz}, {"from_name", "Bia"},
+                                {"channel_name", "Sala principal"}, {"guild_name", "GABCORD Squad"}});
+    });
+    caso("Caiu a conexão e está tentando de novo", [&] {
+        std::lock_guard<std::mutex> lk(c.state_mtx_);
+        c.conn_state_ = ConnectionState::Connecting;
+        c.status_message_ = "Reconectando...";
+        c.BumpStateVersion();
+    }, 400, true);
+    {
+        const int q = s.Laco(500, false);
+        confere(q >= 8, "Reconectando: a animação anda", "%d quadros em 0,5 s", q);
+    }
+    caso("Reconectou", [&] {
+        std::lock_guard<std::mutex> lk(c.state_mtx_);
+        c.conn_state_ = ConnectionState::Connected;
+        c.status_message_ = "Conectado";
+        c.BumpStateVersion();
+    });
+
+    // Relógio da call: anda de segundo em segundo com a janela na frente e atrás de um jogo
+    v.EntraNaCall(false);
+    v.NinguemFala();
+    s.Laco(500, false);
+    const int na_frente = s.Laco(2100, false), atras = s.Laco(2100, false, false);
+    confere(na_frente >= 4 && atras >= 2, "Relógio da call não pula segundo", "%d quadros em 2 s na frente, %d atrás do jogo", na_frente, atras);
+
+    // Janela escondida ou parada: quem acorda o laço é a mensagem do ClientCore
+    HWND espera = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    constexpr UINT kAcorda = WM_APP + 77;
+    c.SetUiWakeWindow(espera, kAcorda);
+    const auto acorda = [&](const char* nome, const std::function<void()>& muda) {
+        c.ClearUiWakePending();
+        MSG m;
+        while (PeekMessageW(&m, espera, kAcorda, kAcorda, PM_REMOVE)) {}
+        std::thread(muda).join();
+        confere(PeekMessageW(&m, espera, kAcorda, kAcorda, PM_REMOVE) != FALSE, nome);
+    };
+    acorda("Mensagem nova acorda o laço", [&] { chega(mensagem("oi")); });
+    acorda("Aviso sem conexão acorda o laço", [&] {
+        { std::lock_guard<std::mutex> lk(c.state_mtx_); c.pending_notifications_.clear(); }
+        c.SendAction({{"type", "teste"}});
+    });
+    acorda("Resposta do chamado acorda o laço", [&] {
+        c.HandleControlMessage({{"type", "call_ping_result"}, {"message", "Bia já está na call."}});
+    });
+    acorda("Mudo acorda o laço (dica da bandeja)", [&] { c.HotkeyToggleMute(); });
+    acorda("Ensurdecer acorda o laço (dica da bandeja)", [&] { c.HotkeyToggleDeafen(); });
+    c.SetUiWakeWindow(nullptr, 0);
+    DestroyWindow(espera);
     return falhas;
 }
 
@@ -1284,7 +1629,7 @@ int Mede(const std::string& filtro, int quadros) {
         UiVitrine::Medida m;
         if (!UiVitrine::Roda(alvo, c, 1.0f, quadros, &m, nullptr)) return 1;
         std::printf("%-20s %8.0f %8.0f %8.0f %8.1f %8.1f %8d %8d %8.2f  %s\n", c.nome, m.ui_us, m.ui_min_us, m.envio_us, m.allocs,
-                    m.alloc_kb, m.vertices, m.desenhos, m.camadas, m.quer_video ? "vídeo" : (m.quer_animar ? "animação" : "não"));
+                    m.alloc_kb, m.vertices, m.desenhos, m.camadas, m.quer_video ? "vídeo" : (m.quer_animar ? "animação" : (m.nao_sossega ? "NÃO SOSSEGA" : "não")));
         ultima = m;
     }
     std::printf("Atlas de fontes: %dx%d (%.1f MB na placa de vídeo), montado em %.0f ms\n", ultima.atlas_w, ultima.atlas_h,
