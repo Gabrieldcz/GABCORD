@@ -1102,11 +1102,25 @@ void AppUI::RenderUserProfilePopout(const ClientSnapshot& snap, const GuildInfo*
         if (is_self) {
             live_peer = BuildSelfPeerInfo(snap);
         } else if (profile_popout_peer_id_ != 0) {
-            for (const auto& p : snap.peers) {
-                if (p.id == profile_popout_peer_id_) {
-                    live_peer = p;
-                    break;
-                }
+            const PeerInfo* now = nullptr;
+            for (const auto& p : snap.peers) if (p.id == profile_popout_peer_id_) { now = &p; break; }
+            // Caiu e voltou com o cartão aberto: é outra conexão da mesma conta
+            if (!now && live_peer.account_id != 0) {
+                for (const auto& p : snap.peers) if (p.account_id == live_peer.account_id) { now = &p; break; }
+            }
+            if (now) {
+                live_peer = *now;
+                profile_popout_fallback_ = *now;
+                profile_popout_peer_id_ = now->id;
+            } else {
+                // A pessoa saiu: o cartão continua, como "Offline" e sem volume, assistir nem ações da call
+                live_peer.id = 0;
+                live_peer.online = false;
+                live_peer.voice_channel_id = 0;
+                live_peer.streaming = false;
+                live_peer.speaking = false;
+                live_peer.activity.clear();
+                live_peer.custom_status.clear();
             }
         }
 
