@@ -142,6 +142,24 @@ void TestConfigSaveWithBadUtf8() {
     std::filesystem::remove(f, ec);
 }
 
+void TestConfigLoadBrokenKeepsCopy() {
+    const std::filesystem::path f = std::filesystem::temp_directory_path() / "gabcord_nucleo_cfg_broken.json";
+    std::filesystem::path bad = f;
+    bad += ".corrompido";
+    std::error_code ec;
+    std::filesystem::remove(bad, ec);
+    {
+        std::ofstream o(f, std::ios::binary | std::ios::trunc);
+        o << R"({"username":"gab","session_token":"tok","recent_servers":[)"; // cortado no meio
+    }
+    ClientConfig c;
+    const bool ok = c.Load(f.string());
+    NCHECK(!ok && std::filesystem::exists(bad, ec) && std::filesystem::file_size(bad, ec) > 10,
+           "Config: client.json quebrado ganha uma cópia .corrompido antes de ser regravado");
+    std::filesystem::remove(f, ec);
+    std::filesystem::remove(bad, ec);
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -154,5 +172,6 @@ int RunNucleoTests() {
     TestConfigLoadWithNulls();
     TestSendFrameWithBadUtf8();
     TestConfigSaveWithBadUtf8();
+    TestConfigLoadBrokenKeepsCopy();
     return g_nuc_failures;
 }

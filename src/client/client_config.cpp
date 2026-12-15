@@ -4,6 +4,7 @@
 
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 
 namespace velox {
@@ -301,6 +302,16 @@ bool ClientConfig::Load(const std::string& path) {
         }
         return true;
     } catch (...) {
+        // Arquivo existe mas está quebrado (queda de energia no meio da gravação, edição à mão): o próximo
+        // Save vai regravar por cima com o padrão, então guarda uma cópia para dar para recuperar a sessão,
+        // os servidores salvos e as preferências
+        f.close();
+        std::error_code ec;
+        const std::filesystem::path src = PathFromUtf8(resolved);
+        std::filesystem::path bad = src;
+        bad += ".corrompido";
+        std::filesystem::copy_file(src, bad, std::filesystem::copy_options::overwrite_existing, ec);
+        AppendAppLog("[Config] client.json ilegível; cópia guardada em client.json.corrompido.");
         return false;
     }
 }
