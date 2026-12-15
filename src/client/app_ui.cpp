@@ -5155,6 +5155,25 @@ void AppUI::RenderFormattedChatText(const std::string& content_in, const GuildIn
                 const float px = S(5.5f);
                 const float py = S(1.0f);
                 ImVec2 tsz = f->CalcTextSizeA(sfs, FLT_MAX, 0.0f, seg.text.c_str());
+                if (seg.kind == SegKind::Code && tsz.x + px * 2.0f > line_avail_w) {
+                    // `código` maior que a linha: caixa da largura toda e alta o bastante para o texto quebrado
+                    // (antes a caixa tinha uma linha só e o resto do código escrevia por cima da linha de baixo)
+                    if (cur_x > line_start_x + 1.0f) {
+                        cur_x = line_start_x;
+                        cur_y += line_h;
+                    }
+                    const float inner_w = line_avail_w - px * 2.0f;
+                    const ImVec2 wsz = f->CalcTextSizeA(sfs, FLT_MAX, inner_w, seg.text.c_str());
+                    const ImVec2 c0(line_start_x, cur_y - py);
+                    const ImVec2 c1(line_start_x + line_avail_w, cur_y + wsz.y + py);
+                    dl->AddRectFilled(c0, c1, kColInputBg, S(5.0f));
+                    dl->AddRect(c0, c1, kColBorderElev, S(5.0f), 0, 1.0f);
+                    dl->AddText(f, sfs, ImVec2(line_start_x + px, cur_y), IM_COL32(198, 226, 255, 255),
+                                seg.text.c_str(), nullptr, inner_w);
+                    cur_y += std::max(0.0f, wsz.y + py * 2.0f + S(2.0f) - line_h);
+                    cur_x = right_lim; // o que vier depois começa na linha de baixo
+                    continue;
+                }
                 float pw = std::min(line_avail_w, tsz.x + px * 2.0f);
                 if (cur_x > line_start_x + 1.0f && cur_x + pw > right_lim) {
                     cur_x = line_start_x;
