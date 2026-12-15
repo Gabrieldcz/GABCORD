@@ -394,12 +394,94 @@ void AppUI::RenderPollMessage(const ChatMessage& m, uint64_t guild_id, uint64_t 
 // Comandos "/" e mensagem que não saiu
 // ============================================================================
 
-void AppUI::RenderSlashAutocomplete(ImVec2 input_min, float max_w) {
-    const std::vector<SlashCommandInfo> cmds = FilterSlashCommands(buf_chat_input_);
-    if (cmds.empty()) return;
+void AppUI::UpdateComposerSuggestions(const ClientSnapshot& snap, const GuildInfo* guild) {
+    composer_sugs_.clear();
+    composer_sug_enter_ = false;
+    const std::string text = buf_chat_input_;
+    size_t at = 0, end = 0;
+    std::string query;
+    if (guild && text.find('@') != std::string::npos &&
+        FindMentionQueryAt(text, static_cast<size_t>(std::max(0, composer_.cursor)), at, end)) {
+        query = text.substr(at, static_cast<size_t>(composer_.cursor) - at);
+        // Só gente deste servidor: antes apareciam pessoas de outros servidores, que nem veem a mensagem.
+        // Convidado (sem conta) não está na lista de membros, mas está na conversa.
+        std::unordered_set<uint64_t> members;
+        for (const auto& m : guild->members) members.insert(m.account_id);
+        std::vector<MentionCandidate> people;
+        for (const PeerInfo* p : MergeAccountPeers(snap.peers, snap.self_peer_id)) {
+            if (IsBotPeerId(p->id)) continue;
+            if (p->account_id != 0 && !members.empty() && members.count(p->account_id) == 0) continue;
+            // Invisível aparece como desconectado, igual à lista de membros
+            const bool hidden = p->id != snap.self_peer_id && p->presence == PresenceStatus::Invisible && p->voice_channel_id == 0;
+            people.push_back({!p->handle.empty() ? p->handle : p->username, p->username, !hidden});
+        }
+        for (const auto& m : guild->members) {
+            people.push_back({!m.handle.empty() ? m.handle : m.username, m.username, false});
+        }
+        for (auto& c : FilterMentions(people, query.substr(1), 7)) {
+            composer_sugs_.push_back({"@" + c.token, c.name.empty() ? c.token : c.name,
+                                      c.online ? "@" + c.token : "@" + c.token + " · offline", c.online});
+        }
+        if (std::string("@everyone").compare(0, query.size(), FoldSearchText(query)) == 0) {
+            composer_sugs_.push_back({"@everyone", "everyone", "avisa todo mundo do canal", true});
+        }
+        composer_sug_enter_ = query.size() > 1;
+    } else {
+        for (const auto& c : FilterSlashCommands(text)) composer_sugs_.push_back({c.name, c.usage, c.desc, true});
+        query = text;
+        at = 0;
+        composer_sug_enter_ = text.size() > 1;
+    }
+    // Já está escrito por inteiro: Enter envia
+    for (const auto& s : composer_sugs_) {
+        if (FoldSearchText(s.insert) == FoldSearchText(query)) composer_sug_enter_ = false;
+    }
+    if (composer_sugs_.empty()) {
+        composer_sug_closed_at_ = std::string::npos;
+    } else if (composer_sug_closed_at_ == at) {
+        composer_sugs_.clear();
+    } else {
+        composer_sug_closed_at_ = std::string::npos;
+    }
+    if (query != composer_sug_query_ || at != composer_sug_at_) {
+        composer_.list_sel = 0;
+        composer_.list_moved = false;
+        composer_sug_query_ = query;
+        composer_sug_at_ = at;
+    }
+    composer_.list_count = static_cast<int>(composer_sugs_.size());
+    composer_.list_sel = std::clamp(composer_.list_sel, 0, std::max(0, composer_.list_count - 1));
+}
+
+int AppUI::CompleteSuggestion(std::string& text, int cursor, int index) const {
+    if (index < 0 || index >= static_cast<int>(composer_sugs_.size())) return -1;
+    const std::string& ins = composer_sugs_[static_cast<size_t>(index)].insert;
+    size_t at = 0, end = text.size();
+    if (ins[0] == '@' && !FindMentionQueryAt(text, static_cast<size_t>(std::max(0, cursor)), at, end)) return -1;
+    const bool has_space = end < text.size() && (text[end] == ' ' || text[end] == '\n');
+    text = text.substr(0, at) + ins + (has_space ? "" : " ") + text.substr(end);
+    return static_cast<int>(at + ins.size() + 1);
+}
+
+void AppUI::AcceptSuggestion(int index) {
+    std::string text = buf_chat_input_;
+    const int at = CompleteSuggestion(text, composer_.cursor, index);
+    if (at >= 0 && text.size() < sizeof(buf_chat_input_)) {
+        SetComposerText(text);
+        composer_.cursor = composer_.set_cursor = at;
+    }
+    composer_sugs_.clear();
+    composer_.list_count = 0;
+    composer_.list_moved = false;
+    focus_chat_input_ = true;
+}
+
+float AppUI::RenderComposerSuggestions(ImVec2 input_min, float max_w) {
+    if (composer_sugs_.empty()) return 0.0f;
     const ui::Palette pal = ui::Pal();
-    const float row_h = S(38.0f);
-    const float pop_h = static_cast<float>(cmds.size()) * (row_h + S(2.0f)) + S(12.0f);
+    const bool two_lines = composer_sugs_[0].insert[0] == '/'; // comando: uso em cima, explicação embaixo
+    const float row_h = two_lines ? S(40.0f) : S(30.0f);
+    const float pop_h = static_cast<float>(composer_sugs_.size()) * row_h + S(12.0f);
     const float pop_w = std::min(S(420.0f), std::max(S(240.0f), max_w));
     ImGui::SetNextWindowPos(ImVec2(input_min.x, input_min.y - pop_h - S(6.0f)), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(pop_w, pop_h), ImGuiCond_Always);
@@ -407,27 +489,53 @@ void AppUI::RenderSlashAutocomplete(ImVec2 input_min, float max_w) {
     ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(pal.border_elev));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, S(9.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(6.0f), S(6.0f)));
-    if (ImGui::Begin("##SlashAuto", nullptr,
+    int clicked = -1;
+    if (ImGui::Begin("##ComposerSug", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
-                         ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar)) {
-        for (size_t i = 0; i < cmds.size(); ++i) {
+                         ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
+                         ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNav)) {
+        ImDrawList* d = ImGui::GetWindowDrawList();
+        const ImGuiIO& io = ImGui::GetIO();
+        const bool mouse_moved = io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f;
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+        for (size_t i = 0; i < composer_sugs_.size(); ++i) {
+            const ComposerSuggestion& s = composer_sugs_[i];
             ImGui::PushID(static_cast<int>(i));
             const ImVec2 p = ImGui::GetCursorScreenPos();
-            if (ImGui::Selectable("##sc", false, 0, ImVec2(0, row_h))) {
-                SetComposerText(std::string(cmds[i].name) + " ");
-                focus_chat_input_ = true;
+            const float rw = ImGui::GetContentRegionAvail().x;
+            if (ImGui::InvisibleButton("##s", ImVec2(rw, row_h))) clicked = static_cast<int>(i);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                if (mouse_moved) composer_.list_sel = static_cast<int>(i); // mouse parado não briga com as setas
             }
-            ImDrawList* d = ImGui::GetWindowDrawList();
-            d->AddText(ImVec2(p.x + S(6.0f), p.y + S(2.0f)), pal.text_primary, cmds[i].usage);
-            if (font_small_) ImGui::PushFont(font_small_);
-            d->AddText(ImVec2(p.x + S(6.0f), p.y + S(20.0f)), pal.text_muted, cmds[i].desc);
-            if (font_small_) ImGui::PopFont();
+            if (composer_.list_sel == static_cast<int>(i)) {
+                d->AddRectFilled(p, ImVec2(p.x + rw, p.y + row_h), pal.hover_row, S(6.0f));
+            }
+            const float x = p.x + S(8.0f);
+            const ImU32 col = s.online ? pal.text_primary : pal.text_muted;
+            if (two_lines) {
+                d->AddText(ImVec2(x, p.y + S(3.0f)), col, s.title.c_str());
+                if (font_small_) ImGui::PushFont(font_small_);
+                d->AddText(ImVec2(x, p.y + S(21.0f)), pal.text_muted, s.detail.c_str());
+                if (font_small_) ImGui::PopFont();
+            } else {
+                const std::string t = TruncateToWidth(s.title, rw * 0.6f);
+                const float tw = ImGui::CalcTextSize(t.c_str()).x;
+                d->AddText(ImVec2(x, p.y + (row_h - ImGui::GetTextLineHeight()) * 0.5f), col, t.c_str());
+                if (font_small_) ImGui::PushFont(font_small_);
+                const std::string sub = TruncateToWidth(s.detail, rw - tw - S(24.0f));
+                d->AddText(ImVec2(x + tw + S(8.0f), p.y + (row_h - ImGui::GetTextLineHeight()) * 0.5f), pal.text_muted, sub.c_str());
+                if (font_small_) ImGui::PopFont();
+            }
             ImGui::PopID();
         }
+        ImGui::PopStyleVar();
     }
     ImGui::End();
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
+    if (clicked >= 0) AcceptSuggestion(clicked);
+    return pop_h + S(6.0f);
 }
 
 void AppUI::RenderUnsentBanner(ImVec2 input_min, float max_w) {
@@ -506,6 +614,11 @@ void AppUI::HandleExtraShortcuts(const ClientSnapshot& snap) {
             }
             break;
         }
+    }
+    // Esc com a lista de @menção ou /comando aberta: fecha só a lista, o texto fica
+    if (!composer_sugs_.empty() && composer_.active && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        composer_sug_closed_at_ = composer_sug_at_;
+        return;
     }
     // Esc com a busca aberta: fecha a busca (uma coisa de cada vez: não mexe numa janela por cima, não cancela a
     // edição e não marca o canal como lido). Respondendo com o foco no campo, o primeiro Esc cancela a resposta.

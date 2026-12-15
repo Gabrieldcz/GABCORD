@@ -341,26 +341,6 @@ void PushId64(uint64_t v) {
     ImGui::PushID(b, b + sizeof(v));
 }
 
-// Tab no campo de mensagem: completa o @nome (1ª opção da lista aberta) ou o /comando. Só com o cursor no fim.
-int ComposerTabCompletion(ImGuiInputTextCallbackData* d, const std::string* mention_tok) {
-    if (d->CursorPos != d->BufTextLen) return 0;
-    const std::string txt(d->Buf, static_cast<size_t>(d->BufTextLen));
-    size_t at = 0;
-    if (mention_tok && !mention_tok->empty() && FindTrailingMentionQuery(txt, at)) {
-        const std::string ins = "@" + *mention_tok + " ";
-        d->DeleteChars(static_cast<int>(at), d->BufTextLen - static_cast<int>(at));
-        d->InsertChars(static_cast<int>(at), ins.c_str());
-        return 0;
-    }
-    const auto cmds = FilterSlashCommands(txt);
-    if (!cmds.empty()) {
-        const std::string ins = std::string(cmds[0].name) + " ";
-        d->DeleteChars(0, d->BufTextLen);
-        d->InsertChars(0, ins.c_str());
-    }
-    return 0;
-}
-
 } // namespace
 
 namespace ui {
@@ -7232,7 +7212,14 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                            : ("Conversar em #" + active_text_ch->name);
     // Enter envia; Shift+Enter quebra a linha. Texto comprido quebra sozinho na borda e o campo cresce
     if (!composer_.on_tab) {
-        composer_.on_tab = [this](ImGuiInputTextCallbackData* d) { ComposerTabCompletion(d, &mention_tab_tok_); };
+        composer_.on_tab = [this](ImGuiInputTextCallbackData* d) { // Tab completa com a opção marcada da lista
+            std::string txt(d->Buf, static_cast<size_t>(d->BufTextLen));
+            const int at = CompleteSuggestion(txt, d->CursorPos, composer_.list_sel);
+            if (at < 0 || txt.size() + 1 > static_cast<size_t>(d->BufSize)) return;
+            d->DeleteChars(0, d->BufTextLen);
+            d->InsertChars(0, txt.c_str());
+            d->CursorPos = d->SelectionStart = d->SelectionEnd = at;
+        };
     }
     const float input_h = btn_sz + static_cast<float>(composer_extra_lines) * ImGui::GetTextLineHeight();
     ImGui::SetCursorPosY(std::round((composer_h - input_h) * 0.5f));
@@ -7267,10 +7254,17 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             }
         }
     }
-    RenderSlashAutocomplete(input_min, w - S(48.0f));
-    RenderUnsentBanner(input_min, w - S(48.0f));
     DrawItemFocusBorder(S(10.0f));
     ImGui::PopStyleVar();
+    // Lista de @menção ou /comando. Enter com ela aberta completa em vez de enviar, menos quando o que está escrito
+    // já é a opção inteira (aí não há o que completar) ou quando é só um @ solto
+    UpdateComposerSuggestions(snap, active_guild);
+    if (submitted && !composer_sugs_.empty() && (composer_.list_moved || composer_sug_enter_)) {
+        AcceptSuggestion(composer_.list_sel);
+        submitted = false;
+    }
+    const float sug_h = RenderComposerSuggestions(input_min, w - S(48.0f));
+    RenderUnsentBanner(ImVec2(input_min.x, input_min.y - sug_h), w - S(48.0f));
 
     // Contador de caracteres ao vivo dentro do campo de mensagem ao se aproximar do limite de 2000
     const size_t char_len = std::strlen(buf_chat_input_);
@@ -7288,81 +7282,6 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
 
     if (input_edited && buf_chat_input_[0] != '\0') {
         core_->SendTypingIndicator(active_guild->id, active_text_ch->id);
-    }
-
-    // Popover flutuante de autocompletar @menção acima do campo de mensagem
-    {
-        mention_tab_tok_.clear();
-        std::string cur_txt(buf_chat_input_);
-        size_t at_pos = 0;
-        // Também depois de Shift+Enter (antes só abria com espaço antes do @)
-        if (FindTrailingMentionQuery(cur_txt, at_pos)) {
-            std::string q = cur_txt.substr(at_pos + 1);
-            std::string qlow = q;
-            for (char& c : qlow) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-
-            struct MentionOpt { std::string insert_tok; std::string display; bool online; };
-            std::vector<MentionOpt> opts;
-            if (qlow.empty() || std::string("everyone").find(qlow) != std::string::npos) {
-                opts.push_back({"everyone", "@everyone — Notificar todos no canal", true});
-            }
-            std::unordered_set<std::string> seen_tok;
-            for (const auto& p : snap.peers) {
-                std::string tok = !p.handle.empty() ? p.handle : p.username;
-                std::string tl = tok;
-                std::string ul = p.username;
-                for (char& c : tl) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                for (char& c : ul) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                if (qlow.empty() || tl.find(qlow) != std::string::npos || ul.find(qlow) != std::string::npos) {
-                    if (seen_tok.insert(tl).second) {
-                        opts.push_back({tok, p.username + " (@" + tok + ")", true});
-                    }
-                }
-            }
-            for (const auto& m : active_guild->members) {
-                std::string tok = !m.handle.empty() ? m.handle : m.username;
-                std::string tl = tok;
-                std::string ul = m.username;
-                for (char& c : tl) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                for (char& c : ul) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                if (qlow.empty() || tl.find(qlow) != std::string::npos || ul.find(qlow) != std::string::npos) {
-                    if (seen_tok.insert(tl).second) {
-                        opts.push_back({tok, m.username + " (@" + tok + ") — offline", false});
-                    }
-                }
-            }
-            if (!opts.empty()) {
-                if (opts.size() > 6) opts.resize(6);
-                mention_tab_tok_ = opts[0].insert_tok; // Tab completa com a primeira da lista
-                const float pop_h = static_cast<float>(opts.size()) * S(28.0f) + S(12.0f);
-                const float pop_w = std::min(S(320.0f), std::max(S(210.0f), w - S(48.0f)));
-                ImGui::SetNextWindowPos(ImVec2(input_min.x, input_min.y - pop_h - S(6.0f)), ImGuiCond_Always);
-                ImGui::SetNextWindowSize(ImVec2(pop_w, pop_h), ImGuiCond_Always);
-                ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::ColorConvertU32ToFloat4(kColCardBg));
-                ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(kColBorderElev));
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, S(9.0f));
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(6.0f), S(6.0f)));
-                if (ImGui::Begin("##MentionAuto", nullptr,
-                                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
-                                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
-                                     ImGuiWindowFlags_NoScrollbar)) {
-                    for (size_t oi = 0; oi < opts.size(); ++oi) {
-                        ImGui::PushID(static_cast<int>(oi));
-                        if (!opts[oi].online) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kColTextMuted));
-                        if (ImGui::Selectable(opts[oi].display.c_str(), false, 0, ImVec2(0, S(24.0f)))) {
-                            std::string replaced = cur_txt.substr(0, at_pos) + "@" + opts[oi].insert_tok + " ";
-                            SetComposerText(replaced);
-                            focus_chat_input_ = true;
-                        }
-                        if (!opts[oi].online) ImGui::PopStyleColor();
-                        ImGui::PopID();
-                    }
-                }
-                ImGui::End();
-                ImGui::PopStyleVar(2);
-                ImGui::PopStyleColor(2);
-            }
-        }
     }
 
     ImGui::SameLine(0, S(6.0f));

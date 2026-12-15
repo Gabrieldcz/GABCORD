@@ -351,7 +351,22 @@ private:
     int new_channel_type_ = 0;
 
     char buf_chat_input_[2048]{};
-    std::string mention_tab_tok_;   // 1ª opção da lista de @menção aberta (Tab completa com ela)
+    // Lista aberta por cima do campo: @menção ou /comando
+    struct ComposerSuggestion {
+        std::string insert; // "@gab" ou "/play"
+        std::string title;
+        std::string detail;
+        bool online = true;
+    };
+    std::vector<ComposerSuggestion> composer_sugs_;
+    std::string composer_sug_query_;      // o que foi digitado (mudou = volta para a primeira opção)
+    size_t composer_sug_at_ = 0;          // onde começa o que vai ser trocado
+    size_t composer_sug_closed_at_ = std::string::npos; // fechada com Esc: não abre de novo neste mesmo @ ou /
+    bool composer_sug_enter_ = false;     // Enter completa em vez de enviar
+    void UpdateComposerSuggestions(const ClientSnapshot& snap, const GuildInfo* guild);
+    float RenderComposerSuggestions(ImVec2 input_min, float max_w); // devolve a altura ocupada
+    int CompleteSuggestion(std::string& text, int cursor, int index) const; // nova posição do cursor (-1 = nada a fazer)
+    void AcceptSuggestion(int index);
     WrappedInputState composer_;    // campo de mensagem
     WrappedInputState edit_input_;  // campo de editar mensagem
     bool composer_popup_inserted_ = false; // entrou emoji pelo popover: ao fechar, o foco volta para o campo
@@ -420,7 +435,6 @@ private:
     // Enquete: votos e resultado ao vivo no lugar do texto "/enquete ..."
     void RenderPollMessage(const ChatMessage& m, uint64_t guild_id, uint64_t channel_id, const ClientSnapshot& snap, float width);
     // Lista de comandos "/" acima do campo de mensagem
-    void RenderSlashAutocomplete(ImVec2 input_min, float max_w);
     // Aviso de mensagem que não saiu, com "Tentar de novo"
     void RenderUnsentBanner(ImVec2 input_min, float max_w);
     // Atalhos novos: Ctrl+= / Ctrl+- / Ctrl+0 (zoom), Alt+setas (canal), Esc (marca como lido)
