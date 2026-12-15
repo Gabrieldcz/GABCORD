@@ -6,6 +6,7 @@
 
 #include "client/ui_icons.hpp"
 #include "common/net_socket.hpp"
+#include "area_separada.hpp"
 
 #include <imgui_internal.h>
 #include <nlohmann/json.hpp>
@@ -33,6 +34,7 @@ struct ItemVisto {
     }
 };
 
+HWINSTA g_area_do_teste = nullptr; // a área de transferência separada (nula = o Windows não deixou)
 std::vector<ItemVisto> g_itens; // os do quadro atual
 std::set<std::string> g_erros_imgui; // uso errado do ImGui que ele mesmo denuncia (opção inválida, Begin sem End...)
 int g_falhas_ui = 0;
@@ -341,6 +343,41 @@ int UiVitrine::TestaInteracao(Alvo& a) {
         UCHECK(s.Ui().buf_chat_input_[0] == '\0', "Chat: o campo fica vazio depois de enviar");
         s.Digita("a@b_c");
         UCHECK(std::string(s.Ui().buf_chat_input_) == "a@b_c", "Chat: continua digitando sem clicar de novo, com @ e _");
+    }
+
+    // Ctrl+C na conversa, com a cópia de verdade do app, numa área de transferência só do teste
+    if (GetProcessWindowStation() == g_area_do_teste) {
+        Sessao s(a, Cena{"chat", logado, nullptr});
+        ImGui::GetPlatformIO().Platform_SetClipboardTextFn = [](ImGuiContext*, const char* t) { CopyTextToClipboard(nullptr, t ? t : ""); };
+        const auto marca = [&](ImVec2 de, ImVec2 ate) {
+            s.VaiPara(de);
+            ImGui::GetIO().AddMouseButtonEvent(0, true);
+            s.Quadros(2);
+            s.VaiPara(ate);
+            ImGui::GetIO().AddMouseButtonEvent(0, false);
+            s.Quadros(3);
+        };
+        CopyTextToClipboard(nullptr, "antes");
+        s.Tecla(ImGuiKey_C, ImGuiMod_Ctrl);
+        UCHECK(ClipboardText() == "antes", "Chat: Ctrl+C sem nada marcado não mexe no que já estava copiado");
+        // Logo abaixo do nome da última mensagem com texto na tela
+        for (size_t i = g_itens.size(); i-- > 0 && s.Ui().text_sel_.empty();) {
+            const ItemVisto it = g_itens[i];
+            if (it.nome != "##chat_name" || !it.NaTela()) continue;
+            marca(ImVec2(it.area.Min.x + 1.0f, it.area.Max.y + 12.0f), ImVec2(it.area.Min.x + 400.0f, it.area.Max.y + 12.0f));
+        }
+        const std::string marcado = s.Ui().text_sel_;
+        s.Tecla(ImGuiKey_C, ImGuiMod_Ctrl);
+        UCHECK(marcado.size() > 3 && ClipboardText() == marcado, "Chat: Ctrl+C copia o trecho marcado na conversa");
+
+        // Cursor no campo, com texto marcado lá: o Ctrl+C é do campo
+        s.Clica("##msg_input");
+        s.Digita("rascunho");
+        s.Tecla(ImGuiKey_A, ImGuiMod_Ctrl);
+        s.Tecla(ImGuiKey_C, ImGuiMod_Ctrl);
+        UCHECK(ClipboardText() == "rascunho", "Chat: com texto marcado no campo, Ctrl+C copia o do campo");
+    } else {
+        std::printf("  (Ctrl+C na conversa: o Windows não deixou abrir uma área separada; teste pulado)\n");
     }
 
     // Na menor janela o nome comprido passa por baixo da barra de "Reagir/Responder"
@@ -785,6 +822,7 @@ int UiVitrine::VarreCenas(Alvo& a) {
                                       "Criar / at", "Atualizar agora", "Adicionar som", "official", "Windows", "Debug##", "GabcordRoot"}) {
                     if (it.nome.find(x) != std::string::npos) perigoso = true;
                 }
+                if (!g_area_do_teste && it.nome.find("Copiar") != std::string::npos) perigoso = true;
                 if (perigoso) continue;
                 alvo = &it;
                 break;
@@ -837,6 +875,8 @@ int RunInterfaceTests(bool so_rapidos) {
         std::fprintf(stderr, "  [FAIL] Interface: sem D3D11 para desenhar\n");
         return 1;
     }
+    const PrivateClipboard area; // os cliques em "Copiar" (texto e foto) não encostam no que a pessoa tiver copiado
+    g_area_do_teste = area.ok ? area.mine : nullptr;
     const SemJanelasDoWindows sem_janelas;
     std::vector<std::string> escolhidos;
     const bool escolheu = OpenAnyFilesDialog(nullptr, escolhidos);
