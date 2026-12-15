@@ -57,6 +57,7 @@ double ControlMessageCost(const std::string& type) {
 
 constexpr uint64_t kMaxUploadBytes = 100ULL * 1024ULL * 1024ULL;     // anexo: até 100 MB por arquivo
 constexpr uint64_t kUploadDiskReserve = 1024ULL * 1024ULL * 1024ULL; // sempre sobra 1 GB livre no disco
+constexpr size_t kMergeFramesUpTo = 16u * 1024u; // quadros de controle na fila são juntados até este tamanho
 constexpr uint32_t kStateSyncMinGapMs = 150; // intervalo mínimo entre dois state_sync para todos
 constexpr uint32_t kBackupEveryMs = 10u * 60u * 1000u; // cópia .bak do último estado bom a cada 10 min
 
@@ -1937,6 +1938,7 @@ static bool SendInPieces(TcpSocket& sock, const void* data, size_t len) {
 void VeloxServer::SessionWriterLoop(std::shared_ptr<ClientSession> session) {
     for (;;) {
         std::shared_ptr<const std::string> frame;
+        std::string merged; // quadros pequenos seguidos saem juntos: um registro TLS e um send em vez de um por quadro
         {
             std::unique_lock<std::mutex> lk(session->out_mtx);
             session->out_cv.wait(lk, [&] { return session->out_stop || !session->out_q.empty(); });
@@ -1944,12 +1946,20 @@ void VeloxServer::SessionWriterLoop(std::shared_ptr<ClientSession> session) {
             frame = std::move(session->out_q.front());
             session->out_q.pop_front();
             session->out_bytes -= frame->size();
+            while (!session->out_q.empty() &&
+                   (merged.empty() ? frame->size() : merged.size()) + session->out_q.front()->size() <= kMergeFramesUpTo) {
+                if (merged.empty()) merged = *frame;
+                merged += *session->out_q.front();
+                session->out_bytes -= session->out_q.front()->size();
+                session->out_q.pop_front();
+            }
             session->out_busy = true;
         }
         bool ok;
         {
             std::lock_guard<std::mutex> slk(session->send_mtx);
-            ok = SendInPieces(session->tcp, frame->data(), frame->size());
+            const std::string& out = merged.empty() ? *frame : merged;
+            ok = SendInPieces(session->tcp, out.data(), out.size());
         }
         {
             std::lock_guard<std::mutex> lk(session->out_mtx);
