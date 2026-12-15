@@ -916,14 +916,15 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
                     float vol = core_->Audio().GetPeerVolume(peer.id) * 100.0f;
                     ImGui::SetNextItemWidth(inner_w);
                     float min_vol = peer.is_app_owner ? 25.0f : 0.0f;
+                    // Mesmo caminho do clique direito: guarda por conta, então vale depois de reconectar ou reabrir o app
                     if (ImGui::SliderFloat("##pop_vol", &vol, min_vol, 200.0f, "%.0f%%")) {
-                        core_->Audio().SetPeerVolume(peer.id, vol / 100.0f);
+                        core_->SetPeerVolumePersistent(peer.id, peer.account_id, vol / 100.0f);
                     }
 
                     if (!peer.is_app_owner) {
                         bool lmuted = core_->Audio().GetPeerLocalMute(peer.id);
                         if (ImGui::Checkbox("Silenciar para mim", &lmuted)) {
-                            core_->Audio().SetPeerLocalMute(peer.id, lmuted);
+                            core_->SetPeerMutePersistent(peer.id, peer.account_id, lmuted);
                         }
                     }
                 }
@@ -2408,10 +2409,12 @@ void AppUI::RenderToast(const ImGuiViewport* vp) {
 
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     if (font_semibold_) ImGui::PushFont(font_semibold_);
-    ImVec2 ts = ImGui::CalcTextSize(toast_text_.c_str());
     float pad_l = S(18.0f);
     float pad_r = S(16.0f);
     float pad_y = S(10.0f);
+    // Avisos longos (erros do servidor, nomes de arquivo grandes) quebram em linhas em vez de vazar da janela
+    const float max_text_w = std::max(S(160.0f), std::min(S(560.0f), vp->WorkSize.x - S(40.0f)) - pad_l - pad_r);
+    ImVec2 ts = ImGui::CalcTextSize(toast_text_.c_str(), nullptr, false, max_text_w);
     float bw = ts.x + pad_l + pad_r;
     float bh = ts.y + pad_y * 2.0f;
     ImVec2 b0(std::round(vp->WorkPos.x + (vp->WorkSize.x - bw) * 0.5f),
@@ -2422,8 +2425,8 @@ void AppUI::RenderToast(const ImGuiViewport* vp) {
     dl->AddRectFilled(b0, b1, WithAlpha(kColCardBg, static_cast<uint8_t>(alpha * 250.0f)), S(10.0f));
     dl->AddRectFilled(ImVec2(b0.x + S(3.0f), b0.y + S(6.0f)), ImVec2(b0.x + S(7.0f), b1.y - S(6.0f)), stripe, S(2.0f));
     dl->AddRect(b0, b1, WithAlpha(kColBorderElev, a255), S(10.0f), 0, 1.0f);
-    dl->AddText(ImVec2(b0.x + pad_l, b0.y + pad_y),
-                WithAlpha(kColTextPrimary, a255), toast_text_.c_str());
+    dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(b0.x + pad_l, b0.y + pad_y),
+                WithAlpha(kColTextPrimary, a255), toast_text_.c_str(), nullptr, max_text_w);
     if (font_semibold_) ImGui::PopFont();
 }
 
@@ -2511,11 +2514,16 @@ std::string AppUI::VirtualKeyName(int vk) {
     if (vk == VK_PRIOR) return "Page Up";
     if (vk == VK_NEXT) return "Page Down";
     if (vk == VK_CAPITAL) return "Caps Lock";
-    if (vk == VK_LCONTROL || vk == VK_CONTROL) return "Ctrl Esq";
+    // A captura de atalho pega primeiro o código genérico (VK_SHIFT etc.), que vale para os dois lados:
+    // chamar ele de "Esq" fazia quem escolheu o Shift direito achar que o atalho ficou errado
+    if (vk == VK_CONTROL) return "Ctrl";
+    if (vk == VK_SHIFT) return "Shift";
+    if (vk == VK_MENU) return "Alt";
+    if (vk == VK_LCONTROL) return "Ctrl Esq";
     if (vk == VK_RCONTROL) return "Ctrl Dir";
-    if (vk == VK_LSHIFT || vk == VK_SHIFT) return "Shift Esq";
+    if (vk == VK_LSHIFT) return "Shift Esq";
     if (vk == VK_RSHIFT) return "Shift Dir";
-    if (vk == VK_LMENU || vk == VK_MENU) return "Alt Esq";
+    if (vk == VK_LMENU) return "Alt Esq";
     if (vk == VK_RMENU) return "Alt Dir";
     if (vk == VK_PAUSE) return "Pause";
     if (vk == VK_SCROLL) return "Scroll Lock";
@@ -2538,6 +2546,48 @@ std::string AppUI::VirtualKeyName(int vk) {
     char hex[16];
     std::snprintf(hex, sizeof(hex), "0x%02X", vk);
     return hex;
+}
+
+bool AppUI::AssignHotkeyUnique(int& slot, int vk) {
+    auto& cfg = core_->Config();
+    int& ptt = cfg.audio.ptt_virtual_key;
+    // Com apertar para falar ligado, cada toque na tecla do rádio também alternaria o mudo/ensurdecer/sair da call
+    if (&slot != &ptt && cfg.audio.dsp.use_push_to_talk && vk == ptt) {
+        ShowToast(VirtualKeyName(vk) + " já é a tecla de apertar para falar. Escolha outra.", ToastKind::Error, 3200);
+        return false;
+    }
+    struct NamedSlot { int* vk; const char* name; };
+    NamedSlot others[3] = {
+        { &cfg.hotkey_mute_vk, "Silenciar microfone" },
+        { &cfg.hotkey_deafen_vk, "Ensurdecer áudio" },
+        { &cfg.hotkey_leave_call_vk, "Sair da call" },
+    };
+    std::string moved_from;
+    for (auto& o : others) {
+        if (o.vk != &slot && *o.vk == vk) {
+            *o.vk = 0;
+            moved_from = o.name;
+        }
+    }
+    // Som do soundboard na mesma tecla tocaria junto com o mudo/ensurdecer: o atalho do som sai
+    std::string sb_label;
+    for (const auto& h : core_->ExtrasSnapshot().sb_hotkeys) {
+        if (h.vk == vk) { sb_label = h.label; break; }
+    }
+    if (!sb_label.empty()) {
+        core_->UpdateExtras([vk](ExtrasConfig& e) {
+            e.sb_hotkeys.erase(std::remove_if(e.sb_hotkeys.begin(), e.sb_hotkeys.end(),
+                                              [vk](const SoundboardHotkey& h) { return h.vk == vk; }),
+                               e.sb_hotkeys.end());
+        });
+        moved_from = "som " + sb_label;
+    }
+    slot = vk;
+    if (!moved_from.empty()) {
+        ShowToast(VirtualKeyName(vk) + " saiu do atalho \"" + moved_from + "\": cada tecla faz uma coisa só.",
+                  ToastKind::Info, 3200);
+    }
+    return true;
 }
 
 std::string AppUI::FormatCallDuration(uint32_t elapsed_ms) {
@@ -2598,10 +2648,10 @@ void AppUI::RenderUpdateCard(const ClientSnapshot& snap, const ImGuiViewport* vp
                 ImGui::TextUnformatted(snap.update_error.empty() ? "Falha ao baixar a atualização." : snap.update_error.c_str());
                 ImGui::PopTextWrapPos();
                 ImGui::PopStyleColor();
-                ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(kColBlurple));
-                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IM_COL32(255, 255, 255, 255)));
+                // Estilo primário completo: só com a cor base, o botão ficava cinza ao passar o mouse
+                PushPrimaryBtnStyle();
                 if (ImGui::Button("Tentar de novo", ImVec2(S(150.0f), S(32.0f)))) core_->StartAppUpdate();
-                ImGui::PopStyleColor(2);
+                PopPrimaryBtnStyle();
                 ImGui::SameLine();
                 if (ImGui::Button("Baixar pelo site", ImVec2(S(140.0f), S(32.0f)))) {
                     OpenExternalUrl("https://github.com/Gabrieldcz/GABCORD/releases/latest");
@@ -2656,15 +2706,13 @@ void AppUI::RenderUpdateCard(const ClientSnapshot& snap, const ImGuiViewport* vp
             ImGui::ProgressBar(static_cast<float>(snap.update_progress) / 100.0f, ImVec2(-1.0f, S(22.0f)), lbl);
             ImGui::PopStyleColor();
         } else {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(kColBlurple));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::ColorConvertU32ToFloat4(WithAlpha(kColBlurple, 220)));
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IM_COL32(255, 255, 255, 255)));
+            PushPrimaryBtnStyle();
             ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, S(6.0f));
             if (ImGui::Button(snap.update_state == 3 ? "Tentar de novo" : "Atualizar agora", ImVec2(S(150.0f), S(32.0f)))) {
                 core_->StartAppUpdate();
             }
             ImGui::PopStyleVar();
-            ImGui::PopStyleColor(3);
+            PopPrimaryBtnStyle();
             ImGui::SameLine();
             if (snap.update_state == 3) {
                 if (ImGui::Button("Baixar pelo site", ImVec2(S(140.0f), S(32.0f)))) {
@@ -2888,6 +2936,15 @@ void AppUI::Render() {
     VideoTelemetry telem = core_->GetVideoTelemetry();
     EnsureValidSelections(snap);
     UpdateViewedChannel();
+
+    // A call acabou sem passar pelo botão de desligar (expulso, queda da conexão, entrou pelo celular):
+    // sai do palco vazio e da tela cheia em vez de deixar a barra de controles de uma call que não existe
+    if (last_active_voice_channel_id_ != 0 && snap.active_voice_channel_id == 0) {
+        viewing_voice_stage_ = false;
+        stream_theatre_mode_ = false;
+        camera_focus_active_ = false;
+    }
+    last_active_voice_channel_id_ = snap.active_voice_channel_id;
 
     // Atalhos de teclado globais práticos quando autenticado e sem nenhum campo de texto em foco
     if (snap.authenticated) {
@@ -7253,9 +7310,13 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                 ImGui::EndPopup();
             }
         } else if (!telem.stream_error.empty()) {
-            ImVec2 ts = ImGui::CalcTextSize(telem.stream_error.c_str());
-            ImGui::SetCursorPos(ImVec2(std::max(S(16.0f), (avail.x - ts.x) * 0.5f), (avail.y - ts.y) * 0.5f));
+            // Erro comprido (ex.: falha do decodificador com detalhe) quebra linha dentro do quadro em vez de vazar
+            const float wrap_w = std::max(S(120.0f), avail.x - S(32.0f));
+            ImVec2 ts = ImGui::CalcTextSize(telem.stream_error.c_str(), nullptr, false, wrap_w);
+            ImGui::SetCursorPos(ImVec2(std::max(S(16.0f), (avail.x - ts.x) * 0.5f), std::max(0.0f, (avail.y - ts.y) * 0.5f)));
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap_w);
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColRed), "%s", telem.stream_error.c_str());
+            ImGui::PopTextWrapPos();
         } else {
             const char* wait_s = snap.local_preview ? "Iniciando captura de tela..." : "Carregando transmissão...";
             const char* sub_s = "Aguardando primeiro quadro de vídeo";
@@ -7341,12 +7402,9 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                                   smuted ? kColLiveRed : kColCardBg,
                                   smuted ? kColRed : kColHoverRow,
                                   [this, smuted](ImDrawList* d, ImVec2 c, bool) {
-                                      icons::DrawSpeaker(d, c, S(18.0f), IM_COL32(255, 255, 255, 255));
-                                      if (smuted) {
-                                          d->AddLine(ImVec2(c.x - S(8.0f), c.y - S(8.0f)),
-                                                     ImVec2(c.x + S(8.0f), c.y + S(8.0f)),
-                                                     IM_COL32(255, 255, 255, 255), 2.2f);
-                                      }
+                                      // Mesmo risco recortado do mic/fone mutado (o traço fixo de 2,2 px ficava fino com zoom alto
+                                      // e, branco sobre o fundo vermelho, mal aparecia)
+                                      icons::DrawSpeaker(d, c, S(18.0f), IM_COL32(255, 255, 255, 255), smuted);
                                   }, smuted ? "Ativar som da tela" : "Silenciar som da tela", S(9.0f), kColBorderElev)) {
                 if (smuted) {
                     stream_audio_muted_ = false;
@@ -7528,10 +7586,15 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
     int used_cols = std::min(cols, static_cast<int>(vpeers.size()));
     float row_w = used_cols > 0 ? (used_cols * card_w + (used_cols - 1) * gap) : 0.0f;
     float start_x = std::max(S(20.0f), std::round((avail_w - row_w) * 0.5f));
-    float start_y = showing_video ? S(10.0f) : std::max(S(28.0f), std::round((cards_h - card_h) * 0.42f));
+    // Centraliza o bloco inteiro de cards (todas as linhas), não só a primeira: com muita gente na call
+    // a segunda linha saía cortada embaixo da barra de controles
+    const int grid_rows = used_cols > 0 ? (static_cast<int>(vpeers.size()) + used_cols - 1) / used_cols : 0;
+    const float grid_h = grid_rows > 0 ? (grid_rows * card_h + (grid_rows - 1) * gap) : card_h;
+    float start_y = showing_video ? S(10.0f) : std::max(S(28.0f), std::round((cards_h - grid_h) * 0.42f));
 
     ImGui::SetCursorPos(ImVec2(start_x, start_y));
     int col = 0;
+    int grid_row = 0;
     const uint32_t now_ms_stage = NowSteadyMs();
 
     for (const PeerInfo* peer : vpeers) {
@@ -7697,7 +7760,17 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
         ImGui::PopStyleColor(2);
         ImGui::PopID();
 
-        if (++col >= cols) { col = 0; ImGui::SetCursorPosX(start_x); }
+        if (++col >= cols) {
+            // Linha nova com o mesmo respiro da distância entre colunas (antes colava com só 8 px)
+            col = 0;
+            ++grid_row;
+            // Última linha incompleta fica centralizada (5 pessoas em 3 colunas: os 2 de baixo no meio)
+            const int left = static_cast<int>(vpeers.size()) - grid_row * used_cols;
+            const int in_row = std::clamp(left, 1, used_cols);
+            const float this_row_w = in_row * card_w + (in_row - 1) * gap;
+            const float row_x = std::max(S(20.0f), std::round((avail_w - this_row_w) * 0.5f));
+            ImGui::SetCursorPos(ImVec2(row_x, start_y + grid_row * (card_h + gap)));
+        }
     }
 
     ImGui::EndChild();
@@ -8975,6 +9048,11 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             ImVec2 rp = ImGui::GetCursorScreenPos();
             ImVec2 rsz(nav_w - S(20.0f), S(40.0f));
             if (ImGui::InvisibleButton("##cfg_nav_row", rsz)) {
+                if (settings_section_ != i) {
+                    // Gravação de atalho só roda na própria aba: trocar de aba no meio deixava a gravação presa
+                    // (ESC não fechava mais as configurações e a primeira tecla na volta virava o atalho)
+                    capturing_ptt_key_ = capturing_mute_key_ = capturing_deafen_key_ = capturing_leave_key_ = false;
+                }
                 settings_section_ = i;
             }
             bool hov = ImGui::IsItemHovered();
@@ -9148,8 +9226,10 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             dl->AddRect(bp, ImVec2(bp.x + bw, bp.y + bh), kColInputBorder, S(8.0f), 0, 1.0f);
         }
         if (!acfg.dsp.use_push_to_talk) {
-            dl->AddLine(ImVec2(bp.x + bw * tnorm, bp.y - 2.0f), ImVec2(bp.x + bw * tnorm, bp.y + bh + 2.0f),
-                        IM_COL32(255, 255, 255, 240), 2.2f);
+            // Marca do limiar de voz: espessura e sobra acompanham a escala (em 150% sumia de tão fina)
+            const float over = S(2.0f);
+            dl->AddLine(ImVec2(bp.x + bw * tnorm, bp.y - over), ImVec2(bp.x + bw * tnorm, bp.y + bh + over),
+                        IM_COL32(255, 255, 255, 240), std::max(2.0f, S(2.2f)));
         }
         ImGui::Dummy(ImVec2(bw, bh + S(8.0f)));
 
@@ -9216,7 +9296,8 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
                     for (int vk = 0x04; vk <= 0xFE; ++vk) {
                         if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_ESCAPE) continue;
                         if (GetAsyncKeyState(vk) & 0x8000) {
-                            acfg.ptt_virtual_key = vk; capturing_ptt_key_ = false; changed = true; break;
+                            AssignHotkeyUnique(acfg.ptt_virtual_key, vk);
+                            capturing_ptt_key_ = false; changed = true; break;
                         }
                     }
                 }
@@ -9464,6 +9545,12 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         ImGui::Dummy(ImVec2(0, S(6.0f)));
         PushSuccessBtnStyle();
         if (ImGui::Button("Salvar alterações", ImVec2(-1, S(38.0f))) || enter_nick || enter_status) {
+            // Apelido só com espaços virava um nome invisível na lista e na call; espaços nas pontas também saem
+            std::string nick = buf_username_;
+            const size_t nb = nick.find_first_not_of(" \t");
+            nick = (nb == std::string::npos) ? std::string() : nick.substr(nb, nick.find_last_not_of(" \t") - nb + 1);
+            if (nick.empty()) nick = cfg.username;
+            std::snprintf(buf_username_, sizeof(buf_username_), "%s", nick.c_str());
             core_->UpdateProfile(buf_username_, cfg.accent_color, cfg.banner_color, buf_custom_status_, buf_bio_);
             ShowToast("Perfil salvo!", ToastKind::Success, 2400);
         }
@@ -9668,9 +9755,9 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
                 for (int vk = 0x04; vk <= 0xFE; ++vk) {
                     if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_ESCAPE) continue;
                     if (GetAsyncKeyState(vk) & 0x8000) {
-                        if (capturing_mute_key_) { core_->Config().hotkey_mute_vk = vk; capturing_mute_key_ = false; }
-                        if (capturing_deafen_key_) { core_->Config().hotkey_deafen_vk = vk; capturing_deafen_key_ = false; }
-                        if (capturing_leave_key_) { core_->Config().hotkey_leave_call_vk = vk; capturing_leave_key_ = false; }
+                        if (capturing_mute_key_) { AssignHotkeyUnique(core_->Config().hotkey_mute_vk, vk); capturing_mute_key_ = false; }
+                        if (capturing_deafen_key_) { AssignHotkeyUnique(core_->Config().hotkey_deafen_vk, vk); capturing_deafen_key_ = false; }
+                        if (capturing_leave_key_) { AssignHotkeyUnique(core_->Config().hotkey_leave_call_vk, vk); capturing_leave_key_ = false; }
                         core_->SaveConfig();
                         break;
                     }
@@ -9835,23 +9922,28 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             ImGui::PopStyleColor(2);
         }
 
-        // Seletor de zoom da escala da interface (90%, 100%, 110%, 120%)
+        // Seletor de zoom da escala da interface (90% a 150%, os mesmos passos do Ctrl+= / Ctrl+-)
         ImGui::Dummy(ImVec2(0, S(12.0f)));
         if (font_small_) ImGui::PushFont(font_small_);
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "ESCALA DA INTERFACE (TEXTOS E BOTÕES)");
         if (font_small_) ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, S(4.0f)));
         {
-            const float scales[4] = { 0.90f, 1.00f, 1.10f, 1.20f };
-            const char* slbls[4] = { "90%", "100%", "110%", "120%" };
-            const char* stips[4] = { "Compacto — mais conteúdo na tela", "Padrão equilibrado",
-                                     "Grande — leitura confortável", "Extra grande — máxima legibilidade" };
+            // O Ctrl+= vai até 150%: com só 4 botões (até 120%) nenhum ficava marcado e não dava para voltar
+            // a 130-150% pelas configurações
+            constexpr int kScaleCount = 7;
+            const float scales[kScaleCount] = { 0.90f, 1.00f, 1.10f, 1.20f, 1.30f, 1.40f, 1.50f };
+            const char* slbls[kScaleCount] = { "90%", "100%", "110%", "120%", "130%", "140%", "150%" };
+            const char* stips[kScaleCount] = { "Compacto — mais conteúdo na tela", "Padrão equilibrado",
+                                               "Grande — leitura confortável", "Extra grande — máxima legibilidade",
+                                               "Para telas 4K ou de longe", "Para telas 4K ou de longe",
+                                               "Máximo — telas 4K grandes" };
             const float aw = ImGui::GetContentRegionAvail().x;
-            const float gap = S(8.0f);
-            const float pw = std::floor((aw - gap * 3.0f) * 0.25f);
-            for (int si = 0; si < 4; ++si) {
+            const float gap = S(6.0f);
+            const float pw = std::floor((aw - gap * (kScaleCount - 1)) / kScaleCount);
+            for (int si = 0; si < kScaleCount; ++si) {
                 if (si > 0) ImGui::SameLine(0, gap);
-                const float item_w = (si == 3) ? (aw - (pw + gap) * 3.0f) : pw;
+                const float item_w = (si == kScaleCount - 1) ? (aw - (pw + gap) * (kScaleCount - 1)) : pw;
                 bool sel = (std::fabs(cfg.ui_scale - scales[si]) < 0.03f);
                 if (sel) PushPrimaryBtnStyle();
                 if (sel && font_semibold_) ImGui::PushFont(font_semibold_);
@@ -10707,10 +10799,14 @@ bool AppUI::RenderCameraFocus(const ClientSnapshot& snap) {
         return false;
     }
     const bool is_self = (camera_focus_key_ == ClientCore::kLocalCameraKey);
-    std::string name = "Você";
+    // Antes começava em "Você" para todo mundo: câmera de alguém sem nome (ou ainda fora da lista) aparecia como sua
+    std::string name = is_self ? "Você" : "Participante";
     if (!is_self) {
         for (const auto& p : snap.peers) {
-            if (p.id == camera_focus_key_) { name = p.username; break; }
+            if (p.id == camera_focus_key_) {
+                if (!p.username.empty()) name = p.username;
+                break;
+            }
         }
     }
 
@@ -10739,6 +10835,7 @@ bool AppUI::RenderCameraFocus(const ClientSnapshot& snap) {
     dl->AddRect(p0, p1, kColBorderElev, S(14.0f), 0, 1.0f);
 
     if (font_semibold_) ImGui::PushFont(font_semibold_);
+    name = TruncateToWidth(name, std::max(S(40.0f), dw - S(48.0f))); // nome comprido não passa da borda do vídeo
     const ImVec2 ns = ImGui::CalcTextSize(name.c_str());
     const ImVec2 n0(p0.x + S(14.0f), p1.y - ns.y - S(24.0f));
     const ImVec2 n1(n0.x + ns.x + S(20.0f), n0.y + ns.y + S(10.0f));

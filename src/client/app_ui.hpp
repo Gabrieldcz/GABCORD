@@ -141,6 +141,8 @@ private:
     static int64_t LocalDayKey(int64_t epoch_ms);
     static std::string FoldSearchText(const std::string& utf8);
     static std::string VirtualKeyName(int vk);
+    // Grava a tecla num atalho global sem deixar duas ações na mesma tecla (devolve false se recusou)
+    bool AssignHotkeyUnique(int& slot, int vk);
 
     HWND hwnd_ = nullptr;
     ID3D11Device* device_ = nullptr;
@@ -174,6 +176,7 @@ private:
 
     // Soundboard
     bool sb_panel_open_ = false;
+    uint32_t sb_panel_closed_ms_ = 0; // quando o painel fechou (o clique fora que fecha não pode reabrir pelo botão)
     bool sb_add_mode_ = false;
     // Gravando o atalho global de um som do soundboard
     std::string sb_capture_key_;
@@ -185,6 +188,7 @@ private:
     char sb_add_name_[64] = {};
     int sb_add_emoji_ = 0;
     std::string sb_add_error_;
+    bool sb_add_sending_ = false; // envio do som em andamento (trava o botão contra envio duplicado)
 
     uint64_t selected_guild_id_ = 0;
     uint64_t selected_text_channel_id_ = 0;
@@ -199,6 +203,7 @@ private:
     bool wants_high_fps_ = false;
     bool wants_active_anim_ = false;
     uint32_t last_rendered_stream_key_ = 0;
+    uint64_t last_active_voice_channel_id_ = 0; // detecta a saída da call por fora (expulso, queda, outro aparelho)
     uint32_t last_audio_topo_ver_ = 0;
 
     // Categorias recolhíveis da barra lateral
