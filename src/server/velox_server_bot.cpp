@@ -690,7 +690,9 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
 
         // Ainda carregando (yt-dlp) ou buffer vazio por um instante
         if (speaking && Clock::now() - last_sent > milliseconds(400)) set_speaking(false);
-        std::this_thread::sleep_for(milliseconds(10));
+        // Enquanto o YouTube não responde (~12 s na VM) basta olhar 20 vezes por segundo: cada volta abre o arquivo do
+        // título e disputa a CPU com o próprio yt-dlp
+        std::this_thread::sleep_for(milliseconds(frames_sent == 0 ? 50 : 10));
     }
 
     if (src) src->Kill();
