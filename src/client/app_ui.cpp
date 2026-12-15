@@ -2568,6 +2568,19 @@ bool AppUI::AssignHotkeyUnique(int& slot, int vk) {
             moved_from = o.name;
         }
     }
+    // Som do soundboard na mesma tecla tocaria junto com o mudo/ensurdecer: o atalho do som sai
+    std::string sb_label;
+    for (const auto& h : core_->ExtrasSnapshot().sb_hotkeys) {
+        if (h.vk == vk) { sb_label = h.label; break; }
+    }
+    if (!sb_label.empty()) {
+        core_->UpdateExtras([vk](ExtrasConfig& e) {
+            e.sb_hotkeys.erase(std::remove_if(e.sb_hotkeys.begin(), e.sb_hotkeys.end(),
+                                              [vk](const SoundboardHotkey& h) { return h.vk == vk; }),
+                               e.sb_hotkeys.end());
+        });
+        moved_from = "som " + sb_label;
+    }
     slot = vk;
     if (!moved_from.empty()) {
         ShowToast(VirtualKeyName(vk) + " saiu do atalho \"" + moved_from + "\": cada tecla faz uma coisa só.",
