@@ -5946,9 +5946,10 @@ void ClientCore::EnqueueVideoForDecode(AssembledVideoFrame&& frame) {
         if (frame.keyframe) {
             decode_queue_.clear();
             decode_wait_keyframe_ = false;
+            decode_backlog_.OnKeyframe();
         } else if (decode_wait_keyframe_) {
             drop = true; // quadro P sem a referência: decodificar daria imagem quebrada
-        } else if (decode_queue_.size() >= 3) {
+        } else if (decode_backlog_.Full(decode_queue_.size())) {
             // Decodificação atrasou: jogar fora um quadro P quebra os seguintes. Como na câmera:
             // limpa a fila e espera o próximo quadro-chave
             decode_queue_.clear();
@@ -6471,6 +6472,7 @@ void ClientCore::VideoDecodeLoop() {
             if (decode_queue_.empty()) continue;
             frame = std::move(decode_queue_.front());
             decode_queue_.pop_front();
+            decode_backlog_.OnTaken(frame.keyframe, decode_queue_.size());
         }
 
         const uint32_t want_w = frame.width ? frame.width : 1920u;

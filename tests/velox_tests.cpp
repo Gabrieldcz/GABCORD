@@ -4394,6 +4394,20 @@ void TestCameraCalls() {
               "Bitrate da câmera é modesto (~1,2 Mbps em 720p30)");
     }
 
+    // --- 3b. Fila de quem assiste: o quadro-chave espera a vez, mas um atraso em dia ainda limpa a fila ---
+    {
+        DecodeBacklog b;
+        const bool normal = !b.Full(2) && b.Full(3);
+        b.OnKeyframe();
+        const bool opening = !b.Full(12) && b.Full(30);
+        b.OnTaken(true, 12); // pegou o quadro-chave; os outros 12 continuam esperando
+        const bool still = !b.Full(13);
+        b.OnTaken(false, 5);
+        const bool catching = !b.Full(6);
+        b.OnTaken(false, 0);
+        CHECK(normal && opening && still && catching && b.Full(3), "Fila de decodificação: cabe mais do quadro-chave até ficar em dia");
+    }
+
     // --- 4. Cliente de verdade recebendo a câmera de A (decodificador só com a grade à vista) ---
     {
         auto wait_until = [](auto pred, int timeout_ms) -> bool {
@@ -4437,19 +4451,55 @@ void TestCameraCalls() {
 
         const uint32_t W = 640, H = 360;
         MfVideoEncoder enc;
-        bool got_frame = false;
+        bool got_frame = false, got_burst = false;
         uint32_t fw = 0, fh = 0;
         std::vector<std::pair<uint32_t, DecodedNv12Frame>> frames;
+        const auto poll_bob = [&] {
+            bob.SetCameraGridVisible(true);
+            if (bob.ConsumeCameraFrames(frames)) {
+                for (const auto& [id, f] : frames) {
+                    if (id == A.id && f.width == W && f.height == H) { got_frame = true; fw = f.width; fh = f.height; }
+                }
+            }
+            return got_frame;
+        };
         if (enc.Init(VideoCodec::H264, W, H, 30, 900, nullptr)) {
             std::vector<uint8_t> nv12;
             std::vector<EncodedVideoFrame> encoded;
             std::vector<std::vector<uint8_t>> packets;
             uint32_t fid = 1;
-            // Como no app, quem pede quadro-chave recebe outro: um pacote perdido não deixa a câmera preta para sempre
-            for (uint32_t i = 0; i < 300 && !got_frame; ++i) {
+            // Os 12 primeiros quadros chegam com um jogo ocupando todos os núcleos: a thread que decodifica demora mais de
+            // 3 quadros para ter a vez. Só o primeiro é quadro-chave: jogado fora, a câmera ficaria preta até o próximo
+            std::vector<std::vector<uint8_t>> burst;
+            for (uint32_t i = 0; i < 12; ++i) {
                 FillSyntheticNv12(nv12, W, H, i);
                 encoded.clear();
-                enc.EncodeCpuNv12(nv12.data(), W, static_cast<uint64_t>(i) * 333333ULL, 333333ULL, i % 30 == 0, encoded);
+                enc.EncodeCpuNv12(nv12.data(), W, static_cast<uint64_t>(i) * 333333ULL, 333333ULL, i == 0, encoded);
+                for (auto& ef : encoded) {
+                    if (ef.data.empty() || !VideoPacketizer::Packetize(A.id, A.tok, fid++, VideoCodec::H264, ef.keyframe, W, H, NowSteadyMs(),
+                                                                       ef.data.data(), ef.data.size(), packets, kVideoKindCamera)) continue;
+                    burst.insert(burst.end(), packets.begin(), packets.end());
+                }
+            }
+            {
+                std::atomic<bool> game{true};
+                std::vector<std::thread> load;
+                for (unsigned i = 0; i < std::thread::hardware_concurrency() * 2u; ++i) load.emplace_back([&] { while (game.load(std::memory_order_relaxed)) {} });
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                for (const auto& pk : burst) A.udp.SendTo(pk.data(), pk.size(), srv_ep);
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                game.store(false);
+                for (auto& t : load) t.join();
+            }
+            got_burst = wait_until(poll_bob, 4000);
+            CHECK(got_burst, "A câmera aparece no primeiro quadro-chave, mesmo com o decodificador ainda abrindo");
+
+            // Como no app, quem pede quadro-chave recebe outro: um pacote perdido não deixa a câmera preta para sempre
+            got_frame = false;
+            for (uint32_t i = 12; i < 312 && !got_frame; ++i) {
+                FillSyntheticNv12(nv12, W, H, i);
+                encoded.clear();
+                enc.EncodeCpuNv12(nv12.data(), W, static_cast<uint64_t>(i) * 333333ULL, 333333ULL, i % 30 == 12, encoded);
                 for (auto& ef : encoded) {
                     if (ef.data.empty()) continue;
                     if (!VideoPacketizer::Packetize(A.id, A.tok, fid++, VideoCodec::H264, ef.keyframe, W, H, NowSteadyMs(),
@@ -4457,12 +4507,7 @@ void TestCameraCalls() {
                     for (const auto& pk : packets) A.udp.SendTo(pk.data(), pk.size(), srv_ep);
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(33));
-                bob.SetCameraGridVisible(true);
-                if (bob.ConsumeCameraFrames(frames)) {
-                    for (const auto& [id, f] : frames) {
-                        if (id == A.id && f.width == W && f.height == H) { got_frame = true; fw = f.width; fh = f.height; }
-                    }
-                }
+                poll_bob();
             }
         }
         CHECK(got_frame && fw == W && fh == H && bob.ActiveCameraDecoders() == 1,
