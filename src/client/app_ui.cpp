@@ -4105,15 +4105,15 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                     if (font_small_) ImGui::PopFont();
                 }
                 if (is_self ? snap.local_camera_on : peer.camera_on) {
-                    rx -= S(16.0f);
+                    rx -= S(8.0f);
                     icons::DrawCamera(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(15.0f), kColTextMuted);
-                    rx -= S(6.0f);
+                    rx -= S(8.0f) + S(6.0f);
                 }
                 if (peer.deafened || peer.server_deafened) {
-                    rx -= S(16.0f);
+                    rx -= S(8.0f);
                     icons::DrawHeadphones(ldl, ImVec2(rx, pp.y + peer_h * 0.5f), S(15.0f),
                                           peer.server_deafened ? kColRed : kColTextMuted, true);
-                    rx -= S(6.0f);
+                    rx -= S(8.0f) + S(4.0f);
                 }
                 // Mic mutado ou equalizador de voz: espaço fixo (o ping não pula quando a pessoa fala) e
                 // folga de 10 px até o ping, que também é feito de barrinhas verdes e parecia "sobrescrito"
