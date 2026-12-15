@@ -6369,6 +6369,47 @@ void TestServerRev2() {
             CHECK(role_id != 0 && denied && member_ok && !ghost, "Rev2: cargo só é dado a quem é membro do grupo");
         }
 
+        // 14. Sem permissão de mandar mensagens, também não edita as antigas
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2500)); // balde do Caio volta a encher (passo 11)
+            c.DropBacklog();
+            c.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"content", "msg do caio"}});
+            nlohmann::json cm;
+            const bool sent = c.WaitFor(chat_with("msg do caio"), 3000, &cm);
+            const uint64_t mid = sent ? cm["message"].value("id", uint64_t{0}) : 0;
+            uint64_t everyone_id = 0;
+            uint32_t everyone_perms = 0;
+            for (const auto& g : own.welcome["guilds"]) {
+                if (g.value("id", uint64_t{0}) != gid) continue;
+                for (const auto& r : g["roles"]) {
+                    if (r.value("is_default", false)) {
+                        everyone_id = r.value("id", uint64_t{0});
+                        everyone_perms = r.value("permissions", 0u);
+                    }
+                }
+            }
+            own.tcp.SendJsonFrame({{"type", "update_role"}, {"guild_id", gid}, {"role_id", everyone_id},
+                                   {"permissions", everyone_perms & ~static_cast<uint32_t>(Perm_SendMessages)}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            c.DropBacklog();
+            c.tcp.SendJsonFrame({{"type", "edit_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"message_id", mid},
+                                 {"content", "editada silenciado"}});
+            const bool denied = c.WaitFor([](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "error" &&
+                       m.value("message", std::string{}).find("editar mensagens") != std::string::npos;
+            }, 2000);
+            own.tcp.SendJsonFrame({{"type", "update_role"}, {"guild_id", gid}, {"role_id", everyone_id}, {"permissions", everyone_perms}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            c.DropBacklog();
+            c.tcp.SendJsonFrame({{"type", "edit_message"}, {"guild_id", gid}, {"channel_id", tcid}, {"message_id", mid},
+                                 {"content", "editada liberado"}});
+            const bool edited = c.WaitFor([](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "message_updated" &&
+                       m["message"].value("content", std::string{}) == "editada liberado";
+            }, 2000);
+            CHECK(mid != 0 && everyone_id != 0 && denied && edited, "Rev2: silenciado pelo cargo não edita mensagens antigas");
+        }
+
         // 12. Arquivo enviado por quem já fechou o app (ou reconectou) sai com o nome certo, não "Jogador"
         {
             AudioTestClient d;

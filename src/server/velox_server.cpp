@@ -4563,6 +4563,12 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                 SendToClient(session, {{"type", "error"}, {"message", "Você só pode editar suas próprias mensagens."}});
                 return;
             }
+            // Quem perdeu a permissão de mandar mensagens (silenciado pelo cargo) também não reescreve as antigas
+            if (session->authenticated &&
+                !GuildMemberHasPermission(git->second.info, session->account_id, session->info.is_app_owner, Perm_SendMessages)) {
+                SendToClient(session, {{"type", "error"}, {"message", "Sem permissão para editar mensagens neste servidor."}});
+                return;
+            }
             m.content = content;
             m.edited = true;
             QueueCloudMessageDirtyLocked(gid, cid, m, false);
