@@ -256,6 +256,7 @@ private:
     std::atomic<uint32_t> udp_silence_ms_{30000};
 
     void AcceptLoop();
+    void SaveLoop();
     void UdpLoop();
     void SyncSfuRoutesLocked();
     // Câmera: desliga a de quem saiu da call e avisa cada câmera ligada de quantos no canal estão vendo
@@ -486,6 +487,7 @@ private:
     std::atomic<uint32_t> sb_calls_{0}, sb_saved_{0}; // chamadas feitas e evitadas desde o último resumo no log
     std::atomic<uint32_t> sb_last_profile_ms_{0}; // último perfil lido do banco do Supabase (0 = nunca)
     std::thread udp_thread_;
+    std::thread save_thread_; // grava o estado e as contas no disco
 
     mutable std::mutex state_mtx_;
     bool single_guild_mode_ = false;

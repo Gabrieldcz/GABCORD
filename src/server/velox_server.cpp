@@ -1639,6 +1639,7 @@ bool VeloxServer::Start(uint16_t port, const std::string& state_file, const std:
     running_.store(true);
     accept_thread_ = std::thread(&VeloxServer::AcceptLoop, this);
     udp_thread_ = std::thread(&VeloxServer::UdpLoop, this);
+    save_thread_ = std::thread(&VeloxServer::SaveLoop, this);
 
     Log("[Server] GABCORD Server ativo em TCP:" + std::to_string(tcp_port_) + " / UDP:" + std::to_string(udp_port_) +
         (tcp_listener_.IsDualStack() ? " (Dual-Stack IPv4+IPv6)" : " (IPv4)"));
@@ -1909,6 +1910,7 @@ void VeloxServer::Stop() {
     if (accept_thread_.joinable()) accept_thread_.join();
     if (pulse_thread_.joinable()) pulse_thread_.join();
     if (udp_thread_.joinable()) udp_thread_.join();
+    if (save_thread_.joinable()) save_thread_.join();
 
     std::vector<std::shared_ptr<ClientSession>> to_join;
     std::vector<std::shared_ptr<ConnectionWorker>> workers_to_join;
@@ -2342,6 +2344,16 @@ void VeloxServer::ReapRetiredWorkersLocked() {
     }
 }
 
+void VeloxServer::SaveLoop() {
+    // Thread própria: um fsync demorado no disco da VM segurava a AcceptLoop, e com ela quem estava conectando e os
+    // avisos de estado para todos. Pedidos "já" saem em até ~100 ms; o resto com 1,5 s de atraso
+    while (running_.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        FlushDeferredStateIfNeeded(false);
+        FlushAccountsIfNeeded();
+    }
+}
+
 void VeloxServer::AcceptLoop() {
     uint32_t last_reap_ms = NowSteadyMs();
     uint32_t last_sb_log_ms = last_reap_ms;
@@ -2391,9 +2403,6 @@ void VeloxServer::AcceptLoop() {
                 if (soundboard_index_dirty_) SaveSoundboardIndexLocked();
             }
             FlushPendingStateSync();
-            // Gravação do estado fora da trava (pedidos "já" saem em até ~100 ms; o resto com 1,5 s de atraso)
-            FlushDeferredStateIfNeeded(false);
-            FlushAccountsIfNeeded();
         }
         if (!accepted) continue;
         if (!running_.load()) break;
