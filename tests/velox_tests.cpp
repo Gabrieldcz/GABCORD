@@ -2332,6 +2332,9 @@ void TestV2OptimizationsRosterAndChatFeatures() {
             ID3D11ShaderResourceView* s_f1 = cache.GetSrv("h1", false, 100);
             CHECK(s_f0 != nullptr && s_f1 != nullptr && s_f0 != s_f1 && cache.HasActiveAnimatedEntries(),
                   "Animated GIF advances frames when unfrozen");
+            cache.BeginFrame();
+            CHECK(cache.NextGifChangeMs() == 0xFFFFFFFFu && cache.GetSrv("h1", false, 30) && cache.NextGifChangeMs() == 50u,
+                  "GIF na tela diz quanto falta para o próximo quadro; fora da tela não pede nada");
             cache.SetFreezeAnimations(true);
             ID3D11ShaderResourceView* s_frz = cache.GetSrv("h1", false, 100);
             CHECK(s_frz == s_f0 && !cache.HasActiveAnimatedEntries(),
@@ -7020,6 +7023,7 @@ int RunFilhoArgs(int argc, char** argv); // tests/filho_tests.cpp
 int RunFilhoTests();     // tests/filho_tests.cpp
 int RunLoginNoNavegador(); // tests/nucleo_tests.cpp
 int RunUiVitrine(int argc, char** argv); // tests/ui_vitrine.cpp
+int RunLevezaTests();   // tests/leveza_tests.cpp
 int RunRedeArgs(int argc, char** argv);  // tests/rede_tests.cpp (-1 = argumento não é dele)
 // Revisão do app (rev-app): jitter buffer, drenagem, FEC do Opus e o resto das correções do cliente
 void TestAppRevisionFixes() {
@@ -7533,6 +7537,11 @@ int main(int argc, char** argv) {
         return f == 0 ? 0 : 1;
     }
 
+    if (argc >= 2 && std::string(argv[1]) == "--leveza-only") {
+        const int f = RunLevezaTests();
+        std::printf("%d FALHA(S)\n", f);
+        return f == 0 ? 0 : 1;
+    }
     if (argc >= 2 && std::string(argv[1]) == "--relay-only") {
         TestLiveCloudRelayEndToEnd();
         CoUninitialize();
@@ -7670,6 +7679,7 @@ int main(int argc, char** argv) {
     g_failures += RunRecursosTests();
     g_failures += RunNucleoTests();
     g_failures += RunFilhoTests();
+    g_failures += RunLevezaTests();
     TestRecursosServidor();
     TestAppRevisionFixes();
 
