@@ -2529,10 +2529,25 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
 
                 std::string author_name = "Jogador";
                 uint32_t author_color = 0x5865F2u;
+                // Quem pediu o envio pode ter reconectado (celular trocando de rede) ou fechado o app no meio:
+                // a sessão do pedido, senão outra sessão da mesma conta, senão o cadastro de membro do grupo
+                std::shared_ptr<ClientSession> author_sess;
                 auto sit = sessions_.find(xfer.peer_id);
-                if (sit != sessions_.end()) {
-                    author_name = sit->second->info.username;
-                    author_color = ResolveMemberDisplayColor(git->second.info, sit->second->info);
+                if (sit != sessions_.end() && sit->second->account_id == xfer.account_id) author_sess = sit->second;
+                if (!author_sess && xfer.account_id != 0) {
+                    const auto others = AccountSessionsLocked(xfer.account_id);
+                    if (!others.empty()) author_sess = others.front();
+                }
+                if (author_sess) {
+                    author_name = author_sess->info.username;
+                    author_color = ResolveMemberDisplayColor(git->second.info, author_sess->info);
+                } else if (xfer.account_id != 0) {
+                    for (const auto& m : git->second.info.members) {
+                        if (m.account_id != xfer.account_id) continue;
+                        if (!m.username.empty()) author_name = m.username;
+                        author_color = ResolveMemberDisplayColor(git->second.info, m.account_id, m.is_app_owner, m.accent_color);
+                        break;
+                    }
                 }
 
                 ChatAttachment att{};

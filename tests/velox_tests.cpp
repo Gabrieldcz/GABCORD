@@ -6336,6 +6336,43 @@ void TestServerRev2() {
             CHECK(served >= 5 && calma, "Rev2: imagem grande pedida em loop é barrada pelo limite (custo pelo tamanho)");
         }
 
+        // 12. Arquivo enviado por quem já fechou o app (ou reconectou) sai com o nome certo, não "Jogador"
+        {
+            AudioTestClient d;
+            uint64_t d_aid = 0;
+            const bool d_ok = RegisterAudioTestAccount(d, server.TcpPort(), outbox, "dani@rev2.test", "dani_rev2", "Dani", d_aid);
+            d.tcp.SendJsonFrame({{"type", "file_upload_init"}, {"client_req_id", "dani1"}, {"guild_id", gid},
+                                 {"channel_id", tcid}, {"filename", "nota.txt"}, {"size_bytes", 5},
+                                 {"mime_type", "text/plain"}, {"caption", "do celular"}});
+            nlohmann::json ready;
+            const bool got_ready = d.WaitType("file_upload_ready", 3000, &ready) && ready.value("ok", false);
+            d.tcp.Close(); // fechou o app antes de o arquivo subir
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            bool acked = false;
+            if (got_ready) {
+                TcpSocket fs;
+                if (ConnectTls(fs, "127.0.0.1", server.TcpPort(), 2000)) {
+                    uint8_t hdr[72]{};
+                    const uint32_t magic = kTcpFileMagic;
+                    std::memcpy(hdr, &magic, 4);
+                    hdr[4] = 1;
+                    const std::string tok = ready.value("transfer_token", std::string{});
+                    std::memcpy(hdr + 8, tok.data(), std::min<size_t>(64, tok.size()));
+                    uint8_t ack[65]{};
+                    acked = fs.SendAll(hdr, sizeof(hdr)) && fs.SendAll("oi!!!", 5) && fs.RecvExact(ack, sizeof(ack), 5000) && ack[0] == 1;
+                }
+            }
+            nlohmann::json fm;
+            const bool seen = own.WaitFor([](const nlohmann::json& m) {
+                return m.value("type", std::string{}) == "chat_message" && m.contains("message") &&
+                       m["message"].value("content", std::string{}) == "do celular";
+            }, 3000, &fm);
+            const std::string author = seen ? fm["message"].value("author_name", std::string{}) : "";
+            if (author != "Dani") std::printf("    (autor do arquivo: \"%s\")\n", author.c_str());
+            CHECK(d_ok && got_ready && acked && seen && author == "Dani",
+                  "Rev2: arquivo de quem saiu no meio do envio aparece com o nome da conta");
+        }
+
         server.Stop();
     }
     cleanup();
