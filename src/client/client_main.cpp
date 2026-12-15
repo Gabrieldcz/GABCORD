@@ -265,10 +265,13 @@ bool CreateDeviceD3D(HWND hwnd) {
     sd.Windowed = TRUE;
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
+    // Sem as threads do driver: elas rodam em prioridade normal e, com um jogo em prioridade alta, prendiam cada
+    // quadro por centenas de ms. São poucos desenhos por quadro, sai até mais barato na própria thread.
+    const UINT device_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
     D3D_FEATURE_LEVEL fl{};
     const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
     HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                               D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                               device_flags,
                                                levels, 2, D3D11_SDK_VERSION,
                                                &sd, &g_swap_chain, &g_d3d_device, &fl, &g_d3d_ctx);
     if (FAILED(hr)) {
@@ -277,7 +280,7 @@ bool CreateDeviceD3D(HWND hwnd) {
         sd.Flags = 0;
         g_allow_tearing = false;
         hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                           D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                           device_flags,
                                            levels, 2, D3D11_SDK_VERSION,
                                            &sd, &g_swap_chain, &g_d3d_device, &fl, &g_d3d_ctx);
     }
