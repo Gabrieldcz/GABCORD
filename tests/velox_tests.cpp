@@ -6048,6 +6048,7 @@ void TestRecursosServidor() {
 
 int RunRecursosTests(); // tests/recursos_tests.cpp
 int RunNucleoTests();   // tests/nucleo_tests.cpp
+int RunUiVitrine(int argc, char** argv); // tests/ui_vitrine.cpp
 // Revisão do app (rev-app): jitter buffer, drenagem, FEC do Opus e o resto das correções do cliente
 void TestAppRevisionFixes() {
     std::printf("\n=== Revisão do app: áudio, vídeo, config, reconexão ===\n");
@@ -6460,6 +6461,13 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     RemoveLeftoverTestBackups();
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    // Interface sem abrir o app: PNG de cada tela, medida de custo por quadro e comparação de duas pastas de PNG
+    if (argc >= 2 && std::string(argv[1]).rfind("--ui-", 0) == 0) {
+        const int rc = RunUiVitrine(argc, argv);
+        CoUninitialize();
+        return rc;
+    }
 
     if (argc >= 2 && std::string(argv[1]) == "--recursos-only") {
         TestRecursosServidor();
