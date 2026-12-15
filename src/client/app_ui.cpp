@@ -9226,8 +9226,10 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
             dl->AddRect(bp, ImVec2(bp.x + bw, bp.y + bh), kColInputBorder, S(8.0f), 0, 1.0f);
         }
         if (!acfg.dsp.use_push_to_talk) {
-            dl->AddLine(ImVec2(bp.x + bw * tnorm, bp.y - 2.0f), ImVec2(bp.x + bw * tnorm, bp.y + bh + 2.0f),
-                        IM_COL32(255, 255, 255, 240), 2.2f);
+            // Marca do limiar de voz: espessura e sobra acompanham a escala (em 150% sumia de tão fina)
+            const float over = S(2.0f);
+            dl->AddLine(ImVec2(bp.x + bw * tnorm, bp.y - over), ImVec2(bp.x + bw * tnorm, bp.y + bh + over),
+                        IM_COL32(255, 255, 255, 240), std::max(2.0f, S(2.2f)));
         }
         ImGui::Dummy(ImVec2(bw, bh + S(8.0f)));
 
