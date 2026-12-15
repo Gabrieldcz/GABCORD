@@ -206,15 +206,20 @@ void AppUI::RenderCallInviteBanner(const ClientSnapshot& snap) {
                                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                                 ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove;
     if (ImGui::Begin("##call_invite", nullptr, fl)) {
-        ImGui::Text("%s está chamando pra call", ci.from_name.c_str());
+        const float txt_max = std::min(S(420.0f), vp->WorkSize.x - S(80.0f)); // nome comprido não estica o aviso até sair da janela
+        ImGui::TextUnformatted((TruncateToWidth(ci.from_name, txt_max - S(150.0f)) + " está chamando pra call").c_str());
         if (font_small_) ImGui::PushFont(font_small_);
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_muted), "Canal %s%s%s", ci.channel_name.c_str(),
-                           ci.guild_name.empty() ? "" : " · ", ci.guild_name.c_str());
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_muted), "%s",
+                           TruncateToWidth("Canal " + ci.channel_name + (ci.guild_name.empty() ? "" : " · ") + ci.guild_name, txt_max).c_str());
         if (font_small_) ImGui::PopFont();
         ui::PushSuccessBtn();
         if (ImGui::Button("Entrar")) {
             core_->JoinVoiceChannel(ci.guild_id, ci.channel_id);
             core_->DismissCallInvite();
+            // Abre o palco da call em que entrou (antes a tela ficava no chat, ou em Amigos, sem sinal de que entrou)
+            selected_guild_id_ = ci.guild_id;
+            viewing_friends_ = false;
+            viewing_voice_stage_ = true;
         }
         ui::PopSuccessBtn();
         ImGui::SameLine();
