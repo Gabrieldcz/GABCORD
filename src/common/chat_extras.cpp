@@ -367,6 +367,19 @@ std::string EllipsizeUtf8(const std::string& s, size_t max_bytes) {
     return CutUtf8(s, max_bytes - 3) + "...";
 }
 
+std::string FormatFullDate(int64_t epoch_ms) {
+    static const char* kDays[] = {"domingo", "segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado"};
+    static const char* kMonths[] = {"janeiro", "fevereiro", "março", "abril", "maio", "junho",
+                                    "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"};
+    const std::time_t tt = static_cast<std::time_t>(epoch_ms / 1000);
+    std::tm lt{};
+    if (epoch_ms <= 0 || localtime_s(&lt, &tt) != 0) return {};
+    char hm[8];
+    std::snprintf(hm, sizeof(hm), "%02d:%02d", lt.tm_hour, lt.tm_min);
+    return std::string(kDays[lt.tm_wday]) + ", " + std::to_string(lt.tm_mday) + " de " + kMonths[lt.tm_mon] + " de " +
+           std::to_string(lt.tm_year + 1900) + " às " + hm;
+}
+
 std::string FoldSearchText(const std::string& utf8) {
     std::string out;
     out.reserve(utf8.size());

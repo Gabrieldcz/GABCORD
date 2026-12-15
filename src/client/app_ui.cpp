@@ -5868,6 +5868,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             ImGui::SameLine(0, S(8.0f));
             if (font_small_) ImGui::PushFont(font_small_);
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "%s", FormatTimeHHMM(m.timestamp_ms).c_str());
+            if (ImGui::IsItemHovered()) icons::ShowItemTooltip(FormatFullDate(m.timestamp_ms).c_str());
             if (m.pinned) {
                 ImGui::SameLine(0, S(8.0f));
                 ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColAmber), "[Fixada]");

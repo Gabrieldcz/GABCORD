@@ -302,6 +302,14 @@ void TestChatPreviewCache() {
     dev->Release();
 }
 
+void TestFullDate() {
+    std::tm lt{};
+    lt.tm_year = 126; lt.tm_mon = 11; lt.tm_mday = 10; lt.tm_hour = 14; lt.tm_min = 5; lt.tm_isdst = -1;
+    const int64_t ms = static_cast<int64_t>(std::mktime(&lt)) * 1000;
+    RCHECK(FormatFullDate(ms) == "quinta-feira, 10 de dezembro de 2026 às 14:05", "Data completa da mensagem");
+    RCHECK(FormatFullDate(0).empty(), "Data completa: mensagem sem horário não mostra nada");
+}
+
 void TestWrapSelection() {
     std::string t = "oi gente";
     size_t a = 3, b = 8;
@@ -688,6 +696,7 @@ int RunRecursosTests() {
     TestChatRowsSearch();
     TestChatRowsFacts();
     TestChatPreviewCache();
+    TestFullDate();
     TestWrapSelection();
     TestChatTextParse();
     TestChatTextLayout();
