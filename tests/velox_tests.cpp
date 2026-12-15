@@ -4434,7 +4434,7 @@ void TestCameraCalls() {
             A.tcp.SendJsonFrame({{"type", "watch_stream"}, {"streamer_id", eva_id}});
             VideoReassembler re;
             MfVideoDecoder dec;
-            uint32_t alt = 0, dec_alt = 0, ultimo = 0;
+            uint32_t alt = 0, dec_alt = 0, ultimo = 0, chaves = 0;
             bool em_ordem = true;
             auto recebe = [&] {
                 uint8_t pkt[kMaxUdpDatagramBytes];
@@ -4450,6 +4450,7 @@ void TestCameraCalls() {
                                          NowSteadyMs(), af, pli)) continue;
                     em_ordem = em_ordem && af.frame_id > ultimo;
                     ultimo = af.frame_id;
+                    if (af.keyframe) ++chaves;
                     if (af.height != alt) {
                         if (!af.keyframe) continue;
                         dec.Shutdown();
@@ -4464,6 +4465,7 @@ void TestCameraCalls() {
             if (!wait_until([&] { recebe(); return dec_alt != 0; }, 8000)) {
                 std::printf("  [AVISO] sem captura de tela nesta máquina: troca ao vivo não testada\n");
             } else {
+                wait_until([&] { recebe(); return false; }, 900); // passa do reforço do começo da transmissão
                 const uint32_t antes = dec_alt;
                 ss.preset = ResolutionPreset::HD_720p;
                 CHECK(eva.ChangeScreenShare(ss), "Troca de qualidade aceita com a transmissão no ar");
@@ -4471,6 +4473,8 @@ void TestCameraCalls() {
                 const bool mudou = wait_until([&] { recebe(); return dec_alt != antes; }, 8000);
                 std::printf("  transmissão: altura %u -> %u em %u ms\n", antes, dec_alt, NowSteadyMs() - t0);
                 CHECK(mudou && dec_alt < antes && em_ordem, "Quem assiste passa a receber no tamanho novo sem pedir de novo");
+                chaves = 0; // quem perdeu pacotes do primeiro quadro-chave não espera até o próximo (5,5 s)
+                CHECK(wait_until([&] { recebe(); return chaves > 0; }, 2500), "Depois da troca sai um quadro-chave de reforço");
                 CHECK(eva.GetSnapshotPtr()->local_streaming && eva.RemoteStreamViewers() >= 1u, "Ninguém caiu da transmissão na troca");
                 CHECK(wait_msg(A.tcp, info_com(720), nullptr, 3000), "Os outros veem a qualidade nova");
             }

@@ -6122,6 +6122,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
     uint32_t pli_window_base = 0;
     int clean_net_ticks = 0;
     bool sent_followup_kf = false;
+    auto followup_base_tp = stream_start_tp; // o reforço sai 450 ms depois do começo ou da última troca de qualidade
     auto next_tick = stat_t0;
     int open_monitor = settings.monitor_index;
     bool viewer_needs_h264 = false;
@@ -6152,6 +6153,8 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
                           cur_bitrate_kbps, capture.Device())) return false;
         active_codec = encoder.ActiveCodec();
         force_keyframe_.store(true);
+        sent_followup_kf = false;
+        followup_base_tp = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lk(telem_mtx_);
         telem_.encoder_name = encoder.EncoderName();
         telem_.codec_label = VideoCodecLabel(active_codec);
@@ -6310,7 +6313,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
 
         const uint32_t now_ms = NowSteadyMs();
         if (!sent_followup_kf && has_viewers &&
-            std::chrono::duration_cast<std::chrono::milliseconds>(now - stream_start_tp).count() >= 450) {
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - followup_base_tp).count() >= 450) {
             sent_followup_kf = true;
             force_keyframe_.store(true);
         }
