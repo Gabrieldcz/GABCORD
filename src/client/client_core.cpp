@@ -1814,7 +1814,8 @@ bool ClientCore::TryNatPunchConnect(uint64_t gen,
     uint16_t cli_stun_v6_port = 0;
     uint8_t rxbuf[512]{};
     const uint32_t stun_deadline = NowSteadyMs() + 550u;
-    while (NowSteadyMs() < stun_deadline && !cancelled()) {
+    // Prazos por diferença com sinal: aguentam o relógio de 32 bits voltando a zero no meio da espera
+    while (static_cast<int32_t>(NowSteadyMs() - stun_deadline) < 0 && !cancelled()) {
         Endpoint from;
         int n = u.RecvFrom(rxbuf, sizeof(rxbuf), from, 50);
         if (n > 0 && IsStunBindingResponse(rxbuf, static_cast<size_t>(n))) {
@@ -1897,7 +1898,7 @@ bool ClientCore::TryNatPunchConnect(uint64_t gen,
     bool bridge_ready = false;
     Endpoint winner_ep{};
 
-    while (NowSteadyMs() < punch_deadline && !cancelled()) {
+    while (static_cast<int32_t>(NowSteadyMs() - punch_deadline) < 0 && !cancelled()) {
         const uint32_t now_ms = NowSteadyMs();
 
         if (!host_acked && (last_sig_poll_ms == 0 || (now_ms - last_sig_poll_ms) >= 280u)) {
@@ -2026,7 +2027,7 @@ bool ClientCore::TryCloudRelayConnect(uint64_t gen,
 
     const uint32_t deadline = NowSteadyMs() + 5000u;
     bool host_ready = false;
-    while (NowSteadyMs() < deadline && !cancelled() && relay->IsConnected()) {
+    while (static_cast<int32_t>(NowSteadyMs() - deadline) < 0 && !cancelled() && relay->IsConnected()) {
         CloudNatSignalRecord updated{};
         if (SupabaseGetNatSignal(sb_cfg, sb_tok, sig_id, updated) &&
             updated.host_acked && updated.host_stun_ipv4 == "RELAY_READY") {
@@ -2257,7 +2258,8 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
             std::thread t_relay([&]() {
                 if (cached_transport != "relay") {
                     const uint32_t wait_until = NowSteadyMs() + 850u;
-                    while (NowSteadyMs() < wait_until && !race_won.load() && gen == connect_gen_.load()) {
+                    while (static_cast<int32_t>(NowSteadyMs() - wait_until) < 0 && !race_won.load() &&
+                           gen == connect_gen_.load()) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(40));
                     }
                 }

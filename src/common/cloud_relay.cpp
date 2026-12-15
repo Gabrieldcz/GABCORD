@@ -504,7 +504,8 @@ bool SupabaseRelaySession::OpenAndJoinWebSocket(int connect_timeout_ms) {
     msg.reserve(2048);
     bool join_ok = false;
 
-    while (NowSteadyMs() < deadline) {
+    // Diferença com sinal: o relógio de 32 bits volta a zero a cada ~49 dias e "now < prazo" erraria a conta
+    while (static_cast<int32_t>(NowSteadyMs() - deadline) < 0) {
         ctx->rx_err.store(NO_ERROR);
         ctx->rx_got.store(0);
         ResetEvent(ctx->ev_rx);
@@ -513,7 +514,8 @@ bool SupabaseRelaySession::OpenAndJoinWebSocket(int connect_timeout_ms) {
             nullptr, nullptr);
         if (err != NO_ERROR) break;
 
-        uint32_t rem = (deadline > NowSteadyMs()) ? (deadline - NowSteadyMs()) : 1u;
+        const int32_t left = static_cast<int32_t>(deadline - NowSteadyMs());
+        uint32_t rem = left > 0 ? static_cast<uint32_t>(left) : 1u;
         HANDLE hs[2] = {ctx->ev_rx, ctx->ev_abort};
         DWORD wr = WaitForMultipleObjects(2, hs, FALSE, rem);
         if (wr != WAIT_OBJECT_0 || ctx->rx_err.load() != NO_ERROR) break;
