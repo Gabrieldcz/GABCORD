@@ -40,6 +40,10 @@ bool DecodeSoundClip(const uint8_t* data, size_t len, std::vector<float>& out_mo
 // Decodifica .wav/.mp3/.ogg/... com o Media Foundation para mono 48 kHz, tira o silêncio do começo e corta em max_ms
 bool DecodeAudioFileToMono48k(const std::string& utf8_path, uint32_t max_ms, std::vector<float>& out, std::string& err);
 
+// Reamostra para 48 kHz com filtro: sem ele, o agudo de um arquivo de 96 kHz dobrava para dentro da voz como chiado.
+// Devolve no máximo max_out amostras
+std::vector<float> ResampleTo48k(const float* in, size_t n, uint32_t rate, size_t max_out);
+
 // Mixer de sons de disparo único (até 4 ao mesmo tempo). Thread-safe; HasActive() é só um atomic.
 class PcmOneShotMixer {
 public:

@@ -489,6 +489,31 @@ void TestKeyframePacer() {
            "Quadro-chave: pedido perdido é repetido e PC lento não vira tempestade de pedidos");
 }
 
+void TestSoundResample() {
+    const auto tom = [](uint32_t rate, double hz) {
+        std::vector<float> v(rate / 2);
+        for (size_t i = 0; i < v.size(); ++i) v[i] = 0.5f * static_cast<float>(std::sin(6.283185307179586 * hz * static_cast<double>(i) / rate));
+        return v;
+    };
+    const auto rms = [](const std::vector<float>& v) {
+        double e = 0.0;
+        for (size_t i = 1000; i + 1000 < v.size(); ++i) e += static_cast<double>(v[i]) * v[i];
+        return v.size() > 2000 ? std::sqrt(e / static_cast<double>(v.size() - 2000)) : -1.0;
+    };
+    const auto conv = [&](uint32_t rate, double hz) {
+        const std::vector<float> in = tom(rate, hz);
+        return ResampleTo48k(in.data(), in.size(), rate, 240000);
+    };
+    const double agudo = rms(conv(96000, 33000.0)); // acima do que 48 kHz representa: tem que sumir
+    const double normal = rms(conv(96000, 1000.0));
+    const double cd = rms(conv(44100, 15000.0));
+    const size_t dur = conv(44100, 1000.0).size();
+    std::printf("  importação de som: 33 kHz sobra %.5f, 1 kHz %.3f, 15 kHz de CD %.3f (certo 0.354)\n", agudo, normal, cd);
+    MCHECK(agudo >= 0.0 && agudo < 0.001, "Soundboard: arquivo de 96 kHz não vira chiado");
+    MCHECK(std::fabs(normal - 0.3535) < 0.004 && std::fabs(cd - 0.3535) < 0.004 && dur >= 23990 && dur <= 24000,
+           "Soundboard: volume, agudos de CD e duração continuam iguais");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -514,6 +539,7 @@ int RunMidiaTests() {
     TestVideoLoadGuard();
     TestCaptureLag();
     TestKeyframePacer();
+    TestSoundResample();
     return g_midia_failures;
 }
 

@@ -481,16 +481,7 @@ bool DecodeAudioFileToMono48k(const std::string& utf8_path, uint32_t max_ms, std
         if (lead >= mono.size()) { err = "O arquivo está em silêncio."; break; }
         lead = (lead > static_cast<size_t>(rate) / 100u) ? lead - static_cast<size_t>(rate) / 100u : 0;
 
-        // Reamostra para 48 kHz (linear: suficiente para efeitos curtos)
-        const double step = static_cast<double>(rate) / 48000.0;
-        const size_t max_out = static_cast<size_t>(max_ms) * 48u;
-        out.reserve(max_out);
-        for (double pos = static_cast<double>(lead); out.size() < max_out; pos += step) {
-            const size_t i0 = static_cast<size_t>(pos);
-            if (i0 + 1 >= mono.size()) break;
-            const float fr = static_cast<float>(pos - static_cast<double>(i0));
-            out.push_back(std::clamp(mono[i0] + (mono[i0 + 1] - mono[i0]) * fr, -1.0f, 1.0f));
-        }
+        out = ResampleTo48k(mono.data() + lead, mono.size() - lead, rate, static_cast<size_t>(max_ms) * 48u);
         // Rampa de 20 ms no fim para o corte nos 5 s não estalar
         const size_t fade = std::min<size_t>(out.size(), 960);
         for (size_t i = 0; i < fade; ++i) out[out.size() - 1 - i] *= static_cast<float>(i) / static_cast<float>(fade);
@@ -516,6 +507,41 @@ constexpr size_t kVoiceStealFade = 480; // 10 ms
 float PcmOneShotMixer::GainAt(const Voice& v, size_t p) {
     if (p < v.fade_from) return v.gain;
     return v.gain * static_cast<float>(v.end - p) / static_cast<float>(kVoiceStealFade);
+}
+
+std::vector<float> ResampleTo48k(const float* in, size_t n, uint32_t rate, size_t max_out) {
+    std::vector<float> out;
+    if (!in || n == 0 || rate == 0) return out;
+    if (rate == 48000) {
+        out.assign(in, in + std::min(n, max_out));
+        for (float& s : out) s = std::clamp(s, -1.0f, 1.0f);
+        return out;
+    }
+    const double step = static_cast<double>(rate) / 48000.0;
+    // Corte um pouco abaixo da metade da menor das duas taxas (1 = metade da taxa do arquivo)
+    const double cutoff = 0.95 * std::min(1.0, 1.0 / step);
+    const int half = static_cast<int>(std::ceil(16.0 / cutoff));
+    const size_t total = std::min(max_out, static_cast<size_t>(static_cast<double>(n) / step));
+    out.reserve(total);
+    const double pi = 3.14159265358979323846;
+    for (size_t k = 0; k < total; ++k) {
+        const double pos = static_cast<double>(k) * step;
+        const long long c = static_cast<long long>(pos);
+        double acc = 0.0, norm = 0.0;
+        for (long long i = c - half + 1; i <= c + half; ++i) {
+            const double d = static_cast<double>(i) - pos;
+            const double r = d / static_cast<double>(half);
+            if (r <= -1.0 || r >= 1.0) continue;
+            const double x = pi * d * cutoff;
+            const double sinc = (std::fabs(x) < 1e-9) ? 1.0 : std::sin(x) / x;
+            const double w = 0.42 + 0.5 * std::cos(pi * r) + 0.08 * std::cos(2.0 * pi * r); // Blackman
+            const double g = sinc * w;
+            norm += g;
+            if (i >= 0 && i < static_cast<long long>(n)) acc += g * static_cast<double>(in[i]);
+        }
+        out.push_back(std::clamp(static_cast<float>(norm > 1e-9 ? acc / norm : 0.0), -1.0f, 1.0f));
+    }
+    return out;
 }
 
 void PcmOneShotMixer::Play(SoundPcm pcm, float gain) {
