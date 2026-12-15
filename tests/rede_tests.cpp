@@ -875,7 +875,7 @@ int RunResistencia(int voltas) {
     uint64_t gid = 0, tch = 0;
     std::vector<uint64_t> vozes;
     int falhas = 0, n_msg = 0;
-    auto volta = [&](ClientCore& c, bool cai) {
+    auto volta = [&](ClientCore& c, bool cai, bool conversa = true) {
         auto tick = [&] { c.TickUi(); };
         c.JoinByInviteLink(link);
         const bool ok = Ate([&] {
@@ -906,8 +906,8 @@ int RunResistencia(int voltas) {
             }
         }
         const std::string txt = "mensagem " + std::to_string(++n_msg);
-        c.SendChatMessage(gid, tch, txt);
-        if (!Ate([&] {
+        if (conversa) c.SendChatMessage(gid, tch, txt);
+        if (conversa && !Ate([&] {
                 for (const auto& m : c.GetChannelMessagesPtr(tch)->messages) if (m.content == txt) return true;
                 return false;
             }, 5000, tick)) ++falhas;
@@ -931,7 +931,12 @@ int RunResistencia(int voltas) {
         for (int i = 0; i < voltas; ++i) volta(c, i % 2 == 0);
         std::printf("  %d voltas em %.1f s\n", voltas, (NowSteadyMs() - t0) / 1000.0);
         Sleep(500);
-        compara("mesmo cliente", a, MedeRecursos(), 6.0);
+        // O histórico do canal cresce de propósito (no servidor, no cliente e no retrato da conversa): ~4 KB por mensagem
+        compara("mesmo cliente", a, MedeRecursos(), 2.0 + voltas * 4.0 / 1024.0);
+        const Recursos s0 = MedeRecursos();
+        for (int i = 0; i < voltas; ++i) volta(c, i % 2 == 0, false);
+        Sleep(500);
+        compara("mesmo cliente, sem conversar", s0, MedeRecursos(), 1.5);
     }
     {
         auto vida = [&](int i) {
