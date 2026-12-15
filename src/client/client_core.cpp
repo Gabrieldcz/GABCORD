@@ -5224,7 +5224,14 @@ void ClientCore::UdpRecvLoop() {
     // Jogo em prioridade "Alta" roda acima de ABOVE_NORMAL e, com a CPU cheia, deixava a voz sem ser lida.
     // Esta thread só decifra e entrega nas filas (o áudio e o vídeo são decodificados em outras): usa quase nada
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-    std::vector<uint8_t> buf(kMaxUdpDatagramBytes + 64);
+    constexpr int kRecvBatch = 16;
+    constexpr size_t kSlotBytes = kMaxUdpDatagramBytes + 64;
+    std::vector<uint8_t> buf(kSlotBytes * kRecvBatch);
+    UdpSocket::BatchRecvSlot slots[kRecvBatch];
+    for (int i = 0; i < kRecvBatch; ++i) {
+        slots[i].data = buf.data() + static_cast<size_t>(i) * kSlotBytes;
+        slots[i].cap = kSlotBytes;
+    }
     VideoReassembler reassembler;
     uint32_t active_watch_id = 0;
     uint32_t active_watch_gen = watch_gen_.load();
@@ -5528,10 +5535,8 @@ void ClientCore::UdpRecvLoop() {
             continue;
         }
 
-        Endpoint from;
-        int n = udp_.RecvFrom(buf.data(), buf.size(), from, next_wait_ms());
-        if (n <= 0) continue;
-        process_datagram(buf.data(), static_cast<size_t>(n), from);
+        const int got = udp_.RecvBatch(slots, kRecvBatch, next_wait_ms());
+        for (int i = 0; i < got; ++i) process_datagram(slots[i].data, slots[i].len, slots[i].from);
     }
 }
 

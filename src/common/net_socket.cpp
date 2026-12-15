@@ -1211,7 +1211,17 @@ int UdpSocket::RecvBatch(BatchRecvSlot* slots, int max_pkts, int timeout_ms) {
     int n = RecvFrom(slots[0].data, slots[0].cap, slots[0].from, timeout_ms);
     if (n <= 0) return n;
     slots[0].len = static_cast<size_t>(n);
-    return 1;
+    // O que mais já estiver na fila sai agora, sem voltar ao laço de quem chamou a cada pacote
+    int got = 1;
+    while (got < max_pkts) {
+        u_long pending = 0;
+        if (ioctlsocket(sock_, FIONREAD, &pending) != 0 || pending == 0) break;
+        n = RecvFrom(slots[got].data, slots[got].cap, slots[got].from, 0);
+        if (n <= 0) break;
+        slots[got].len = static_cast<size_t>(n);
+        ++got;
+    }
+    return got;
 #endif
 }
 

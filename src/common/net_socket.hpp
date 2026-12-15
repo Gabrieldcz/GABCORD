@@ -162,7 +162,7 @@ public:
     size_t SendToMany(const void* data, size_t len, const Endpoint* eps, size_t count);
     // Retorna os bytes recebidos (>0), 0 no timeout, -1 em erro
     int RecvFrom(void* buf, size_t max_len, Endpoint& out_from, int timeout_ms = 20);
-    // Recebe até max_pkts datagramas num único lote do kernel (recvmmsg no Linux, RecvFrom no Windows).
+    // Recebe até max_pkts datagramas num único lote do kernel (recvmmsg no Linux; no Windows esvazia a fila).
     // Retorna a quantidade de pacotes (>0), 0 no timeout, -1 em erro.
     int RecvBatch(BatchRecvSlot* slots, int max_pkts, int timeout_ms = 20);
 

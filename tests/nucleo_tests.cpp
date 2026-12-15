@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace velox;
@@ -404,6 +405,30 @@ void TestHalfSentFrameClosesLink() {
     NCHECK(!sent && cli.RecvJsonFrame(j, 500) < 0, "Quadro pela metade: a conexão é encerrada em vez de seguir estragada");
 }
 
+void TestUdpBatchDrainsQueue() {
+    WinsockGuard wsa;
+    UdpSocket rx, tx;
+    Endpoint to;
+    if (!rx.BindIPv4(0, "127.0.0.1") || !tx.BindIPv4(0, "127.0.0.1") ||
+        !ResolveEndpoint("127.0.0.1", rx.BoundPort(), to, AF_INET)) {
+        NCHECK(false, "UDP em lote: sockets locais de teste");
+        return;
+    }
+    for (uint8_t i = 1; i <= 5; ++i) {
+        const uint8_t pkt[3] = {i, i, i};
+        tx.SendTo(pkt, i % 3 + 1u, to);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    uint8_t mem[4][64]{};
+    UdpSocket::BatchRecvSlot s[4];
+    for (int i = 0; i < 4; ++i) { s[i].data = mem[i]; s[i].cap = sizeof(mem[i]); }
+    const int a = rx.RecvBatch(s, 4, 200);
+    const bool order = a == 4 && mem[0][0] == 1 && mem[3][0] == 4 && s[0].len == 2 && s[1].len == 3 && s[2].len == 1;
+    const int b = rx.RecvBatch(s, 4, 200);
+    NCHECK(order && b == 1 && mem[0][0] == 5 && rx.RecvBatch(s, 4, 10) == 0,
+           "UDP em lote: esvazia a fila de uma vez, em ordem, sem esperar por mais");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -428,5 +453,6 @@ int RunNucleoTests() {
     TestNewIncomingRequest();
     TestLinkWatchdog();
     TestHalfSentFrameClosesLink();
+    TestUdpBatchDrainsQueue();
     return g_nuc_failures;
 }
