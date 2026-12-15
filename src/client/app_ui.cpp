@@ -1601,8 +1601,17 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
         ImGui::SameLine(0, S(10.0f));
         PushPrimaryBtnStyle();
         if ((ImGui::Button("Enviar pedido", ImVec2(btn_w, in_h)) || enter_add) && buf_add_friend_[0] != '\0') {
-            core_->SendFriendRequest(buf_add_friend_);
-            ShowToast("Pedido de amizade enviado!", ToastKind::Success);
+            // Tira espaço das pontas (colar "@nome " dava "Usuário não encontrado")
+            std::string target = buf_add_friend_;
+            while (!target.empty() && std::isspace(static_cast<unsigned char>(target.back()))) target.pop_back();
+            size_t lead = 0;
+            while (lead < target.size() && std::isspace(static_cast<unsigned char>(target[lead]))) ++lead;
+            target.erase(0, lead);
+            if (!target.empty()) {
+                core_->SendFriendRequest(target);
+                // O resultado (enviado, não encontrado, já são amigos...) chega depois como aviso do servidor
+                ShowToast("Enviando pedido de amizade...", ToastKind::Info, 1600);
+            }
             buf_add_friend_[0] = '\0';
         }
         if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
