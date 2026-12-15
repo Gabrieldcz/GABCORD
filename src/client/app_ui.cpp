@@ -7350,12 +7350,9 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
                                   smuted ? kColLiveRed : kColCardBg,
                                   smuted ? kColRed : kColHoverRow,
                                   [this, smuted](ImDrawList* d, ImVec2 c, bool) {
-                                      icons::DrawSpeaker(d, c, S(18.0f), IM_COL32(255, 255, 255, 255));
-                                      if (smuted) {
-                                          d->AddLine(ImVec2(c.x - S(8.0f), c.y - S(8.0f)),
-                                                     ImVec2(c.x + S(8.0f), c.y + S(8.0f)),
-                                                     IM_COL32(255, 255, 255, 255), 2.2f);
-                                      }
+                                      // Mesmo risco recortado do mic/fone mutado (o traço fixo de 2,2 px ficava fino com zoom alto
+                                      // e, branco sobre o fundo vermelho, mal aparecia)
+                                      icons::DrawSpeaker(d, c, S(18.0f), IM_COL32(255, 255, 255, 255), smuted);
                                   }, smuted ? "Ativar som da tela" : "Silenciar som da tela", S(9.0f), kColBorderElev)) {
                 if (smuted) {
                     stream_audio_muted_ = false;
