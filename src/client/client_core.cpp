@@ -11,6 +11,10 @@
 #include <mmsystem.h>
 #include <psapi.h>
 
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -6235,6 +6239,19 @@ void ClientCore::RestoreMediaAfterReconnect() {
 void ClientCore::HotkeyToggleMute() { SetMuted(!IsMuted()); }
 void ClientCore::HotkeyToggleDeafen() { SetDeafened(!IsDeafened()); }
 
+// O Windows 11 põe app minimizado ou coberto por um jogo em modo econômico: núcleo lento, relógio baixo e
+// espera de 1 ms virando 15 ms. Na call isso picota a voz, então pede para ficar fora; sem call, deixa economizar.
+static void SetProcessFullSpeed(bool on) {
+    PROCESS_POWER_THROTTLING_STATE st{};
+    st.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    const ULONG flags = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    st.ControlMask = on ? flags : 0; // 0 = o Windows decide
+    if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof(st))) {
+        st.ControlMask = on ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0; // Windows 10 não conhece a opção do timer
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof(st));
+    }
+}
+
 void ClientCore::TickUi() {
     const uint32_t now_ms = NowSteadyMs();
 
@@ -6299,9 +6316,11 @@ void ClientCore::TickUi() {
     int hk_deafen = 0;
     int hk_leave = 0;
     bool is_auth_now = false;
+    bool in_call_now = false;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         is_auth_now = authenticated_;
+        in_call_now = active_voice_channel_id_ != 0;
         hk_mute = config_.hotkey_mute_vk;
         hk_deafen = config_.hotkey_deafen_vk;
         hk_leave = config_.hotkey_leave_call_vk;
@@ -6319,6 +6338,10 @@ void ClientCore::TickUi() {
             else ++it;
         }
         if (pruned_typing) BumpStateVersion();
+    }
+    if (call_qos_on_ != static_cast<int>(in_call_now)) {
+        call_qos_on_ = static_cast<int>(in_call_now);
+        SetProcessFullSpeed(in_call_now);
     }
     // Atalhos globais: toques contados pelo Raw Input (global_keys), então nenhum toque rápido se perde
     // mesmo com o TickUi espaçado na bandeja. Para acrescentar um atalho, veja src/common/global_keys.hpp.
