@@ -1,4 +1,5 @@
 #include "common/supabase_client.hpp"
+#include "common/protocol.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -16,6 +17,7 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace velox {
 
@@ -74,8 +76,7 @@ std::string UrlDec(const std::string& s) {
     return out;
 }
 
-std::string NowIso8601Utc() {
-    std::time_t now = std::time(nullptr);
+std::string Iso8601Utc(std::time_t now) {
     std::tm gmt{};
     gmtime_s(&gmt, &now);
     char buf[32];
@@ -84,6 +85,13 @@ std::string NowIso8601Utc() {
                   gmt.tm_hour, gmt.tm_min, gmt.tm_sec);
     return buf;
 }
+
+std::string NowIso8601Utc() {
+    return Iso8601Utc(std::time(nullptr));
+}
+
+// Amigo sem sinal de vida há mais que isto aparece offline
+constexpr int kFriendOnlineSeconds = 100;
 
 bool IsIsoTimestampRecent(const std::string& iso, int max_age_seconds, std::time_t reference_utc = 0) {
     if (iso.size() < 19) return false;
@@ -1012,7 +1020,8 @@ bool SupabaseSendPresenceHeartbeat(const AuthServerConfig& cfg,
 
 SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
                                            const std::string& access_token,
-                                           const std::string& self_uuid) {
+                                           const std::string& self_uuid,
+                                           SupabaseFriendsCache* cache) {
     SupabaseFriendsResult res{};
     if (access_token.empty() || self_uuid.empty()) return res;
 
@@ -1030,16 +1039,22 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
 
         struct Edge { std::string other_uuid; std::string status; bool incoming; };
         std::vector<Edge> edges;
-        std::string in_list;
+        std::vector<std::string> ids;
+        std::string all_list, friends_list;
         for (const auto& r : rows) {
             std::string req_id = r.value("requester_id", std::string{});
             std::string add_id = r.value("addressee_id", std::string{});
             std::string st = r.value("status", std::string{});
             std::string other = (req_id == self_uuid) ? add_id : req_id;
             if (other.empty()) continue;
+            if (!all_list.empty()) all_list += ",";
+            all_list += other;
+            if (st == "accepted") {
+                if (!friends_list.empty()) friends_list += ",";
+                friends_list += other;
+            }
+            ids.push_back(other);
             edges.push_back(Edge{other, st, add_id == self_uuid});
-            if (!in_list.empty()) in_list += ",";
-            in_list += other;
         }
 
         if (edges.empty()) {
@@ -1047,35 +1062,43 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
             return res;
         }
 
-        SbHttpResp phr = SupabaseHttp(cfg, "GET",
-                                      "/rest/v1/profiles?id=in.(" + UrlEnc(in_list) +
-                                          ")&select=id,handle,display_name,accent_color,banner_color,custom_status,"
-                                          "bio,avatar_hash,banner_hash,is_app_owner,last_seen_at",
-                                      "", access_token);
-        if (!phr.ok || phr.status != 200) {
-            res.error = phr.ok ? ExtractSupabaseError(phr.body, phr.status) : phr.error;
-            return res;
-        }
-
-        std::unordered_map<std::string, nlohmann::json> prof_map;
-        auto parr = nlohmann::json::parse(phr.body);
-        if (parr.is_array()) {
-            for (const auto& p : parr) {
-                std::string pid = p.value("id", std::string{});
-                if (!pid.empty()) prof_map[pid] = p;
+        SupabaseFriendsCache local;
+        SupabaseFriendsCache& store = cache ? *cache : local;
+        std::sort(ids.begin(), ids.end());
+        std::unordered_set<std::string> online;
+        const bool fresh = store.valid && store.self_uuid == self_uuid && store.ids == ids &&
+                           (NowSteadyMs() - store.fetched_ms) < SupabaseFriendsCache::kProfilesMaxAgeMs;
+        if (fresh) {
+            // Só quem deu sinal nos últimos 100 s volta na resposta; amigo offline não custa nada
+            if (!friends_list.empty()) {
+                SbHttpResp ohr = SupabaseHttp(cfg, "GET",
+                                              "/rest/v1/profiles?id=in.(" + UrlEnc(friends_list) +
+                                                  ")&last_seen_at=gte." + UrlEnc(Iso8601Utc(std::time(nullptr) - kFriendOnlineSeconds)) +
+                                                  "&select=id",
+                                              "", access_token);
+                if (!ohr.ok || ohr.status != 200) {
+                    res.error = ohr.ok ? ExtractSupabaseError(ohr.body, ohr.status) : ohr.error;
+                    return res;
+                }
+                for (const auto& p : nlohmann::json::parse(ohr.body)) online.insert(p.value("id", std::string{}));
             }
-        }
-
-        for (const auto& e : edges) {
-            auto it = prof_map.find(e.other_uuid);
-            if (it == prof_map.end()) continue;
-            const auto& p = it->second;
-            uint64_t aid = UuidToAccountId(e.other_uuid);
-
-            if (e.status == "accepted") {
+        } else {
+            SbHttpResp phr = SupabaseHttp(cfg, "GET",
+                                          "/rest/v1/profiles?id=in.(" + UrlEnc(all_list) +
+                                              ")&select=id,handle,display_name,accent_color,banner_color,custom_status,"
+                                              "bio,avatar_hash,banner_hash,is_app_owner,last_seen_at",
+                                          "", access_token);
+            if (!phr.ok || phr.status != 200) {
+                res.error = phr.ok ? ExtractSupabaseError(phr.body, phr.status) : phr.error;
+                return res;
+            }
+            store = SupabaseFriendsCache{};
+            for (const auto& p : nlohmann::json::parse(phr.body)) {
+                const std::string pid = p.value("id", std::string{});
+                if (pid.empty()) continue;
                 FriendEntry fe{};
-                fe.account_id = aid;
-                fe.cloud_uuid = e.other_uuid;
+                fe.account_id = UuidToAccountId(pid);
+                fe.cloud_uuid = pid;
                 fe.handle = p.value("handle", std::string{});
                 fe.display_name = p.value("display_name", fe.handle);
                 fe.accent_color = static_cast<uint32_t>(p.value("accent_color", 0x5865F2)) & 0xFFFFFFu;
@@ -1084,17 +1107,32 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
                 fe.bio = p.value("bio", std::string{});
                 fe.avatar_hash = p.value("avatar_hash", std::string{});
                 fe.banner_hash = p.value("banner_hash", std::string{});
-                fe.online = IsIsoTimestampRecent(p.value("last_seen_at", std::string{}), 100);
                 fe.is_app_owner = p.value("is_app_owner", false);
+                if (IsIsoTimestampRecent(p.value("last_seen_at", std::string{}), kFriendOnlineSeconds)) online.insert(pid);
+                store.profiles.emplace(pid, std::move(fe));
+            }
+            store.self_uuid = self_uuid;
+            store.ids = std::move(ids);
+            store.fetched_ms = NowSteadyMs();
+            store.valid = true;
+        }
+
+        for (const auto& e : edges) {
+            auto it = store.profiles.find(e.other_uuid);
+            if (it == store.profiles.end()) continue;
+            const FriendEntry& p = it->second;
+            if (e.status == "accepted") {
+                FriendEntry fe = p;
+                fe.online = online.count(e.other_uuid) > 0;
                 res.friends.push_back(std::move(fe));
             } else if (e.status == "pending") {
                 FriendRequestEntry rq{};
-                rq.account_id = aid;
-                rq.cloud_uuid = e.other_uuid;
-                rq.handle = p.value("handle", std::string{});
-                rq.display_name = p.value("display_name", rq.handle);
-                rq.accent_color = static_cast<uint32_t>(p.value("accent_color", 0x5865F2)) & 0xFFFFFFu;
-                rq.avatar_hash = p.value("avatar_hash", std::string{});
+                rq.account_id = p.account_id;
+                rq.cloud_uuid = p.cloud_uuid;
+                rq.handle = p.handle;
+                rq.display_name = p.display_name;
+                rq.accent_color = p.accent_color;
+                rq.avatar_hash = p.avatar_hash;
                 rq.incoming = e.incoming;
                 res.requests.push_back(std::move(rq));
             }

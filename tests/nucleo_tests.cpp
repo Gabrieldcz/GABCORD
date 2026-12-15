@@ -257,6 +257,31 @@ void TestCloudFriendsColumns() {
            "Nuvem: a lista de amigos não pede a tabela inteira (select=*)");
 }
 
+void TestCloudFriendsCache() {
+    FakeCloud cloud;
+    AuthServerConfig cfg;
+    SupabaseFriendsCache cache;
+    SupabaseFriendsResult r = SupabaseFetchFriends(cfg, "tok", "eu", &cache);
+    NCHECK(r.ok && r.friends.size() == 1 && !r.friends[0].online && cloud.Count("display_name") == 1,
+           "Nuvem: primeira consulta baixa os perfis");
+    cloud.online_ids = R"([{"id":"ana"}])";
+    r = SupabaseFetchFriends(cfg, "tok", "eu", &cache);
+    NCHECK(r.ok && r.friends.size() == 1 && r.friends[0].online && r.friends[0].display_name == "Ana" &&
+               r.requests.size() == 1 && r.requests[0].display_name == "Bia" && cloud.Count("display_name") == 1 &&
+               cloud.Count("last_seen_at=gte") == 1,
+           "Nuvem: consulta seguinte pede só quem está online e usa os perfis guardados");
+    cloud.friendships = R"([{"requester_id":"eu","addressee_id":"ana","status":"accepted"}])";
+    r = SupabaseFetchFriends(cfg, "tok", "eu", &cache);
+    NCHECK(r.ok && r.requests.empty() && cloud.Count("display_name") == 2,
+           "Nuvem: lista de amizades mudou, os perfis são baixados de novo");
+    cache.fetched_ms -= SupabaseFriendsCache::kProfilesMaxAgeMs;
+    r = SupabaseFetchFriends(cfg, "tok", "eu", &cache);
+    NCHECK(r.ok && cloud.Count("display_name") == 3, "Nuvem: perfis guardados vencem em 10 minutos");
+    cloud.status = 500;
+    r = SupabaseFetchFriends(cfg, "tok", "eu", &cache);
+    NCHECK(!r.ok && cache.valid && cache.profiles.size() == 2, "Nuvem: erro do servidor não apaga os perfis guardados");
+}
+
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
@@ -273,5 +298,6 @@ int RunNucleoTests() {
     TestInvitePortRange();
     TestBase64RoundTrip();
     TestCloudFriendsColumns();
+    TestCloudFriendsCache();
     return g_nuc_failures;
 }

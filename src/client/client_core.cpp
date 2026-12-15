@@ -358,6 +358,7 @@ void ClientCore::StartCloudFriendsLoop() {
         uint32_t last_poll_ms = 0;
         uint32_t last_hb_ms = 0;
         uint32_t last_srv_poll_ms = 0;
+        SupabaseFriendsCache friends_cache;
         while (cloud_friends_running_.load()) {
             const uint32_t now_ms = NowSteadyMs();
             const int64_t now_epoch_ms = NowEpochMs();
@@ -445,7 +446,7 @@ void ClientCore::StartCloudFriendsLoop() {
                     SupabaseSendPresenceHeartbeat(cfg_copy, tok, uuid);
                     last_hb_ms = now_ms;
                 }
-                SupabaseFriendsResult fr = SupabaseFetchFriends(cfg_copy, tok, uuid);
+                SupabaseFriendsResult fr = SupabaseFetchFriends(cfg_copy, tok, uuid, &friends_cache);
                 if (fr.ok) {
                     std::lock_guard<std::mutex> lk(state_mtx_);
                     bool new_req = fr.requests.size() > friend_requests_.size();

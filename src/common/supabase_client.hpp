@@ -8,6 +8,7 @@
 #include <ctime>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -121,10 +122,22 @@ bool SupabaseSendPresenceHeartbeat(const AuthServerConfig& cfg,
                                    const std::string& access_token,
                                    const std::string& user_uuid);
 
+// Guarda os perfis dos amigos entre uma consulta e outra. Nome, foto e bio mudam pouco; quem está online muda
+// sempre. Com o perfil guardado, a consulta pede só os ids de quem deu sinal de vida há pouco.
+struct SupabaseFriendsCache {
+    static constexpr uint32_t kProfilesMaxAgeMs = 10u * 60u * 1000u;
+    bool valid = false;
+    uint32_t fetched_ms = 0;
+    std::string self_uuid;
+    std::vector<std::string> ids; // amizades e pedidos de quando os perfis foram baixados
+    std::unordered_map<std::string, FriendEntry> profiles;
+};
+
 // Operações de amigos na nuvem (public.friendships + public.profiles)
 SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
                                            const std::string& access_token,
-                                           const std::string& self_uuid);
+                                           const std::string& self_uuid,
+                                           SupabaseFriendsCache* cache = nullptr);
 
 bool SupabaseSendFriendRequest(const AuthServerConfig& cfg,
                                const std::string& access_token,
