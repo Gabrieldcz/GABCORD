@@ -824,6 +824,7 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
     cs.push_back({"chat-texto-comprido", logado, escreve(
         "essa mensagem de uma linha só é bem mais comprida do que o campo, então o pedaço final dela precisa continuar "
         "aparecendo enquanto se digita: FIM")});
+    cs.push_back({"chat-emoji-nome", logado, escreve("que jogada :co")});
     cs.push_back({"chat-tres-linhas", logado, escreve("primeira linha\nsegunda linha\nterceira linha")});
     cs.push_back({"chat-mencao", logado, escreve("fala aí @n")});
     cs.push_back({"chat-comandos", logado, escreve("/p")});
