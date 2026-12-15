@@ -301,9 +301,7 @@ void TrimDxgiDriverMemory(ID3D11Device* dev) {
     }
 }
 
-void TrimProcessMemoryForBackground(ID3D11Device* dev) {
-    TrimDxgiDriverMemory(dev);
-    // Corte suave do working set: devolve ao Windows as páginas frias de inicialização/interface sem faltar memória para as threads de áudio/rede ao vivo!
+void TrimProcessMemory() {
     SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0);
 }
 
@@ -686,6 +684,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
 
     bool done = false;
     bool was_background = false;
+    bool process_trimmed = false;
     bool did_startup_dxgi_trim = false;
     const DWORD startup_tick = GetTickCount();
     DWORD last_render_tick = 0;
@@ -771,13 +770,23 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             TrimDxgiDriverMemory(g_d3d_device);
         }
 
+        // Devolve a memória do processo ao Windows uma vez por ida ao fundo, mas nunca no meio de uma call: isso tira
+        // da RAM também o que o áudio está usando, e num PC sem memória sobrando (jogo aberto) a volta vem do disco
+        // e a voz engasga. Se a call acabar com o app no fundo, o corte sai nessa hora.
+        auto trim_process_once = [&]() {
+            if (in_voice_call || process_trimmed) return;
+            process_trimmed = true;
+            TrimProcessMemory();
+        };
+
         // Escondido na bandeja OU minimizado -> zero renderização na GPU, corte profundo de DXGI+working set uma vez, desperta na hora com entrada!
         if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
             if (!was_background) {
                 was_background = true;
                 ui.OnEnterBackground();
-                TrimProcessMemoryForBackground(g_d3d_device);
+                TrimDxgiDriverMemory(g_d3d_device);
             }
+            trim_process_once();
             core.SetWindowVisible(false);
             core.TickUi();
             if (ui.PollReadyUpdate()) continue; // atualização baixada com o app na bandeja: instala e reabre
@@ -801,8 +810,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             if (!was_background && (g_swapchain_occluded || covered_checks >= 60)) {
                 was_background = true;
                 ui.OnEnterBackground();
-                TrimProcessMemoryForBackground(g_d3d_device);
+                TrimDxgiDriverMemory(g_d3d_device);
             }
+            if (was_background) trim_process_once();
             core.SetWindowVisible(false);
             core.TickUi();
             if (g_swapchain_occluded && g_swap_chain && g_swap_chain->Present(0, DXGI_PRESENT_TEST) != DXGI_STATUS_OCCLUDED) {
@@ -815,7 +825,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             }
         }
         if (was_background) g_redraw_requested = true;
-        was_background = false;
+        was_background = process_trimmed = false;
         core.SetWindowVisible(true);
 
         if (g_pending_dpi != 0) {
