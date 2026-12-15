@@ -127,6 +127,7 @@ struct UiVitrine::Sessao {
     }
     ~Sessao() {
         v->ui.Shutdown();
+        v->core.control_out_.Stop();
         v.reset();
         ImGui_ImplDX11_Shutdown();
         ImGui::DestroyContext(ig);
@@ -144,9 +145,11 @@ struct UiVitrine::Sessao {
         if (!porta.Listen(0, "127.0.0.1")) return;
         v->core.tcp_.Connect("127.0.0.1", porta.BoundPort(), 2000);
         porta.Accept(servidor, nullptr, 2000);
+        v->core.control_out_.Start([core = &v->core](const nlohmann::json& j) { return core->tcp_.SendJsonFrame(j); }, nullptr);
     }
     void Recebe() {
         if (!servidor.IsValid()) return;
+        v->core.control_out_.Drain(1000); // os avisos ao servidor saem por uma thread própria
         nlohmann::json j;
         while (servidor.RecvJsonFrame(j, 25) == 1) recebidas.push_back(j);
     }
@@ -808,8 +811,24 @@ int UiVitrine::VarreCenas(Alvo& a) {
     return g_falhas_ui;
 }
 
+// "Escolher arquivo" e "Salvar como" do Windows param a suíte até alguém fechar a janela: enquanto os testes clicam, elas
+// são recusadas ao nascer e o app recebe a mesma resposta de quem apertou Cancelar
+struct SemJanelasDoWindows {
+    static inline int recusadas = 0;
+    HHOOK gancho = SetWindowsHookExW(WH_CBT, [](int codigo, WPARAM wp, LPARAM lp) -> LRESULT {
+        wchar_t classe[16] = {};
+        if (codigo == HCBT_CREATEWND && GetClassNameW(reinterpret_cast<HWND>(wp), classe, 16) > 0 &&
+            std::wcscmp(classe, L"#32770") == 0) {
+            ++recusadas;
+            return 1;
+        }
+        return CallNextHookEx(nullptr, codigo, wp, lp);
+    }, nullptr, GetCurrentThreadId());
+    ~SemJanelasDoWindows() { if (gancho) UnhookWindowsHookEx(gancho); }
+};
+
 } // namespace velox
-// Chamado pelo main dos testes (e por --ui-testes); devolve quantas falhas teve
+// Chamado pelo main dos testes (e por --ui-interacao); devolve quantas falhas teve
 int RunInterfaceTests(bool so_rapidos) {
     using namespace velox;
     g_falhas_ui = 0;

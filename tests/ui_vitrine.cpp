@@ -6,7 +6,7 @@
 //   gabcord_tests.exe --ui-bench [cena] [quadros]        custo por quadro (CPU, vértices, desenhos, alocações)
 //   gabcord_tests.exe --ui-diff <pastaA> <pastaB>        compara PNGs de mesmo nome e diz quanto mudou
 //   gabcord_tests.exe --ui-cenas                         lista as cenas
-//   gabcord_tests.exe --ui-testes [rapido]               mouse e teclado de mentira em cada tela (roda na suíte)
+//   gabcord_tests.exe --ui-interacao [rapido]            mouse e teclado de mentira em cada tela (roda na suíte)
 //   gabcord_tests.exe --ui-layout [cena]                 botão ou texto cortado ou sobreposto (roda na suíte)
 //   gabcord_tests.exe --ui-itens <cena> [escala]         nome e posição de cada botão e campo da cena
 //
@@ -1337,7 +1337,7 @@ int RunUiVitrine(int argc, char** argv) {
         rc = UiVitrine::Testa();
     } else if (modo == "--ui-png" && !p1.empty()) {
         rc = SalvaTudo(p1, p2, p3);
-    } else if (modo == "--ui-testes") {
+    } else if (modo == "--ui-interacao") {
         rc = RunInterfaceTests(p1 == "rapido") == 0 ? 0 : 1;
     } else if (modo == "--ui-layout") {
         rc = ConfereLayoutDasCenas(p1) == 0 ? 0 : 1;
