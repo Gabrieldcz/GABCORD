@@ -3023,6 +3023,16 @@ void AppUI::Render() {
     EnsureValidSelections(snap);
     UpdateViewedChannel();
 
+    // Entrou outra conta neste PC (saiu pelo botão ou a sessão expirou): o que estava meio escrito é da anterior
+    if (const std::string& owner = core_->Config().profile_uuid; owner != drafts_owner_) {
+        if (!drafts_owner_.empty()) {
+            chat_drafts_.clear();
+            buf_chat_input_[0] = buf_edit_msg_[0] = '\0';
+            replying_to_msg_id_ = editing_msg_id_ = 0;
+        }
+        drafts_owner_ = owner;
+    }
+
     // A call acabou sem passar pelo botão de desligar (expulso, queda da conexão, entrou pelo celular):
     // sai do palco vazio e da tela cheia em vez de deixar a barra de controles de uma call que não existe
     if (last_active_voice_channel_id_ != 0 && snap.active_voice_channel_id == 0) {

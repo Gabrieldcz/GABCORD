@@ -394,6 +394,7 @@ private:
     ChatRows chat_rows_; // o que já foi calculado de cada mensagem do canal aberto
     std::shared_ptr<const ChannelMessageSnapshot> chat_rows_snap_; // segura a lista para o endereço não ser reaproveitado
     std::unordered_map<uint64_t, std::string> chat_drafts_; // texto meio digitado de cada canal
+    std::string drafts_owner_; // conta (profile_uuid) dona dos rascunhos
     bool focus_chat_input_ = false;
     uint64_t last_scrolled_channel_id_ = 0;
     size_t last_chat_msg_count_ = 0;

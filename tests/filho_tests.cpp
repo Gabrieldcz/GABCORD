@@ -220,10 +220,11 @@ int RunFilhoArgs(int argc, char** argv) {
 }
 
 int RunFilhoTests() {
-    std::printf("\n=== Processos à parte: desligar o PC e atualização ===\n");
+    std::printf("\n=== Processos à parte: desligar o PC, atualização, interface ===\n");
     std::fflush(stdout);
     g_filho_failures = 0;
     TestShutdownSavesEverything();
     TestUpdateReachesDiskFirst();
+    FCHECK(RodaFilho(EsteExe(), L"--ui-testes", 60000) == 0, "Interface: testes da tela (--ui-testes)");
     return g_filho_failures;
 }
