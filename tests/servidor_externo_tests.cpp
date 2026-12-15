@@ -207,3 +207,63 @@ int RunServidorExterno(int porta) {
     std::filesystem::remove_all(dir, ec);
     return g_externo_failures;
 }
+
+// --servidor-externo-bot <porta> "<música>": o bot de um servidor Linux de verdade (yt-dlp + ffmpeg) toca e obedece ao chat
+int RunServidorExternoBot(int porta, const std::string& musica) {
+    std::printf("\n=== Bot de música no servidor da porta %d ===\n", porta);
+    const auto dir = std::filesystem::temp_directory_path() / ("gabcord-bot-" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::create_directories(dir);
+    SetAppDataDirForTests(U8(dir));
+    {
+        ClientCore ana;
+        std::atomic<int> voz{0};
+        RedeTeste::AoReceber(ana, [&](uint32_t, uint32_t, const uint8_t*, size_t) { ++voz; });
+        ana.Config().username = "AnaBot";
+        ana.Config().audio.master_output_volume = 0.0f;
+        ana.ConnectAsync("127.0.0.1", static_cast<uint16_t>(porta), "");
+        uint64_t gid = 0, txt = 0, vch = 0;
+        const bool online = Espera([&] {
+            const auto s = ana.GetSnapshotPtr();
+            if (s->conn_state != ConnectionState::Connected || s->guilds.empty()) return false;
+            gid = s->guilds[0].id;
+            for (const auto& ch : s->guilds[0].channels) {
+                if (ch.type == ChannelType::Text && txt == 0) txt = ch.id;
+                if (ch.type == ChannelType::Voice && vch == 0) vch = ch.id;
+            }
+            return txt != 0 && vch != 0;
+        }, 8000);
+        Confere(online, "O app entra");
+        if (online) {
+            ana.RequestHistory(gid, txt);
+            ana.SetMuted(true);
+            ana.JoinVoiceChannel(gid, vch);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+            size_t lidas = 0;
+            const auto comando = [&](const std::string& c, int espera_ms) {
+                ana.SendChatMessage(gid, txt, c);
+                std::this_thread::sleep_for(std::chrono::milliseconds(espera_ms));
+                const auto msgs = ana.GetChannelMessagesPtr(txt)->messages;
+                for (; lidas < msgs.size(); ++lidas) std::printf("    %s\n", msgs[lidas].content.c_str());
+                std::fflush(stdout);
+            };
+            voz = 0;
+            comando("/play " + musica, 1000);
+            Confere(Espera([&] { return voz.load() > 100; }, 90000), "A música começa a chegar");
+            voz = 0;
+            std::this_thread::sleep_for(std::chrono::seconds(10));
+            std::printf("  música: %d quadros em 10 s (esperado 500)\n", voz.load());
+            Confere(voz.load() >= 475, "A música chega sem buracos");
+            for (const char* c : {"/tocando", "/repetir", "/repetir", "/fila", "/limpar"}) comando(c, 1500);
+            comando("/pause", 1500);
+            voz = 0;
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            Confere(voz.load() < 10, "Pausar cala a música");
+            comando("/parar", 3000);
+            Confere(ana.GetSnapshotPtr()->conn_state == ConnectionState::Connected, "O servidor segue de pé");
+        }
+        ana.Shutdown();
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    return g_externo_failures;
+}
