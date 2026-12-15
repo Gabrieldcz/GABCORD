@@ -565,6 +565,20 @@ int UiVitrine::TestaInteracao(Alvo& a) {
         }
     }
 
+    // Modo leve ligado pelo jogo: só enquanto a pessoa está no jogo
+    {
+        Sessao s(a, Cena{"leve", em_call, nullptr});
+        s.Core().config_.modo_leve = false;
+        s.Core().config_.modo_leve_com_jogo = true;
+        s.Core().game_name_cache_empty_.store(false);
+        UCHECK(s.Core().ModoLeveAtivo(false), "Modo leve: liga sozinho com o jogo na frente");
+        UCHECK(!s.Core().ModoLeveAtivo(true), "Modo leve: com o GABCORD na frente tudo volta ao normal, mesmo com o jogo aberto");
+        s.Quadros(2);
+        UCHECK(s.Ui().modo_leve_ui_, "Modo leve: a interface sem foco fica leve");
+        s.Core().config_.modo_leve = true;
+        UCHECK(s.Core().ModoLeveAtivo(true), "Modo leve: ligado pela pessoa vale sempre");
+    }
+
     // Todo botão só de ícone diz o que faz
     {
         for (const auto& c : Cenas()) {

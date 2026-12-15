@@ -79,9 +79,9 @@ bool ClientCore::IsMatchModeActive() const {
     return extras_.match_mode;
 }
 
-bool ClientCore::ModoLeveAtivo() const {
+bool ClientCore::ModoLeveAtivo(bool janela_em_uso) const {
     return config_.modo_leve ||
-           (config_.modo_leve_com_jogo && !game_name_cache_empty_.load(std::memory_order_relaxed));
+           (config_.modo_leve_com_jogo && !janela_em_uso && !game_name_cache_empty_.load(std::memory_order_relaxed));
 }
 
 bool ClientCore::IsStreamerMode() const {

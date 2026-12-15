@@ -2993,7 +2993,9 @@ void AppUI::Render() {
     core_->TickUi();
 
     // Sincroniza o congelamento de GIF em modo econômico e atualiza sozinho as listas de dispositivos de áudio no hot-plug USB/Bluetooth
-    modo_leve_ui_ = core_->ModoLeveAtivo();
+    // Com o jogo aberto e o GABCORD na frente, tudo volta ao normal: GIF anda, sombras e anel de quem fala aparecem
+    const bool em_uso = hwnd_ && GetForegroundWindow() == hwnd_;
+    modo_leve_ui_ = core_->ModoLeveAtivo(em_uso);
     media_cache_.SetFreezeAnimations(modo_leve_ui_);
     g_sem_sombras = modo_leve_ui_;
     if (core_->Config().ui_theme != applied_theme_) {
@@ -10387,8 +10389,10 @@ void AppUI::RenderSettingsModal(const ClientSnapshot& snap) {
         ImGui::EndDisabled();
         {
             const std::string game = core_->CurrentGameName();
-            const bool leve = core_->ModoLeveAtivo();
-            const std::string agora = !leve ? std::string("Agora: desligado")
+            const bool leve = modo_leve_ui_;
+            const bool espera = !leve && core_->ModoLeveAtivo(); // jogo aberto, mas o GABCORD está na frente
+            const std::string agora = espera ? "Liga quando você voltar para o " + game
+                                      : !leve ? std::string("Agora: desligado")
                                       : (cfg.modo_leve ? std::string("Agora: ligado")
                                                        : "Agora: ligado por causa do " + game);
             if (font_small_) ImGui::PushFont(font_small_);

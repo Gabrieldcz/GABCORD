@@ -388,7 +388,8 @@ public:
     void SetViewedChannel(uint64_t channel_id);
     bool IsMatchModeActive() const;
     // Modo leve valendo agora: ligado nas configurações ou, se a pessoa deixou, com um jogo aberto
-    bool ModoLeveAtivo() const;
+    // `janela_em_uso`: o ligado sozinho pelo jogo vale só enquanto a pessoa está em outra janela
+    bool ModoLeveAtivo(bool janela_em_uso = false) const;
     bool IsStreamerMode() const;
     // Jogo aberto agora ("" = nenhum) e o texto de atividade mandado para os outros
     std::string CurrentGameName() const;
