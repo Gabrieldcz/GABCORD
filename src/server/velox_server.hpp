@@ -510,6 +510,7 @@ private:
     uint32_t last_accounts_fail_ms_ = 0;
     bool state_flush_asap_ = false;           // alguém pediu gravação "já" (SaveStateLocked)
     uint32_t state_dirty_since_ms_ = 0;
+    uint32_t state_flush_gap_ms_ = 1500;      // espera antes de gravar o chat; cresce quando a gravação fica cara
     uint32_t last_state_backup_ms_ = 0;       // protegido por disk_io_mtx_
     uint32_t last_accounts_backup_ms_ = 0;    // protegido por disk_io_mtx_
 

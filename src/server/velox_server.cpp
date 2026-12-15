@@ -1050,7 +1050,7 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
         std::lock_guard<std::mutex> lk(state_mtx_);
         if (!state_dirty_) return;
         const uint32_t now_ms = NowSteadyMs();
-        if (!force && !state_flush_asap_ && (now_ms - state_dirty_since_ms_) < 1500u) return;
+        if (!force && !state_flush_asap_ && (now_ms - state_dirty_since_ms_) < state_flush_gap_ms_) return;
         try {
             root = BuildStateJsonLocked();
             target_file = state_file_;
@@ -1064,6 +1064,7 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
             return;
         }
     }
+    const uint32_t t0 = NowSteadyMs();
     // Vira texto e vai para o disco totalmente FORA de state_mtx_ para chat e controle nunca travarem!
     std::string payload;
     try {
@@ -1079,6 +1080,11 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
             Log("[Server] ERRO: não consegui gravar o estado em disco (" + target_file + "); vou tentar de novo.");
         }
     }
+    // O arquivo tem o histórico inteiro e era regravado a cada 1,5 s de conversa. A espera passa a ser 20x o que a
+    // gravação custou (no máximo 10 s): ela nunca ocupa mais que ~5% do tempo. Desligar o servidor grava na hora
+    const uint32_t cost_ms = NowSteadyMs() - t0;
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    state_flush_gap_ms_ = std::clamp<uint32_t>(cost_ms * 20u, 1500u, 10000u);
 }
 
 void VeloxServer::StoreMediaBlobLocked(const std::string& hash, std::string data_b64) {
