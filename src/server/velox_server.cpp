@@ -3542,6 +3542,8 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
 
     if (type == "set_presence") {
         int pr = std::clamp(msg.value("presence", 0), 0, 3);
+        // Mesma presença de antes (o app reenvia ao voltar do ausente): nada para avisar
+        if (session->info.presence == static_cast<PresenceStatus>(pr)) return;
         session->info.presence = static_cast<PresenceStatus>(pr);
         BroadcastPeerUpdateLocked(session->info);
         return;

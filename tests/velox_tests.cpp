@@ -6186,6 +6186,17 @@ void TestServerRev2() {
             CHECK(ups == 1 && changed, "Rev2: voice_state repetido não é retransmitido; mudança é");
         }
 
+        // 5. set_presence repetido idem
+        {
+            own.DropBacklog();
+            for (int i = 0; i < 6; ++i) b.tcp.SendJsonFrame({{"type", "set_presence"}, {"presence", 1}});
+            int ups = 0;
+            while (own.WaitFor(peer_upd_of(b.pid), 500)) ++ups;
+            b.tcp.SendJsonFrame({{"type", "set_presence"}, {"presence", 0}});
+            const bool back = own.WaitFor(peer_upd_of(b.pid), 2000);
+            CHECK(ups == 1 && back, "Rev2: set_presence repetido não é retransmitido; mudança é");
+        }
+
         server.Stop();
     }
     cleanup();
