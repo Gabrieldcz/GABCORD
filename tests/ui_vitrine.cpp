@@ -565,6 +565,7 @@ struct UiVitrine {
         float h = 780.0f;
     };
     static std::vector<Cena> Cenas();
+    static int Testa();
 
     static float s_escala;
     // Posição em pixels de 100%
@@ -646,10 +647,49 @@ struct UiVitrine {
         double envio_us = 0;  // passar vértices e comandos para o D3D11, mediana
         double allocs = 0, alloc_kb = 0;
         int vertices = 0, desenhos = 0;
+        double camadas = 0; // quantas telas cheias a placa pinta por quadro (o custo dela em vídeo fraco)
         int atlas_w = 0, atlas_h = 0;
         double fontes_ms = 0;
         bool quer_animar = false, quer_video = false;
     };
+
+    // Área dos triângulos, já recortada, dividida pela área da tela
+    static double Camadas(const ImDrawData* dd) {
+        double area = 0;
+        for (const ImDrawList* dl : dd->CmdLists) {
+            for (const ImDrawCmd& cmd : dl->CmdBuffer) {
+                const float lim[4] = {std::max(cmd.ClipRect.x, 0.0f), std::max(cmd.ClipRect.y, 0.0f),
+                                      std::min(cmd.ClipRect.z, dd->DisplaySize.x), std::min(cmd.ClipRect.w, dd->DisplaySize.y)};
+                for (unsigned i = 0; i + 2 < cmd.ElemCount; i += 3) {
+                    std::vector<ImVec2> p;
+                    for (unsigned k = 0; k < 3; ++k) {
+                        p.push_back(dl->VtxBuffer[static_cast<int>(cmd.VtxOffset + dl->IdxBuffer[static_cast<int>(cmd.IdxOffset + i + k)])].pos);
+                    }
+                    for (int b = 0; b < 4 && !p.empty(); ++b) { // corta o polígono em cada borda
+                        const auto dist = [&](const ImVec2& v) {
+                            const float c = (b % 2 == 0) ? v.x : v.y;
+                            return b < 2 ? c - lim[b] : lim[b] - c;
+                        };
+                        std::vector<ImVec2> q;
+                        for (size_t j = 0; j < p.size(); ++j) {
+                            const ImVec2 u = p[j], v = p[(j + 1) % p.size()];
+                            const float du = dist(u), dv = dist(v);
+                            if (du >= 0) q.push_back(u);
+                            if ((du >= 0) != (dv >= 0)) q.push_back(ImVec2(u.x + (v.x - u.x) * du / (du - dv), u.y + (v.y - u.y) * du / (du - dv)));
+                        }
+                        p.swap(q);
+                    }
+                    double s = 0;
+                    for (size_t j = 0; j < p.size(); ++j) {
+                        const ImVec2 u = p[j], v = p[(j + 1) % p.size()];
+                        s += static_cast<double>(u.x) * v.y - static_cast<double>(v.x) * u.y;
+                    }
+                    area += std::fabs(s) * 0.5;
+                }
+            }
+        }
+        return area / (static_cast<double>(dd->DisplaySize.x) * dd->DisplaySize.y);
+    }
 
     static void Quadro(Alvo& a, UiVitrine& v, const Cena& c, int n, float dt, double* us_ui, double* us_envio) {
         LARGE_INTEGER f, t0, t1, t2;
@@ -727,6 +767,7 @@ struct UiVitrine {
                 med->alloc_kb = static_cast<double>(t_bytes) / 1024.0 / quadros_medidos;
                 const ImDrawData* dd = ImGui::GetDrawData();
                 med->vertices = dd->TotalVtxCount;
+                med->camadas = Camadas(dd);
                 for (const ImDrawList* dl : dd->CmdLists) med->desenhos += dl->CmdBuffer.Size;
                 med->atlas_w = io.Fonts->TexWidth;
                 med->atlas_h = io.Fonts->TexHeight;
@@ -743,6 +784,66 @@ struct UiVitrine {
 };
 
 float UiVitrine::s_escala = 1.0f;
+
+// Estado que a interface tem que largar na hora certa, quadro a quadro
+int UiVitrine::Testa() {
+    UiVitrine::Alvo alvo;
+    if (!alvo.Cria()) return 1;
+    int falhas = 0;
+    const auto confere = [&](bool ok, const char* nome) {
+        std::printf("  %s %s\n", ok ? "[PASS]" : "[FAIL]", nome);
+        if (!ok) ++falhas;
+    };
+
+    bool mesma_conta = false, outra_conta = false;
+    const auto logado = [](UiVitrine& v, bool sim, const char* conta) {
+        v.core.authenticated_ = sim;
+        if (sim) v.core.config_.profile_uuid = conta;
+        v.core.BumpStateVersion();
+    };
+    UiVitrine::Roda(alvo, {"rascunho", [&](UiVitrine& v) {
+        v.MontaLogado();
+        logado(v, true, "ana");
+    }, [&](UiVitrine& v, int q) {
+        if (q == 5) {
+            std::snprintf(v.ui.buf_chat_input_, sizeof(v.ui.buf_chat_input_), "segredo da Ana");
+            v.ui.chat_drafts_[7002] = "outro segredo";
+            v.ui.replying_to_msg_id_ = v.core.messages_[kCanalGeral].back().id;
+        }
+        if (q == 8) logado(v, false, ""); // a sessão expirou: ninguém clicou em "Sair"
+        if (q == 12) logado(v, true, "ana");
+        if (q == 15) mesma_conta = std::string(v.ui.buf_chat_input_) == "segredo da Ana" && v.ui.chat_drafts_.count(7002) == 1;
+        if (q == 16) logado(v, false, "");
+        if (q == 20) logado(v, true, "beto");
+        if (q == 23) outra_conta = v.ui.buf_chat_input_[0] == '\0' && v.ui.chat_drafts_.empty() && v.ui.replying_to_msg_id_ == 0;
+    }}, 1.0f, 0, nullptr, nullptr);
+    confere(mesma_conta, "Rascunho: a mesma conta volta e encontra o que estava escrevendo");
+    confere(outra_conta, "Rascunho: outra conta no mesmo PC não vê o texto da anterior, mesmo com a sessão expirada");
+
+    bool fechou = false, solto = false, botao_fecha = false;
+    UiVitrine::Roda(alvo, {"soundboard", [](UiVitrine& v) {
+        v.MontaLogado();
+        v.EntraNaCall(true);
+    }, [&](UiVitrine& v, int q) {
+        const auto clica = [q](int quando, float x, float y) { // mexe, aperta e solta
+            if (q == quando) UiVitrine::Mouse(x, y);
+            if (q == quando + 1 || q == quando + 2) ImGui::GetIO().AddMouseButtonEvent(0, q == quando + 1);
+        };
+        if (q == 1) v.ui.viewing_voice_stage_ = true;
+        if (q == 2) v.ui.sb_panel_open_ = v.ui.sb_add_mode_ = v.ui.sb_add_sending_ = true; // som enviado, resposta não veio
+        if (q == 8) fechou = v.ui.sb_panel_open_;
+        clica(9, 560.0f, 560.0f);
+        if (q == 14) fechou = fechou && !v.ui.sb_panel_open_;
+        clica(26, 1044.0f, 744.0f);
+        if (q == 31) solto = v.ui.sb_panel_open_ && !v.ui.sb_add_mode_ && !v.ui.sb_add_sending_;
+        clica(32, 1044.0f, 744.0f);
+        if (q == 38) botao_fecha = solto && !v.ui.sb_panel_open_;
+    }}, 1.0f, 0, nullptr, nullptr);
+    confere(fechou, "Soundboard: clicar fora fecha o painel");
+    confere(solto, "Soundboard: envio sem resposta não trava o botão de enviar na abertura seguinte");
+    confere(botao_fecha, "Soundboard: o botão também fecha o painel");
+    return falhas;
+}
 
 std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
     std::vector<Cena> cs;
@@ -1175,15 +1276,15 @@ int Mede(const std::string& filtro, int quadros) {
     }
     const auto cenas = UiVitrine::Cenas();
     UiVitrine::Roda(alvo, cenas.front(), 1.0f, 0, nullptr, nullptr); // aquecimento: shaders compilados fora da medida
-    std::printf("%-20s %8s %8s %8s %8s %8s %8s %8s  %s\n", "cena (100%)", "ui us", "min us", "envio us", "alocs", "KB",
-                "vertices", "desenhos", "redesenha sem parar?");
+    std::printf("%-20s %8s %8s %8s %8s %8s %8s %8s %8s  %s\n", "cena (100%)", "ui us", "min us", "envio us", "alocs", "KB",
+                "vertices", "desenhos", "camadas", "redesenha sem parar?");
     UiVitrine::Medida ultima;
     for (const auto& c : cenas) {
         if (!CenaPedida(c.nome, filtro)) continue;
         UiVitrine::Medida m;
         if (!UiVitrine::Roda(alvo, c, 1.0f, quadros, &m, nullptr)) return 1;
-        std::printf("%-20s %8.0f %8.0f %8.0f %8.1f %8.1f %8d %8d  %s\n", c.nome, m.ui_us, m.ui_min_us, m.envio_us, m.allocs,
-                    m.alloc_kb, m.vertices, m.desenhos, m.quer_video ? "vídeo" : (m.quer_animar ? "animação" : "não"));
+        std::printf("%-20s %8.0f %8.0f %8.0f %8.1f %8.1f %8d %8d %8.2f  %s\n", c.nome, m.ui_us, m.ui_min_us, m.envio_us, m.allocs,
+                    m.alloc_kb, m.vertices, m.desenhos, m.camadas, m.quer_video ? "vídeo" : (m.quer_animar ? "animação" : "não"));
         ultima = m;
     }
     std::printf("Atlas de fontes: %dx%d (%.1f MB na placa de vídeo), montado em %.0f ms\n", ultima.atlas_w, ultima.atlas_h,
@@ -1258,7 +1359,9 @@ int RunUiVitrine(int argc, char** argv) {
     ImGui::SetAllocatorFunctions(ImGuiAlloc, ImGuiFree);
 
     int rc = 2;
-    if (modo == "--ui-png" && !p1.empty()) {
+    if (modo == "--ui-testes") {
+        rc = UiVitrine::Testa();
+    } else if (modo == "--ui-png" && !p1.empty()) {
         rc = SalvaTudo(p1, p2, p3);
     } else if (modo == "--ui-bench") {
         rc = Mede(p1, p2.empty() ? 400 : std::max(10, std::atoi(p2.c_str())));

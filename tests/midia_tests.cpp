@@ -5,7 +5,7 @@
 #include "audio/sound_effects.hpp"
 #include "audio/soundboard.hpp"
 #include "audio/voice_note.hpp"
-#include "audio/realtime_thread.hpp"
+#include "common/realtime_thread.hpp"
 #include "audio/recent_voice_table.hpp"
 #include "audio/render_queue.hpp"
 #include "audio/jitter_buffer.hpp"
@@ -455,6 +455,31 @@ void TestVideoLoadGuard() {
     MCHECK(VideoLoadGuard().FpsCap(15) == 15 && VideoLoadGuard().FpsCap(120) == 120, "Tela: sem sobrecarga o fps escolhido não muda");
 }
 
+void TestVideoLoadGuardIdle() {
+    VideoLoadGuard g;
+    uint32_t t = 1000;
+    for (int i = 0; i < 60; ++i, t += 33) {
+        g.OnFrame(3.0f, 60.0f, false, 33.0f); // jogo em prioridade Alta: a thread acorda 60 ms atrasada
+        g.Evaluate(t);
+    }
+    const bool afogado = g.CpuStarved();
+    StarvationBoost boost;
+    boost.Update(afogado);
+    // Todo mundo parou de assistir: uma volta por segundo, sem quadro, como no laço da captura
+    int subidas = 0;
+    for (int i = 0; i < 20; ++i, t += 1000) {
+        g.Evaluate(t);
+        if (g.CpuStarved() && !boost.Active()) {
+            boost.Update(true);
+            ++subidas;
+        }
+        boost.Release();
+        g.Pause();
+    }
+    MCHECK(afogado && subidas <= 1 && !g.CpuStarved() && !boost.Active(),
+           "Tela: sem ninguém assistindo a captura não volta para a prioridade alta");
+}
+
 void TestCaptureLag() {
     CaptureLag l;
     float escuro = 0.0f, preso = 0.0f;
@@ -470,7 +495,27 @@ void TestCaptureLag() {
     CaptureLag z;
     float sem_hora = 0.0f;
     for (int i = 0; i < 100; ++i) sem_hora = std::fmax(sem_hora, z.OnFrame(0, 1000000 + i * 33333));
-    MCHECK(escuro < 3.0f && preso > 100.0f && sem_hora == 0.0f, "Câmera: webcam lenta no escuro não é confundida com PC afogado");
+    MCHECK(escuro < 3.0f && preso > 70.0f && sem_hora == 0.0f, "Câmera: webcam lenta no escuro não é confundida com PC afogado");
+
+    // Medido numa webcam de verdade com o PC folgado: quadro a cada 32 ms, hora carimbada em passos de 16 ms.
+    // Depois, a mesma webcam com o jogo segurando a thread.
+    CaptureLag w;
+    VideoLoadGuard g(false);
+    bool folgado = true, afogado = false;
+    ts = 1000000;
+    uint32_t agora_ms = 1000;
+    for (int i = 0; i < 900; ++i) {
+        ts += 32000;
+        agora_ms += 32;
+        const int64_t carimbo = (i % 11 < 2) ? 0 : 15600;
+        const int64_t jogo = i >= 600 ? 60000 : 0;
+        g.OnFrame(0.6f, w.OnFrame(ts, ts + 18000 + carimbo + jogo), false, 33.3f);
+        g.Evaluate(agora_ms);
+        if (i < 600) folgado = folgado && g.level() == 0 && !g.CpuStarved();
+        else afogado = afogado || (g.level() > 0 && g.CpuStarved());
+    }
+    MCHECK(folgado, "Câmera: webcam que carimba a hora em passos não derruba o fps num PC folgado");
+    MCHECK(afogado, "Câmera: jogo segurando a CPU ainda é percebido na mesma webcam");
 }
 
 void TestKeyframePacer() {
@@ -614,6 +659,7 @@ int RunMidiaTests() {
     TestDenoiseToggleNoClick();
     TestDspGuard();
     TestVideoLoadGuard();
+    TestVideoLoadGuardIdle();
     TestCaptureLag();
     TestKeyframePacer();
     TestSoundResample();

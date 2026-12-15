@@ -28,6 +28,7 @@ constexpr float kBaseRailW = 76.0f;
 constexpr float kBaseSidebarW = 278.0f;
 constexpr float kBaseMemberListW = 264.0f;
 constexpr float kBaseHeaderH = 56.0f;
+constexpr uint32_t kToastFadeMs = 300; // o aviso some desbotando neste tempo
 
 // ============================================================================
 // Sistema dinâmico de profundidade que segue o tema (4 temas selecionados, L0..L4 + texto WCAG AA/AAA)
@@ -208,11 +209,30 @@ void DrawSoftShadow(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding, float 
     if (!dl || g_sem_sombras) return;
     const float offsets[3] = { 3.0f * scale, 7.0f * scale, 13.0f * scale };
     const int alphas[3]    = { 58, 34, 16 };
-    for (int i = 2; i >= 0; --i) {
-        float pad = offsets[i];
-        dl->AddRectFilled(ImVec2(p0.x - pad, p0.y - pad * 0.6f),
-                          ImVec2(p1.x + pad, p1.y + pad * 1.15f),
-                          IM_COL32(0, 0, 0, alphas[i]), rounding + pad * 0.45f);
+    const auto paint = [&] {
+        for (int i = 2; i >= 0; --i) {
+            float pad = offsets[i];
+            dl->AddRectFilled(ImVec2(p0.x - pad, p0.y - pad * 0.6f),
+                              ImVec2(p1.x + pad, p1.y + pad * 1.15f),
+                              IM_COL32(0, 0, 0, alphas[i]), rounding + pad * 0.45f);
+        }
+    };
+    const ImVec2 in0(p0.x + rounding, p0.y + rounding), in1(p1.x - rounding, p1.y - rounding);
+    if (in1.x - in0.x < 200.0f || in1.y - in0.y < 200.0f) {
+        paint();
+        return;
+    }
+    // Janela grande: o miolo fica todo debaixo dela. Pinta só a moldura em volta, em quatro faixas; antes as três
+    // camadas cobriam a janela inteira e custavam à placa mais do que a própria janela.
+    const float far_px = 100000.0f;
+    const ImVec2 bands[4][2] = {{ImVec2(-far_px, -far_px), ImVec2(far_px, in0.y)},
+                                {ImVec2(-far_px, in1.y), ImVec2(far_px, far_px)},
+                                {ImVec2(-far_px, in0.y), ImVec2(in0.x, in1.y)},
+                                {ImVec2(in1.x, in0.y), ImVec2(far_px, in1.y)}};
+    for (const auto& b : bands) {
+        dl->PushClipRect(b[0], b[1], true);
+        paint();
+        dl->PopClipRect();
     }
 }
 
@@ -494,8 +514,6 @@ bool AppUI::Init(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* ctx, Clie
     buf_new_server_name_[0] = '\0';
     input_host_port_ = cfg.host_port;
     draft_stream_ = cfg.stream;
-
-    RefreshDevicesAndMonitors();
     return true;
 }
 
@@ -569,6 +587,10 @@ ID3D11ShaderResourceView* AppUI::ResolveChatPreviewSrv(const std::string& hash, 
 void AppUI::DrawUserAvatar(ImDrawList* dl, ImVec2 center, float radius, uint32_t accent_rgb,
                            const std::string& username, const std::string& avatar_hash,
                            ImFont* initials_font, uint32_t now_ms) {
+    // Rolou para fora da área visível: nem vértices nem GIF tocando escondido
+    const ImVec2 clip0 = dl->GetClipRectMin(), clip1 = dl->GetClipRectMax();
+    if (center.x + radius < clip0.x || center.x - radius > clip1.x ||
+        center.y + radius < clip0.y || center.y - radius > clip1.y) return;
     ID3D11ShaderResourceView* srv = ResolveMediaSrv(avatar_hash, false, now_ms);
     if (srv) {
         dl->AddImage(reinterpret_cast<ImTextureID>(srv),
@@ -700,7 +722,7 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
         if (font_small_) ImGui::PushFont(font_small_);
         if (ImGui::Button("Editar##bn_ed", ImVec2(edit_w, edit_h))) {
             settings_section_ = 1;
-            open_settings_modal_ = true;
+            OpenSettings();
             out_close_popout = true;
         }
         if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -906,7 +928,7 @@ void AppUI::DrawProfileCardContent(const PeerInfo& peer, const GuildInfo* active
                 PushPrimaryBtnStyle();
                 if (ImGui::Button("Editar perfil", ImVec2(inner_w, S(34.0f)))) {
                     settings_section_ = 1;
-                    open_settings_modal_ = true;
+                    OpenSettings();
                     out_close_popout = true;
                 }
                 if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -2325,7 +2347,7 @@ bool AppUI::ConsumePendingThemeIcon(int& out_theme_id) {
 }
 
 ImVec4 AppUI::GetClearColor() const {
-    return ImGui::ColorConvertU32ToFloat4(kColRailBg);
+    return ImGui::ColorConvertU32ToFloat4(kColMainBg);
 }
 
 bool AppUI::ConsumePendingFontRebuild() {
@@ -2414,6 +2436,11 @@ void AppUI::ApplyThemeAndFonts(float dpi_scale) {
                      ? io.Fonts->AddFontFromFileTTF(mono_path, std::round(14.0f * dpi_scale_), &fcfg, kMonoRanges)
                      : nullptr;
 
+    // Depois de desenhar as letras no atlas, os arquivos das fontes não servem para mais nada: só a de emoji tem
+    // 12 MB, e todos ficavam na memória até o app fechar. Trocar a escala passa por aqui de novo e os relê.
+    io.Fonts->Build();
+    io.Fonts->ClearInputData();
+
     ImGuiStyle& st = ImGui::GetStyle();
     st = ImGuiStyle(); // Reseta antes de escalar para que WM_DPICHANGED / mudanças de ui_scale sejam 100% idempotentes
     st.WindowPadding = ImVec2(16.0f, 14.0f);
@@ -2441,6 +2468,11 @@ void AppUI::RefreshDevicesAndMonitors() {
     cap_devices_ = AudioEngine::EnumerateDevices(true);
     ren_devices_ = AudioEngine::EnumerateDevices(false);
     monitors_ = ScreenCapture::EnumerateMonitors();
+}
+
+void AppUI::OpenSettings() {
+    RefreshDevicesAndMonitors(); // só as Configurações mostram os aparelhos: o app não espera por eles para abrir
+    open_settings_modal_ = true;
 }
 
 void AppUI::OpenShareModal() {
@@ -2513,7 +2545,7 @@ void AppUI::RenderToast(const ImGuiViewport* vp) {
     if (now >= toast_until_ms_) return;
 
     uint32_t rem = toast_until_ms_ - now;
-    float alpha = (rem < 300u) ? (static_cast<float>(rem) / 300.0f) : 1.0f;
+    float alpha = (rem < kToastFadeMs) ? (static_cast<float>(rem) / static_cast<float>(kToastFadeMs)) : 1.0f;
     uint8_t a255 = static_cast<uint8_t>(std::clamp(alpha, 0.0f, 1.0f) * 255.0f);
 
     ImU32 stripe = kColBlurple;
@@ -3024,6 +3056,34 @@ void AppUI::EnsureValidSelections(const ClientSnapshot& snap) {
     }
 }
 
+bool AppUI::AnyoneSpeaking(const ClientSnapshot& snap) const {
+    if (core_->Audio().IsLocalSpeaking() || snap.speaking_while_muted) return true;
+    if (snap.active_voice_channel_id == 0) return false;
+    for (const auto& p : snap.peers) {
+        if (p.voice_channel_id == snap.active_voice_channel_id &&
+            (p.speaking || core_->Audio().IsPeerSpeaking(p.id))) return true;
+    }
+    return false;
+}
+
+void AppUI::AskRedrawIn(uint32_t ms) {
+    const uint32_t due = NowSteadyMs() + ms;
+    if (!redraw_asked_ || static_cast<int32_t>(due - redraw_due_ms_) < 0) redraw_due_ms_ = due;
+    redraw_asked_ = true;
+}
+
+uint32_t AppUI::MsUntilRedrawDue() const {
+    if (!redraw_asked_) return 0xFFFFFFFFu;
+    const int32_t left = static_cast<int32_t>(redraw_due_ms_ - NowSteadyMs());
+    return left > 0 ? static_cast<uint32_t>(left) : 0u;
+}
+
+bool AppUI::HasUndrawnChange() const {
+    if (!core_) return false;
+    const std::shared_ptr<const ClientSnapshot> snap = core_->GetSnapshotPtr();
+    return snap != drawn_snap_ || AnyoneSpeaking(*snap) != drawn_speaking_;
+}
+
 void AppUI::Render() {
     if (!core_) return;
     core_->TickUi();
@@ -3032,6 +3092,7 @@ void AppUI::Render() {
     modo_leve_ui_ = core_->ModoLeveAtivo();
     media_cache_.SetFreezeAnimations(modo_leve_ui_);
     g_sem_sombras = modo_leve_ui_;
+    media_cache_.BeginFrame();
     if (core_->Config().ui_theme != applied_theme_) {
         ApplyThemeColors(core_->Config().ui_theme);
     }
@@ -3075,6 +3136,16 @@ void AppUI::Render() {
     VideoTelemetry telem = core_->GetVideoTelemetry();
     EnsureValidSelections(snap);
     UpdateViewedChannel();
+
+    // Entrou outra conta neste PC (saiu pelo botão ou a sessão expirou): o que estava meio escrito é da anterior
+    if (const std::string& owner = core_->Config().profile_uuid; owner != drafts_owner_) {
+        if (!drafts_owner_.empty()) {
+            chat_drafts_.clear();
+            buf_chat_input_[0] = buf_edit_msg_[0] = '\0';
+            replying_to_msg_id_ = editing_msg_id_ = 0;
+        }
+        drafts_owner_ = owner;
+    }
 
     // A call acabou sem passar pelo botão de desligar (expulso, queda da conexão, entrou pelo celular):
     // sai do palco vazio e da tela cheia em vez de deixar a barra de controles de uma call que não existe
@@ -3151,16 +3222,9 @@ void AppUI::Render() {
         }
     }
     const uint32_t now_anim_ms = NowSteadyMs();
-    bool any_speaking = core_->Audio().IsLocalSpeaking() || snap.speaking_while_muted;
-    if (!any_speaking && snap.active_voice_channel_id != 0) {
-        for (const auto& p : snap.peers) {
-            if (p.voice_channel_id == snap.active_voice_channel_id &&
-                (p.speaking || core_->Audio().IsPeerSpeaking(p.id))) {
-                any_speaking = true;
-                break;
-            }
-        }
-    }
+    const bool any_speaking = AnyoneSpeaking(snap);
+    drawn_snap_ = snap_ptr;
+    drawn_speaking_ = any_speaking;
     bool any_typing = false;
     if (selected_text_channel_id_ != 0) {
         auto tit = snap.typing_users.find(selected_text_channel_id_);
@@ -3172,17 +3236,22 @@ void AppUI::Render() {
                          any_rail_animating_ ||
                          core_->Audio().IsVoiceNoteRecording() ||
                          core_->Audio().GetVoiceNotePlaybackState().playing ||
-                         (now_anim_ms < toast_until_ms_) ||
-                         (now_anim_ms < copied_btn_until_ms_) ||
-                         (now_anim_ms < copied_code_until_ms_) ||
+                         (now_anim_ms < toast_until_ms_ && toast_until_ms_ - now_anim_ms <= kToastFadeMs) ||
                          (snap.conn_state == ConnectionState::Connecting) ||
                          // Só o medidor do microfone e a captura de atalho mudam sozinhos (a câmera já entrou acima);
                          // as outras abas das configurações redesenhavam a janela inteira sem parar
                          (settings_was_open_ && (settings_section_ == 0 || settings_section_ == 4 || capturing_ptt_key_ ||
-                                                 capturing_mute_key_ || capturing_deafen_key_ || capturing_leave_key_)) ||
-                         media_cache_.HasActiveAnimatedEntries() ||
-                         media_cache_.Busy() || voice_notes_.Busy(); // foto abrindo: aparece assim que ficar pronta
+                                                 capturing_mute_key_ || capturing_deafen_key_ || capturing_leave_key_));
     any_rail_animating_ = false;
+    // Aviso na tela e "Copiado!" ficam parados até a hora de sumir: um quadro marcado em vez de redesenhar sem parar
+    redraw_asked_ = false;
+    if (now_anim_ms < toast_until_ms_) {
+        const uint32_t rem = toast_until_ms_ - now_anim_ms;
+        AskRedrawIn(rem > kToastFadeMs ? rem - kToastFadeMs : rem);
+    }
+    if (now_anim_ms < copied_btn_until_ms_) AskRedrawIn(copied_btn_until_ms_ - now_anim_ms);
+    if (now_anim_ms < copied_code_until_ms_) AskRedrawIn(copied_code_until_ms_ - now_anim_ms);
+    if (now_anim_ms < toast_hold_until_ms_) AskRedrawIn(toast_hold_until_ms_ - now_anim_ms); // pode haver outro aviso na fila
 
     const GuildInfo* active_guild = nullptr;
     if (snap.conn_state == ConnectionState::Connected) {
@@ -3197,7 +3266,8 @@ void AppUI::Render() {
 
     ImGuiWindowFlags root_flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                                   ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
-                                  ImGuiWindowFlags_NoBringToFrontOnFocus;
+                                  ImGuiWindowFlags_NoBringToFrontOnFocus |
+                                  ImGuiWindowFlags_NoBackground; // o laço já limpou a janela com esta mesma cor
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
@@ -3229,8 +3299,18 @@ void AppUI::Render() {
                                    ? mem_base_w : 0.0f;
         const float center_w = std::max(S(360.0f), vp->WorkSize.x - rail_w - side_w - member_w);
 
+        // Fundo das colunas pintado uma vez só, lado a lado. A do meio já tem a cor da janela, e as áreas de rolagem
+        // ficam transparentes: antes janela, coluna e rolagem pintavam o mesmo lugar três vezes por quadro.
+        {
+            ImDrawList* bg = ImGui::GetWindowDrawList();
+            const ImVec2 o = vp->WorkPos;
+            const float members_x = o.x + rail_w + side_w + center_w;
+            bg->AddRectFilled(o, ImVec2(o.x + rail_w, o.y + body_h), kColRailBg);
+            bg->AddRectFilled(ImVec2(o.x + rail_w, o.y), ImVec2(o.x + rail_w + side_w, o.y + body_h), kColSidebarBg);
+            if (member_w > 0.0f) bg->AddRectFilled(ImVec2(members_x, o.y), ImVec2(members_x + member_w, o.y + body_h), kColSidebarBg);
+        }
+
         // 1. Barra de servidores (rolagem vertical pela roda ativada, barra de rolagem escondida para o '+' nunca ficar cortado!)
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColRailBg));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 0.0f);
@@ -3238,24 +3318,20 @@ void AppUI::Render() {
         RenderServerRail(snap);
         ImGui::EndChild();
         ImGui::PopStyleVar(3);
-        ImGui::PopStyleColor();
 
         ImGui::SameLine(0, 0);
 
         // 2. Barra lateral esquerda
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColSidebarBg));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
         ImGui::BeginChild("##Sidebar", ImVec2(side_w, body_h), false, ImGuiWindowFlags_NoScrollbar);
         RenderLeftSidebar(snap, has_guild ? active_guild : nullptr);
         ImGui::EndChild();
         ImGui::PopStyleVar(2);
-        ImGui::PopStyleColor();
 
         ImGui::SameLine(0, 0);
 
         // 3. Área principal central
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColMainBg));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
         ImGui::BeginChild("##Center", ImVec2(center_w, body_h), false, ImGuiWindowFlags_NoScrollbar);
@@ -3268,19 +3344,16 @@ void AppUI::Render() {
         }
         ImGui::EndChild();
         ImGui::PopStyleVar(2);
-        ImGui::PopStyleColor();
 
         // 4. Lista de membros à direita
         if (member_w > 0.0f) {
             ImGui::SameLine(0, 0);
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColSidebarBg));
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
             ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
             ImGui::BeginChild("##Members", ImVec2(member_w, body_h), false);
             RenderMemberList(snap, active_guild);
             ImGui::EndChild();
             ImGui::PopStyleVar(2);
-            ImGui::PopStyleColor();
         }
 
         // Divisores estruturais verticais nítidos de 1px (kColBorderPane bem visível)
@@ -3319,6 +3392,9 @@ void AppUI::Render() {
     RenderConfirmModal(kConfirmRoot);
     RenderCallInviteBanner(*core_->GetSnapshotPtr());
     icons::RenderPendingTooltip();
+    // GIF na tela: próximo quadro na hora em que ele muda
+    if (media_cache_.NextGifChangeMs() != 0xFFFFFFFFu) AskRedrawIn(media_cache_.NextGifChangeMs());
+    if (media_cache_.Busy() || voice_notes_.Busy()) AskRedrawIn(33); // foto ou áudio abrindo em segundo plano: aparece assim que ficar pronto
 
     ImGui::End();
 }
@@ -4577,8 +4653,7 @@ void AppUI::RenderFloatingUserDock(const ClientSnapshot& snap, float sidebar_h) 
                           [this](ImDrawList* d, ImVec2 c, bool h) {
                               icons::DrawGear(d, c, S(19.5f), h ? kColTextPrimary : kColTextSecondary);
                           }, "Configurações", S(8.0f), kColBorderPane)) {
-        RefreshDevicesAndMonitors();
-        open_settings_modal_ = true;
+        OpenSettings();
     }
 
     ImGui::EndChild();
@@ -7790,6 +7865,8 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColStageBg));
     ImGui::BeginChild("##StageRoot", ImVec2(0, 0), false, ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleColor();
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, 0u); // vídeo, cards e barra aproveitam o fundo que o palco acabou de pintar
 
     if (showing_video) {
         const float bar_h = S(66.0f);
@@ -7809,7 +7886,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             }
         }
 
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColStageBg));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, 0u);
         ImGui::BeginChild("##VideoCanvas", ImVec2(0, video_h), false, ImGuiWindowFlags_NoScrollbar);
         ImVec2 avail = ImGui::GetContentRegionAvail();
         ID3D11ShaderResourceView* srv = nv12_renderer_.BgraSrv();
@@ -8415,17 +8492,14 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
     ImGui::PopStyleColor();
 }
 
-void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active_guild) {
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImVec2 wp = ImGui::GetWindowPos();
-    const float mem_w = ImGui::GetWindowWidth();
-    const float hdr_h = S(kBaseHeaderH);
-    dl->AddLine(ImVec2(wp.x, wp.y + hdr_h - 1.0f), ImVec2(wp.x + mem_w, wp.y + hdr_h - 1.0f), kColBorderPane, 1.0f);
-
+void AppUI::BuildMemberList(const ClientSnapshot& snap, const GuildInfo* active_guild) {
     // Separa os peers online (tratando outros peers Invisíveis que não estão em voz como offline) da lista de offline
     std::vector<const PeerInfo*> visible_online;
     std::unordered_set<uint64_t> online_aids;
-    std::vector<PeerInfo> offline_peers;
+    member_list_ = {};
+    member_list_.snap = drawn_snap_; // segura o estado: as linhas apontam para dentro dele
+    member_list_.guild = active_guild;
+    std::vector<PeerInfo>& offline_peers = member_list_.offline;
 
     // PC + celular da mesma conta viram uma linha só (prefere quem está em voz, senão o PC)
     for (const PeerInfo* pp : MergeAccountPeers(snap.peers, snap.self_peer_id)) {
@@ -8472,59 +8546,11 @@ void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active
         });
     }
 
-    const size_t online_count = visible_online.size();
-    const size_t total_count = online_count + offline_peers.size();
-
-    // Cabeçalho fixo de 56px com pílula de online ao vivo e contagem total
-    {
-        if (font_semibold_) ImGui::PushFont(font_semibold_);
-        float ty = std::round((hdr_h - ImGui::GetTextLineHeight()) * 0.5f);
-        dl->AddText(ImVec2(wp.x + S(16.0f), wp.y + ty), kColTextPrimary, "Membros");
-        if (font_semibold_) ImGui::PopFont();
-
-        char pill_buf[48];
-        if (offline_peers.empty()) {
-            std::snprintf(pill_buf, sizeof(pill_buf), "%zu online", online_count);
-        } else {
-            std::snprintf(pill_buf, sizeof(pill_buf), "%zu / %zu", online_count, total_count);
-        }
-        if (font_small_) ImGui::PushFont(font_small_);
-        ImVec2 ps = ImGui::CalcTextSize(pill_buf);
-        float pw = ps.x + S(26.0f);
-        float ph = ps.y + S(8.0f);
-        ImVec2 p0(wp.x + mem_w - pw - S(12.0f), wp.y + std::round((hdr_h - ph) * 0.5f));
-        dl->AddRectFilled(p0, ImVec2(p0.x + pw, p0.y + ph), kColCardBg, ph * 0.5f);
-        dl->AddRect(p0, ImVec2(p0.x + pw, p0.y + ph), kColBorderPane, ph * 0.5f, 0, 1.0f);
-        dl->AddCircleFilled(ImVec2(p0.x + S(11.0f), p0.y + ph * 0.5f), S(3.8f), kColGreen, 14);
-        dl->AddText(ImVec2(p0.x + S(19.0f), p0.y + S(4.0f)), kColTextSecondary, pill_buf);
-        if (font_small_) ImGui::PopFont();
-
-        ImGui::SetCursorPos(ImVec2(0.0f, 0.0f));
-        ImGui::InvisibleButton("##mem_hdr_tip", ImVec2(mem_w, hdr_h));
-        if (ImGui::IsItemHovered()) {
-            char msub[96];
-            std::snprintf(msub, sizeof(msub), "%zu online · %zu offline · %zu no total",
-                          online_count, offline_peers.size(), total_count);
-            icons::ShowItemTooltip("Membros do servidor", msub, nullptr, kColGreen);
-        }
-    }
-
-    // Lista de membros rolável fixada certinho embaixo do cabeçalho de 48px
-    ImGui::SetCursorPos(ImVec2(0.0f, hdr_h));
-    ImGui::BeginChild("##MemberScroll", ImVec2(0.0f, 0.0f), false);
-    ImDrawList* mdl = ImGui::GetWindowDrawList();
-    const float avail_w = ImGui::GetContentRegionAvail().x;
-    ImGui::Dummy(ImVec2(0.0f, S(6.0f)));
+    member_list_.online_count = visible_online.size();
 
     // Agrupamento REAL por RoleInfo::hoist:
     // 1. DONO DO GABCORD -> 2. Cada cargo do servidor em destaque -> 3. EM CALL -> 4. ONLINE -> 5. OFFLINE
-    struct MemberSection {
-        std::string title;
-        ImU32 title_col = kColTextMuted;
-        bool is_offline = false;
-        std::vector<const PeerInfo*> peers;
-    };
-    std::vector<MemberSection> sections;
+    std::vector<MemberSection>& sections = member_list_.sections;
     std::vector<bool> placed(visible_online.size(), false);
 
     // 1. Seção do dono do app (online)
@@ -8586,11 +8612,71 @@ void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active
         for (const auto& op : offline_peers) off_sec.peers.push_back(&op);
         sections.push_back(std::move(off_sec));
     }
+}
+
+void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active_guild) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 wp = ImGui::GetWindowPos();
+    const float mem_w = ImGui::GetWindowWidth();
+    const float hdr_h = S(kBaseHeaderH);
+    dl->AddLine(ImVec2(wp.x, wp.y + hdr_h - 1.0f), ImVec2(wp.x + mem_w, wp.y + hdr_h - 1.0f), kColBorderPane, 1.0f);
+
+    // Só o estado novo (alguém entrou, mudou de cargo...) refaz a lista; nos outros quadros ela vem pronta
+    if (member_list_.snap != drawn_snap_ || member_list_.guild != active_guild) BuildMemberList(snap, active_guild);
+    const size_t online_count = member_list_.online_count;
+    const size_t offline_count = member_list_.offline.size();
+    const size_t total_count = online_count + offline_count;
+
+    // Cabeçalho fixo de 56px com pílula de online ao vivo e contagem total
+    {
+        if (font_semibold_) ImGui::PushFont(font_semibold_);
+        float ty = std::round((hdr_h - ImGui::GetTextLineHeight()) * 0.5f);
+        dl->AddText(ImVec2(wp.x + S(16.0f), wp.y + ty), kColTextPrimary, "Membros");
+        if (font_semibold_) ImGui::PopFont();
+
+        char pill_buf[48];
+        if (offline_count == 0) {
+            std::snprintf(pill_buf, sizeof(pill_buf), "%zu online", online_count);
+        } else {
+            std::snprintf(pill_buf, sizeof(pill_buf), "%zu / %zu", online_count, total_count);
+        }
+        if (font_small_) ImGui::PushFont(font_small_);
+        ImVec2 ps = ImGui::CalcTextSize(pill_buf);
+        float pw = ps.x + S(26.0f);
+        float ph = ps.y + S(8.0f);
+        ImVec2 p0(wp.x + mem_w - pw - S(12.0f), wp.y + std::round((hdr_h - ph) * 0.5f));
+        dl->AddRectFilled(p0, ImVec2(p0.x + pw, p0.y + ph), kColCardBg, ph * 0.5f);
+        dl->AddRect(p0, ImVec2(p0.x + pw, p0.y + ph), kColBorderPane, ph * 0.5f, 0, 1.0f);
+        dl->AddCircleFilled(ImVec2(p0.x + S(11.0f), p0.y + ph * 0.5f), S(3.8f), kColGreen, 14);
+        dl->AddText(ImVec2(p0.x + S(19.0f), p0.y + S(4.0f)), kColTextSecondary, pill_buf);
+        if (font_small_) ImGui::PopFont();
+
+        ImGui::SetCursorPos(ImVec2(0.0f, 0.0f));
+        ImGui::InvisibleButton("##mem_hdr_tip", ImVec2(mem_w, hdr_h));
+        if (ImGui::IsItemHovered()) {
+            char msub[96];
+            std::snprintf(msub, sizeof(msub), "%zu online · %zu offline · %zu no total",
+                          online_count, offline_count, total_count);
+            icons::ShowItemTooltip("Membros do servidor", msub, nullptr, kColGreen);
+        }
+    }
+
+    // Lista de membros rolável fixada certinho embaixo do cabeçalho de 48px
+    ImGui::SetCursorPos(ImVec2(0.0f, hdr_h));
+    ImGui::BeginChild("##MemberScroll", ImVec2(0.0f, 0.0f), false);
+    ImDrawList* mdl = ImGui::GetWindowDrawList();
+    const float avail_w = ImGui::GetContentRegionAvail().x;
+    ImGui::Dummy(ImVec2(0.0f, S(6.0f)));
 
     const float row_h = S(52.0f);
     const uint32_t now_ms_mem = NowSteadyMs();
     int offline_uid = 0;
-    for (const auto& sec : sections) {
+    // Linha fora da tela só reserva o lugar dela. Sobra uma de folga para cada lado (setas do teclado), e com
+    // um menu aberto todas continuam valendo, senão o menu de quem saiu da vista fecharia sozinho.
+    const float vis_top = mdl->GetClipRectMin().y - row_h * 2.0f;
+    const float vis_bottom = mdl->GetClipRectMax().y + row_h * 2.0f;
+    const bool menu_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+    for (const auto& sec : member_list_.sections) {
         ImGui::Dummy(ImVec2(0, S(8.0f)));
         ImGui::SetCursorPosX(S(14.0f));
         if (font_small_) ImGui::PushFont(font_small_);
@@ -8601,10 +8687,14 @@ void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active
             const bool is_offline = sec.is_offline || !peer->online;
             const bool is_self = (!is_offline && peer->id == snap.self_peer_id);
             const int push_id = is_offline ? (190000 + (++offline_uid)) : (90000 + static_cast<int>(peer->id));
-            ImGui::PushID(push_id);
             ImGui::SetCursorPosX(S(8.0f));
             ImVec2 p = ImGui::GetCursorScreenPos();
             ImVec2 sz(std::max(S(60.0f), avail_w - S(16.0f)), row_h);
+            if (!menu_open && (p.y + row_h < vis_top || p.y > vis_bottom)) {
+                ImGui::Dummy(sz);
+                continue;
+            }
+            ImGui::PushID(push_id);
             if (ImGui::InvisibleButton("##mem_btn", sz)) {
                 OpenProfilePopout(*peer, is_self, ImVec2(p.x - S(12.0f), p.y - S(8.0f)), true);
             }

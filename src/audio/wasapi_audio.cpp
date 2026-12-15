@@ -1,5 +1,5 @@
 #include "audio/wasapi_audio.hpp"
-#include "audio/realtime_thread.hpp"
+#include "common/realtime_thread.hpp"
 #include "audio/voice_note.hpp"
 #include "common/app_paths.hpp"
 #include "common/global_keys.hpp"

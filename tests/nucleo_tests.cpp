@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iterator>
 #include <mutex>
@@ -650,7 +651,52 @@ void TestShutdownDuringFriendRequest() {
     SetSupabaseMockForTests({});
 }
 
+// Um pedido HTTP como o navegador manda; devolve a resposta inteira (vazio = ninguém atendeu)
+std::string PedeLocal(uint16_t porta, const std::string& linha, const std::string& cabecalhos, const std::string& corpo = "",
+                      std::string host = "") {
+    TcpSocket s;
+    if (!s.Connect("127.0.0.1", porta, 500)) return {};
+    if (host.empty()) host = "127.0.0.1:" + std::to_string(porta);
+    std::string q = linha + " HTTP/1.1\r\nHost: " + host + "\r\n" + cabecalhos;
+    if (!corpo.empty()) q += "Content-Length: " + std::to_string(corpo.size()) + "\r\n";
+    q += "\r\n";
+    s.SendAll(q.data(), q.size());
+    Sleep(15); // o corpo em outro pacote, como acontece de verdade
+    if (!corpo.empty()) s.SendAll(corpo.data(), corpo.size());
+    std::string r;
+    char b[4096];
+    for (int n; (n = s.RecvSome(b, sizeof(b), 2000)) > 0;) r.append(b, static_cast<size_t>(n));
+    s.Close();
+    return r;
+}
+
+std::string SegredoDaPagina(const std::string& html) {
+    const std::string marca = "'X-Gabcord-Segredo':'";
+    const size_t a = html.find(marca);
+    return a == std::string::npos ? "" : html.substr(a + marca.size(), html.find('\'', a + marca.size()) - a - marca.size());
+}
+
+std::string PostaToken(uint16_t porta, const std::string& segredo, const std::string& origem = "", const std::string& host = "") {
+    return PedeLocal(porta, "POST /token",
+                     "Origin: " + (origem.empty() ? "http://127.0.0.1:" + std::to_string(porta) : origem) + "\r\n" +
+                         (segredo.empty() ? "" : "X-Gabcord-Segredo: " + segredo + "\r\n"),
+                     "access_token=" + std::string(40, 'a') + "&refresh_token=r", host);
+}
+
+// A porta de retorno do login é fixa: outra suíte rodando ao mesmo tempo recebia as visitas desta
+struct VezDaPortaDeLogin {
+    HANDLE h = CreateMutexW(nullptr, FALSE, L"Local\\gabcord-testes-porta-login");
+    VezDaPortaDeLogin() { WaitForSingleObject(h, 120000); }
+    ~VezDaPortaDeLogin() {
+        ReleaseMutex(h);
+        CloseHandle(h);
+    }
+    VezDaPortaDeLogin(const VezDaPortaDeLogin&) = delete;
+    VezDaPortaDeLogin& operator=(const VezDaPortaDeLogin&) = delete;
+};
+
 void TestEmailConfirmOnlyForPendingEmail() {
+    const VezDaPortaDeLogin vez;
     SetSupabaseMockForTests([](const std::string&, const std::string& p, const std::string&) {
         SupabaseMockReply r{200, "[]", 0};
         // Os dois tokens são válidos: o da Ana (esperado) e o de outra pessoa
@@ -671,17 +717,10 @@ void TestEmailConfirmOnlyForPendingEmail() {
         r.email = "ana@exemplo.com";
         RedeTeste::Entra(c, r);
         auto visita = [] {
-            for (int i = 0; i < 100; ++i) { // a porta abre logo em seguida, e de novo depois de uma visita recusada
-                TcpSocket s;
-                if (s.Connect("127.0.0.1", kSupabaseOAuthPreferredPort, 500)) {
-                    const std::string q = "GET /token?access_token=" + std::string(40, 'a') + "&refresh_token=r HTTP/1.1\r\n\r\n";
-                    s.SendAll(q.data(), q.size());
-                    char b[64];
-                    s.RecvSome(b, sizeof(b), 1000);
-                    s.Close();
-                    return true;
-                }
-                Sleep(20);
+            for (int i = 0; i < 100; ++i, Sleep(20)) { // a porta abre logo em seguida, e de novo depois de uma visita recusada
+                const std::string pagina = PedeLocal(kSupabaseOAuthPreferredPort, "GET /callback", "");
+                if (pagina.empty()) continue;
+                return PostaToken(kSupabaseOAuthPreferredPort, SegredoDaPagina(pagina)).rfind("HTTP/1.1 200", 0) == 0;
             }
             return false;
         };
@@ -694,6 +733,79 @@ void TestEmailConfirmOnlyForPendingEmail() {
                "Conta: a confirmação de e-mail só vale para o endereço que está sendo cadastrado");
     }
     SetSupabaseMockForTests({});
+}
+
+// Login com Google inteiro, sem internet: "navegador" recebe a porta de retorno e faz as visitas
+struct LoginGoogle {
+    SupabaseAuthResult r;
+    bool desafio_ok = false; // a troca do code usou o verificador que combina com o endereço aberto
+
+    LoginGoogle(const std::function<void(uint16_t porta)>& navegador, int espera_s = 20) {
+        std::string aberto;
+        std::thread visitas;
+        SetSupabaseMockForTests([&](const std::string& m, const std::string& p, const std::string& corpo) {
+            SupabaseMockReply rep{200, "[]", 0};
+            if (m == "ABRIR") {
+                aberto = p;
+                const std::string marca = "127.0.0.1%3A";
+                const int porta = std::atoi(p.c_str() + p.find(marca) + marca.size());
+                visitas = std::thread([&navegador, porta] { navegador(static_cast<uint16_t>(porta)); });
+            } else if (p == "/auth/v1/settings") {
+                rep.body = R"({"external":{"google":true}})";
+            } else if (p.find("grant_type=pkce") != std::string::npos) {
+                const std::string v = nlohmann::json::parse(corpo).value("code_verifier", std::string{});
+                uint8_t h[32]{};
+                Sha256Bytes(reinterpret_cast<const uint8_t*>(v.data()), v.size(), h);
+                desafio_ok = aberto.find("code_challenge=" + Base64UrlNoPad(h, sizeof(h))) != std::string::npos;
+                rep.body = R"({"access_token":"tok-do-code","refresh_token":"r","user":{"id":"a1","email":"ana@exemplo.com"}})";
+            } else if (p == "/auth/v1/user") {
+                rep.body = R"({"id":"a1","email":"ana@exemplo.com"})";
+            }
+            return rep;
+        });
+        WinsockGuard wsa;
+        AuthServerConfig cfg;
+        std::atomic<bool> cancela{false};
+        r = SupabaseSignInWithGoogle(cfg, cancela, espera_s);
+        if (visitas.joinable()) visitas.join();
+        SetSupabaseMockForTests({});
+    }
+};
+
+void TestGoogleLoginOnlyFromOurPage() {
+    const VezDaPortaDeLogin vez;
+    const auto recusa = [](const std::string& resp) { return resp.rfind("HTTP/1.1 403", 0) == 0; };
+    bool barrou = false, segredo_muda = false;
+    std::string segredo1, pagina;
+    LoginGoogle implicito([&](uint16_t porta) {
+        const std::string aqui = "127.0.0.1:" + std::to_string(porta);
+        const std::string outro = "access_token=" + std::string(40, 'z');
+        pagina = PedeLocal(porta, "GET /callback", "Sec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n");
+        segredo1 = SegredoDaPagina(pagina);
+        barrou = recusa(PedeLocal(porta, "GET /token?" + outro, "")) &&                       // a brecha de antes
+                 recusa(PedeLocal(porta, "POST /token", "Origin: https://site.exemplo\r\n", outro)) &&
+                 recusa(PedeLocal(porta, "POST /token?" + outro, "", outro)) &&
+                 recusa(PostaToken(porta, "chute")) &&
+                 recusa(PostaToken(porta, segredo1, "https://site.exemplo")) &&
+                 recusa(PostaToken(porta, segredo1, "null")) &&
+                 recusa(PostaToken(porta, segredo1, "", "site.exemplo:" + std::to_string(porta))) &&
+                 recusa(PedeLocal(porta, "GET /callback", "", "", "site.exemplo")) &&          // não entrega o segredo
+                 recusa(PedeLocal(porta, "GET /callback?error=x", "Sec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: image\r\n"));
+        PostaToken(porta, segredo1);
+    });
+    NCHECK(barrou, "Login Google: outra página não entrega token, não lê o segredo e não cancela o login");
+    NCHECK(implicito.r.ok && implicito.r.user_uuid == "a1" && implicito.r.access_token == std::string(40, 'a') &&
+               implicito.r.refresh_token == "r" && implicito.r.has_google,
+           "Login Google: a volta com #access_token entra pela página do próprio app");
+    NCHECK(pagina.find("X-Frame-Options: DENY") != std::string::npos && pagina.find("Cache-Control: no-store") != std::string::npos,
+           "Login Google: a página de volta não abre dentro de outra nem fica em cache");
+
+    LoginGoogle com_code([&](uint16_t porta) {
+        segredo_muda = SegredoDaPagina(PedeLocal(porta, "GET /callback", "")) != segredo1 && !segredo1.empty();
+        PedeLocal(porta, "GET /callback?code=abc", "Sec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n");
+    });
+    NCHECK(com_code.r.ok && com_code.r.access_token == "tok-do-code" && com_code.desafio_ok && segredo_muda,
+           "Login Google: a volta com ?code (PKCE) continua entrando, e o segredo muda a cada login");
 }
 
 void TestSnapshotSharesUnchangedParts() {
@@ -811,6 +923,28 @@ void TestProfileMediaPerAccount() {
 } // namespace
 
 // Chamado pelo main dos testes; devolve quantas falhas teve
+int RunLoginNoNavegador() {
+    // O script da página de volta rodando num navegador de verdade (Edge invisível, perfil descartável)
+    const std::filesystem::path edge = L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+    const std::filesystem::path perfil = std::filesystem::temp_directory_path() / "gabcord_teste_edge";
+    LoginGoogle l([&](uint16_t porta) {
+        std::wstring cmd = L"\"" + edge.wstring() + L"\" --headless=new --disable-gpu --no-first-run --virtual-time-budget=8000 --dump-dom "
+                           L"--user-data-dir=\"" + perfil.wstring() + L"\" \"http://127.0.0.1:" + std::to_wstring(porta) +
+                           L"/callback#access_token=" + std::wstring(40, L'a') + L"&refresh_token=r\"";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) return;
+        WaitForSingleObject(pi.hProcess, 25000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }, 30);
+    std::error_code ec;
+    std::filesystem::remove_all(perfil, ec);
+    NCHECK(l.r.ok && l.r.refresh_token == "r", "Login Google: o navegador de verdade entrega a sessão pela página do app");
+    return g_nuc_failures;
+}
+
 int RunNucleoTests() {
     std::printf("\n=== Núcleo do cliente e rede: versões, protocolo, config e cache ===\n");
     g_nuc_failures = 0;
@@ -841,6 +975,7 @@ int RunNucleoTests() {
     TestLogoutForgetsFailedSend();
     TestShutdownDuringFriendRequest();
     TestEmailConfirmOnlyForPendingEmail();
+    TestGoogleLoginOnlyFromOurPage();
     TestSnapshotSharesUnchangedParts();
     TestProfileMerge();
     TestProfileMediaPerAccount();

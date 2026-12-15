@@ -1,8 +1,11 @@
 #include "client/app_ui.hpp"
 #include "client/app_updater.hpp"
 #include "client/client_core.hpp"
+#include "client/frame_pacing.hpp"
+#include "client/process_power.hpp"
 #include "client/media_cache.hpp"
 #include "client/theme_icon_gen.hpp"
+#include "client/window_cover.hpp"
 #include "common/app_paths.hpp"
 #include "common/app_version.hpp"
 #include "common/global_keys.hpp"
@@ -43,6 +46,7 @@ constexpr wchar_t kGabcordWndClass[] = L"GabcordClientWindow";
 constexpr ULONG_PTR kCopyDataInviteLink = 0x47414231u; // 'GAB1'
 constexpr UINT WM_TRAYICON = WM_APP + 101;
 constexpr UINT WM_STATE_WAKE = WM_APP + 102;
+constexpr UINT WM_HOTKEY_WAKE = WM_APP + 103; // atalho global apertado (vem da thread das teclas)
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kCmdTrayOpen = 4001;
 constexpr UINT kCmdTrayMute = 4002;
@@ -61,6 +65,12 @@ UINT g_resize_w = 0;
 UINT g_resize_h = 0;
 UINT g_pending_dpi = 0;
 DWORD g_last_input_tick = 0;
+INT g_gpu_priority = 0;
+HANDLE g_frame_ready = nullptr; // o monitor já pegou o quadro anterior: dá para desenhar o próximo sem esperar no Present
+bool g_hotkey_pressed = false;  // atalho global esperando o TickUi
+bool g_state_changed = false;   // o ClientCore avisou de estado novo (WM_STATE_WAKE): o TickUi roda sem esperar a ronda
+bool g_mouse_moved = false;     // o mouse andou por cima sem botão apertado (pede quadro, mas sem pressa)
+bool g_redraw_requested = true; // clique, tecla, roda, mouse ou evento da janela ainda não desenhado
 bool g_force_exit = false;
 bool g_tray_installed = false;
 bool g_shown_tray_hint = false;
@@ -248,7 +258,7 @@ bool CreateDeviceD3D(HWND hwnd) {
     sd.BufferDesc.RefreshRate.Numerator = 0;
     sd.BufferDesc.RefreshRate.Denominator = 1;
     // Swap chain em janela: usa exatamente as mesmas flags de criação no ResizeBuffers (essencial nas trocas para resolução 4:3 do CS2!)
-    g_swapchain_flags = g_allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    g_swapchain_flags = (g_allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0) | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     sd.Flags = g_swapchain_flags;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.OutputWindow = hwnd;
@@ -256,10 +266,13 @@ bool CreateDeviceD3D(HWND hwnd) {
     sd.Windowed = TRUE;
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
+    // Sem as threads do driver: elas rodam em prioridade normal e, com um jogo em prioridade alta, prendiam cada
+    // quadro por centenas de ms. São poucos desenhos por quadro, sai até mais barato na própria thread.
+    const UINT device_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
     D3D_FEATURE_LEVEL fl{};
     const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
     HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                               D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                               device_flags,
                                                levels, 2, D3D11_SDK_VERSION,
                                                &sd, &g_swap_chain, &g_d3d_device, &fl, &g_d3d_ctx);
     if (FAILED(hr)) {
@@ -268,14 +281,35 @@ bool CreateDeviceD3D(HWND hwnd) {
         sd.Flags = 0;
         g_allow_tearing = false;
         hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                           D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                           device_flags,
                                            levels, 2, D3D11_SDK_VERSION,
                                            &sd, &g_swap_chain, &g_d3d_device, &fl, &g_d3d_ctx);
     }
     if (FAILED(hr)) return false;
 
+    // Um quadro na fila, e a espera pelo monitor num objeto do Windows: dentro do Present(1) o driver de
+    // vídeo espera girando a CPU, e a janela fica surda a mensagens enquanto um jogo ocupa a placa
+    IDXGISwapChain2* sc2 = nullptr;
+    if ((g_swapchain_flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) &&
+        SUCCEEDED(g_swap_chain->QueryInterface(__uuidof(IDXGISwapChain2), reinterpret_cast<void**>(&sc2))) && sc2) {
+        sc2->SetMaximumFrameLatency(1);
+        g_frame_ready = sc2->GetFrameLatencyWaitableObject();
+        sc2->Release();
+    }
+
     CreateRenderTarget();
     return g_main_rtv != nullptr;
+}
+
+// Prioridade das nossas tarefas na placa de vídeo em relação às dos outros programas (-7 a 7)
+void SetGpuPriority(INT prio) {
+    if (!g_d3d_device || prio == g_gpu_priority) return;
+    g_gpu_priority = prio;
+    IDXGIDevice* dx = nullptr;
+    if (SUCCEEDED(g_d3d_device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dx))) && dx) {
+        dx->SetGPUThreadPriority(prio);
+        dx->Release();
+    }
 }
 
 void TrimDxgiDriverMemory(ID3D11Device* dev) {
@@ -287,17 +321,30 @@ void TrimDxgiDriverMemory(ID3D11Device* dev) {
     }
 }
 
-void TrimProcessMemoryForBackground(ID3D11Device* dev) {
-    TrimDxgiDriverMemory(dev);
-    // Corte suave do working set: devolve ao Windows as páginas frias de inicialização/interface sem faltar memória para as threads de áudio/rede ao vivo!
+// Na bandeja as duas imagens do tamanho da janela não servem para nada: 8 MB da placa no tamanho padrão, 66 MB em
+// 4K, justo quando o jogo precisa. Ficam com 8x8 até a janela voltar. Minimizada não: a miniatura do Alt+Tab as usa.
+bool g_buffers_parked = false;
+void ParkBackBuffers() {
+    if (g_buffers_parked || !g_swap_chain) return;
+    g_d3d_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    CleanupRenderTarget();
+    g_buffers_parked = true;
+    g_swap_chain->ResizeBuffers(0, 8, 8, DXGI_FORMAT_UNKNOWN, g_swapchain_flags);
+    g_d3d_ctx->Flush(); // a placa só solta a memória depois de atender o que estava na fila
+}
+
+void TrimProcessMemory() {
     SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0);
 }
 
 void CleanupDeviceD3D() {
     CleanupRenderTarget();
+    if (g_frame_ready) { CloseHandle(g_frame_ready); g_frame_ready = nullptr; }
     if (g_swap_chain) { g_swap_chain->Release(); g_swap_chain = nullptr; }
     if (g_d3d_ctx) { g_d3d_ctx->Release(); g_d3d_ctx = nullptr; }
     if (g_d3d_device) { g_d3d_device->Release(); g_d3d_device = nullptr; }
+    g_buffers_parked = false;
+    g_gpu_priority = 0; // o próximo device nasce com a normal
 }
 
 LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -312,10 +359,9 @@ LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     switch (msg) {
-        case WM_INPUT:
-            // Teclas globais (atalhos e push-to-talk), mesmo com outro app em foco
-            velox::global_keys::HandleRawInput(lp);
-            return DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_HOTKEY_WAKE:
+            g_hotkey_pressed = true;
+            return 0;
         case WM_STATE_WAKE: {
             if (g_core_ptr) g_core_ptr->ClearUiWakePending();
             return 0;
@@ -601,7 +647,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     core.SetUiWakeWindow(hwnd, WM_STATE_WAKE);
     core.Initialize();
     core.SetUiThread(); // daqui em diante só esta thread escreve no config (as de fundo enfileiram)
-    if (!velox::global_keys::Register(hwnd)) {
+    if (!velox::global_keys::Start(hwnd, WM_HOTKEY_WAKE)) {
         velox::AppendAppLog("[Atalhos] Raw Input indisponível: atalhos e push-to-talk usam GetAsyncKeyState.");
     }
     InstallTrayIcon(hwnd, app_icon_small ? app_icon_small : app_icon_big);
@@ -664,27 +710,36 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     }
 
     bool done = false;
-    uint64_t last_rendered_state_ver = 0;
     bool was_background = false;
+    bool process_trimmed = false;
+    velox::PowerMode power_mode = velox::PowerMode::Unset;
     bool did_startup_dxgi_trim = false;
     const DWORD startup_tick = GetTickCount();
     DWORD last_render_tick = 0;
+    DWORD last_ui_tick = 0;
     bool woke_by_video = false;
+    DWORD last_cover_tick = 0;
+    int covered_checks = 0; // conferências seguidas em que outra janela tapava a nossa inteira
     DWORD d3d_retry_tick = 0; // device perdido e a recriação falhou: tenta de novo a cada ~1 s
+
+    // Com um jogo em prioridade alta ocupando todos os núcleos, uma thread normal não roda: a janela congelava por
+    // segundos, inclusive para voltar da bandeja. A interface gasta 1 a 2% de um núcleo e dorme o resto do tempo,
+    // então passar na frente não faz falta ao jogo. As threads de som continuam acima dela.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 
     while (!done) {
         MSG msg;
-        bool only_raw_input = true; // acordou só por tecla de outro app (Raw Input)?
-        bool any_msg = false;
         while (PeekMessageW(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
-            any_msg = true;
-            if (msg.message != WM_INPUT) only_raw_input = false;
+            // Atalho global e aviso de estado novo só acordam o laço: nenhum dos dois pede redesenho por si
+            if ((msg.message == WM_MOUSEMOVE && (msg.wParam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0) ||
+                msg.message == WM_MOUSELEAVE) g_mouse_moved = true;
+            else if (msg.message != WM_HOTKEY_WAKE && msg.message != WM_STATE_WAKE && msg.message != WM_TRAYICON) g_redraw_requested = true;
+            if (msg.message == WM_STATE_WAKE) g_state_changed = true;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
             if (msg.message == WM_QUIT) done = true;
         }
         if (done) break;
-        if (!any_msg) only_raw_input = false;
 
         {
             std::string ext;
@@ -730,8 +785,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
 
         // Mantém o tooltip de hover da bandeja refletindo a call de voz ativa / estado de mute
         bool in_voice_call = false;
+        bool connected = false;
         {
             auto snap_tip = core.GetSnapshotPtr();
+            connected = snap_tip && snap_tip->conn_state == velox::ConnectionState::Connected;
             in_voice_call = (snap_tip && snap_tip->active_voice_channel_id != 0);
             if (in_voice_call) {
                 if (core.IsDeafened()) UpdateTrayTooltip(L"GABCORD — Em call (Ensurdecido)");
@@ -742,42 +799,99 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             }
         }
 
+        auto is_mouse_vk = [](int vk) { return vk == VK_LBUTTON || vk == VK_RBUTTON || (vk >= VK_MBUTTON && vk <= VK_XBUTTON2); };
+        const auto& hk = core.Config();
+        const uint32_t tick_ms = velox::UiTickMs(in_voice_call, !connected || !velox::global_keys::IsActive() ||
+                                                                    is_mouse_vk(hk.hotkey_mute_vk) || is_mouse_vk(hk.hotkey_deafen_vk) ||
+                                                                    is_mouse_vk(hk.hotkey_leave_call_vk));
+        auto run_tick = [&]() {
+            g_hotkey_pressed = g_state_changed = false;
+            last_ui_tick = GetTickCount();
+            core.TickUi();
+        };
+        if (g_hotkey_pressed) run_tick(); // atalho apertado vale na hora, com a janela em qualquer estado
+        auto tick_if_due = [&]() {
+            if (!g_state_changed && GetTickCount() - last_ui_tick + 16u < tick_ms) return; // 16 = passo do GetTickCount
+            run_tick();
+        };
+        auto ms_until_tick = [&]() {
+            const DWORD since = GetTickCount() - last_ui_tick;
+            return since >= tick_ms ? 1u : static_cast<uint32_t>(tick_ms - since);
+        };
+
         // Corte único do DXGI depois da inicialização libera a memória de rascunho do compilador de shaders mesmo com a janela visível!
         if (!did_startup_dxgi_trim && (GetTickCount() - startup_tick) >= 2200u) {
             did_startup_dxgi_trim = true;
             TrimDxgiDriverMemory(g_d3d_device);
         }
 
+        auto set_power = [&](velox::PowerMode idle_mode) {
+            const velox::PowerMode want = in_voice_call ? velox::PowerMode::Call : idle_mode;
+            if (want == power_mode) return;
+            power_mode = want;
+            velox::ApplyPowerMode(want);
+        };
+
+        // Devolve a memória do processo ao Windows uma vez por ida ao fundo, mas nunca no meio de uma call: isso tira
+        // da RAM também o que o áudio está usando, e num PC sem memória sobrando (jogo aberto) a volta vem do disco
+        // e a voz engasga. Se a call acabar com o app no fundo, o corte sai nessa hora.
+        auto trim_process_once = [&]() {
+            if (in_voice_call || process_trimmed) return;
+            process_trimmed = true;
+            TrimProcessMemory();
+        };
+
         // Escondido na bandeja OU minimizado -> zero renderização na GPU, corte profundo de DXGI+working set uma vez, desperta na hora com entrada!
         if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
             if (!was_background) {
                 was_background = true;
                 ui.OnEnterBackground();
-                TrimProcessMemoryForBackground(g_d3d_device);
+                TrimDxgiDriverMemory(g_d3d_device);
             }
+            if (!IsWindowVisible(hwnd)) ParkBackBuffers();
+            trim_process_once();
+            set_power(velox::PowerMode::Economy);
             core.SetWindowVisible(false);
-            core.TickUi();
+            tick_if_due();
             if (ui.PollReadyUpdate()) continue; // atualização baixada com o app na bandeja: instala e reabre
-            MsgWaitForMultipleObjects(0, nullptr, FALSE, in_voice_call ? 45u : 150u, QS_ALLINPUT);
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, ms_until_tick(), QS_ALLINPUT);
             continue;
         }
 
-        // Jogo em tela cheia (ex.: CS2 4:3 esticado) cobriu nossa swapchain -> corta o rascunho da GPU e mantém ~0% de CPU/GPU!
-        if (g_swapchain_occluded) {
-            if (!was_background) {
+        // Tapada por outra janela (jogo em tela cheia, navegador maximizado): nada do que desenhar seria visto.
+        // Confere a cada 250 ms; só conta depois de duas conferências seguidas, para não piscar no Alt+Tab.
+        {
+            const DWORD now_cover = GetTickCount();
+            if (GetForegroundWindow() == hwnd) {
+                covered_checks = 0;
+            } else if (now_cover - last_cover_tick >= 250u) {
+                last_cover_tick = now_cover;
+                covered_checks = velox::IsWindowFullyCovered(hwnd) ? std::min(covered_checks + 1, 1000) : 0;
+            }
+        }
+        if (g_swapchain_occluded || covered_checks >= 2) {
+            // Tapada há pouco volta num instante (as texturas ficam); passados 15 s devolve memória como na bandeja
+            if (!was_background && (g_swapchain_occluded || covered_checks >= 60)) {
                 was_background = true;
                 ui.OnEnterBackground();
-                TrimProcessMemoryForBackground(g_d3d_device);
+                TrimDxgiDriverMemory(g_d3d_device);
             }
+            if (was_background) trim_process_once();
+            set_power(velox::PowerMode::Economy);
             core.SetWindowVisible(false);
-            core.TickUi();
-            if (g_swap_chain && g_swap_chain->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) {
-                MsgWaitForMultipleObjects(0, nullptr, FALSE, in_voice_call ? 45u : 120u, QS_ALLINPUT);
+            tick_if_due();
+            if (g_swapchain_occluded && g_swap_chain && g_swap_chain->Present(0, DXGI_PRESENT_TEST) != DXGI_STATUS_OCCLUDED) {
+                g_swapchain_occluded = false;
+            }
+            if (g_swapchain_occluded || covered_checks >= 2) {
+                g_redraw_requested = true; // ao reaparecer, o primeiro quadro sai na hora
+                MsgWaitForMultipleObjects(0, nullptr, FALSE, std::min(ms_until_tick(), 250u), QS_ALLINPUT);
                 continue;
             }
-            g_swapchain_occluded = false;
         }
-        was_background = false;
+        if (was_background) g_redraw_requested = true;
+        was_background = process_trimmed = false;
+        set_power(velox::PowerMode::Normal);
         core.SetWindowVisible(true);
 
         if (g_pending_dpi != 0) {
@@ -792,6 +906,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         }
 
         auto recover_d3d_device = [&]() {
+            g_redraw_requested = true;
             velox::AppendAppLog("[D3D11] Device lost/reset detectado (Alt-Tab/troca de resolução) — recuperando sem fechar a call...");
             ui.OnDeviceLost();
             ImGui_ImplDX11_Shutdown();
@@ -815,6 +930,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         if (d3d_retry_tick != 0) {
             if (static_cast<int32_t>(GetTickCount() - d3d_retry_tick) >= 0) {
                 if (CreateDeviceD3D(hwnd)) {
+                    g_redraw_requested = true;
                     ImGui_ImplDX11_Init(g_d3d_device, g_d3d_ctx);
                     ui.OnDeviceRestored(g_d3d_device, g_d3d_ctx);
                     g_resize_w = g_resize_h = 0;
@@ -833,10 +949,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             }
         }
 
+        if (g_buffers_parked) {
+            g_buffers_parked = false;
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            g_resize_w = static_cast<UINT>(std::max<LONG>(rc.right, 1));
+            g_resize_h = static_cast<UINT>(std::max<LONG>(rc.bottom, 1));
+        }
         if (g_resize_w != 0 && g_resize_h != 0) {
             CleanupRenderTarget();
             HRESULT rhr = g_swap_chain ? g_swap_chain->ResizeBuffers(0, g_resize_w, g_resize_h, DXGI_FORMAT_UNKNOWN, g_swapchain_flags) : E_FAIL;
             g_resize_w = g_resize_h = 0;
+            g_redraw_requested = true;
             if (rhr == DXGI_ERROR_DEVICE_REMOVED || rhr == DXGI_ERROR_DEVICE_RESET) {
                 recover_d3d_device();
                 continue;
@@ -853,18 +977,62 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             }
         }
 
-        const uint64_t cur_state_ver = core.StateVersion();
-        // Janela visível mas outro app em foco (jogo): cada tecla do jogo chega aqui por Raw Input.
-        // Sem mudança de estado nem animação, não redesenha por causa dela (só processa os atalhos)
-        const DWORD since_render = GetTickCount() - last_render_tick;
-        if (only_raw_input && !ui.WantsHighFps() && !ui.WantsActiveAnimation() &&
-            cur_state_ver == last_rendered_state_ver && ImGui::GetFrameCount() >= 3 && since_render < 400u) {
-            core.TickUi();
-            MsgWaitForMultipleObjects(0, nullptr, FALSE, 400u - since_render, QS_ALLINPUT);
-            continue;
+        // Só desenha quando algo muda (client/frame_pacing.hpp). Enquanto isso o TickUi segue no ritmo dele:
+        // atalhos, aviso de "está falando" e reconexão não dependem de a tela ser redesenhada.
+        if (ImGui::GetFrameCount() >= 4 && !woke_by_video) { // os 3 primeiros quadros assentam o layout sem dormir
+            const DWORD now_tick = GetTickCount();
+            velox::FramePace pace;
+            pace.input = g_redraw_requested;
+            pace.hover = g_mouse_moved;
+            pace.changed = ui.HasUndrawnChange();
+            pace.video = ui.WantsHighFps();
+            pace.animating = ui.WantsActiveAnimation();
+            pace.low_power = core.ModoLeveAtivo();
+            pace.due_in_ms = ui.MsUntilRedrawDue();
+            pace.focused = GetForegroundWindow() == hwnd;
+            pace.since_input_ms = now_tick - g_last_input_tick;
+            pace.since_draw_ms = now_tick - last_render_tick;
+            const uint32_t wait_ms = velox::MsUntilNextFrame(pace);
+            if (wait_ms > 0) {
+                const uint32_t since_tick = now_tick - last_ui_tick;
+                if (since_tick >= tick_ms) {
+                    run_tick();
+                    continue; // o tick pode ter mudado alguma coisa: decide de novo
+                }
+                HANDLE vev = pace.video ? core.VideoFrameEvent() : nullptr;
+                const DWORD wr = MsgWaitForMultipleObjects(vev ? 1u : 0u, vev ? &vev : nullptr, FALSE,
+                                                           std::min(wait_ms, tick_ms - since_tick), QS_ALLINPUT);
+                woke_by_video = (vev && wr == WAIT_OBJECT_0);
+                continue;
+            }
         }
-        last_render_tick = GetTickCount();
+        // Assistindo stream: quadro de vídeo novo sai na hora (sem esperar o vsync, menor atraso);
+        // o resto (mouse, animação) vai no vsync, que já limita à taxa do monitor
+        const bool now_without_vsync = woke_by_video && g_allow_tearing && ui.WantsHighFps();
+        // O quadro anterior ainda não saiu (monitor ou placa ocupada com o jogo): espera sem parar de atender
+        // mensagens e atalhos. O teto de 250 ms é para o caso de o Windows nunca avisar.
+        // O aviso é um contador: sempre consumir um por quadro, senão a fila fica um quadro adiantada e o Present
+        // volta a esperar.
+        if (g_frame_ready && WaitForSingleObject(g_frame_ready, 0) != WAIT_OBJECT_0 && !now_without_vsync) {
+            const DWORD since_present = GetTickCount() - last_render_tick;
+            if (since_present < 250u) {
+                if (GetTickCount() - last_ui_tick >= tick_ms) {
+                    last_ui_tick = GetTickCount();
+                    core.TickUi();
+                }
+                if (MsgWaitForMultipleObjects(1, &g_frame_ready, FALSE, std::min<DWORD>(tick_ms, 250u - since_present),
+                                              QS_ALLINPUT) != WAIT_OBJECT_0) continue;
+            }
+        }
+        g_redraw_requested = g_mouse_moved = false;
+        last_render_tick = last_ui_tick = GetTickCount(); // o Render já chama o TickUi
         ImGui_ImplDX11_NewFrame();
+        // O atlas das letras já está na placa de vídeo: a cópia em RGBA (2 a 4 MB) não fica também na RAM. Se a
+        // placa reiniciar, ela é refeita a partir da versão de 1 byte por ponto, que continua guardada.
+        if (io.Fonts->TexPixelsRGBA32) {
+            IM_FREE(io.Fonts->TexPixelsRGBA32);
+            io.Fonts->TexPixelsRGBA32 = nullptr;
+        }
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
 
@@ -882,59 +1050,21 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         g_d3d_ctx->ClearRenderTargetView(g_main_rtv, clear_col);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 
-        HRESULT phr = S_OK;
-        const bool high_fps = ui.WantsHighFps();
-        const bool low_power = core.Config().low_power_mode;
-        if (high_fps) {
-            // Assistindo stream: quadro de vídeo novo sai na hora (sem esperar o vsync, menor atraso);
-            // o resto (mouse, animação) vai no vsync, que já limita à taxa do monitor
-            if (g_allow_tearing && woke_by_video) {
-                phr = g_swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING);
-            } else {
-                phr = g_swap_chain->Present(1, 0);
-            }
-            woke_by_video = false;
-            if (phr == S_OK) {
-                // Antes redesenhava ~200 vezes por segundo sem parar. Agora dorme até chegar quadro novo do
-                // stream (no ritmo do stream), entrada do usuário, ou 100 ms (contadores da telemetria)
-                HANDLE vev = core.VideoFrameEvent();
-                const DWORD since_in = GetTickCount() - g_last_input_tick;
-                const DWORD wait_ms = (since_in < 150u) ? 16u : 100u;
-                const DWORD wr = MsgWaitForMultipleObjects(vev ? 1u : 0u, vev ? &vev : nullptr, FALSE, wait_ms, QS_ALLINPUT);
-                woke_by_video = (vev && wr == WAIT_OBJECT_0);
-            }
-        } else {
-            phr = g_swap_chain->Present(1, 0);
-        }
-
+        // Com um jogo em foco a nossa janela espera a vez dela na placa; assistindo transmissão, não (o vídeo travaria)
+        SetGpuPriority(GetForegroundWindow() == hwnd || ui.WantsHighFps() ? 0 : -5);
+        woke_by_video = false;
+        const HRESULT phr = now_without_vsync ? g_swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING)
+                                              : g_swap_chain->Present(1, 0);
         if (phr == DXGI_STATUS_OCCLUDED) {
             g_swapchain_occluded = true;
         } else if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
             recover_d3d_device();
-        } else if (!high_fps) {
-            // Pacing de quadros adaptativo orientado a eventos:
-            // - Sempre deixa os 3 primeiros quadros de layout assentarem sem dormir
-            // - Desperta em 0ms com qualquer evento de mouse/teclado/janela OU atualização de estado de rede recebida (WM_STATE_WAKE)
-            // - Sono profundo de 350-450ms quando totalmente ocioso (~2 FPS / 0.00% de CPU / ~0% de GPU!)
-            const DWORD since_input = GetTickCount() - g_last_input_tick;
-            const bool state_changed = (cur_state_ver != last_rendered_state_ver);
-            last_rendered_state_ver = cur_state_ver;
-            if (!state_changed && ImGui::GetFrameCount() >= 3) {
-                if (since_input > 450u && !ui.WantsActiveAnimation()) {
-                    DWORD idle_wait = low_power ? 450u : (in_voice_call ? 250u : 400u);
-                    MsgWaitForMultipleObjects(0, nullptr, FALSE, idle_wait, QS_ALLINPUT);
-                } else if (low_power || ui.WantsActiveAnimation()) {
-                    DWORD wait_ms = low_power ? 32u : 28u;
-                    if (since_input > 120u) {
-                        MsgWaitForMultipleObjects(0, nullptr, FALSE, wait_ms, QS_ALLINPUT);
-                    }
-                }
-            }
         }
     }
 
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL); // fechar pode demorar: sem pressa
     core.SetUiWakeWindow(nullptr, 0);
-    velox::global_keys::Unregister();
+    velox::global_keys::Stop();
     RemoveTrayIcon();
     ui.Shutdown();
     g_core_ptr = nullptr;
