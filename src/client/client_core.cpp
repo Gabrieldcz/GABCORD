@@ -4099,7 +4099,7 @@ void ClientCore::SetDeafened(bool deafened) {
     });
 }
 
-bool ClientCore::StartScreenShare(const StreamSettings& settings) {
+bool ClientCore::StartScreenShare(const StreamSettings& settings, std::string* why) {
     std::lock_guard<std::mutex> ctl(stream_ctl_mtx_);
     StopScreenShareLocked();
 
@@ -4107,7 +4107,18 @@ bool ClientCore::StartScreenShare(const StreamSettings& settings) {
         std::lock_guard<std::mutex> lk(state_mtx_);
         if (conn_state_ != ConnectionState::Connected || active_voice_channel_id_ == 0) {
             status_message_ = "Entre em um canal de voz antes de compartilhar tela.";
+            if (why) *why = status_message_;
             return false;
+        }
+        // O servidor recusa quem não tem a permissão, mas aqui a captura ligava assim mesmo: a pessoa se via
+        // "AO VIVO", gastando placa de vídeo, e ninguém recebia nada
+        for (const auto& g : guilds_) {
+            if (g.id != active_voice_guild_id_ || self_account_.account_id == 0) continue;
+            if (!GuildMemberHasPermission(g, self_account_.account_id, self_account_.is_app_owner, Perm_StreamVideo)) {
+                status_message_ = "Seu cargo não permite compartilhar a tela neste servidor.";
+                if (why) *why = status_message_;
+                return false;
+            }
         }
     }
 

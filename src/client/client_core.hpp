@@ -290,7 +290,10 @@ public:
     bool IsMuted() const { return audio_.IsMuted(); }
     bool IsDeafened() const { return audio_.IsDeafened(); }
 
-    bool StartScreenShare(const StreamSettings& settings);
+    // Em caso de recusa, `why` recebe o motivo já pronto para mostrar na tela
+    bool StartScreenShare(const StreamSettings& settings, std::string* why = nullptr);
+    // Conexão pelo retransmissor da nuvem: a transmissão sai limitada a 60 FPS e 3,8 Mbps
+    bool IsRelayConnection() const { return relay_mode_.load(std::memory_order_relaxed); }
     void StopScreenShare();
     void WatchStream(uint32_t streamer_id); // 0 = parar de assistir
     void SetWindowVisible(bool visible);

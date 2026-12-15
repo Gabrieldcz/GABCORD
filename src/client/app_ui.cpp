@@ -9195,11 +9195,12 @@ void AppUI::RenderScreenShareModal(const ClientSnapshot& snap) {
         PushPrimaryBtnStyle();
         if (font_semibold_) ImGui::PushFont(font_semibold_);
         if (ImGui::Button("Iniciar transmissão", ImVec2(start_w, S(42.0f)))) {
-            if (core_->StartScreenShare(draft_stream_)) {
+            std::string why;
+            if (core_->StartScreenShare(draft_stream_, &why)) {
                 viewing_voice_stage_ = true;
                 ImGui::CloseCurrentPopup();
             } else {
-                ShowToast("Entre em um canal de voz antes de compartilhar a tela.", 3200);
+                ShowToast(why.empty() ? "Não consegui iniciar a transmissão." : why, ToastKind::Error, 3600);
             }
         }
         if (font_semibold_) ImGui::PopFont();
