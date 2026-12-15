@@ -333,6 +333,14 @@ void DrawPhoneGlyph(ImDrawList* dl, ImVec2 c, float h, ImU32 col, ImU32 bg) {
     dl->AddCircleFilled(ImVec2(c.x, b.y - bottom * 0.5f), std::max(0.8f, bottom * 0.24f), bg, 8);
 }
 
+// Id do ImGui a partir de um número de 64 bits. Converter para int cortava ids grandes e somar um deslocamento
+// podia estourar o int; dois itens com o mesmo id trocam cliques entre si
+void PushId64(uint64_t v) {
+    char b[sizeof(v)];
+    std::memcpy(b, &v, sizeof(v));
+    ImGui::PushID(b, b + sizeof(v));
+}
+
 // Tab no campo de mensagem: completa o @nome (1ª opção da lista aberta) ou o /comando. Só com o cursor no fim.
 int ComposerTabCompletion(ImGuiInputTextCallbackData* d, const std::string* mention_tok) {
     if (d->CursorPos != d->BufTextLen) return 0;
@@ -1641,7 +1649,7 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
 
             const float row_h = S(58.0f);
             for (const auto& req : snap.friend_requests) {
-                ImGui::PushID(static_cast<int>(req.account_id) + 70000);
+                PushId64(req.account_id);
                 ImGui::SetCursorPosX(S(24.0f));
                 ImVec2 rp = ImGui::GetCursorScreenPos();
                 dl->AddRectFilled(rp, ImVec2(rp.x + content_w, rp.y + row_h - S(4.0f)), kColCardBg, S(10.0f));
@@ -1727,7 +1735,7 @@ void AppUI::RenderFriendsView(const ClientSnapshot& snap) {
 
             const float row_h = S(60.0f);
             for (const FriendEntry* fr : list) {
-                ImGui::PushID(static_cast<int>(fr->account_id) + 75000);
+                PushId64(fr->account_id);
                 ImGui::SetCursorPosX(S(24.0f));
                 ImVec2 rp = ImGui::GetCursorScreenPos();
                 const float card_h = row_h - S(4.0f);
@@ -4823,7 +4831,7 @@ void AppUI::RenderCenterArea(const ClientSnapshot& snap, const GuildInfo* active
                             if (channel_files_filter_ == 1 && !att.is_image) continue;
                             if (channel_files_filter_ == 2 && att.is_image) continue;
                             ++shown_files;
-                            ImGui::PushID(static_cast<int>((it->id * 17u + ai) & 0x7FFFFFFFu) + 61000);
+                            PushId64(it->id * 64u + ai);
                             std::string local_dl = core_->GetDownloadedFilePath(att.file_id);
                             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColSidebarBg));
                             ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, S(9.0f));
@@ -4962,7 +4970,7 @@ void AppUI::RenderCenterArea(const ClientSnapshot& snap, const GuildInfo* active
                     for (auto it = pmsgs_hdr.rbegin(); it != pmsgs_hdr.rend(); ++it) {
                         if (!it->pinned) continue;
                         ++pinned_cnt;
-                        ImGui::PushID(static_cast<int>(it->id & 0x7FFFFFFFu) + 41000);
+                        PushId64(it->id);
                         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColSidebarBg));
                         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, S(9.0f));
                         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(12.0f), S(10.0f)));
@@ -5763,7 +5771,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         }
         if (!grouped) ImGui::Dummy(ImVec2(0, S(8.0f)));
 
-        ImGui::PushID(static_cast<int>(m.id & 0x7FFFFFFFu));
+        PushId64(m.id);
         dl->ChannelsSplit(2);
         dl->ChannelsSetCurrent(1);
 
@@ -6680,7 +6688,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         dl->AddRect(bp, hovered_msg_bar_max_, kColBorderElev, S(8.0f), 0, 1.0f);
 
         ImGui::PushID("##msg_hover_bar");
-        ImGui::PushID(static_cast<int>(hm.id & 0x7FFFFFFFu));
+        PushId64(hm.id);
         float bx = bp.x + S(4.0f);
         float by = bp.y + S(3.0f);
 
@@ -7261,7 +7269,7 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     }
     // Um id por canal: se o campo estava ativo na troca de canal, o ImGui não reescreve o rascunho do canal novo
     // com o texto que ele guardava do canal anterior
-    ImGui::PushID(static_cast<int>(active_text_ch->id & 0x7FFFFFFFu));
+    PushId64(active_text_ch->id);
     bool submitted = ImGui::InputTextMultiline("##msg_input", buf_chat_input_, sizeof(buf_chat_input_),
                                                ImVec2(std::max(S(100.0f), w - S(32.0f) - btn_sz * 4.0f - S(28.0f)), input_h),
                                                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CtrlEnterForNewLine |
