@@ -2813,6 +2813,7 @@ void ClientCore::Disconnect(bool preserve_voice_resume) {
         history_has_more_.clear();
         history_older_pending_.clear();
         unread_channels_.clear();
+        mention_counts_.clear();
         typing_state_.clear();
         status_message_ = "Desconectado";
         BumpStateVersion();
@@ -4984,6 +4985,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
                 bool mentioned = false;
                 const ChatNotifyResult nr = DecideIncomingChatNotifyLocked(cm, mentioned);
                 if (nr.mark_unread) unread_channels_[cm.channel_id] = true;
+                if (nr.mark_unread && mentioned) ++mention_counts_[cm.channel_id];
                 play_msg_snd = nr.play_sound;
                 if (nr.flash) {
                     pending_flash_title_ = "GABCORD — " + cm.author_name + " mencionou você";
@@ -6568,8 +6570,15 @@ std::vector<ChatMessage> ClientCore::GetChannelMessages(uint64_t channel_id) con
     return GetChannelMessagesPtr(channel_id)->messages;
 }
 
+uint32_t ClientCore::MentionCount(uint64_t channel_id) const {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    auto it = mention_counts_.find(channel_id);
+    return it != mention_counts_.end() ? it->second : 0u;
+}
+
 bool ClientCore::ConsumeHasUnread(uint64_t channel_id) {
     std::lock_guard<std::mutex> lk(state_mtx_);
+    mention_counts_.erase(channel_id);
     auto it = unread_channels_.find(channel_id);
     if (it != unread_channels_.end() && it->second) {
         it->second = false;

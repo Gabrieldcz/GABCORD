@@ -3884,8 +3884,17 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
                             (selected || unread) ? kColBlurpleHov
                                                  : (hov ? kColTextPrimary : (muted_ch ? WithAlpha(kColTextMuted, 150) : kColTextMuted)));
             if (selected || unread) { if (font_semibold_) ImGui::PushFont(font_semibold_); }
-            std::string cname = TruncateToWidth(ch.name, rsz.x - S(46.0f));
+            const uint32_t mentions = unread ? core_->MentionCount(ch.id) : 0u;
+            std::string cname = TruncateToWidth(ch.name, rsz.x - S(mentions > 0 ? 72.0f : 46.0f));
             float ty = std::round((ch_h - ImGui::GetTextLineHeight()) * 0.5f);
+            if (mentions > 0) {
+                const std::string mt = mentions > 9 ? std::string("9+") : std::to_string(mentions);
+                const ImVec2 mc(rp.x + rsz.x - S(16.0f), rp.y + ch_h * 0.5f);
+                const ImVec2 ms = ImGui::CalcTextSize(mt.c_str());
+                ldl->AddCircleFilled(mc, S(9.5f), kColLiveRed, 20);
+                ldl->AddText(ImVec2(std::round(mc.x - ms.x * 0.5f), std::round(mc.y - ms.y * 0.5f)),
+                             IM_COL32(255, 255, 255, 255), mt.c_str());
+            }
             ldl->AddText(ImVec2(rp.x + S(36.0f), rp.y + ty),
                          (selected || unread || hov) ? kColTextPrimary : idle_name_col, cname.c_str());
             if (selected || unread) { if (font_semibold_) ImGui::PopFont(); }

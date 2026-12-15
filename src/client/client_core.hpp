@@ -350,6 +350,7 @@ public:
     void ClearUiWakePending();
     bool ConsumeHasUnread(uint64_t channel_id);
     bool HasUnread(uint64_t channel_id) const;
+    uint32_t MentionCount(uint64_t channel_id) const; // menções a você ainda não vistas no canal
 
     bool ConsumeLatestVideoFrame(DecodedNv12Frame& out_frame);
     VideoTelemetry GetVideoTelemetry() const;
@@ -598,6 +599,7 @@ private:
     std::vector<PeerInfo> peers_;
     std::unordered_map<uint64_t, std::vector<ChatMessage>> messages_;
     std::unordered_map<uint64_t, bool> unread_channels_;
+    std::unordered_map<uint64_t, uint32_t> mention_counts_;
     std::deque<std::string> pending_notifications_;
     std::unordered_set<std::string> online_saved_codes_;
     struct TypingEntry {
