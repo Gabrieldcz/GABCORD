@@ -273,6 +273,20 @@ void OpenFileWithShell(const std::string& utf8_path, bool reveal_in_folder) {
     }
 }
 
+// Maiúsculas também nas letras com acento (á -> Á, ç -> Ç): em UTF-8 elas são C3 A0..BE e a maiúscula fica 0x20 antes
+std::string UpperUtf8(std::string s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            s[i] = static_cast<char>(std::toupper(c));
+        } else if (c == 0xC3 && i + 1 < s.size()) {
+            const auto d = static_cast<unsigned char>(s[++i]);
+            if (d >= 0xA0 && d <= 0xBE && d != 0xB7) s[i] = static_cast<char>(d - 0x20);
+        }
+    }
+    return s;
+}
+
 std::string FileExtensionUpper(const std::string& filename) {
     size_t dot = filename.rfind('.');
     if (dot == std::string::npos || dot + 1 >= filename.size()) return "ARQUIVO";
@@ -2458,13 +2472,15 @@ ImVec4 AppUI::RgbToImVec4(uint32_t rgb, float alpha) {
 std::string AppUI::InitialsOf(const std::string& name) {
     std::string out;
     bool take = true;
-    for (unsigned char c : name) {
+    int letras = 0;
+    for (size_t i = 0; i < name.size(); ++i) {
+        const auto c = static_cast<unsigned char>(name[i]);
         if (c == ' ' || c == '-' || c == '_') {
             take = true;
-        } else if (take && c < 0x80) {
-            out.push_back(static_cast<char>(std::toupper(c)));
+        } else if (take && (c < 0x80 || (c == 0xC3 && i + 1 < name.size()))) {
+            out += UpperUtf8(name.substr(i, c < 0x80 ? 1 : 2)); // "Érica" é É, não R
             take = false;
-            if (out.size() >= 2) break;
+            if (++letras >= 2) break;
         }
     }
     return out.empty() ? "G" : out;
@@ -8379,8 +8395,7 @@ void AppUI::RenderMemberList(const ClientSnapshot& snap, const GuildInfo* active
         });
 
         for (const RoleInfo* hr : hoisted_roles) {
-            std::string upper = hr->name;
-            for (char& ch : upper) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+            const std::string upper = UpperUtf8(hr->name);
             ImU32 hcol = (hr->color != 0 && hr->color != 0x99AAB5u) ? RgbToImU32(hr->color) : kColTextMuted;
             MemberSection sec{ upper, hcol, false, {} };
             for (size_t i = 0; i < visible_online.size(); ++i) {
