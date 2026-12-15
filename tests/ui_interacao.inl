@@ -837,6 +837,11 @@ int RunInterfaceTests(bool so_rapidos) {
         std::fprintf(stderr, "  [FAIL] Interface: sem D3D11 para desenhar\n");
         return 1;
     }
+    const SemJanelasDoWindows sem_janelas;
+    std::vector<std::string> escolhidos;
+    const bool escolheu = OpenAnyFilesDialog(nullptr, escolhidos);
+    UCHECK(!escolheu && escolhidos.empty() && SemJanelasDoWindows::recusadas > 0,
+           "Testes da interface não abrem a janela de escolher arquivo do Windows");
     UiVitrine::TestaInteracao(alvo);
     if (so_rapidos) return g_falhas_ui;
     UiVitrine::VarreCenas(alvo);
