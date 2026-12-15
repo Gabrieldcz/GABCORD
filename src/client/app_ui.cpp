@@ -7780,16 +7780,16 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
         if (speaking) {
             // Halo verde luminoso externo de quem está falando, na draw list do pai
             ImGui::GetWindowDrawList()->AddRect(
-                ImVec2(tile_scr.x - 2.5f, tile_scr.y - 2.5f),
-                ImVec2(tile_scr.x + card_w + 2.5f, tile_scr.y + card_h + 2.5f),
-                IM_COL32(35, 165, 90, 115), S(15.0f), 0, 4.0f);
+                ImVec2(tile_scr.x - S(2.5f), tile_scr.y - S(2.5f)),
+                ImVec2(tile_scr.x + card_w + S(2.5f), tile_scr.y + card_h + S(2.5f)),
+                IM_COL32(35, 165, 90, 115), S(15.0f), 0, S(4.0f));
         }
 
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(kColCardBg));
         ImGui::PushStyleColor(ImGuiCol_Border,
                               speaking ? ImGui::ColorConvertU32ToFloat4(kColGreen)
                                        : ImGui::ColorConvertU32ToFloat4(kColBorderElev));
-        ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, speaking ? 2.5f : 1.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, speaking ? S(2.5f) : 1.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, S(14.0f));
         ImGui::BeginChild("##VTile", ImVec2(card_w, card_h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
 
@@ -7866,7 +7866,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
             const float pulse = modo_leve_ui_ ? 0.4f
                 : 0.5f + 0.5f * std::sin(static_cast<float>(now_ms_stage % 100000u) * 0.0085f + static_cast<float>(peer->id));
             dl->AddCircle(center, r + S(7.0f) + pulse * S(6.5f),
-                          IM_COL32(35, 165, 90, static_cast<int>(135 - pulse * 95.0f)), 44, 2.0f);
+                          IM_COL32(35, 165, 90, static_cast<int>(135 - pulse * 95.0f)), 44, S(2.0f));
             dl->AddCircleFilled(center, r + S(7.0f) + pulse * S(2.0f), IM_COL32(35, 165, 90, 56), 40);
             dl->AddCircleFilled(center, r + S(3.8f), kColGreen, 40);
         }
@@ -7877,7 +7877,7 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
         }
 
         const float wave_w = speaking ? S(22.0f) : 0.0f;
-        std::string tname = TruncateToWidth(peer->username, card_w - S(72.0f) - wave_w);
+        std::string tname = TruncateToWidth(peer->username, card_w - S(80.0f) - wave_w); // o nome não encosta no ícone de mudo
         if (font_semibold_) ImGui::PushFont(font_semibold_);
         ImVec2 ns = ImGui::CalcTextSize(tname.c_str());
         float pill_h = ns.y + S(10.0f);
