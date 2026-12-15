@@ -293,13 +293,18 @@ public:
     bool IsMuted() const { return audio_.IsMuted(); }
     bool IsDeafened() const { return audio_.IsDeafened(); }
 
-    bool StartScreenShare(const StreamSettings& settings);
+    // Em caso de recusa, `why` recebe o motivo já pronto para mostrar na tela
+    bool StartScreenShare(const StreamSettings& settings, std::string* why = nullptr);
+    // Conexão pelo retransmissor da nuvem: a transmissão sai limitada a 60 FPS e 3,8 Mbps
+    bool IsRelayConnection() const { return relay_mode_.load(std::memory_order_relaxed); }
     void StopScreenShare();
     void WatchStream(uint32_t streamer_id); // 0 = parar de assistir
     void SetWindowVisible(bool visible);
     void ReleaseHiddenMemory(); // solta da RAM o que é fácil de refazer (janela escondida)
     // A interface avisa se a aba Amigos está na tela (decide o ritmo das consultas à nuvem)
     void SetFriendsViewOpen(bool open);
+    // O vídeo da transmissão está aparecendo agora? Fora da tela ele chega, mas não é decodificado (o som continua)
+    void SetStreamVideoVisible(bool visible);
     uint32_t RemoteStreamViewers() const { return remote_stream_viewers_.load(std::memory_order_relaxed); }
 
     // Câmera na call (webcam ou qualquer câmera). Só liga dentro de um canal de voz; pode ficar junto com a tela.
@@ -376,6 +381,8 @@ public:
     // Canal de texto aberto na tela (0 = nenhum): mensagem dele com a janela em foco não toca som
     void SetViewedChannel(uint64_t channel_id);
     bool IsMatchModeActive() const;
+    // Modo leve valendo agora: ligado nas configurações ou, se a pessoa deixou, com um jogo aberto
+    bool ModoLeveAtivo() const;
     bool IsStreamerMode() const;
     // Jogo aberto agora ("" = nenhum) e o texto de atividade mandado para os outros
     std::string CurrentGameName() const;
@@ -417,6 +424,7 @@ public:
     static bool SetStartWithWindows(bool enable, bool minimized);
 
 private:
+    friend struct UiVitrine; // tests/ui_vitrine.cpp: monta o estado inventado para desenhar a interface sem servidor
     void InitExtras();
     void ShutdownExtras();
     ChatNotifyResult DecideIncomingChatNotifyLocked(const ChatMessage& cm, bool& out_mentioned);
@@ -752,6 +760,7 @@ private:
     std::atomic<bool> streaming_active_{false};
     std::atomic<bool> local_preview_enabled_{false};
     std::atomic<bool> window_visible_{true};
+    std::atomic<bool> stream_video_visible_{true};
     std::atomic<uint32_t> remote_stream_viewers_{0};
     std::atomic<bool> force_keyframe_{false};
     std::atomic<bool> fallback_h264_requested_{false};

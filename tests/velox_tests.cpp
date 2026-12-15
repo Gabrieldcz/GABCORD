@@ -2186,6 +2186,20 @@ void TestV2OptimizationsRosterAndChatFeatures() {
               c2.GetServerTransport("GAB-AAA111") == "relay" &&
               !c2.recent_servers.empty() && c2.recent_servers[0].name == "Squad B" && c2.recent_servers[0].pinned,
               "ClientConfig v2.2 round-trips theme, UI scale, chat sounds, pinned order, transport cache, presence, peer audio & RNNoise mode");
+
+        // Modo leve: config antiga só com "low_power_mode" continua com o modo ligado; as duas opções novas são gravadas
+        {
+            std::ofstream old_cfg(cfg_file, std::ios::trunc);
+            old_cfg << "{\"config_version\":24,\"low_power_mode\":true}";
+        }
+        ClientConfig c3;
+        CHECK(c3.Load(cfg_file) && c3.modo_leve && c3.modo_leve_com_jogo,
+              "modo leve: config antiga com Modo PC Fraco ligado vira modo leve ligado");
+        c3.modo_leve = false;
+        c3.modo_leve_com_jogo = false;
+        ClientConfig c4;
+        CHECK(c3.Save(cfg_file) && c4.Load(cfg_file) && !c4.modo_leve && !c4.modo_leve_com_jogo,
+              "modo leve: as duas opções são salvas e voltam iguais");
     }
 
     // 2. Cache de snapshot versionado sem cópia de ClientCore::GetSnapshotPtr() (não precisa iniciar disco/rede)
@@ -6048,6 +6062,7 @@ void TestRecursosServidor() {
 
 int RunRecursosTests(); // tests/recursos_tests.cpp
 int RunNucleoTests();   // tests/nucleo_tests.cpp
+int RunUiVitrine(int argc, char** argv); // tests/ui_vitrine.cpp
 // Revisão do app (rev-app): jitter buffer, drenagem, FEC do Opus e o resto das correções do cliente
 void TestAppRevisionFixes() {
     std::printf("\n=== Revisão do app: áudio, vídeo, config, reconexão ===\n");
@@ -6460,6 +6475,13 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     RemoveLeftoverTestBackups();
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    // Interface sem abrir o app: PNG de cada tela, medida de custo por quadro e comparação de duas pastas de PNG
+    if (argc >= 2 && std::string(argv[1]).rfind("--ui-", 0) == 0) {
+        const int rc = RunUiVitrine(argc, argv);
+        CoUninitialize();
+        return rc;
+    }
 
     if (argc >= 2 && std::string(argv[1]) == "--recursos-only") {
         TestRecursosServidor();

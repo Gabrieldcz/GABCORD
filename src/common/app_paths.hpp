@@ -11,6 +11,9 @@ std::filesystem::path PathFromUtf8(const std::string& utf8);
 // Retorna %LOCALAPPDATA%\GABCORD (criado automaticamente se não existir), ex.:
 // C:\Users\<User>\AppData\Local\GABCORD
 std::string GetAppDataDirUtf8();
+// Troca a pasta de dados do app inteiro (configuração, mídia, log) por outra. Só as ferramentas de teste usam,
+// antes de qualquer outra chamada, para nunca ler nem gravar a configuração de quem está usando o PC.
+void SetAppDataDirForTests(const std::string& utf8_dir);
 
 // Retorna o caminho UTF-8 completo dentro de %LOCALAPPDATA%\GABCORD\ (criando subdiretórios se precisar)
 std::string GetClientConfigPath();   // %LOCALAPPDATA%\GABCORD\client.json

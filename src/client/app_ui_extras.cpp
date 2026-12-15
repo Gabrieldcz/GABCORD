@@ -37,7 +37,7 @@ void AppUI::RenderConfirmModal(int host) {
         confirm_open_req_ = false;
     }
     bool should_close = false;
-    if (!BeginCleanModal(popup_id.c_str(), ImVec2(440.0f, 0.0f), should_close, true, true, true)) {
+    if (!BeginCleanModal(popup_id.c_str(), ImVec2(440.0f, 0.0f), should_close, true, true)) {
         // Fechado por fora (outro popup tomou o lugar): esquece a ação pendente
         if (!ImGui::IsPopupOpen(popup_id.c_str())) confirm_action_ = nullptr;
         return;
@@ -55,6 +55,8 @@ void AppUI::RenderConfirmModal(int host) {
     const float bw = (ImGui::GetContentRegionAvail().x - S(10.0f)) * 0.5f;
     bool do_it = false;
     if (ImGui::Button("Cancelar##cf_no", ImVec2(bw, S(36.0f)))) should_close = true;
+    // Quem chegou no "Cancelar" pelo Tab e aperta Enter quer cancelar
+    const bool on_cancel = ImGui::IsItemFocused() && ImGui::GetIO().NavVisible;
     if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     ImGui::SameLine(0, S(10.0f));
     ui::PushDangerBtn();
@@ -62,7 +64,7 @@ void AppUI::RenderConfirmModal(int host) {
     if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     ui::PopDangerBtn();
     // Enter confirma (o foco começa no modal, então não dispara por engano vindo do chat)
-    if (!ImGui::IsWindowAppearing() && ImGui::IsKeyPressed(ImGuiKey_Enter, false)) do_it = true;
+    if (!ImGui::IsWindowAppearing() && !on_cancel && !should_close && ImGui::IsKeyPressed(ImGuiKey_Enter, false)) do_it = true;
 
     if (do_it) {
         auto act = std::move(confirm_action_);
@@ -147,9 +149,11 @@ void AppUI::RenderBotNowPlayingCard(const PeerInfo& bot, const ClientSnapshot& s
     if (ImGui::SliderInt("##npvol", &vol, 0, 200, "Volume %d%%")) bot_vol_drag_ = vol;
     if (ImGui::IsItemDeactivatedAfterEdit()) {
         core_->SendBotControl(guild_id, "volume", vol); // manda só ao soltar (não inunda o servidor)
-        bot_vol_drag_ = -1;
-    } else if (!ImGui::IsItemActive()) {
-        bot_vol_drag_ = -1;
+        bot_vol_drag_ = vol;
+        bot_vol_hold_ms_ = NowSteadyMs();
+    } else if (!ImGui::IsItemActive() && bot_vol_drag_ >= 0 &&
+               (bot.np_volume == bot_vol_drag_ || NowSteadyMs() - bot_vol_hold_ms_ > 2000u)) {
+        bot_vol_drag_ = -1; // o servidor confirmou (ou não respondeu): volta a seguir o volume dele
     }
     ImGui::EndDisabled();
     if (!can_ctl && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_ChildWindows)) {
@@ -202,15 +206,20 @@ void AppUI::RenderCallInviteBanner(const ClientSnapshot& snap) {
                                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                                 ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove;
     if (ImGui::Begin("##call_invite", nullptr, fl)) {
-        ImGui::Text("%s está chamando pra call", ci.from_name.c_str());
+        const float txt_max = std::min(S(420.0f), vp->WorkSize.x - S(80.0f)); // nome comprido não estica o aviso até sair da janela
+        ImGui::TextUnformatted((TruncateToWidth(ci.from_name, txt_max - S(150.0f)) + " está chamando pra call").c_str());
         if (font_small_) ImGui::PushFont(font_small_);
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_muted), "Canal %s%s%s", ci.channel_name.c_str(),
-                           ci.guild_name.empty() ? "" : " · ", ci.guild_name.c_str());
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_muted), "%s",
+                           TruncateToWidth("Canal " + ci.channel_name + (ci.guild_name.empty() ? "" : " · ") + ci.guild_name, txt_max).c_str());
         if (font_small_) ImGui::PopFont();
         ui::PushSuccessBtn();
         if (ImGui::Button("Entrar")) {
             core_->JoinVoiceChannel(ci.guild_id, ci.channel_id);
             core_->DismissCallInvite();
+            // Abre o palco da call em que entrou (antes a tela ficava no chat, ou em Amigos, sem sinal de que entrou)
+            selected_guild_id_ = ci.guild_id;
+            viewing_friends_ = false;
+            viewing_voice_stage_ = true;
         }
         ui::PopSuccessBtn();
         ImGui::SameLine();

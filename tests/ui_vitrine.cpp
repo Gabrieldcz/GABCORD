@@ -1,0 +1,957 @@
+// Vitrine da interface: desenha a AppUI com um estado inventado, num alvo D3D11 fora da tela, sem abrir o app.
+// Não conecta a servidor nenhum, não lê nem grava a configuração de quem usa o PC (pasta de dados temporária)
+// e não abre janela.
+//
+//   gabcord_tests.exe --ui-png <pasta> [cena] [escala]   PNG de cada cena em 100%, 125% e 150%
+//   gabcord_tests.exe --ui-bench [cena] [quadros]        custo por quadro (CPU, vértices, desenhos, alocações)
+//   gabcord_tests.exe --ui-diff <pastaA> <pastaB>        compara PNGs de mesmo nome e diz quanto mudou
+//   gabcord_tests.exe --ui-cenas                         lista as cenas
+//
+// [cena] aceita um pedaço do nome ("chat" pega chat, chat-call...). Para criar uma cena nova, acrescente em Cenas().
+
+#include "client/app_ui.hpp"
+#include "client/client_core.hpp"
+#include "client/media_cache.hpp"
+#include "common/app_paths.hpp"
+#include "common/auth_crypto.hpp"
+#include "common/protocol.hpp"
+
+#include <windows.h>
+#include <d3d11.h>
+#include <imgui.h>
+#include <imgui_impl_dx11.h>
+#include <wincodec.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <new>
+#include <string>
+#include <vector>
+
+// ---------------------------------------------------------------------------
+// Contador de alocações: só soma na thread que ligou a medida (no resto do binário o custo é um teste de bool)
+// ---------------------------------------------------------------------------
+namespace {
+thread_local bool t_contar = false;
+thread_local uint64_t t_allocs = 0;
+thread_local uint64_t t_bytes = 0;
+
+void* AlocaContando(size_t n) {
+    if (t_contar) { ++t_allocs; t_bytes += n; }
+    return std::malloc(n ? n : 1);
+}
+void* ImGuiAlloc(size_t n, void*) { return AlocaContando(n); }
+void ImGuiFree(void* p, void*) { std::free(p); }
+} // namespace
+
+// Sem inline: o compilador enxergaria o malloc de um lado e o free do outro e avisaria à toa
+#define VITRINE_SEM_INLINE __attribute__((noinline))
+VITRINE_SEM_INLINE void* operator new(std::size_t n) {
+    if (void* p = AlocaContando(n)) return p;
+    throw std::bad_alloc();
+}
+VITRINE_SEM_INLINE void* operator new[](std::size_t n) {
+    if (void* p = AlocaContando(n)) return p;
+    throw std::bad_alloc();
+}
+VITRINE_SEM_INLINE void operator delete(void* p) noexcept { std::free(p); }
+VITRINE_SEM_INLINE void operator delete[](void* p) noexcept { std::free(p); }
+VITRINE_SEM_INLINE void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+VITRINE_SEM_INLINE void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+namespace velox {
+
+namespace {
+
+template <typename T> void Solta(T*& p) { if (p) { p->Release(); p = nullptr; } }
+
+// ---------------------------------------------------------------------------
+// PNG via WIC
+// ---------------------------------------------------------------------------
+IWICImagingFactory* Wic() {
+    static IWICImagingFactory* f = nullptr;
+    if (!f) {
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_IWICImagingFactory,
+                         reinterpret_cast<void**>(&f));
+    }
+    return f;
+}
+
+bool EscrevePng(IStream* out, uint32_t w, uint32_t h, const std::vector<uint8_t>& bgr) {
+    IWICBitmapEncoder* enc = nullptr;
+    IWICBitmapFrameEncode* fr = nullptr;
+    bool ok = false;
+    WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
+    if (Wic() && SUCCEEDED(Wic()->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) &&
+        SUCCEEDED(enc->Initialize(out, WICBitmapEncoderNoCache)) &&
+        SUCCEEDED(enc->CreateNewFrame(&fr, nullptr)) && SUCCEEDED(fr->Initialize(nullptr)) &&
+        SUCCEEDED(fr->SetSize(w, h)) && SUCCEEDED(fr->SetPixelFormat(&fmt)) &&
+        SUCCEEDED(fr->WritePixels(h, w * 3, static_cast<UINT>(bgr.size()), const_cast<BYTE*>(bgr.data()))) &&
+        SUCCEEDED(fr->Commit()) && SUCCEEDED(enc->Commit())) {
+        ok = true;
+    }
+    Solta(fr);
+    Solta(enc);
+    return ok;
+}
+
+bool SalvaPng(const std::filesystem::path& path, uint32_t w, uint32_t h, const std::vector<uint8_t>& bgr) {
+    IWICStream* st = nullptr;
+    const bool ok = Wic() && SUCCEEDED(Wic()->CreateStream(&st)) &&
+                    SUCCEEDED(st->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) && EscrevePng(st, w, h, bgr);
+    Solta(st);
+    return ok;
+}
+
+std::vector<uint8_t> PngEmMemoria(uint32_t w, uint32_t h, const std::vector<uint8_t>& bgr) {
+    std::vector<uint8_t> out;
+    IStream* st = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &st))) return out;
+    if (EscrevePng(st, w, h, bgr)) {
+        HGLOBAL g = nullptr;
+        STATSTG stat{};
+        if (SUCCEEDED(GetHGlobalFromStream(st, &g)) && SUCCEEDED(st->Stat(&stat, STATFLAG_NONAME))) {
+            const auto* p = static_cast<const uint8_t*>(GlobalLock(g));
+            if (p) out.assign(p, p + static_cast<size_t>(stat.cbSize.QuadPart));
+            GlobalUnlock(g);
+        }
+    }
+    Solta(st);
+    return out;
+}
+
+bool LePng(const std::filesystem::path& path, uint32_t& w, uint32_t& h, std::vector<uint8_t>& bgr) {
+    IWICBitmapDecoder* dec = nullptr;
+    IWICBitmapFrameDecode* fr = nullptr;
+    IWICFormatConverter* cv = nullptr;
+    bool ok = false;
+    if (Wic() && SUCCEEDED(Wic()->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                            WICDecodeMetadataCacheOnDemand, &dec)) &&
+        SUCCEEDED(dec->GetFrame(0, &fr)) && SUCCEEDED(fr->GetSize(&w, &h)) &&
+        SUCCEEDED(Wic()->CreateFormatConverter(&cv)) &&
+        SUCCEEDED(cv->Initialize(fr, GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                 WICBitmapPaletteTypeCustom))) {
+        bgr.resize(static_cast<size_t>(w) * h * 3);
+        ok = SUCCEEDED(cv->CopyPixels(nullptr, w * 3, static_cast<UINT>(bgr.size()), bgr.data()));
+    }
+    Solta(cv);
+    Solta(fr);
+    Solta(dec);
+    return ok;
+}
+
+// Imagem inventada (degradê com um disco) para fazer papel de foto de perfil ou foto no chat
+std::vector<uint8_t> FotoInventada(uint32_t w, uint32_t h, uint32_t rgb_a, uint32_t rgb_b) {
+    std::vector<uint8_t> px(static_cast<size_t>(w) * h * 3);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const float t = static_cast<float>(x + y) / static_cast<float>(w + h);
+            const float dx = static_cast<float>(x) - static_cast<float>(w) * 0.5f;
+            const float dy = static_cast<float>(y) - static_cast<float>(h) * 0.42f;
+            const bool disco = dx * dx + dy * dy < static_cast<float>(h * h) * 0.06f;
+            for (int c = 0; c < 3; ++c) {
+                const float a = static_cast<float>((rgb_a >> (8 * c)) & 0xFFu);
+                const float b = static_cast<float>((rgb_b >> (8 * c)) & 0xFFu);
+                const float v = disco ? 235.0f : a + (b - a) * t;
+                px[(static_cast<size_t>(y) * w + x) * 3 + static_cast<size_t>(c)] = static_cast<uint8_t>(v);
+            }
+        }
+    }
+    return PngEmMemoria(w, h, px);
+}
+
+// Quadro NV12 inventado para as telas com vídeo
+DecodedNv12Frame QuadroInventado(uint32_t w, uint32_t h, uint32_t semente) {
+    DecodedNv12Frame f;
+    f.width = w;
+    f.height = h;
+    f.y_stride = w;
+    f.uv_stride = w;
+    f.y_plane.resize(static_cast<size_t>(w) * h);
+    f.uv_plane.resize(static_cast<size_t>(w) * (h / 2));
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            f.y_plane[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(50 + (x * 110) / w + ((y / 40 + x / 40) % 2) * 14);
+        }
+    }
+    for (uint32_t y = 0; y < h / 2; ++y) {
+        for (uint32_t x = 0; x + 1 < w; x += 2) {
+            f.uv_plane[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(108 + (semente * 37) % 60);
+            f.uv_plane[static_cast<size_t>(y) * w + x + 1] = static_cast<uint8_t>(120 + (y * 40) / h);
+        }
+    }
+    return f;
+}
+
+constexpr uint64_t kGuild = 5001;
+constexpr uint64_t kCanalGeral = 7001;
+constexpr uint64_t kCanalVoz = 7101;
+constexpr uint32_t kEu = 11;
+
+int64_t HojeAs(int hora, int minuto) {
+    std::time_t agora = std::time(nullptr);
+    std::tm lt{};
+    localtime_s(&lt, &agora);
+    lt.tm_hour = hora;
+    lt.tm_min = minuto;
+    lt.tm_sec = 0;
+    return static_cast<int64_t>(std::mktime(&lt)) * 1000;
+}
+
+} // namespace
+
+// Tem acesso aos campos privados da ClientCore e da AppUI (friend nos dois) para montar o estado sem servidor.
+struct UiVitrine {
+    ClientCore core;
+    AppUI ui;
+
+    // ---- Estado inventado ----
+    std::string GuardaFoto(const std::vector<uint8_t>& png) {
+        const std::string hash = ComputeMediaHashHex(png.data(), png.size());
+        std::lock_guard<std::mutex> lk(core.media_mtx_);
+        core.media_bytes_[hash] = png;
+        return hash;
+    }
+
+    static PeerInfo Pessoa(uint32_t id, const char* nome, uint32_t cor) {
+        PeerInfo p;
+        p.id = id;
+        p.account_id = 9000 + id;
+        p.handle = "pessoa" + std::to_string(id);
+        p.username = nome;
+        p.accent_color = cor;
+        p.banner_color = cor;
+        return p;
+    }
+
+    void MontaLogado() {
+        auto& cfg = core.config_;
+        cfg.username = "Você da Silva";
+        cfg.custom_status = "testando a interface";
+        cfg.bio = "Conta inventada para ver as telas.";
+        // Não olha os programas abertos de verdade nem o tempo parado do mouse
+        core.extras_next_game_check_ms_ = NowSteadyMs() + 0x3FFFFFFFu;
+        core.extras_next_idle_check_ms_ = NowSteadyMs() + 0x3FFFFFFFu;
+        core.authenticated_ = true;
+        core.self_account_.account_id = 9000 + kEu;
+        core.self_account_.handle = "voce";
+        core.self_account_.display_name = cfg.username;
+        core.self_account_.email = "voce@exemplo.com";
+        core.self_account_.email_verified = true;
+        core.conn_state_ = ConnectionState::Connected;
+        core.server_name_ = "GABCORD Squad";
+        core.connected_host_ = "exemplo.local";
+        core.status_message_ = "Conectado";
+        core.self_peer_id_ = kEu;
+        core.rtt_ms_.store(24);
+        core.jitter_ms_.store(3);
+
+        const std::string foto1 = GuardaFoto(FotoInventada(160, 160, 0x334488, 0xCC7744));
+        const std::string foto2 = GuardaFoto(FotoInventada(160, 160, 0x228855, 0x113344));
+        const std::string foto3 = GuardaFoto(FotoInventada(160, 160, 0x7733AA, 0xEE5577));
+        const std::string foto_chat = GuardaFoto(FotoInventada(640, 360, 0x224466, 0xDD9955));
+
+        GuildInfo g;
+        g.id = kGuild;
+        g.name = "GABCORD Squad";
+        g.invite_code = "GAB-EXEMPL";
+        g.owner_id = 12;
+        g.owner_account_id = 9012;
+        auto canal = [&](uint64_t id, const char* nome, ChannelType t, const char* topico = "") {
+            g.channels.push_back(ChannelInfo{id, kGuild, nome, t, topico});
+        };
+        canal(kCanalGeral, "geral", ChannelType::Text, "Papo do dia, links e prints");
+        canal(7002, "clipes-e-jogadas", ChannelType::Text);
+        canal(7003, "música", ChannelType::Text, "Peça músicas com /tocar");
+        canal(7004, "avisos-importantes-do-grupo-inteiro", ChannelType::Text);
+        canal(kCanalVoz, "Sala principal", ChannelType::Voice);
+        canal(7102, "Ranqueada", ChannelType::Voice);
+        canal(7103, "AFK", ChannelType::Voice);
+        g.roles.push_back(RoleInfo{6000, "@everyone", 0x99AAB5, 0, kDefaultEveryonePerms, false, true});
+        g.roles.push_back(RoleInfo{6001, "Moderador", 0x2ECC71, 2, kDefaultModPerms | Perm_ManageRoles | Perm_ManageChannels, true, false});
+        g.roles.push_back(RoleInfo{6002, "VIP", 0xF1C40F, 1, kDefaultEveryonePerms, true, false});
+        g.member_roles = {{9000 + kEu, {6001}}, {9012, {6001, 6002}}, {9014, {6002}}};
+        g.bans.push_back({9900, "chato", "Pessoa Chata", "spam"});
+
+        auto& ps = core.peers_;
+        PeerInfo eu = Pessoa(kEu, "Você da Silva", 0x5865F2);
+        eu.handle = "voce";
+        eu.custom_status = cfg.custom_status;
+        ps.push_back(eu);
+        PeerInfo bia = Pessoa(12, "Bia", 0xE11D48);
+        bia.avatar_hash = foto1;
+        bia.custom_status = "no treino até as 22h";
+        bia.bio = "Gosto de jogo de tiro e de dormir.";
+        bia.ping_ms = 31;
+        ps.push_back(bia);
+        PeerInfo tonho = Pessoa(13, "Tonho do Acordeão Comprido Demais", 0x23A55A);
+        tonho.activity = "Jogando CS2 — Mirage 7x5";
+        tonho.ping_ms = 88;
+        ps.push_back(tonho);
+        PeerInfo lu = Pessoa(14, "Luna", 0x9333EA);
+        lu.avatar_hash = foto2;
+        lu.platform = "android";
+        ps.push_back(lu);
+        PeerInfo ze = Pessoa(15, "zé_pequeno", 0xEA580C);
+        ze.presence = PresenceStatus::Idle;
+        ps.push_back(ze);
+        PeerInfo nina = Pessoa(16, "Nina", 0x0EA5E9);
+        nina.avatar_hash = foto3;
+        nina.presence = PresenceStatus::Dnd;
+        ps.push_back(nina);
+        ps.push_back(Pessoa(17, "Caio", 0xCA8A04));
+        ps.push_back(Pessoa(18, "Duda", 0x0D9488));
+        for (const auto& p : ps) {
+            GuildMemberRecord m;
+            m.account_id = p.account_id;
+            m.handle = p.handle;
+            m.username = p.username;
+            m.accent_color = p.accent_color;
+            m.avatar_hash = p.avatar_hash;
+            g.members.push_back(m);
+        }
+        const char* fora[] = {"Rafa", "Pedrinho", "Manu", "Iago", "Sofia", "Teo", "Bento", "Lara", "Gui", "Vitória", "Nando", "Cecília"};
+        for (size_t i = 0; i < std::size(fora); ++i) {
+            GuildMemberRecord m;
+            m.account_id = 9100 + i;
+            m.handle = "fora" + std::to_string(i);
+            m.username = fora[i];
+            m.accent_color = 0x5865F2u + static_cast<uint32_t>(i) * 0x091307u;
+            m.last_seen_ms = HojeAs(9, 0) - static_cast<int64_t>(i) * 7200000;
+            g.members.push_back(m);
+        }
+        core.guilds_.push_back(std::move(g));
+
+        for (size_t i = 1; i <= 5; ++i) {
+            FriendEntry f;
+            f.account_id = ps[i].account_id;
+            f.handle = ps[i].handle;
+            f.display_name = ps[i].username;
+            f.accent_color = ps[i].accent_color;
+            f.avatar_hash = ps[i].avatar_hash;
+            f.online = i <= 3;
+            core.friends_.push_back(f);
+        }
+        FriendRequestEntry fr;
+        fr.account_id = 9500;
+        fr.handle = "novato";
+        fr.display_name = "Novato";
+        core.friend_requests_.push_back(fr);
+        core.unread_channels_[7002] = true;
+        MontaMensagens(foto_chat);
+        core.BumpStateVersion();
+    }
+
+    void MontaMensagens(const std::string& foto_chat) {
+        auto& ms = core.messages_[kCanalGeral];
+        ms.reserve(256); // as referências devolvidas por msg() continuam valendo
+        uint64_t id = 100000;
+        int64_t t = HojeAs(0, 30) - 8ll * 3600 * 1000;
+        auto msg = [&](uint32_t autor, const std::string& texto, int minutos) -> ChatMessage& {
+            t += static_cast<int64_t>(minutos) * 60000;
+            ChatMessage m;
+            m.id = ++id;
+            m.channel_id = kCanalGeral;
+            m.author_id = autor;
+            m.author_account_id = 9000 + autor;
+            for (const auto& p : core.peers_) {
+                if (p.id == autor) { m.author_name = p.username; m.author_color = p.accent_color; }
+            }
+            m.content = texto;
+            m.timestamp_ms = t;
+            ms.push_back(std::move(m));
+            return ms.back();
+        };
+        const char* papo[] = {
+            "bora mais uma?", "pera, tô terminando de comer", "alguém viu o patch de hoje? mexeram no recuo de novo",
+            "vi sim, achei que ficou melhor pra quem joga com a tela esticada, mas o pessoal tá reclamando bastante nos comentários",
+            "kkkkkkk", "tô entrando", "quem tá on?", "o áudio da última partida ficou muito bom, dava pra ouvir tudo certinho",
+        };
+        for (int i = 0; i < 160; ++i) {
+            msg(static_cast<uint32_t>(12 + (i / 3) % 6), papo[static_cast<size_t>(i) % std::size(papo)], i % 3 == 0 ? 9 : 0);
+        }
+        msg(12, "**Resumo do treino:** hoje é às *21h*, sem atraso. Regras em https://exemplo.com/regras e o mapa é `mirage`.", 12);
+        {
+            auto& m = msg(13, "fechado! @voce confirma aí", 1);
+            m.reply_to_id = m.id - 1;
+            m.reply_author = "Bia";
+            m.reply_preview = "Resumo do treino: hoje é às 21h, sem atraso.";
+            m.reactions = {{"like", {9012, 9014, 9011}}, {"fire", {9015}}};
+        }
+        msg(14, "```\nbind \"F5\" \"toggle cl_crosshairsize\"\nsensitivity 1.2\n```", 1);
+        {
+            auto& m = msg(15, "olha o print", 2);
+            ChatAttachment a;
+            a.file_id = "foto-1";
+            a.filename = "print.png";
+            a.size_bytes = 482133;
+            a.mime_type = "image/png";
+            a.is_image = true;
+            a.thumb_hash = foto_chat;
+            m.attachments.push_back(a);
+        }
+        {
+            auto& m = msg(16, "", 1);
+            ChatAttachment a;
+            a.file_id = "arq-1";
+            a.filename = "demo-da-partida-de-ontem-completa.zip";
+            a.size_bytes = 148ull * 1024 * 1024;
+            a.mime_type = "application/zip";
+            m.attachments.push_back(a);
+        }
+        msg(17, "/enquete Que horas hoje? | 20h | 21h | 22h", 3).reactions = {{"poll:0", {9012}}, {"poll:1", {9013, 9014, 9011}}};
+        msg(18, "o final do filme é ||todo mundo acorda||  👍 🔥", 1).pinned = true;
+        msg(kEu, "tô dentro, entro às 21h em ponto", 1).edited = true;
+        msg(12, "fechou então, até já!", 0);
+    }
+
+    void EntraNaCall(bool com_bot) {
+        core.active_voice_guild_id_ = kGuild;
+        core.active_voice_channel_id_ = kCanalVoz;
+        for (auto& p : core.peers_) {
+            if (p.id <= 16) {
+                p.voice_guild_id = kGuild;
+                p.voice_channel_id = kCanalVoz;
+            }
+            if (p.id == 12) p.speaking = true;
+            if (p.id == 13) p.muted = true;
+            if (p.id == 15) { p.muted = true; p.deafened = true; }
+            if (p.id == 16) p.streaming = true;
+        }
+        if (com_bot) {
+            PeerInfo b;
+            b.id = kBotPeerIdBase | static_cast<uint32_t>(kGuild & 0xFFFFFu);
+            b.username = "GABBOT";
+            b.voice_guild_id = kGuild;
+            b.voice_channel_id = kCanalVoz;
+            b.np_active = true;
+            b.np_title = "Uma música com nome bem comprido para cortar";
+            b.np_by = "Bia";
+            b.np_queue = 3;
+            core.peers_.push_back(b);
+        }
+        core.BumpStateVersion();
+    }
+
+    void NinguemFala() {
+        for (auto& p : core.peers_) p.speaking = false;
+        core.BumpStateVersion();
+    }
+    void LigaCameras() {
+        for (auto& p : core.peers_) if (p.id == 12 || p.id == 14) p.camera_on = true;
+        core.BumpStateVersion();
+    }
+    void QuadrosDeCamera() {
+        std::lock_guard<std::mutex> lk(core.cam_frames_mtx_);
+        core.cam_frames_[12] = QuadroInventado(640, 360, 2);
+        core.cam_frames_[14] = QuadroInventado(640, 360, 5);
+    }
+    void AssisteTela() {
+        core.watching_streamer_id_.store(16);
+        {
+            std::lock_guard<std::mutex> lk(core.telem_mtx_);
+            core.telem_.active = true;
+            core.telem_.width = 1280;
+            core.telem_.height = 720;
+            core.telem_.decode_fps = 60.0f;
+            core.telem_.rx_bitrate_mbps = 7.4f;
+            core.telem_.codec_label = "H.264";
+        }
+        core.BumpStateVersion();
+    }
+    void QuadroDeTela() {
+        std::lock_guard<std::mutex> lk(core.latest_frame_mtx_);
+        core.latest_frame_ = QuadroInventado(1280, 720, 9);
+        core.has_new_frame_ = true;
+    }
+
+    // Troca os aparelhos de verdade do PC por nomes inventados
+    void AparelhosInventados() {
+        ui.cap_devices_ = {{"mic1", "Microfone (USB de exemplo)", true}, {"mic2", "Entrada de linha", false}};
+        ui.ren_devices_ = {{"fone1", "Fones de ouvido (exemplo)", true}, {"cx", "Caixas de som", false}};
+        MonitorInfo m;
+        m.name = "Monitor 1 (exemplo)";
+        m.width = 1920;
+        m.height = 1080;
+        m.refresh_hz = 144;
+        ui.monitors_ = {m};
+        ui.cam_devices_ = {{"cam1", "Câmera de exemplo"}};
+        ui.start_with_windows_state_ = 1;
+        ui.last_audio_topo_ver_ = core.audio_.DeviceTopologyVersion();
+    }
+
+    // Antes de cada quadro: o relógio da call fica parado em 12:34 para os PNGs serem comparáveis,
+    // e a medida de CPU/RAM do próprio processo também
+    void AntesDoQuadro() {
+        const uint32_t agora = NowSteadyMs();
+        if (core.active_voice_channel_id_ != 0) core.voice_joined_at_ms_ = agora - 754000u;
+        core.last_mem_check_ms_ = agora;
+        core.mem_mb_.store(80.0f);
+        core.cpu_pct_.store(0.4f);
+        ui.cam_devices_loaded_ = true;
+    }
+
+    struct Cena {
+        const char* nome;
+        std::function<void(UiVitrine&)> monta;              // antes do primeiro quadro
+        std::function<void(UiVitrine&, int quadro)> quadro; // a cada quadro (abre janela, mexe o mouse)
+        float w = 1320.0f;
+        float h = 780.0f;
+    };
+    static std::vector<Cena> Cenas();
+
+    static float s_escala;
+    // Posição em pixels de 100%
+    static void Mouse(float x, float y) { ImGui::GetIO().AddMousePosEvent(x * s_escala, y * s_escala); }
+
+    // ---- Execução ----
+    struct Alvo {
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* ctx = nullptr;
+        ID3D11Texture2D* tex = nullptr;
+        ID3D11RenderTargetView* rtv = nullptr;
+        ID3D11Texture2D* leitura = nullptr;
+        UINT w = 0, h = 0;
+
+        Alvo() = default;
+        Alvo(const Alvo&) = delete;
+        Alvo& operator=(const Alvo&) = delete;
+        ~Alvo() {
+            SoltaTexturas();
+            Solta(ctx);
+            Solta(dev);
+        }
+        void SoltaTexturas() {
+            Solta(leitura);
+            Solta(rtv);
+            Solta(tex);
+        }
+        bool Cria() {
+            const D3D_FEATURE_LEVEL lv[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+            for (D3D_DRIVER_TYPE t : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
+                if (SUCCEEDED(D3D11CreateDevice(nullptr, t, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, lv, 2,
+                                                D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        bool Tamanho(UINT nw, UINT nh) {
+            if (tex && nw == w && nh == h) return true;
+            SoltaTexturas();
+            w = nw;
+            h = nh;
+            D3D11_TEXTURE2D_DESC d{};
+            d.Width = w;
+            d.Height = h;
+            d.MipLevels = d.ArraySize = 1;
+            d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            d.SampleDesc.Count = 1;
+            d.BindFlags = D3D11_BIND_RENDER_TARGET;
+            if (FAILED(dev->CreateTexture2D(&d, nullptr, &tex))) return false;
+            if (FAILED(dev->CreateRenderTargetView(tex, nullptr, &rtv))) return false;
+            d.BindFlags = 0;
+            d.Usage = D3D11_USAGE_STAGING;
+            d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            return SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &leitura));
+        }
+        bool Le(std::vector<uint8_t>& bgr) {
+            ctx->CopyResource(leitura, tex);
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (FAILED(ctx->Map(leitura, 0, D3D11_MAP_READ, 0, &m))) return false;
+            bgr.resize(static_cast<size_t>(w) * h * 3);
+            for (UINT y = 0; y < h; ++y) {
+                const uint8_t* s = static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch;
+                uint8_t* o = bgr.data() + static_cast<size_t>(y) * w * 3;
+                for (UINT x = 0; x < w; ++x) {
+                    o[x * 3 + 0] = s[x * 4 + 2];
+                    o[x * 3 + 1] = s[x * 4 + 1];
+                    o[x * 3 + 2] = s[x * 4 + 0];
+                }
+            }
+            ctx->Unmap(leitura, 0);
+            return true;
+        }
+    };
+
+    struct Medida {
+        double ui_us = 0;     // montar a interface (NewFrame + AppUI::Render + ImGui::Render), mediana
+        double ui_min_us = 0; // melhor quadro (o menos atrapalhado por outros programas)
+        double envio_us = 0;  // passar vértices e comandos para o D3D11, mediana
+        double allocs = 0, alloc_kb = 0;
+        int vertices = 0, desenhos = 0;
+        int atlas_w = 0, atlas_h = 0;
+        double fontes_ms = 0;
+        bool quer_animar = false, quer_video = false;
+    };
+
+    static void Quadro(Alvo& a, UiVitrine& v, const Cena& c, int n, float dt, double* us_ui, double* us_envio) {
+        LARGE_INTEGER f, t0, t1, t2;
+        QueryPerformanceFrequency(&f);
+        const bool contar = t_contar;
+        t_contar = false;
+        ImGui::GetIO().DeltaTime = dt;
+        v.AntesDoQuadro();
+        if (c.quadro) c.quadro(v, n);
+        ImGui_ImplDX11_NewFrame();
+        t_contar = contar;
+        QueryPerformanceCounter(&t0);
+        ImGui::NewFrame();
+        v.ui.Render();
+        ImGui::Render();
+        QueryPerformanceCounter(&t1);
+        t_contar = false;
+        const ImVec4 cc = v.ui.GetClearColor();
+        const float limpa[4] = {cc.x, cc.y, cc.z, 1.0f};
+        a.ctx->OMSetRenderTargets(1, &a.rtv, nullptr);
+        a.ctx->ClearRenderTargetView(a.rtv, limpa);
+        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        QueryPerformanceCounter(&t2);
+        a.ctx->Flush();
+        t_contar = contar;
+        const double k = 1e6 / static_cast<double>(f.QuadPart);
+        if (us_ui) *us_ui = static_cast<double>(t1.QuadPart - t0.QuadPart) * k;
+        if (us_envio) *us_envio = static_cast<double>(t2.QuadPart - t1.QuadPart) * k;
+    }
+
+    // Monta a cena num contexto novo. quadros_medidos > 0 mede; png != nullptr salva a imagem.
+    static bool Roda(Alvo& a, const Cena& c, float escala, int quadros_medidos, Medida* med, const std::filesystem::path* png) {
+        s_escala = escala;
+        if (!a.Tamanho(static_cast<UINT>(std::lround(c.w * escala)), static_cast<UINT>(std::lround(c.h * escala)))) return false;
+        ImGuiContext* ig = ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+        io.DisplaySize = ImVec2(static_cast<float>(a.w), static_cast<float>(a.h));
+        io.IniFilename = nullptr;
+        ImGui_ImplDX11_Init(a.dev, a.ctx);
+        bool ok = true;
+        {
+            auto v = std::make_unique<UiVitrine>();
+            if (c.monta) c.monta(*v);
+            LARGE_INTEGER f, t0, t1;
+            QueryPerformanceFrequency(&f);
+            v->ui.Init(nullptr, a.dev, a.ctx, &v->core);
+            v->AparelhosInventados();
+            QueryPerformanceCounter(&t0);
+            v->ui.ApplyThemeAndFonts(escala);
+            ImGui_ImplDX11_CreateDeviceObjects();
+            QueryPerformanceCounter(&t1);
+            io.AddMousePosEvent(-1000.0f, -1000.0f);
+            int n = 0;
+            for (; n < 40; ++n) Quadro(a, *v, c, n, 1.0f / 30.0f, nullptr, nullptr);
+            if (png) {
+                std::vector<uint8_t> bgr;
+                ok = a.Le(bgr) && SalvaPng(*png, a.w, a.h, bgr);
+            }
+            if (med && quadros_medidos > 0) {
+                const size_t q = static_cast<size_t>(quadros_medidos);
+                std::vector<double> ui_us(q), env_us(q);
+                t_allocs = t_bytes = 0;
+                t_contar = true;
+                for (size_t i = 0; i < q; ++i, ++n) Quadro(a, *v, c, n, 1.0f / 60.0f, &ui_us[i], &env_us[i]);
+                t_contar = false;
+                std::sort(ui_us.begin(), ui_us.end());
+                std::sort(env_us.begin(), env_us.end());
+                med->ui_us = ui_us[q / 2];
+                med->ui_min_us = ui_us.front();
+                med->envio_us = env_us[q / 2];
+                med->allocs = static_cast<double>(t_allocs) / quadros_medidos;
+                med->alloc_kb = static_cast<double>(t_bytes) / 1024.0 / quadros_medidos;
+                const ImDrawData* dd = ImGui::GetDrawData();
+                med->vertices = dd->TotalVtxCount;
+                for (const ImDrawList* dl : dd->CmdLists) med->desenhos += dl->CmdBuffer.Size;
+                med->atlas_w = io.Fonts->TexWidth;
+                med->atlas_h = io.Fonts->TexHeight;
+                med->fontes_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1e3 / static_cast<double>(f.QuadPart);
+                med->quer_animar = v->ui.WantsActiveAnimation();
+                med->quer_video = v->ui.WantsHighFps();
+            }
+            v->ui.Shutdown();
+        }
+        ImGui_ImplDX11_Shutdown();
+        ImGui::DestroyContext(ig);
+        return ok;
+    }
+};
+
+float UiVitrine::s_escala = 1.0f;
+
+std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
+    std::vector<Cena> cs;
+    const auto logado = [](UiVitrine& v) { v.MontaLogado(); };
+    const auto em_call = [](UiVitrine& v) {
+        v.MontaLogado();
+        v.EntraNaCall(true);
+    };
+    const auto abre = [](bool AppUI::*campo) {
+        return [campo](UiVitrine& v, int q) {
+            if (q == 2) v.ui.*campo = true;
+        };
+    };
+
+    cs.push_back({"login", [](UiVitrine&) {}, nullptr});
+    cs.push_back({"login-cadastro", [](UiVitrine& v) { v.ui.auth_mode_ = 1; }, nullptr});
+    cs.push_back({"login-cadastro-baixo", [](UiVitrine& v) {
+        v.ui.auth_mode_ = 1;
+        v.core.auth_feedback_msg_ = "Este e-mail já tem uma conta. Entre com ela ou use outro e-mail.";
+        v.core.auth_feedback_is_error_ = true;
+    }, nullptr, 840.0f, 460.0f});
+    cs.push_back({"login-codigo", [](UiVitrine& v) {
+        v.core.auth_needs_verification_ = true;
+        v.core.auth_pending_email_ = "voce@exemplo.com";
+    }, nullptr});
+    cs.push_back({"conectando", [](UiVitrine& v) {
+        v.MontaLogado();
+        v.core.guilds_.clear();
+        v.core.conn_state_ = ConnectionState::Connecting;
+        v.core.status_message_ = "Restaurando conexão...";
+    }, nullptr});
+    cs.push_back({"chat", logado, nullptr});
+    cs.push_back({"chat-digitando", [](UiVitrine& v) {
+        v.MontaLogado();
+        v.core.typing_state_[kCanalGeral].push_back({12, "Bia", NowSteadyMs() + 0x0FFFFFFFu});
+    }, nullptr});
+    cs.push_back({"chat-call", em_call, nullptr});
+    cs.push_back({"chat-call-silencio", [](UiVitrine& v) {
+        v.MontaLogado();
+        v.EntraNaCall(true);
+        v.NinguemFala();
+    }, nullptr});
+    cs.push_back({"chat-janela-pequena", em_call, nullptr, 840.0f, 560.0f});
+    cs.push_back({"chat-dica", logado, [](UiVitrine&, int) { Mouse(38.0f, 112.0f); }});
+    cs.push_back({"call", em_call, [](UiVitrine& v, int) { v.ui.viewing_voice_stage_ = true; }});
+    cs.push_back({"call-cameras", [](UiVitrine& v) {
+        v.MontaLogado();
+        v.EntraNaCall(false);
+        v.LigaCameras();
+    }, [](UiVitrine& v, int q) {
+        v.ui.viewing_voice_stage_ = true;
+        if (q > 0 && q < 3) v.QuadrosDeCamera();
+    }});
+    cs.push_back({"call-tela", [](UiVitrine& v) {
+        v.MontaLogado();
+        v.EntraNaCall(false);
+        v.AssisteTela();
+    }, [](UiVitrine& v, int q) {
+        v.ui.viewing_voice_stage_ = true;
+        if (q > 0 && q < 3) v.QuadroDeTela();
+    }});
+    cs.push_back({"call-tela-cheia", [](UiVitrine& v) {
+        v.MontaLogado();
+        v.EntraNaCall(false);
+        v.AssisteTela();
+    }, [](UiVitrine& v, int q) {
+        v.ui.viewing_voice_stage_ = true;
+        if (q == 2) v.ui.stream_theatre_mode_ = true;
+        if (q > 0 && q < 4) v.QuadroDeTela();
+    }});
+    cs.push_back({"chamado-pra-call", [](UiVitrine& v) {
+        v.MontaLogado();
+        ClientCore::CallInvite ci;
+        ci.guild_id = 1;
+        ci.channel_id = 987654;
+        ci.from_name = "Tonho do Acordeão Comprido Demais Para Caber Em Qualquer Aviso do Mundo";
+        ci.channel_name = "canal-com-um-nome-bem-comprido-para-testar-o-aviso";
+        ci.guild_name = "GABCORD Squad";
+        ci.until_ms = NowSteadyMs() + 60000;
+        v.core.extras_call_invite_ = ci;
+    }, nullptr, 840.0f, 560.0f});
+    cs.push_back({"config-janela-pequena", [](UiVitrine& v) {
+        v.MontaLogado();
+        v.ui.settings_section_ = 1;
+    }, [](UiVitrine& v, int q) {
+        if (q == 0) v.ui.open_settings_modal_ = true;
+    }, 840.0f, 420.0f});
+    cs.push_back({"call-tela-estreita", [](UiVitrine& v) {
+        v.MontaLogado();
+        v.EntraNaCall(false);
+        v.AssisteTela();
+    }, [](UiVitrine& v, int q) {
+        v.ui.viewing_voice_stage_ = true;
+        if (q == 2) v.ui.sb_panel_open_ = true;
+        if (q > 0 && q < 4) v.QuadroDeTela();
+    }, 1010.0f, 620.0f});
+    cs.push_back({"soundboard", em_call, [](UiVitrine& v, int q) {
+        v.ui.viewing_voice_stage_ = true;
+        if (q == 2) v.ui.sb_panel_open_ = true;
+    }});
+    cs.push_back({"amigos", logado, [](UiVitrine& v, int) { v.ui.viewing_friends_ = true; }});
+    cs.push_back({"amigos-pendentes", logado, [](UiVitrine& v, int) {
+        v.ui.viewing_friends_ = true;
+        v.ui.friends_tab_ = 2;
+    }});
+    const char* abas[] = {"config-voz", "config-perfil", "config-atalhos", "config-aparencia", "config-camera", "config-avisos"};
+    for (int i = 0; i < 6; ++i) {
+        cs.push_back({abas[i], logado, [i](UiVitrine& v, int q) {
+            v.ui.settings_section_ = i;
+            if (q == 2) v.ui.open_settings_modal_ = true;
+        }});
+    }
+    cs.push_back({"convidar", logado, abre(&AppUI::open_invite_modal_)});
+    cs.push_back({"criar-canal", logado, abre(&AppUI::open_channel_modal_)});
+    cs.push_back({"editar-canal", logado, [](UiVitrine& v, int q) {
+        if (q != 2) return;
+        v.ui.edit_channel_id_ = kCanalGeral;
+        std::snprintf(v.ui.buf_edit_ch_name_, sizeof(v.ui.buf_edit_ch_name_), "geral");
+        v.ui.open_edit_channel_modal_ = true;
+    }});
+    cs.push_back({"cargos", logado, abre(&AppUI::open_roles_modal_)});
+    cs.push_back({"compartilhar-tela", em_call, abre(&AppUI::open_share_modal_)});
+    cs.push_back({"busca-rapida", logado, abre(&AppUI::open_quick_switcher_)});
+    cs.push_back({"confirmacao", logado, [](UiVitrine& v, int q) {
+        if (q == 2) {
+            v.ui.RequestConfirm("Excluir canal", "Excluir o canal \"geral\" com todas as mensagens? Não dá para desfazer.",
+                                "Excluir", []() {});
+        }
+    }});
+    cs.push_back({"perfil", logado, [](UiVitrine& v, int q) {
+        if (q == 2) v.ui.OpenProfilePopout(v.core.peers_[1], false, ImVec2(1000.0f * s_escala, 200.0f * s_escala), true);
+    }});
+    cs.push_back({"aviso", logado, [](UiVitrine& v, int) { v.ui.ShowToast("Link copiado!", ToastKind::Success, 2600); }});
+    cs.push_back({"atualizacao", [](UiVitrine& v) {
+        v.MontaLogado();
+        v.core.update_version_ = "9.9.9";
+        v.core.update_notes_ = "Correções e app mais leve.";
+    }, nullptr});
+    return cs;
+}
+
+namespace {
+
+bool CenaPedida(const char* nome, const std::string& filtro) {
+    return filtro.empty() || filtro == "todas" || std::string(nome).find(filtro) != std::string::npos;
+}
+
+int SalvaTudo(const std::string& pasta, const std::string& filtro, const std::string& so_escala) {
+    UiVitrine::Alvo alvo;
+    if (!alvo.Cria()) {
+        std::fprintf(stderr, "Sem D3D11.\n");
+        return 1;
+    }
+    const std::filesystem::path dir = PathFromUtf8(pasta);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    int falhas = 0, feitas = 0;
+    for (const auto& c : UiVitrine::Cenas()) {
+        if (!CenaPedida(c.nome, filtro)) continue;
+        for (int e : {100, 125, 150}) {
+            if (!so_escala.empty() && std::to_string(e) != so_escala) continue;
+            const std::filesystem::path arq = dir / (std::string(c.nome) + "_" + std::to_string(e) + ".png");
+            const bool ok = UiVitrine::Roda(alvo, c, static_cast<float>(e) / 100.0f, 0, nullptr, &arq);
+            std::printf("  %s %s_%d.png\n", ok ? "[ok]   " : "[FALHA]", c.nome, e);
+            ++feitas;
+            if (!ok) ++falhas;
+        }
+    }
+    std::printf("%d PNG(s), %d falha(s)\n", feitas, falhas);
+    return feitas > 0 && falhas == 0 ? 0 : 1;
+}
+
+int Mede(const std::string& filtro, int quadros) {
+    UiVitrine::Alvo alvo;
+    if (!alvo.Cria()) {
+        std::fprintf(stderr, "Sem D3D11.\n");
+        return 1;
+    }
+    const auto cenas = UiVitrine::Cenas();
+    UiVitrine::Roda(alvo, cenas.front(), 1.0f, 0, nullptr, nullptr); // aquecimento: shaders compilados fora da medida
+    std::printf("%-20s %8s %8s %8s %8s %8s %8s %8s  %s\n", "cena (100%)", "ui us", "min us", "envio us", "alocs", "KB",
+                "vertices", "desenhos", "redesenha sem parar?");
+    UiVitrine::Medida ultima;
+    for (const auto& c : cenas) {
+        if (!CenaPedida(c.nome, filtro)) continue;
+        UiVitrine::Medida m;
+        if (!UiVitrine::Roda(alvo, c, 1.0f, quadros, &m, nullptr)) return 1;
+        std::printf("%-20s %8.0f %8.0f %8.0f %8.1f %8.1f %8d %8d  %s\n", c.nome, m.ui_us, m.ui_min_us, m.envio_us, m.allocs,
+                    m.alloc_kb, m.vertices, m.desenhos, m.quer_video ? "vídeo" : (m.quer_animar ? "animação" : "não"));
+        ultima = m;
+    }
+    std::printf("Atlas de fontes: %dx%d (%.1f MB na placa de vídeo), montado em %.0f ms\n", ultima.atlas_w, ultima.atlas_h,
+                ultima.atlas_w * ultima.atlas_h * 4 / 1048576.0, ultima.fontes_ms);
+    return 0;
+}
+
+int Compara(const std::string& a, const std::string& b) {
+    std::error_code ec;
+    int comparados = 0, diferentes = 0;
+    for (const auto& e : std::filesystem::directory_iterator(PathFromUtf8(a), ec)) {
+        if (e.path().extension() != L".png") continue;
+        uint32_t w1 = 0, h1 = 0, w2 = 0, h2 = 0;
+        std::vector<uint8_t> p1, p2;
+        if (!LePng(e.path(), w1, h1, p1) || !LePng(PathFromUtf8(b) / e.path().filename(), w2, h2, p2)) continue;
+        ++comparados;
+        const std::string nome = e.path().filename().string();
+        if (w1 != w2 || h1 != h2) {
+            ++diferentes;
+            std::printf("  %-30s tamanho diferente\n", nome.c_str());
+            continue;
+        }
+        size_t mudou = 0;
+        int maior = 0;
+        uint32_t x0 = w1, y0 = h1, x1 = 0, y1 = 0;
+        for (size_t i = 0; i < p1.size(); i += 3) {
+            int d = 0;
+            for (size_t c = 0; c < 3; ++c) d = std::max(d, std::abs(static_cast<int>(p1[i + c]) - static_cast<int>(p2[i + c])));
+            if (d <= 2) continue; // arredondamento da placa de vídeo
+            maior = std::max(maior, d);
+            ++mudou;
+            const uint32_t x = static_cast<uint32_t>((i / 3) % w1), y = static_cast<uint32_t>((i / 3) / w1);
+            x0 = std::min(x0, x);
+            x1 = std::max(x1, x);
+            y0 = std::min(y0, y);
+            y1 = std::max(y1, y);
+        }
+        if (mudou > 0) {
+            ++diferentes;
+            std::printf("  %-30s %zu px mudaram (maior diferença %d de 255) entre (%u,%u) e (%u,%u)\n", nome.c_str(), mudou, maior,
+                        x0, y0, x1, y1);
+        }
+    }
+    std::printf("%d PNG(s) comparados, %d com diferença\n", comparados, diferentes);
+    return comparados > 0 && diferentes == 0 ? 0 : 1;
+}
+
+} // namespace
+
+} // namespace velox
+
+int RunUiVitrine(int argc, char** argv) {
+    using namespace velox;
+    SetConsoleOutputCP(CP_UTF8);
+    const std::string modo = argv[1];
+    const std::string p1 = argc >= 3 ? argv[2] : "";
+    const std::string p2 = argc >= 4 ? argv[3] : "";
+    const std::string p3 = argc >= 5 ? argv[4] : "";
+
+    if (modo == "--ui-cenas") {
+        for (const auto& c : UiVitrine::Cenas()) std::printf("%s\n", c.nome);
+        return 0;
+    }
+    if (modo == "--ui-diff" && !p2.empty()) return Compara(p1, p2);
+
+    // Pasta de dados própria e vazia: nada daqui encosta na configuração de quem usa o PC
+    std::error_code ec;
+    const std::filesystem::path dados = std::filesystem::temp_directory_path(ec) /
+                                        ("gabcord-vitrine-" + std::to_string(GetCurrentProcessId()));
+    const auto u8 = dados.u8string();
+    SetAppDataDirForTests(std::string(u8.begin(), u8.end()));
+    ImGui::SetAllocatorFunctions(ImGuiAlloc, ImGuiFree);
+
+    int rc = 2;
+    if (modo == "--ui-png" && !p1.empty()) {
+        rc = SalvaTudo(p1, p2, p3);
+    } else if (modo == "--ui-bench") {
+        rc = Mede(p1, p2.empty() ? 400 : std::max(10, std::atoi(p2.c_str())));
+    } else {
+        std::fprintf(stderr, "Use --ui-png <pasta> [cena] [100|125|150], --ui-bench [cena] [quadros], "
+                             "--ui-diff <pastaA> <pastaB> ou --ui-cenas\n");
+    }
+    std::filesystem::remove_all(dados, ec);
+    return rc;
+}
