@@ -977,6 +977,30 @@ void TestBusyDevice() {
     MCHECK(chamadas.load() >= 3, "A conferência do aparelho roda em outra thread e avisa quando ele solta");
 }
 
+void TestReopenKeepsLevel() {
+    // Microfone baixo: depois de reabrir o mesmo aparelho a voz tem que voltar no volume em que estava
+    const auto volume_da_frase = [](VoiceDsp& d) {
+        std::vector<float> v = FalaSintetica(0, 24000, 0.25f);
+        double e = 0.0;
+        for (size_t i = 0; i < v.size(); i += kAudioFrameSamples) {
+            float db = 0.0f;
+            bool ativo = false;
+            d.ProcessFrame(&v[i], kAudioFrameSamples, VoiceDspConfig{}, false, db, ativo);
+        }
+        for (size_t i = v.size() / 2; i < v.size(); ++i) e += v[i] * static_cast<double>(v[i]);
+        return 10.0 * std::log10(e / static_cast<double>(v.size() / 2) + 1e-12);
+    };
+    VoiceDsp d;
+    for (int i = 0; i < 12; ++i) volume_da_frase(d);
+    const double firme = volume_da_frase(d);
+    d.ResumeAfterMute();
+    const double reaberto = volume_da_frase(d);
+    d.Reset();
+    const double do_zero = volume_da_frase(d);
+    std::printf("  primeira frase depois de reabrir o microfone: %.1f dB (antes %.1f, zerando tudo %.1f)\n", reaberto, firme, do_zero);
+    MCHECK(std::fabs(reaberto - firme) < 1.5 && do_zero < firme - 3.0, "Reabrir o mesmo microfone mantém o volume automático");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -1013,6 +1037,7 @@ int RunMidiaTests() {
     TestCaptureConverter();
     TestOneSidedMic();
     TestBusyDevice();
+    TestReopenKeepsLevel();
     return g_midia_failures;
 }
 

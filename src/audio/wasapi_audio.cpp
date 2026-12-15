@@ -972,6 +972,7 @@ void AudioEngine::CaptureLoop() {
 
     // Inicializado sob demanda na primeira call de voz / teste de microfone, para que a inicialização ociosa não aloque nada de heap de RNNoise/Opus!
     std::unique_ptr<VoiceDsp> dsp;
+    std::string dsp_device_id; // microfone em que o DSP se ajustou
     std::unique_ptr<OpusCodec> encoder;
     int active_bitrate_kbps = 96;
     uint32_t seq = 1;
@@ -1124,7 +1125,15 @@ void AudioEngine::CaptureLoop() {
         auto realtime = std::make_unique<RealtimeThreadScope>(RealtimeThreadScope::Use::Audio);
 
         pcm_accum.clear();
-        dsp->Reset();
+        // Mesmo microfone de antes (o driver piscou, entrou em outra call, mexeu na opção de eco): mantém o volume
+        // automático e o ruído de fundo já medidos. Zerar fazia quem tem microfone baixo recomeçar 15 dB abaixo.
+        const std::string opened_id = EndpointIdOf(device.ptr);
+        if (!opened_id.empty() && opened_id == dsp_device_id) {
+            dsp->ResumeAfterMute();
+        } else {
+            dsp->Reset();
+            dsp_device_id = opened_id;
+        }
         CaptureConverter converter;
         int trailing_silence = 0;
         int muted_speech_frames = 0;
