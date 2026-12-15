@@ -1,0 +1,216 @@
+// Testes das correções do núcleo do cliente e da rede (versões, protocolo, config, cache).
+// Rodam junto com a suíte toda ou sozinhos com --nucleo-only. Nenhum deles fala com a internet.
+
+#include "client/client_config.hpp"
+#include "client/media_cache.hpp"
+#include "common/app_version.hpp"
+#include "common/nat_traversal.hpp"
+#include "common/net_socket.hpp"
+#include "common/protocol.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+using namespace velox;
+
+namespace {
+
+int g_nuc_failures = 0;
+
+#define NCHECK(cond, msg) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "  [FAIL] %s (line %d)\n", msg, __LINE__); \
+        ++g_nuc_failures; \
+    } else { \
+        std::printf("  [PASS] %s\n", msg); \
+    } \
+} while (0)
+
+void TestUpdateVersionString() {
+    NCHECK(IsPlainVersionString("1.9.0") && IsPlainVersionString("2") && IsPlainVersionString("10.20.30.40"),
+           "Versão: números com pontos são aceitos");
+    NCHECK(!IsPlainVersionString("") && !IsPlainVersionString("..\\..\\x") && !IsPlainVersionString("9.9/../a") &&
+               !IsPlainVersionString("1..2") && !IsPlainVersionString("1.2.") && !IsPlainVersionString(".1") &&
+               !IsPlainVersionString("1.9.0 beta") && !IsPlainVersionString(std::string(40, '9')),
+           "Versão: barra, '..', espaço, ponto solto e texto enorme são recusados (vira nome de arquivo)");
+}
+
+void TestCompareVersionsHuge() {
+    const std::string huge = "1." + std::string(60, '9');
+    NCHECK(CompareVersions(huge, "1.9") > 0 && CompareVersions("1.9", huge) < 0 && CompareVersions(huge, huge) == 0,
+           "Versão: número gigante não estoura a conta e continua maior");
+    NCHECK(CompareVersions("1.10.0", "1.9.3") > 0 && CompareVersions("1.8.1", "1.8.1") == 0,
+           "Versão: comparação normal continua igual");
+}
+
+bool IsValidUtf8(const std::string& s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        const size_t n = c < 0x80u ? 1u : (c >> 5) == 6u ? 2u : (c >> 4) == 14u ? 3u : (c >> 3) == 30u ? 4u : 0u;
+        if (n == 0 || i + n > s.size()) return false;
+        for (size_t k = 1; k < n; ++k) {
+            if ((static_cast<unsigned char>(s[i + k]) & 0xC0u) != 0x80u) return false;
+        }
+        i += n;
+    }
+    return true;
+}
+
+void TestPeerInfoUtf8Cut() {
+    // 95 letras + "ã" (2 bytes): o corte antigo em 96 bytes partia o "ã" no meio
+    std::string act(95, 'a');
+    act += "\xC3\xA3 jogando";
+    std::string title(199, 't');
+    title += "\xE2\x80\x93 m\xC3\xBAsica";
+    nlohmann::json j = {{"peer_id", 7}, {"username", "x"}, {"activity", act},
+                        {"np", {{"title", title}, {"by", std::string(63, 'b') + "\xC3\xA9"}}}};
+    PeerInfo p = j.get<PeerInfo>();
+    NCHECK(IsValidUtf8(p.activity) && p.activity.size() <= 96 && p.activity == std::string(95, 'a'),
+           "PeerInfo: atividade cortada sem partir acento");
+    NCHECK(IsValidUtf8(p.np_title) && p.np_title.size() <= 200 && IsValidUtf8(p.np_by) && p.np_by.size() <= 64,
+           "PeerInfo: música tocando cortada sem partir caractere");
+    bool dump_ok = true;
+    try { (void)nlohmann::json(p.activity + p.np_title + p.np_by).dump(); } catch (...) { dump_ok = false; }
+    NCHECK(dump_ok, "PeerInfo: texto cortado ainda vira JSON sem exceção");
+}
+
+void TestConfigLoadWithNulls() {
+    const std::filesystem::path f = std::filesystem::temp_directory_path() / "gabcord_nucleo_cfg_nulls.json";
+    {
+        // Volume NaN salvo vira null; um item torto na lista de servidores também não pode derrubar o resto
+        std::ofstream o(f, std::ios::binary | std::ios::trunc);
+        o << R"({"username":"gab","accent_color":null,"session_token":"tok","ui_scale":null,)"
+             R"("recent_servers":[5,{"name":"A","link":"gabcord://x"}],)"
+             R"("audio":{"master_output_volume":null,"voice_bitrate_kbps":64},)"
+             R"("camera":{"fps":15}})";
+    }
+    ClientConfig c;
+    const bool ok = c.Load(f.string());
+    NCHECK(ok && c.username == "gab" && c.session_token == "tok" && c.audio.voice_bitrate_kbps == 64 &&
+               c.camera.fps == 15u && c.recent_servers.size() == 1,
+           "Config: campo null não aborta o Load (sessão e o resto continuam carregados)");
+    NCHECK(std::isfinite(c.ui_scale) && std::isfinite(c.audio.master_output_volume),
+           "Config: campo null cai no valor padrão");
+    std::error_code ec;
+    std::filesystem::remove(f, ec);
+}
+
+void TestSendFrameWithBadUtf8() {
+    WinsockGuard wsa;
+    TcpSocket listener;
+    uint16_t port = 0;
+    bool sent = false, got = false, threw = false;
+    std::string text;
+    if (listener.Listen(0, "127.0.0.1") && (port = listener.BoundPort()) != 0) {
+        TcpSocket cli;
+        if (cli.Connect("127.0.0.1", port, 2000)) {
+            TcpSocket srv;
+            if (listener.Accept(srv, nullptr, 2000)) {
+                try {
+                    // "ã" partido no meio: antes o dump() lançava e derrubava quem mandou
+                    sent = cli.SendJsonFrame(nlohmann::json{{"type", "chat"}, {"text", std::string("ol\xC3")}});
+                } catch (...) {
+                    threw = true;
+                }
+                nlohmann::json in;
+                got = srv.RecvJsonFrame(in, 2000) == 1;
+                if (got) text = in.value("text", std::string{});
+            }
+        }
+    }
+    NCHECK(!threw && sent && got && text.rfind("ol", 0) == 0 && IsValidUtf8(text),
+           "Quadro TCP: texto com UTF-8 quebrado é enviado (caractere trocado) em vez de derrubar o app");
+}
+
+void TestConfigSaveWithBadUtf8() {
+    const std::filesystem::path f = std::filesystem::temp_directory_path() / "gabcord_nucleo_cfg_utf8.json";
+    std::error_code ec;
+    std::filesystem::remove(f, ec);
+    ClientConfig c;
+    c.username = "gab";
+    c.custom_status = std::string("jogando CS\xE2\x80"); // travessão partido no meio
+    c.session_token = "tok";
+    const bool saved = c.Save(f.string());
+    ClientConfig back;
+    const bool loaded = back.Load(f.string());
+    NCHECK(saved && loaded && back.username == "gab" && back.session_token == "tok" && IsValidUtf8(back.custom_status),
+           "Config: status com UTF-8 quebrado não impede gravar o client.json");
+    std::filesystem::remove(f, ec);
+}
+
+void TestConfigLoadBrokenKeepsCopy() {
+    const std::filesystem::path f = std::filesystem::temp_directory_path() / "gabcord_nucleo_cfg_broken.json";
+    std::filesystem::path bad = f;
+    bad += ".corrompido";
+    std::error_code ec;
+    std::filesystem::remove(bad, ec);
+    {
+        std::ofstream o(f, std::ios::binary | std::ios::trunc);
+        o << R"({"username":"gab","session_token":"tok","recent_servers":[)"; // cortado no meio
+    }
+    ClientConfig c;
+    const bool ok = c.Load(f.string());
+    NCHECK(!ok && std::filesystem::exists(bad, ec) && std::filesystem::file_size(bad, ec) > 10,
+           "Config: client.json quebrado ganha uma cópia .corrompido antes de ser regravado");
+    std::filesystem::remove(f, ec);
+    std::filesystem::remove(bad, ec);
+}
+
+void TestInvitePortRange() {
+    InviteLinkData d;
+    NCHECK(DecodeInviteLink("meu.server.com:47890", d) && d.custom_host == "meu.server.com" && d.port == 47890 &&
+               DecodeInviteLink("[2001:db8::1]:5000", d) && d.public_ipv6 == "2001:db8::1" && d.port == 5000 &&
+               DecodeInviteLink("10.0.0.2", d) && d.port == kDefaultPort,
+           "Link: host:porta, [IPv6]:porta e host puro continuam valendo");
+    NCHECK(!DecodeInviteLink("meu.server.com:70000", d) && !DecodeInviteLink("meu.server.com:-1", d) &&
+               !DecodeInviteLink("meu.server.com:0", d) && !DecodeInviteLink("[2001:db8::1]:99999", d) &&
+               !DecodeInviteLink("meu.server.com:12ab", d),
+           "Link: porta fora de 1..65535 é recusada em vez de virar outra porta");
+    InviteLinkData in;
+    in.custom_host = "a.b";
+    in.port = 47999;
+    in.invite_code = "GAB-ABC123";
+    InviteLinkData out;
+    NCHECK(DecodeInviteLink(EncodeInviteLink(in), out) && out.port == 47999 && out.custom_host == "a.b",
+           "Link: gabcord://join/ codificado e lido de volta com a mesma porta");
+}
+
+void TestBase64RoundTrip() {
+    std::vector<uint8_t> raw(4099);
+    for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<uint8_t>((i * 131u + 7u) & 0xFFu);
+    std::vector<uint8_t> back;
+    const std::string b64 = MediaBase64Encode(raw.data(), raw.size());
+    NCHECK(MediaBase64Decode(b64, back) && back == raw, "Base64 das fotos: ida e volta de 4 KB sem diferença");
+    InviteLinkData in;
+    in.server_name = std::string(300, 'x') + "\xC3\xA7";
+    in.public_ipv4 = "200.1.2.3";
+    in.port = 1234;
+    InviteLinkData out;
+    NCHECK(DecodeInviteLink(EncodeInviteLink(in), out) && out.server_name == in.server_name && out.port == 1234,
+           "Base64 do link: nome comprido com acento volta igual");
+}
+
+} // namespace
+
+// Chamado pelo main dos testes; devolve quantas falhas teve
+int RunNucleoTests() {
+    std::printf("\n=== Núcleo do cliente e rede: versões, protocolo, config e cache ===\n");
+    g_nuc_failures = 0;
+    TestUpdateVersionString();
+    TestCompareVersionsHuge();
+    TestPeerInfoUtf8Cut();
+    TestConfigLoadWithNulls();
+    TestSendFrameWithBadUtf8();
+    TestConfigSaveWithBadUtf8();
+    TestConfigLoadBrokenKeepsCopy();
+    TestInvitePortRange();
+    TestBase64RoundTrip();
+    return g_nuc_failures;
+}

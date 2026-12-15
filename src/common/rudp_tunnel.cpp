@@ -191,12 +191,15 @@ bool RudpPeer::StartHostBridge(uint32_t session_id, const Endpoint& remote_ep,
 
 void RudpPeer::Stop() {
     running_.store(false);
+    // Espera a thread de bombeamento sair ANTES de fechar o socket de escuta: ela usa listen_sock_ no
+    // accept/select, e fechar por baixo dela era corrida (o número do socket podia até ser reaproveitado
+    // por outro socket do app e a thread aceitar nele). Ela sai sozinha em no máximo ~10 ms.
+    if (pump_thread_.joinable() && pump_thread_.get_id() != std::this_thread::get_id()) {
+        pump_thread_.join();
+    }
     if (listen_sock_ != INVALID_SOCKET) {
         RudpCloseSock(listen_sock_);
         listen_sock_ = INVALID_SOCKET;
-    }
-    if (pump_thread_.joinable() && pump_thread_.get_id() != std::this_thread::get_id()) {
-        pump_thread_.join();
     }
     for (auto& [sid, s] : streams_) {
         CloseStreamSocket(s);
@@ -442,7 +445,10 @@ void RudpPeer::ProcessIncoming(const IncomingDatagram& dg, uint32_t now_ms) {
 
     // 1. Processa o ACK cumulativo + máscara de bits do SACK (com amostragem de RTT pelo algoritmo de Karn)
     if ((hdr.flags & kRudpFlagAck) || hdr.ack_seq > 0) {
-        if (hdr.ack_seq > s.tx_acked_seq) {
+        // ACK de algo que nunca foi enviado (pacote velho de outra sessão, lixo do relay) é ignorado: com
+        // tx_acked_seq passando de next_tx_seq, a conta da janela (next_tx_seq - tx_acked_seq) dava a volta
+        // e o stream parava de enviar para sempre
+        if (hdr.ack_seq > s.tx_acked_seq && hdr.ack_seq < s.next_tx_seq) {
             s.tx_acked_seq = hdr.ack_seq;
             for (auto uit = s.unacked.begin(); uit != s.unacked.end(); ) {
                 if (uit->first <= s.tx_acked_seq) {
@@ -630,7 +636,9 @@ void RudpPeer::PumpLoop() {
                 uint32_t rto = std::min<uint32_t>(max_rto, base_rto + tp.retransmits * step_rto);
                 if (now_ms - tp.last_sent_ms >= rto) {
                     if (now_ms - tp.first_sent_ms >= max_life) {
-                        // Stream estourou o tempo sem ACK
+                        // Stream estourou o tempo sem ACK: avisa o outro lado com RST, senão a ponta dele
+                        // (servidor ou app) ficava com a conexão TCP local aberta esperando dados para sempre
+                        SendRudpFrame(kRudpFlagRst, s.id, 0, 0, 0, nullptr, 0);
                         CloseStreamSocket(s);
                         s.rst_or_dead = true;
                         break;

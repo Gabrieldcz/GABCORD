@@ -892,7 +892,9 @@ int TcpSocket::PeekMagic(uint32_t& out_magic, int timeout_ms) {
 }
 
 bool TcpSocket::SendJsonFrame(const nlohmann::json& j) {
-    std::string payload = j.dump();
+    // dump() comum lança exceção com UTF-8 inválido (texto cortado no meio de um acento, por exemplo) e,
+    // sem ninguém para pegar, fechava o app; com replace o caractere ruim vira U+FFFD e a mensagem segue
+    std::string payload = j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     if (payload.size() > kMaxTcpFrameBytes) return false;
     uint32_t hdr[2] = { kTcpFrameMagic, static_cast<uint32_t>(payload.size()) };
     // Cabeçalho + JSON num único envio (um único registro TLS por quadro)

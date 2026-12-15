@@ -58,17 +58,21 @@ void Base64EncodeRelayAppend(const uint8_t* data, size_t len, std::string& out) 
 bool Base64DecodeRelay(std::string_view in, std::vector<uint8_t>& out) {
     out.clear();
     if (in.empty()) return true;
-    static int8_t dec[256];
-    static bool init = false;
-    if (!init) {
-        std::memset(dec, -1, sizeof(dec));
-        for (int i = 0; i < 26; ++i) dec['A' + i] = static_cast<int8_t>(i);
-        for (int i = 0; i < 26; ++i) dec['a' + i] = static_cast<int8_t>(26 + i);
-        for (int i = 0; i < 10; ++i) dec['0' + i] = static_cast<int8_t>(52 + i);
-        dec[static_cast<unsigned char>('+')] = 62;
-        dec[static_cast<unsigned char>('/')] = 63;
-        init = true;
-    }
+    // Tabela montada uma vez só e de forma segura entre threads: o relay do cliente e o do host decodificam
+    // em threads diferentes, e o "if (!init)" de antes podia rodar nas duas ao mesmo tempo
+    struct DecTable {
+        int8_t v[256];
+        DecTable() {
+            std::memset(v, -1, sizeof(v));
+            for (int i = 0; i < 26; ++i) v['A' + i] = static_cast<int8_t>(i);
+            for (int i = 0; i < 26; ++i) v['a' + i] = static_cast<int8_t>(26 + i);
+            for (int i = 0; i < 10; ++i) v['0' + i] = static_cast<int8_t>(52 + i);
+            v[static_cast<unsigned char>('+')] = 62;
+            v[static_cast<unsigned char>('/')] = 63;
+        }
+    };
+    static const DecTable kDecTable;
+    const int8_t* dec = kDecTable.v;
 
     out.reserve((in.size() * 3) / 4);
     uint32_t acc = 0;
@@ -504,7 +508,8 @@ bool SupabaseRelaySession::OpenAndJoinWebSocket(int connect_timeout_ms) {
     msg.reserve(2048);
     bool join_ok = false;
 
-    while (NowSteadyMs() < deadline) {
+    // Diferença com sinal: o relógio de 32 bits volta a zero a cada ~49 dias e "now < prazo" erraria a conta
+    while (static_cast<int32_t>(NowSteadyMs() - deadline) < 0) {
         ctx->rx_err.store(NO_ERROR);
         ctx->rx_got.store(0);
         ResetEvent(ctx->ev_rx);
@@ -513,7 +518,8 @@ bool SupabaseRelaySession::OpenAndJoinWebSocket(int connect_timeout_ms) {
             nullptr, nullptr);
         if (err != NO_ERROR) break;
 
-        uint32_t rem = (deadline > NowSteadyMs()) ? (deadline - NowSteadyMs()) : 1u;
+        const int32_t left = static_cast<int32_t>(deadline - NowSteadyMs());
+        uint32_t rem = left > 0 ? static_cast<uint32_t>(left) : 1u;
         HANDLE hs[2] = {ctx->ev_rx, ctx->ev_abort};
         DWORD wr = WaitForMultipleObjects(2, hs, FALSE, rem);
         if (wr != WAIT_OBJECT_0 || ctx->rx_err.load() != NO_ERROR) break;

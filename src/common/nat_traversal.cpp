@@ -19,6 +19,20 @@ namespace {
 
 constexpr uint32_t kStunMagicCookie = 0x2112A442u;
 
+// Porta digitada/colada: só dígitos e dentro de 1..65535. O static_cast<uint16_t>(stoi(...)) de antes
+// transformava "70000" em 4464 e "-1" em 65535 sem avisar (conectava na porta errada)
+bool ParsePortText(const std::string& txt, uint16_t& out) {
+    if (txt.empty() || txt.size() > 5) return false;
+    uint32_t v = 0;
+    for (char c : txt) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10u + static_cast<uint32_t>(c - '0');
+    }
+    if (v == 0 || v > 65535u) return false;
+    out = static_cast<uint16_t>(v);
+    return true;
+}
+
 bool IsPrivateOrCgnatIPv4(const std::string& ip) {
     in_addr a{};
     if (inet_pton(AF_INET, ip.c_str(), &a) != 1) return true;
@@ -132,11 +146,7 @@ bool ParseHttpUrl(const std::string& url, ParsedUrl& out) {
     size_t colon = hostport.rfind(':');
     if (colon != std::string::npos) {
         out.host = hostport.substr(0, colon);
-        try {
-            out.port = static_cast<uint16_t>(std::stoi(hostport.substr(colon + 1)));
-        } catch (...) {
-            out.port = 80;
-        }
+        if (!ParsePortText(hostport.substr(colon + 1), out.port)) return false;
     } else {
         out.host = hostport;
         out.port = 80;
@@ -283,9 +293,12 @@ std::string Base64UrlEncode(const std::string& in) {
     static const char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     std::string out;
     out.reserve(((in.size() + 2) / 3) * 4);
-    int val = 0, valb = -6;
+    // Acumulador sem sinal e com só os bits que ainda faltam sair: com int crescendo sem limite a conta
+    // estourava (comportamento indefinido em C++) a partir do quarto byte
+    uint32_t val = 0;
+    int valb = -6;
     for (unsigned char c : in) {
-        val = (val << 8) + c;
+        val = ((val << 8) | c) & 0xFFFFu;
         valb += 8;
         while (valb >= 0) {
             out.push_back(kTbl[(val >> valb) & 0x3F]);
@@ -297,23 +310,27 @@ std::string Base64UrlEncode(const std::string& in) {
 }
 
 bool Base64UrlDecode(const std::string& in, std::string& out) {
-    static int kDec[256];
-    static bool init = false;
-    if (!init) {
-        std::fill(std::begin(kDec), std::end(kDec), -1);
-        const char* tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        for (int i = 0; i < 64; ++i) kDec[static_cast<unsigned char>(tbl[i])] = i;
-        kDec[static_cast<unsigned char>('+')] = 62;
-        kDec[static_cast<unsigned char>('/')] = 63;
-        init = true;
-    }
+    // Tabela montada uma vez só, de forma segura entre threads (antes o "if (!init)" podia rodar em duas
+    // threads ao mesmo tempo: links chegam pela interface e pela thread de conexão)
+    struct DecTable {
+        int v[256];
+        DecTable() {
+            std::fill(std::begin(v), std::end(v), -1);
+            const char* tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            for (int i = 0; i < 64; ++i) v[static_cast<unsigned char>(tbl[i])] = i;
+            v[static_cast<unsigned char>('+')] = 62;
+            v[static_cast<unsigned char>('/')] = 63;
+        }
+    };
+    static const DecTable kDec;
     out.clear();
-    int val = 0, valb = -8;
+    uint32_t val = 0;
+    int valb = -8;
     for (unsigned char c : in) {
         if (c == '=') break;
-        int d = kDec[c];
+        int d = kDec.v[c];
         if (d == -1) return false;
-        val = (val << 6) + d;
+        val = ((val << 6) | static_cast<uint32_t>(d)) & 0xFFFFu;
         valb += 6;
         if (valb >= 0) {
             out.push_back(static_cast<char>((val >> valb) & 0xFF));
@@ -576,7 +593,9 @@ bool DecodeInviteLink(const std::string& input, InviteLinkData& out) {
             auto j = nlohmann::json::parse(json_str);
             out.server_name = j.value("n", std::string{});
             out.invite_code = j.value("c", std::string{});
-            out.port = j.value("p", kDefaultPort);
+            const int64_t jp = (j.contains("p") && j["p"].is_number_integer()) ? j["p"].get<int64_t>() : kDefaultPort;
+            if (jp <= 0 || jp > 65535) return false;
+            out.port = static_cast<uint16_t>(jp);
             out.public_ipv4 = j.value("v4", std::string{});
             out.public_ipv6 = j.value("v6", std::string{});
             out.lan_ipv4 = j.value("l", std::string{});
@@ -593,10 +612,10 @@ bool DecodeInviteLink(const std::string& input, InviteLinkData& out) {
         if (rb == std::string::npos) return false;
         out.public_ipv6 = s.substr(1, rb - 1);
         out.port = kDefaultPort;
-        if (rb + 2 <= s.size() && s[rb + 1] == ':') {
-            try { out.port = static_cast<uint16_t>(std::stoi(s.substr(rb + 2))); } catch (...) {}
+        if (rb + 1 < s.size()) {
+            if (s[rb + 1] != ':' || !ParsePortText(s.substr(rb + 2), out.port)) return false;
         }
-        return true;
+        return !out.public_ipv6.empty();
     }
 
     // Verifica se parece ser só um código de convite de guild (GAB-XXXXXX ou VLX-XXXXXX)
@@ -609,11 +628,7 @@ bool DecodeInviteLink(const std::string& input, InviteLinkData& out) {
     size_t first_colon = s.find(':');
     if (colon != std::string::npos && colon == first_colon) {
         out.custom_host = s.substr(0, colon);
-        try {
-            out.port = static_cast<uint16_t>(std::stoi(s.substr(colon + 1)));
-        } catch (...) {
-            out.port = kDefaultPort;
-        }
+        if (!ParsePortText(s.substr(colon + 1), out.port)) return false;
     } else {
         out.custom_host = s;
         out.port = kDefaultPort;

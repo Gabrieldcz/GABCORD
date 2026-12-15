@@ -42,7 +42,7 @@ inline void DrawHash(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
     dl->AddLine(ImVec2(c.x - r, c.y + d), ImVec2(c.x + r, c.y + d), col, t);
 }
 
-inline void DrawSpeaker(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
+inline void DrawSpeaker(ImDrawList* dl, ImVec2 c, float s, ImU32 col, bool muted = false) {
     float r = s * 0.45f;
     // Corpo traseiro arredondado + cone acústico limpo
     dl->AddRectFilled(ImVec2(c.x - r * 0.92f, c.y - r * 0.34f),
@@ -61,6 +61,12 @@ inline void DrawSpeaker(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
     dl->PathClear();
     dl->PathArcTo(ImVec2(c.x + r * 0.14f, c.y), r * 0.78f, -0.82f, 0.82f, 18);
     dl->PathStroke(col, 0, t);
+    if (muted) {
+        detail::DrawSlashCutout(dl,
+                                ImVec2(c.x - r * 0.95f, c.y - r * 0.90f),
+                                ImVec2(c.x + r * 0.95f, c.y + r * 0.90f),
+                                t, IM_COL32(242, 63, 66, 255));
+    }
 }
 
 inline void DrawMic(ImDrawList* dl, ImVec2 c, float s, ImU32 col, bool muted) {
