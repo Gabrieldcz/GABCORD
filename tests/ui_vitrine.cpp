@@ -788,6 +788,11 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         Mouse(q < 8 ? 440.0f : 500.0f, 300.0f);
         if (q == 7) ImGui::GetIO().AddMouseButtonEvent(0, true);
     }});
+    cs.push_back({"chat-foto-menu", logado, [](UiVitrine& v, int q) {
+        if (q == 3) v.ui.jump_to_msg_id_ = v.core.messages_[kCanalGeral].back().id - 5;
+        Mouse(600.0f, 420.0f);
+        if (q == 7 || q == 8) ImGui::GetIO().AddMouseButtonEvent(1, q == 7);
+    }});
     cs.push_back({"canal-vazio", [logado](UiVitrine& v) {
         logado(v);
         v.core.messages_[kCanalGeral].clear();
