@@ -11,6 +11,7 @@
 #include "audio/jitter_buffer.hpp"
 #include "audio/dsp_guard.hpp"
 #include "video/mf_decoder.hpp"
+#include "video/video_load_guard.hpp"
 #include "video/mf_encoder.hpp"
 
 #include <algorithm>
@@ -417,6 +418,39 @@ void TestDspGuard() {
            "Microfone: corta qualidade só com sobrecarga de verdade e devolve sem ficar indo e voltando");
 }
 
+void TestVideoLoadGuard() {
+    // Simula um PC que leva 'custo' ms por quadro em resolução cheia (o custo cai com a área)
+    VideoLoadGuard g;
+    uint32_t t = 1000;
+    const auto roda = [&](float custo, float atraso, uint32_t seg) {
+        const uint32_t fim = t + seg * 1000u;
+        while (t < fim) {
+            const float iv = 1000.0f / static_cast<float>(g.FpsCap(60));
+            const float area = static_cast<float>(g.ScalePct() * g.ScalePct()) / 10000.0f;
+            g.OnFrame(custo * area, atraso, false, iv);
+            g.Evaluate(t);
+            t += static_cast<uint32_t>(iv);
+        }
+    };
+    roda(4.0f, 0.0f, 10);
+    const bool folgado = g.level() == 0 && g.FpsCap(60) == 60;
+    roda(18.0f, 0.0f, 15);
+    const bool medio = g.ScalePct() == 100 && g.FpsCap(60) <= 40 && g.FpsCap(60) >= 30; // só fps: ainda dá conta
+    roda(60.0f, 0.0f, 15);
+    const bool afogado = g.ScalePct() < 100 && g.FpsCap(60) >= 15;
+    roda(3.0f, 0.0f, 90);
+    const bool voltou = g.level() == 0;
+    VideoLoadGuard c(false);
+    uint32_t tc = 1000;
+    for (int i = 0; i < 600; ++i, tc += 33) {
+        c.OnFrame(80.0f, 0.0f, true, 33.0f);
+        c.Evaluate(tc);
+    }
+    MCHECK(folgado && medio && afogado && voltou, "Tela: PC afogado baixa fps, depois resolução, e volta com folga");
+    MCHECK(c.ScalePct() == 100 && c.FpsCap(30) == 15, "Câmera: só o fps baixa, com piso de 15");
+    MCHECK(VideoLoadGuard().FpsCap(15) == 15 && VideoLoadGuard().FpsCap(120) == 120, "Tela: sem sobrecarga o fps escolhido não muda");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -439,6 +473,7 @@ int RunMidiaTests() {
     TestJitterCushion();
     TestDenoiseToggleNoClick();
     TestDspGuard();
+    TestVideoLoadGuard();
     return g_midia_failures;
 }
 

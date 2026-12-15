@@ -1,0 +1,100 @@
+#pragma once
+
+// Vigia da tela compartilhada e da câmera: quando capturar + converter + codificar não cabe no tempo de um
+// quadro, baixa primeiro o fps e depois a resolução, em degraus, e volta quando sobra folga. Sem isso o PC afogado
+// insistia em 60 fps que não conseguia entregar: engasgava o vídeo de quem assiste e o próprio jogo.
+
+#include <algorithm>
+#include <cstdint>
+
+namespace velox {
+
+class VideoLoadGuard {
+public:
+    static constexpr int kMaxLevel = 4;
+
+    // allow_scale = false: só mexe no fps (câmera: a resolução vem do aparelho)
+    explicit VideoLoadGuard(bool allow_scale = true) : max_level_(allow_scale ? kMaxLevel : 2) {}
+
+    int level() const { return level_; }
+
+    uint32_t FpsCap(uint32_t wanted_fps) const {
+        static constexpr uint32_t pct[kMaxLevel + 1] = {100, 66, 50, 50, 34};
+        return std::max(std::min(wanted_fps, 15u), wanted_fps * pct[level_] / 100u);
+    }
+    uint32_t ScalePct() const {
+        static constexpr uint32_t pct[kMaxLevel + 1] = {100, 100, 100, 75, 50};
+        return pct[level_];
+    }
+
+    // Um quadro tentado: tempo de trabalho, atraso para acordar e se o encoder ainda estava ocupado com o anterior
+    void OnFrame(float work_ms, float late_ms, bool encoder_busy, float interval_ms) {
+        ++n_;
+        work_sum_ += work_ms;
+        interval_sum_ += std::max(1.0f, interval_ms);
+        if (encoder_busy) ++busy_;
+        if (late_ms > std::max(20.0f, interval_ms)) ++late_;
+    }
+
+    // Chamar sempre que quiser; avalia uma janela por segundo. true = o degrau mudou
+    bool Evaluate(uint32_t now_ms) {
+        if (!started_) {
+            started_ = true;
+            window_ms_ = now_ms;
+            return false;
+        }
+        if (now_ms - window_ms_ < 1000u || n_ == 0) return false;
+        const float n = static_cast<float>(n_);
+        const float load = work_sum_ / interval_sum_;
+        const float busy = static_cast<float>(busy_) / n;
+        const float late = static_cast<float>(late_) / n;
+        cpu_starved_ = late > 0.3f;
+        const bool over = load > 0.75f || busy > 0.15f || cpu_starved_;
+        const bool calm = load < 0.45f && busy_ == 0 && late < 0.05f;
+        window_ms_ = now_ms;
+        n_ = busy_ = late_ = 0;
+        work_sum_ = interval_sum_ = 0.0f;
+
+        if (over) {
+            calm_since_ms_ = 0;
+            if (++bad_windows_ < 2 || level_ >= max_level_) return false;
+            bad_windows_ = 0;
+            ++level_;
+            // Piorou logo depois de devolver qualidade: espera o dobro na próxima vez
+            if (last_up_ms_ != 0 && now_ms - last_up_ms_ < 30000u) wait_ms_ = std::min<uint32_t>(wait_ms_ * 2u, 160000u);
+            return true;
+        }
+        bad_windows_ = 0;
+        if (level_ == 0 || !calm) {
+            calm_since_ms_ = 0;
+            return false;
+        }
+        if (calm_since_ms_ == 0) {
+            calm_since_ms_ = now_ms | 1u;
+            return false;
+        }
+        if (now_ms - calm_since_ms_ < wait_ms_) return false;
+        --level_;
+        calm_since_ms_ = 0;
+        last_up_ms_ = now_ms | 1u;
+        return true;
+    }
+
+    // A thread não está conseguindo a CPU na hora marcada (jogo em prioridade alta)
+    bool CpuStarved() const { return cpu_starved_; }
+
+private:
+    int max_level_ = kMaxLevel;
+    int level_ = 0;
+    bool started_ = false;
+    bool cpu_starved_ = false;
+    uint32_t window_ms_ = 0;
+    uint32_t n_ = 0, busy_ = 0, late_ = 0;
+    float work_sum_ = 0.0f, interval_sum_ = 0.0f;
+    int bad_windows_ = 0;
+    uint32_t calm_since_ms_ = 0;
+    uint32_t last_up_ms_ = 0;
+    uint32_t wait_ms_ = 10000;
+};
+
+} // namespace velox

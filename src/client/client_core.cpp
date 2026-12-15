@@ -1,5 +1,6 @@
 #include "client/client_core.hpp"
 #include "audio/realtime_thread.hpp"
+#include "video/video_load_guard.hpp"
 #include "client/media_cache.hpp"
 #include "common/app_paths.hpp"
 #include "common/global_keys.hpp"
@@ -5607,7 +5608,44 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
     bool sent_followup_kf = false;
     auto next_tick = stat_t0;
 
+    // PC sem folga: baixa fps e depois resolução sozinho, e volta quando sobra (nada de fila acumulando)
+    VideoLoadGuard load_guard;
+    uint32_t applied_scale_pct = 100;
+    auto reopen_at = [&](uint32_t w, uint32_t h) -> bool {
+        encoder.Shutdown();
+        if (!vproc.Init(capture.Device(), capture.Context(), vproc_in_w, vproc_in_h, w, h) ||
+            !encoder.Init(active_codec, w, h, effective_max_fps, cur_bitrate_kbps, capture.Device())) {
+            return false;
+        }
+        out_w = w;
+        out_h = h;
+        active_codec = encoder.ActiveCodec();
+        applied_bitrate_kbps = cur_bitrate_kbps;
+        force_keyframe_.store(true);
+        return true;
+    };
+
     while (streaming_active_.load()) {
+        if (load_guard.Evaluate(NowSteadyMs())) {
+            AppendAppLog("[Stream] Folga do PC mudou: degrau " + std::to_string(load_guard.level()) + " (" +
+                         std::to_string(load_guard.FpsCap(effective_max_fps)) + " fps, " +
+                         std::to_string(load_guard.ScalePct()) + "% da resolução).");
+            if (load_guard.ScalePct() != applied_scale_pct) {
+                const uint32_t pct = load_guard.ScalePct();
+                uint32_t base_w = 0, base_h = 0;
+                ResolvePresetDimensions(settings.preset, vproc_in_w, vproc_in_h, base_w, base_h);
+                const uint32_t old_w = out_w, old_h = out_h;
+                // Múltiplo de 16 na largura: o encoder não precisa de borda e a conversão fica alinhada
+                const uint32_t w = std::max<uint32_t>(320u, (base_w * pct / 100u) & ~15u);
+                const uint32_t h = std::max<uint32_t>(180u, (base_h * pct / 100u) & ~1u);
+                if (reopen_at(pct == 100u ? base_w : w, pct == 100u ? base_h : h)) {
+                    applied_scale_pct = pct;
+                } else if (!reopen_at(old_w, old_h)) {
+                    report_err("Encoder MF falhou: " + encoder.LastError());
+                    break;
+                }
+            }
+        }
         // Fallback automático de codec ao vivo: se QUALQUER espectador não decodifica HEVC, troca sem emendas para H.264!
         if (fallback_h264_requested_.exchange(false, std::memory_order_acq_rel) &&
             active_codec != VideoCodec::H264) {
@@ -5662,7 +5700,8 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
 
         period_on();
         // Modo só com prévia local (0 espectadores remotos) limita suavemente a 30 FPS, para deixar a GPU de jogo bem leve
-        const uint32_t active_fps = has_viewers ? cur_target_fps : std::min<uint32_t>(cur_target_fps, 30u);
+        const uint32_t wanted_fps = has_viewers ? cur_target_fps : std::min<uint32_t>(cur_target_fps, 30u);
+        const uint32_t active_fps = load_guard.FpsCap(wanted_fps);
         const uint64_t eff_interval_us = 1000000ULL / std::max<uint32_t>(15u, active_fps);
         const uint64_t duration_100ns = 10000000ULL / std::max<uint32_t>(15u, active_fps);
 
@@ -5672,6 +5711,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
             sleep_precise_us(wait_us);
             now = std::chrono::steady_clock::now();
         }
+        const float late_ms = std::chrono::duration<float, std::milli>(now - next_tick).count();
         next_tick += std::chrono::microseconds(eff_interval_us);
         if (next_tick < now - std::chrono::milliseconds(50)) {
             next_tick = now + std::chrono::microseconds(eff_interval_us);
@@ -5723,6 +5763,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
             }
         }
 
+        const auto work_t0 = std::chrono::steady_clock::now();
         ID3D11Texture2D* nv12_tex = vproc.ProcessBgraToNv12(bgra);
         if (!nv12_tex) continue;
 
@@ -5741,6 +5782,8 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
                 enc_ok = encoder.EncodeCpuNv12(cpu_nv12.data(), stride, pts_100ns, duration_100ns, force_kf, encoded_frames);
             }
         }
+        load_guard.OnFrame(std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - work_t0).count(),
+                           late_ms, !enc_ok, static_cast<float>(eff_interval_us) / 1000.0f);
         if (!enc_ok) continue;
         if (force_kf) force_keyframe_.store(false);
         last_pts_100ns = pts_100ns;
