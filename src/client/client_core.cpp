@@ -4430,7 +4430,8 @@ void ClientCore::TcpRecvLoop() {
             SendControl({{"type", "keepalive"}});
         }
         nlohmann::json msg;
-        int r = tcp_.RecvJsonFrame(msg, 120);
+        // Mensagem nova (ou o fechamento do socket) acorda na hora; o prazo só serve para o keepalive
+        int r = tcp_.RecvJsonFrame(msg, 1000);
         if (r == 0) continue;
         if (r < 0) break;
         last_tcp_rx_ms_.store(NowSteadyMs());
