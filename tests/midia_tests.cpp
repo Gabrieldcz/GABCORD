@@ -672,6 +672,33 @@ void TestPhraseOnset() {
     MCHECK(mudo.first >= 40.0 && tecla.first >= 160.0, "Voz: o que foi dito no mudo ou antes do push-to-talk nunca sai");
 }
 
+void TestAgcRamp() {
+    // Seno que muda de nível: o AGC corrige a cada 20 ms e a emenda entre quadros não pode ter quina
+    VoiceDsp d;
+    VoiceDspConfig cfg;
+    cfg.noise_suppression_enabled = false;
+    cfg.voice_clarity_eq_enabled = false;
+    cfg.high_pass_enabled = false;
+    std::vector<float> v;
+    const double niveis[4] = {0.5, 0.05, 0.3, 0.03};
+    for (const double n : niveis) {
+        for (int i = 0; i < 48000; ++i) v.push_back(static_cast<float>(n * std::sin(6.283185307179586 * 200.0 * i / 48000.0)));
+    }
+    for (size_t i = 0; i < v.size(); i += kAudioFrameSamples) {
+        float db = 0.0f;
+        bool ativo = false;
+        d.ProcessFrame(&v[i], kAudioFrameSamples, cfg, false, db, ativo);
+    }
+    const auto quina = [&](size_t j) { return std::fabs(v[j + 1] - 2.0f * v[j] + v[j - 1]); };
+    float pior = 0.0f;
+    for (size_t i = kAudioFrameSamples * 4; i < v.size(); i += kAudioFrameSamples) {
+        float dentro = 0.0f;
+        for (size_t j = i + 10; j < i + 250; ++j) dentro = std::fmax(dentro, quina(j));
+        pior = std::fmax(pior, std::fmax(quina(i), quina(i - 1)) - dentro);
+    }
+    MCHECK(pior < 0.0001f, "AGC: o ganho muda em rampa, sem degrau entre um quadro e outro");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -701,6 +728,7 @@ int RunMidiaTests() {
     TestShareGuardReal();
     TestKeyframeRequestMerger();
     TestPhraseOnset();
+    TestAgcRamp();
     return g_midia_failures;
 }
 

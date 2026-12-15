@@ -105,6 +105,7 @@ void VoiceDsp::Reset() {
     noise_floor_db_ = -62.0f;
     effective_vad_db_ = -42.0f;
     agc_gain_ = 1.0f;
+    agc_applied_ = 1.0f;
     comp_env_ = 0.0f;
     limiter_gain_ = 1.0f;
     past_count_ = 0;
@@ -360,6 +361,8 @@ void VoiceDsp::ApplyDynamics(float* samples, size_t count, float target_gate) {
     constexpr float kLimCeiling = 0.891f;           // teto de pico real em -1.0 dBFS
     constexpr float kLimRelease = 1.0f - 0.99968f;  // ~65ms
 
+    // Ganho novo em rampa ao longo do quadro: de uma vez, cada ajuste era um degrau na onda a cada 20 ms de fala
+    const float agc_step = (agc_gain_ - agc_applied_) / static_cast<float>(count);
     for (size_t i = 0; i < count; ++i) {
         if (gate_gain_ < target_gate) {
             gate_gain_ = std::min(target_gate, gate_gain_ + gate_step);
@@ -367,7 +370,8 @@ void VoiceDsp::ApplyDynamics(float* samples, size_t count, float target_gate) {
             gate_gain_ = std::max(target_gate, gate_gain_ - gate_step);
         }
 
-        float v = samples[i] * agc_gain_;
+        agc_applied_ += agc_step;
+        float v = samples[i] * agc_applied_;
 
         // Compressor vocal 3:1 com soft-knee (segura os gritos repentinos de clutch no CS2 sem chiado)
         float av = std::fabs(v);

@@ -149,6 +149,7 @@ private:
 
     // Estado do AGC travado na fala + compressor vocal soft-knee + limitador por envelope
     float agc_gain_ = 1.0f;
+    float agc_applied_ = 1.0f; // ganho na última amostra do quadro anterior: o novo entra em rampa
     float comp_env_ = 0.0f;
     float limiter_gain_ = 1.0f;
 };
