@@ -106,6 +106,7 @@ struct FriendEntry {
     std::string banner_hash;
     bool online = false;
     bool is_app_owner = false;
+    bool operator==(const FriendEntry&) const = default;
 };
 
 struct FriendRequestEntry {
@@ -116,6 +117,7 @@ struct FriendRequestEntry {
     uint32_t accent_color = 0x5865F2;
     std::string avatar_hash;
     bool incoming = true; // true = recebido pelo próprio usuário, false = enviado pelo próprio usuário
+    bool operator==(const FriendRequestEntry&) const = default;
 };
 
 struct StreamSettings {

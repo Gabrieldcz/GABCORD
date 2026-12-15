@@ -492,6 +492,8 @@ void ClientCore::StartCloudFriendsLoop() {
                 if (fr.ok) {
                     std::lock_guard<std::mutex> lk(state_mtx_);
                     bool new_req = fr.requests.size() > friend_requests_.size();
+                    // Quase sempre volta tudo igual: só acorda a interface quando algo mudou
+                    const bool changed = fr.friends != friends_ || fr.requests != friend_requests_;
                     friends_ = std::move(fr.friends);
                     friend_requests_ = std::move(fr.requests);
                     bool dnd_now = false;
@@ -504,7 +506,7 @@ void ClientCore::StartCloudFriendsLoop() {
                         pending_flash_body_ = "Você recebeu uma nova solicitação de amizade.";
                         has_pending_flash_ = true;
                     }
-                    BumpStateVersion();
+                    if (changed) BumpStateVersion();
                 }
                 if (!saved_codes.empty() && (poll_now || last_srv_poll_ms == 0 || (now_ms - last_srv_poll_ms) >= 25000u)) {
                     std::unordered_set<std::string> online_set;
