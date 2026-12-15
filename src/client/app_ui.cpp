@@ -7537,7 +7537,11 @@ void AppUI::RenderVoiceStage(const ClientSnapshot& snap, const GuildInfo* active
     int used_cols = std::min(cols, static_cast<int>(vpeers.size()));
     float row_w = used_cols > 0 ? (used_cols * card_w + (used_cols - 1) * gap) : 0.0f;
     float start_x = std::max(S(20.0f), std::round((avail_w - row_w) * 0.5f));
-    float start_y = showing_video ? S(10.0f) : std::max(S(28.0f), std::round((cards_h - card_h) * 0.42f));
+    // Centraliza o bloco inteiro de cards (todas as linhas), não só a primeira: com muita gente na call
+    // a segunda linha saía cortada embaixo da barra de controles
+    const int grid_rows = used_cols > 0 ? (static_cast<int>(vpeers.size()) + used_cols - 1) / used_cols : 0;
+    const float grid_h = grid_rows > 0 ? (grid_rows * card_h + (grid_rows - 1) * gap) : card_h;
+    float start_y = showing_video ? S(10.0f) : std::max(S(28.0f), std::round((cards_h - grid_h) * 0.42f));
 
     ImGui::SetCursorPos(ImVec2(start_x, start_y));
     int col = 0;
