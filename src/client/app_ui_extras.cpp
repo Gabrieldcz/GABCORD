@@ -505,7 +505,8 @@ float AppUI::RenderComposerSuggestions(ImVec2 input_min, float max_w) {
     const bool two_lines = composer_sugs_[0].insert[0] == '/'; // comando: uso em cima, explicação embaixo
     const float row_h = two_lines ? S(40.0f) : S(30.0f);
     const float pop_h = static_cast<float>(composer_sugs_.size()) * row_h + S(12.0f);
-    const float pop_w = std::min(S(420.0f), std::max(S(240.0f), max_w));
+    const float sobra = ImGui::GetIO().DisplaySize.x - input_min.x - S(8.0f); // na menor janela a lista passava da borda
+    const float pop_w = std::min({S(420.0f), std::max(S(240.0f), max_w), sobra});
     ImGui::SetNextWindowPos(ImVec2(input_min.x, input_min.y - pop_h - S(6.0f)), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(pop_w, pop_h), ImGuiCond_Always);
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::ColorConvertU32ToFloat4(pal.card_bg));
@@ -537,9 +538,9 @@ float AppUI::RenderComposerSuggestions(ImVec2 input_min, float max_w) {
             const float x = p.x + S(8.0f);
             const ImU32 col = s.online ? pal.text_primary : pal.text_muted;
             if (two_lines) {
-                d->AddText(ImVec2(x, p.y + S(3.0f)), col, s.title.c_str());
+                d->AddText(ImVec2(x, p.y + S(3.0f)), col, TruncateToWidth(s.title, rw - S(16.0f)).c_str());
                 if (font_small_) ImGui::PushFont(font_small_);
-                d->AddText(ImVec2(x, p.y + S(21.0f)), pal.text_muted, s.detail.c_str());
+                d->AddText(ImVec2(x, p.y + S(21.0f)), pal.text_muted, TruncateToWidth(s.detail, rw - S(16.0f)).c_str());
                 if (font_small_) ImGui::PopFont();
             } else {
                 const std::string t = TruncateToWidth(s.title, rw * 0.6f);
@@ -565,7 +566,7 @@ void AppUI::RenderUnsentBanner(ImVec2 input_min, float max_w) {
     ClientCore::FailedSend f;
     if (!core_->PeekFailedSend(f)) return;
     const ui::Palette pal = ui::Pal();
-    const float pop_w = std::min(S(460.0f), std::max(S(260.0f), max_w));
+    const float pop_w = std::min({S(460.0f), std::max(S(260.0f), max_w), ImGui::GetIO().DisplaySize.x - input_min.x - S(8.0f)});
     ImGui::SetNextWindowPos(ImVec2(input_min.x, input_min.y - S(8.0f)), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
     ImGui::SetNextWindowSize(ImVec2(pop_w, 0), ImGuiCond_Always);
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::ColorConvertU32ToFloat4(pal.card_bg));
