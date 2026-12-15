@@ -2889,6 +2889,15 @@ void AppUI::Render() {
     EnsureValidSelections(snap);
     UpdateViewedChannel();
 
+    // A call acabou sem passar pelo botão de desligar (expulso, queda da conexão, entrou pelo celular):
+    // sai do palco vazio e da tela cheia em vez de deixar a barra de controles de uma call que não existe
+    if (last_active_voice_channel_id_ != 0 && snap.active_voice_channel_id == 0) {
+        viewing_voice_stage_ = false;
+        stream_theatre_mode_ = false;
+        camera_focus_active_ = false;
+    }
+    last_active_voice_channel_id_ = snap.active_voice_channel_id;
+
     // Atalhos de teclado globais práticos quando autenticado e sem nenhum campo de texto em foco
     if (snap.authenticated) {
         const ImGuiIO& io = ImGui::GetIO();

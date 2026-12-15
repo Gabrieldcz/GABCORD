@@ -199,6 +199,7 @@ private:
     bool wants_high_fps_ = false;
     bool wants_active_anim_ = false;
     uint32_t last_rendered_stream_key_ = 0;
+    uint64_t last_active_voice_channel_id_ = 0; // detecta a saída da call por fora (expulso, queda, outro aparelho)
     uint32_t last_audio_topo_ver_ = 0;
 
     // Categorias recolhíveis da barra lateral
