@@ -153,7 +153,12 @@ bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t ini
         }
 
         IMFMediaType* in_type = nullptr;
-        MFCreateMediaType(&in_type);
+        if (FAILED(MFCreateMediaType(&in_type)) || !in_type) {
+            last_error_ = "Sem memória para configurar o decodificador de vídeo.";
+            cand->Release();
+            activates[i]->ShutdownObject();
+            continue;
+        }
         in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         in_type->SetGUID(MF_MT_SUBTYPE, (codec_ == VideoCodec::HEVC) ? MFVideoFormat_HEVC : MFVideoFormat_H264);
         in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);

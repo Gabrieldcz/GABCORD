@@ -190,7 +190,13 @@ bool MfVideoEncoder::TryActivateAndConfigure(bool hardware, VideoCodec codec, ID
 
         // Configura o tipo de mídia de saída
         IMFMediaType* out_type = nullptr;
-        MFCreateMediaType(&out_type);
+        if (FAILED(hr = MFCreateMediaType(&out_type)) || !out_type) {
+            last_error_ = "Sem memória para configurar o encoder de vídeo.";
+            if (mgr) mgr->Release();
+            if (ev_gen) ev_gen->Release();
+            discard_candidate();
+            continue;
+        }
         out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         out_type->SetGUID(MF_MT_SUBTYPE, (codec == VideoCodec::HEVC) ? MFVideoFormat_HEVC : MFVideoFormat_H264);
         out_type->SetUINT32(MF_MT_AVG_BITRATE, bitrate_kbps_ * 1000);
@@ -228,7 +234,13 @@ bool MfVideoEncoder::TryActivateAndConfigure(bool hardware, VideoCodec codec, ID
 
         // Configura o tipo de mídia de entrada (NV12)
         IMFMediaType* in_type = nullptr;
-        MFCreateMediaType(&in_type);
+        if (FAILED(hr = MFCreateMediaType(&in_type)) || !in_type) {
+            last_error_ = "Sem memória para configurar o encoder de vídeo.";
+            if (mgr) mgr->Release();
+            if (ev_gen) ev_gen->Release();
+            discard_candidate();
+            continue;
+        }
         in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
         in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
