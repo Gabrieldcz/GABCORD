@@ -1211,6 +1211,7 @@ void AudioEngine::CaptureLoop() {
         CaptureConvertState conv_state{};
         int trailing_silence = 0;
         int muted_speech_frames = 0;
+        QuietFrameSaver quiet_saver;
         int unsent_frames = 0; // quadros seguidos que ficaram sem transmitir (gate fechado)
         uint32_t burst_frames = 0; // quadros tratados sem a fila do aparelho esvaziar (= atraso acumulado)
         bool was_muted = false;
@@ -1273,7 +1274,6 @@ void AudioEngine::CaptureLoop() {
                     }
                     if (cfg.voice_bitrate_kbps != active_bitrate_kbps) {
                         active_bitrate_kbps = cfg.voice_bitrate_kbps;
-                        encoder->SetBitrate(active_bitrate_kbps * 1000);
                     }
                     // Ajusta dinamicamente a redundância do FEC in-band do Opus conforme a perda de rede ao vivo / estado do Relay
                     {
@@ -1393,6 +1393,7 @@ void AudioEngine::CaptureLoop() {
                     if (should_send && cb && !is_muted) {
                         // Começo da frase que passou antes de o gate abrir: vai na frente, em pacotes seguidos
                         const std::vector<float>& onset = dsp->OnsetFrames();
+                        if (!onset.empty()) encoder->SetBitrate(active_bitrate_kbps * 1000);
                         for (size_t off = 0; off + kAudioFrameSamples <= onset.size(); off += kAudioFrameSamples) {
                             const int encoded = encoder->Encode(onset.data() + off, kAudioFrameSamples,
                                                                 opus_out.data(), static_cast<int>(opus_out.size()));
@@ -1400,6 +1401,7 @@ void AudioEngine::CaptureLoop() {
                         }
                     }
                     if (should_send && cb) {
+                        encoder->SetBitrate(quiet_saver.Bitrate(frame, kAudioFrameSamples, active_bitrate_kbps * 1000));
                         int encoded = encoder->Encode(frame, kAudioFrameSamples,
                                                       opus_out.data(), static_cast<int>(opus_out.size()));
                         if (encoded > 0) {

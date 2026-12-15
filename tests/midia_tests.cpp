@@ -740,6 +740,55 @@ void TestSteadyHum() {
     MCHECK(fim == 0 && total2 > 0 && fala2 == total2, "Voz: zumbido constante não segura o microfone aberto, fala por cima passa");
 }
 
+void TestQuietFrames() {
+    // Frases com pausas: passa pelo DSP e compara o gasto e o som com e sem a economia nas pausas
+    std::vector<float> v;
+    for (int f = 0; f < 6; ++f) {
+        const std::vector<float> fala = FalaSintetica(9600, 24000, 1.0f);
+        v.insert(v.end(), fala.begin(), fala.end());
+    }
+    VoiceDsp d;
+    VoiceDspConfig cfg;
+    std::vector<char> vai;
+    for (size_t i = 0; i < v.size(); i += kAudioFrameSamples) {
+        float db = 0.0f;
+        bool ativo = false;
+        d.ProcessFrame(&v[i], kAudioFrameSamples, cfg, false, db, ativo);
+        vai.push_back(ativo ? 1 : 0);
+    }
+    const auto roda = [&](bool economiza, std::vector<float>& saida) {
+        OpusCodec enc, dec;
+        enc.InitEncoder(1, 96000, false);
+        dec.InitDecoder(1);
+        QuietFrameSaver q;
+        size_t bytes = 0;
+        std::vector<uint8_t> pac(1500);
+        std::vector<float> pcm(kAudioFrameSamples);
+        for (size_t k = 0; k < vai.size(); ++k) {
+            if (!vai[k]) continue;
+            const float* quadro = &v[k * kAudioFrameSamples];
+            const int bps = q.Bitrate(quadro, kAudioFrameSamples, 96000);
+            enc.SetBitrate(economiza ? bps : 96000);
+            const int n = enc.Encode(quadro, kAudioFrameSamples, pac.data(), 1500);
+            bytes += static_cast<size_t>(std::max(n, 0));
+            dec.Decode(pac.data(), n, pcm.data(), kAudioFrameSamples, false);
+            saida.insert(saida.end(), pcm.begin(), pcm.end());
+        }
+        return bytes;
+    };
+    std::vector<float> cheio, leve;
+    const size_t antes = roda(false, cheio), depois = roda(true, leve);
+    double dif = 0.0, sinal = 0.0;
+    for (size_t i = 0; i < cheio.size(); ++i) {
+        dif += (cheio[i] - leve[i]) * static_cast<double>(cheio[i] - leve[i]);
+        sinal += cheio[i] * static_cast<double>(cheio[i]);
+    }
+    const double snr = 10.0 * std::log10(sinal / (dif + 1e-12));
+    std::printf("  voz com pausas: %zu -> %zu bytes (%.0f%% menos), diferença %.0f dB abaixo da voz\n", antes, depois,
+                100.0 - 100.0 * static_cast<double>(depois) / static_cast<double>(antes), snr);
+    MCHECK(depois < antes * 9 / 10 && snr > 25.0, "Voz: as pausas gastam o mínimo de banda, sem mudar a fala");
+}
+
 } // namespace
 
 int RunMidiaTests() {
@@ -771,6 +820,7 @@ int RunMidiaTests() {
     TestPhraseOnset();
     TestAgcRamp();
     TestSteadyHum();
+    TestQuietFrames();
     return g_midia_failures;
 }
 

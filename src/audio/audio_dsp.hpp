@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -160,6 +161,29 @@ private:
     float agc_applied_ = 1.0f; // ganho na última amostra do quadro anterior: o novo entra em rampa
     float comp_env_ = 0.0f;
     float limiter_gain_ = 1.0f;
+};
+
+// Pausa entre palavras e o resto do gate ainda aberto: ~20% dos quadros de voz saem abaixo de -52 dBFS (inaudível) e
+// custavam quase o mesmo que fala, porque o Opus gasta o bitrate pedido até em silêncio. Do segundo quadro quieto em
+// diante basta o mínimo; o primeiro quadro com som já volta ao bitrate cheio.
+class QuietFrameSaver {
+public:
+    static constexpr int kQuietBps = 24000;
+    int Bitrate(const float* pcm, size_t count, int full_bps) {
+        double energy = 0.0;
+        float peak = 0.0f;
+        for (size_t i = 0; i < count; ++i) {
+            energy += static_cast<double>(pcm[i]) * pcm[i];
+            peak = std::fmax(peak, std::fabs(pcm[i]));
+        }
+        // -52 dBFS de média e nenhum pico acima de -40 dBFS (estalo curto é som, não pausa)
+        const bool quiet = count > 0 && energy < 6.3e-6 * static_cast<double>(count) && peak < 0.01f;
+        quiet_frames_ = quiet ? std::min(quiet_frames_ + 1, 1000) : 0;
+        return quiet_frames_ >= 2 ? std::min(kQuietBps, full_bps) : full_bps;
+    }
+
+private:
+    int quiet_frames_ = 0;
 };
 
 class OpusCodec {
