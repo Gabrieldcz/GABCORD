@@ -752,9 +752,14 @@ void TestAttachments() {
             RCHECK(cli.GetFileTransfers().size() >= 4, "Anexos: com a conexão caída a fila continua lá");
             notice();
             for (int i = 0; i < 3; ++i) cli.ToggleMessageReaction(gid, cid, 1, "ok");
-            std::string aviso, outro;
-            RCHECK(!cli.DeleteChatMessage(gid, cid, 1) && !cli.EditChatMessage(gid, cid, 1, "novo") && cli.PopNotification(aviso) &&
-                       aviso.rfind("Sem conexão", 0) == 0 && !cli.PopNotification(outro),
+            cli.SendChatMessage(gid, cid, "escrita logo depois da queda");
+            ClientCore::FailedSend perdida;
+            RCHECK(cli.PeekFailedSend(perdida) && perdida.content == "escrita logo depois da queda",
+                   "Sem conexão: mensagem mandada logo depois da queda não se perde");
+            const bool recusou = !cli.DeleteChatMessage(gid, cid, 1) && !cli.EditChatMessage(gid, cid, 1, "novo");
+            int avisos = 0; // outros avisos (a queda em si) podem estar na fila
+            for (std::string a; cli.PopNotification(a);) avisos += a.rfind("Sem conexão com o servidor", 0) == 0;
+            RCHECK(recusou && avisos == 1,
                    "Sem conexão: apagar, editar e reagir avisam uma vez, em vez de não fazer nada");
             srv.Start(port, st, "Anexos", 0x5865F2, true);
             cli.JoinByInviteLink(EncodeInviteLink(inv), true); // o que a interface faz sozinha com a conta conectada

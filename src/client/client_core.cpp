@@ -2992,7 +2992,9 @@ bool ClientCore::SendAction(const nlohmann::json& j) {
     if (SendControl(j)) return true;
     std::lock_guard<std::mutex> lk(state_mtx_);
     const std::string msg = "Sem conexão com o servidor. Tente de novo quando ela voltar.";
-    if (pending_notifications_.empty() || pending_notifications_.back() != msg) pending_notifications_.push_back(msg); // clicou 10 vezes: um aviso
+    if (std::find(pending_notifications_.begin(), pending_notifications_.end(), msg) == pending_notifications_.end()) {
+        pending_notifications_.push_back(msg); // clicou 10 vezes: um aviso
+    }
     return false;
 }
 
@@ -4787,6 +4789,8 @@ void ClientCore::TcpRecvLoop() {
             }
         }
     }
+
+    control_out_.Break();
 
     if (net_running_.load()) {
         RequeueWaitingTransfers();

@@ -43,6 +43,14 @@ public:
         return true;
     }
 
+    // O outro lado caiu. O socket continua "válido" por alguns segundos e o Windows aceita escrever nele: sem isto a
+    // mensagem mandada logo depois da queda dava certo aqui e não chegava a lugar nenhum
+    void Break() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        broken_ = true;
+        idle_cv_.notify_all();
+    }
+
     // Espera a fila esvaziar, no máximo timeout_ms (saída do app logo depois de mandar algo)
     void Drain(int timeout_ms) {
         std::unique_lock<std::mutex> lk(mtx_);
