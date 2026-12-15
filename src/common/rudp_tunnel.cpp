@@ -191,12 +191,15 @@ bool RudpPeer::StartHostBridge(uint32_t session_id, const Endpoint& remote_ep,
 
 void RudpPeer::Stop() {
     running_.store(false);
+    // Espera a thread de bombeamento sair ANTES de fechar o socket de escuta: ela usa listen_sock_ no
+    // accept/select, e fechar por baixo dela era corrida (o número do socket podia até ser reaproveitado
+    // por outro socket do app e a thread aceitar nele). Ela sai sozinha em no máximo ~10 ms.
+    if (pump_thread_.joinable() && pump_thread_.get_id() != std::this_thread::get_id()) {
+        pump_thread_.join();
+    }
     if (listen_sock_ != INVALID_SOCKET) {
         RudpCloseSock(listen_sock_);
         listen_sock_ = INVALID_SOCKET;
-    }
-    if (pump_thread_.joinable() && pump_thread_.get_id() != std::this_thread::get_id()) {
-        pump_thread_.join();
     }
     for (auto& [sid, s] : streams_) {
         CloseStreamSocket(s);
