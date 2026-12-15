@@ -5856,11 +5856,18 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
                 while (!new_txt.empty() && (new_txt.back() == '\n' || new_txt.back() == '\r' || new_txt.back() == ' ')) {
                     new_txt.pop_back();
                 }
-                if (!new_txt.empty() && new_txt != m.content) {
-                    core_->EditChatMessage(active_guild->id, active_text_ch->id, m.id, new_txt);
-                    ShowToast("Mensagem editada!", ToastKind::Success, 1800);
+                if (new_txt.size() > kChatMessageMaxBytes) {
+                    ShowToast("Mensagem grande demais (" + std::to_string(new_txt.size()) + " de " +
+                                  std::to_string(kChatMessageMaxBytes) + "). Corte um pouco para salvar.",
+                              ToastKind::Error, 3600);
+                    focus_edit_input_ = true; // continua editando (antes a edição sumia sem aviso)
+                } else {
+                    if (!new_txt.empty() && new_txt != m.content) {
+                        core_->EditChatMessage(active_guild->id, active_text_ch->id, m.id, new_txt);
+                        ShowToast("Mensagem editada!", ToastKind::Success, 1800);
+                    }
+                    editing_msg_id_ = 0;
                 }
-                editing_msg_id_ = 0;
             }
             if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             PopPrimaryBtnStyle();
@@ -7177,10 +7184,11 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
     const size_t char_len = std::strlen(buf_chat_input_);
     if (char_len >= 1200) {
         char ccnt[24];
-        std::snprintf(ccnt, sizeof(ccnt), "%zu / 2000", char_len);
+        std::snprintf(ccnt, sizeof(ccnt), "%zu / %zu", char_len, kChatMessageMaxBytes);
         if (font_small_) ImGui::PushFont(font_small_);
         ImVec2 csz = ImGui::CalcTextSize(ccnt);
-        ImU32 ccol = (char_len >= 1900) ? kColRed : ((char_len >= 1600) ? kColAmber : kColTextMuted);
+        ImU32 ccol = (char_len > kChatMessageMaxBytes || char_len >= 1900) ? kColRed
+                                                                           : ((char_len >= 1600) ? kColAmber : kColTextMuted);
         ImGui::GetWindowDrawList()->AddText(
             ImVec2(input_max.x - csz.x - S(10.0f), input_min.y - csz.y - S(1.0f)), ccol, ccnt);
         if (font_small_) ImGui::PopFont();
@@ -7294,6 +7302,12 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
         std::string poll_err;
         if (!out_txt.empty() && ParsePollCommand(out_txt, poll_spec, poll_err) && !poll_err.empty()) {
             ShowToast(poll_err, ToastKind::Error, 3600); // enquete mal escrita: não manda, deixa no campo para corrigir
+            focus_chat_input_ = true;
+        } else if (out_txt.size() > kChatMessageMaxBytes) {
+            // O servidor jogava fora em silêncio e o texto sumia do campo: agora avisa e deixa para cortar
+            ShowToast("Mensagem grande demais (" + std::to_string(out_txt.size()) + " de " +
+                          std::to_string(kChatMessageMaxBytes) + "). Corte um pouco ou mande como arquivo.",
+                      ToastKind::Error, 3600);
             focus_chat_input_ = true;
         } else if (!out_txt.empty()) {
             core_->SendChatMessage(active_guild->id, active_text_ch->id, out_txt, replying_to_msg_id_);

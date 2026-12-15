@@ -11,6 +11,9 @@
 
 namespace velox {
 
+// Tamanho máximo de uma mensagem de chat em bytes (o servidor descarta em silêncio o que passar disso)
+constexpr size_t kChatMessageMaxBytes = 2000;
+
 // ---------------------------------------------------------------------------
 // Menções
 // ---------------------------------------------------------------------------
