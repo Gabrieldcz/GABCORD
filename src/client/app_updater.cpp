@@ -203,7 +203,7 @@ bool DownloadVerifiedUpdate(const std::string& url, const std::string& expected_
                             const std::string& dest_path_utf8, std::atomic<int>& progress_pct,
                             std::string& err, UpdateDownloadCancel* cancel) {
     progress_pct.store(0);
-    if (url.rfind(kOfficialUpdateUrlPrefix, 0) != 0 || !IsSha256Hex(expected_sha256)) {
+    if (!IsOfficialUpdateUrl(url) || !IsSha256Hex(expected_sha256)) {
         err = "Endereço de atualização não oficial.";
         return false;
     }

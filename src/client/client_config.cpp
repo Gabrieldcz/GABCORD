@@ -7,7 +7,81 @@
 #include <filesystem>
 #include <fstream>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <wincrypt.h>
+#endif
+
 namespace velox {
+
+// Token de sessão e de renovação do login no client.json: cifrados com a DPAPI do Windows (só a mesma conta do Windows
+// neste PC abre). Antes ficavam em texto puro: qualquer programa ou cópia da pasta levava a conta junto
+namespace {
+constexpr const char kProtectedPrefix[] = "dpapi1:";
+
+std::string ToHex(const uint8_t* p, size_t n) {
+    static const char* kHex = "0123456789abcdef";
+    std::string out;
+    out.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+        out.push_back(kHex[p[i] >> 4]);
+        out.push_back(kHex[p[i] & 15]);
+    }
+    return out;
+}
+
+bool FromHex(const std::string& s, size_t from, std::string& out) {
+    if ((s.size() - from) % 2 != 0) return false;
+    out.clear();
+    out.reserve((s.size() - from) / 2);
+    const auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = from; i + 1 < s.size(); i += 2) {
+        const int hi = nib(s[i]), lo = nib(s[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out.push_back(static_cast<char>((hi << 4) | lo));
+    }
+    return true;
+}
+} // namespace
+
+std::string ProtectConfigSecret(const std::string& plain) {
+    if (plain.empty()) return {};
+#ifdef _WIN32
+    DATA_BLOB in{static_cast<DWORD>(plain.size()), reinterpret_cast<BYTE*>(const_cast<char*>(plain.data()))};
+    DATA_BLOB out{};
+    if (CryptProtectData(&in, L"GABCORD", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out) && out.pbData) {
+        std::string r = std::string(kProtectedPrefix) + ToHex(out.pbData, out.cbData);
+        LocalFree(out.pbData);
+        return r;
+    }
+#endif
+    return plain; // sem DPAPI (não acontece no Windows): fica como antes para não deslogar a pessoa a cada abertura
+}
+
+std::string UnprotectConfigSecret(const std::string& stored) {
+    const size_t plen = sizeof(kProtectedPrefix) - 1;
+    if (stored.compare(0, plen, kProtectedPrefix) != 0) return stored; // client.json antigo, em texto puro
+#ifdef _WIN32
+    std::string blob;
+    if (!FromHex(stored, plen, blob) || blob.empty()) return {};
+    DATA_BLOB in{static_cast<DWORD>(blob.size()), reinterpret_cast<BYTE*>(blob.data())};
+    DATA_BLOB out{};
+    if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out) || !out.pbData) {
+        return {}; // copiado de outro PC/usuário: não abre, e a pessoa só precisa entrar de novo
+    }
+    std::string r(reinterpret_cast<const char*>(out.pbData), out.cbData);
+    SecureZeroMemory(out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return r;
+#else
+    return {};
+#endif
+}
 
 bool HasSavedLocalServerFile(const std::string& state_path) {
     const std::string resolved = state_path.empty() ? GetServerStatePath() : state_path;
@@ -178,8 +252,8 @@ bool ClientConfig::Load(const std::string& path) {
         custom_status = j.value("custom_status", custom_status);
         bio = j.value("bio", bio);
         saved_email = j.value("saved_email", saved_email);
-        session_token = j.value("session_token", session_token);
-        supabase_refresh_token = j.value("supabase_refresh_token", supabase_refresh_token);
+        session_token = UnprotectConfigSecret(j.value("session_token", session_token));
+        supabase_refresh_token = UnprotectConfigSecret(j.value("supabase_refresh_token", supabase_refresh_token));
         cached_account_id = j.value("cached_account_id", uint64_t{0});
         cached_cloud_uuid = j.value("cached_cloud_uuid", std::string{});
         cached_handle = j.value("cached_handle", std::string{});
@@ -334,8 +408,8 @@ std::string ClientConfig::ToText() const {
         j["custom_status"] = custom_status;
         j["bio"] = bio;
         j["saved_email"] = saved_email;
-        j["session_token"] = session_token;
-        j["supabase_refresh_token"] = supabase_refresh_token;
+        j["session_token"] = ProtectConfigSecret(session_token);
+        j["supabase_refresh_token"] = ProtectConfigSecret(supabase_refresh_token);
         j["cached_account_id"] = cached_account_id;
         j["cached_cloud_uuid"] = cached_cloud_uuid;
         j["cached_handle"] = cached_handle;

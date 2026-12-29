@@ -908,18 +908,67 @@ bool TcpSocket::SendJsonFrame(const nlohmann::json& j) {
     return false;
 }
 
-int TcpSocket::RecvJsonFrame(nlohmann::json& out, int timeout_ms) {
+bool JsonNestingTooDeep(const std::string& text, int max_depth) {
+    int depth = 0;
+    bool in_str = false, esc = false;
+    for (const char c : text) {
+        if (in_str) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') in_str = false;
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+        } else if (c == '{' || c == '[') {
+            if (++depth > max_depth) return true;
+        } else if (c == '}' || c == ']') {
+            --depth;
+        }
+    }
+    return false;
+}
+
+int TcpSocket::RecvJsonFrame(nlohmann::json& out, int timeout_ms, uint32_t max_bytes, int frame_deadline_ms) {
     if (sock_ == INVALID_SOCKET) return -1;
     if (timeout_ms > 0 && !WaitReadable(timeout_ms)) {
         return aborted_.load() ? -1 : 0;
     }
 
-    uint32_t hdr[2]{};
-    if (!RecvExact(hdr, sizeof(hdr), 5000)) return -1;
-    if (hdr[0] != kTcpFrameMagic || hdr[1] == 0 || hdr[1] > kMaxTcpFrameBytes) return -1;
+    // Cada leitura espera até 5 s; com prazo para o quadro inteiro, nunca além do que sobra dele
+    const auto frame_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, frame_deadline_ms));
+    const auto read_wait_ms = [&]() -> int {
+        if (frame_deadline_ms <= 0) return 5000;
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(frame_deadline - std::chrono::steady_clock::now()).count();
+        return left <= 0 ? -1 : static_cast<int>(std::min<int64_t>(left, 5000));
+    };
+    const auto read_exact = [&](char* dst, size_t len) {
+        size_t got = 0;
+        while (got < len) {
+            const int wait_ms = read_wait_ms();
+            if (wait_ms < 0) return false;
+            const int n = ReadSome(dst + got, len - got, std::max(1, wait_ms));
+            if (n <= 0) return false;
+            got += static_cast<size_t>(n);
+        }
+        return true;
+    };
 
-    std::string payload(hdr[1], '\0');
-    if (!RecvExact(payload.data(), payload.size(), 5000)) return -1;
+    uint32_t hdr[2]{};
+    if (!read_exact(reinterpret_cast<char*>(hdr), sizeof(hdr))) return -1;
+    if (hdr[0] != kTcpFrameMagic || hdr[1] == 0 || hdr[1] > std::min(max_bytes, kMaxTcpFrameBytes)) return -1;
+
+    // A memória cresce com o que chega de verdade: antes o cabeçalho dizia "6 MiB" e os 6 MiB eram reservados na hora,
+    // mesmo que depois viessem só 3 bytes (64 conexões assim seguravam 384 MiB da VM)
+    std::string payload;
+    payload.reserve(std::min<size_t>(hdr[1], 64u * 1024u));
+    while (payload.size() < hdr[1]) {
+        const size_t old = payload.size();
+        const size_t want = std::min<size_t>(hdr[1] - old, 64u * 1024u);
+        payload.resize(old + want);
+        if (!read_exact(payload.data() + old, want)) return -1;
+    }
+    if (JsonNestingTooDeep(payload, kMaxJsonNesting)) return -1;
 
     try {
         out = nlohmann::json::parse(payload);

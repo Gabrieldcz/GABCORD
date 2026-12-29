@@ -256,12 +256,17 @@ void OrientPixels(std::vector<uint8_t>& px, uint32_t& w, uint32_t& h, uint32_t o
     h = nh;
 }
 
+constexpr uint64_t kMaxDecodePixels = 200'000'000ull;
+
 // Pixels RGBA da foto já em pé, com o lado maior em até max_side. Reduz lendo por faixas: abrir uma foto de
 // 48 megapixels inteira pedia 190 MB de uma vez
 bool LoadUprightRgba(IWICImagingFactory* factory, IWICBitmapFrameDecode* frame, uint32_t max_side,
                      uint32_t& w, uint32_t& h, std::vector<uint8_t>& px) {
     UINT sw = 0, sh = 0;
     if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0 || sw > 32768 || sh > 32768) return false;
+    // Bomba de imagem: um PNG de 700 KB pode dizer 30000x30000 e prender a CPU por 10 s no "copiar imagem" do chat.
+    // 200 megapixels cobre a foto do maior celular (16320x12240)
+    if (static_cast<uint64_t>(sw) * sh > kMaxDecodePixels) return false;
     uint32_t orientation = 1;
     {
         ComPtr<IWICMetadataQueryReader> meta;

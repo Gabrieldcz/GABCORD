@@ -26,10 +26,19 @@ namespace {
 constexpr size_t kMaxMessagesPerChannel = 10000;
 constexpr size_t kHistoryChunkSize = 250;
 constexpr size_t kMaxHistoryPerRequest = 500; // fetch_history manda no máximo isso por pedido (o resto com before_id)
-constexpr size_t kMaxConnections = 64;          // conexões vindas da internet ao mesmo tempo (controle + arquivos)
-constexpr size_t kMaxConnectionsPerIp = 8;      // por IP (dá para uma casa com 2-3 pessoas baixando arquivos)
+constexpr size_t kMaxConnections = 128;         // conexões vindas da internet ao mesmo tempo (controle + arquivos)
+constexpr size_t kMaxConnectionsPerIp = 24;     // por IP: amigos atrás do mesmo IP (CGNAT da operadora) baixando arquivos
+// Conexões que ainda não mostraram quem são (sem login nem token de arquivo): robôs da internet ficam todos aqui.
+// Teto separado para não tomarem a vaga de quem já entrou. Antes eram 8 por IP contando todo mundo: 4 amigos no
+// mesmo CGNAT, cada um com o app e 1 download, já não entravam
+constexpr size_t kMaxPendingConnections = 48;
+constexpr size_t kMaxPendingPerIp = 8;
+constexpr uint32_t kMaxNewConnectionsPerIp = 40;      // conexões novas por IP a cada 10 s (abre-e-fecha em laço)
 constexpr size_t kMaxLoopbackConnections = 256; // 127.0.0.1: relay/ponte RUDP e testes (vários usuários no mesmo IP)
 constexpr uint32_t kLoginDeadlineMs = 20000;    // quem conecta e não se identifica (hello/login) em 20 s cai
+constexpr uint32_t kUnauthenticatedMaxMs = 10u * 60u * 1000u; // mandou hello mas não entrou na conta: cai em 10 min
+constexpr uint32_t kMaxPreLoginFrameBytes = 64u * 1024u;  // antes do login: hello/auth_* têm ~2 KB (token do Supabase)
+constexpr int kPreLoginFrameDeadlineMs = 10000;           // antes do login, o quadro inteiro chega em 10 s
 constexpr double kRateBucketMax = 400.0;        // balde de fichas por sessão (pico)
 constexpr double kRateBucketPerSec = 40.0;      // reposição contínua
 
@@ -76,6 +85,9 @@ constexpr double kCallBucketPerSec = 40.0;
 
 constexpr uint64_t kMaxUploadBytes = 100ULL * 1024ULL * 1024ULL;     // anexo: até 100 MB por arquivo
 constexpr uint64_t kUploadDiskReserve = 1024ULL * 1024ULL * 1024ULL; // sempre sobra 1 GB livre no disco
+// Cota por conta: 3 GB a cada 24 h (30 vídeos de 100 MB). Sem ela, uma conta enchia o disco da VM até a folga de 1 GB
+// e ninguém mais mandava nada
+constexpr uint64_t kUploadQuotaBytesPerDay = 3ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr uint32_t kPliMinGapMs = 120; // pedidos de quadro-chave ao mesmo streamer dentro deste tempo viram um só
 constexpr size_t kMergeFramesUpTo = 16u * 1024u; // quadros de controle na fila são juntados até este tamanho
 constexpr uint32_t kStateSyncMinGapMs = 150; // intervalo mínimo entre dois state_sync para todos
@@ -778,6 +790,7 @@ void VeloxServer::CompleteAuthenticatedLoginLocked(const std::shared_ptr<ClientS
                                                    StoredAccount& acc,
                                                    const std::string& raw_session_token) {
     session->authenticated = true;
+    if (session->conn_authed) session->conn_authed->store(true);
     session->account_id = acc.id;
     session->info.account_id = acc.id;
     // Sessão antiga do mesmo aparelho cai (reconexão); a do outro aparelho (PC + celular) continua
@@ -1847,14 +1860,22 @@ void VeloxServer::SendStunRefreshProbe() {
     };
     for (const auto& [host, port] : stun_servers) {
         uint8_t req4[20]{};
-        BuildStunBindingRequest(req4);
+        std::array<uint8_t, 12> tx4{};
+        BuildStunBindingRequest(req4, tx4.data());
         Endpoint ep4;
         if (ResolveEndpoint(host, port, ep4, AF_INET)) {
             std::lock_guard<std::mutex> lk(udp_send_mtx_);
             udp_socket_.SendTo(req4, sizeof(req4), ep4);
         }
         uint8_t req6[20]{};
-        BuildStunBindingRequest(req6);
+        std::array<uint8_t, 12> tx6{};
+        BuildStunBindingRequest(req6, tx6.data());
+        {
+            std::lock_guard<std::mutex> nlk(nat_mtx_);
+            stun_tx_ids_.push_back(tx4);
+            stun_tx_ids_.push_back(tx6);
+            while (stun_tx_ids_.size() > 32) stun_tx_ids_.pop_front();
+        }
         Endpoint ep6;
         if (ResolveEndpoint(host, port, ep6, AF_INET6)) {
             std::lock_guard<std::mutex> lk(udp_send_mtx_);
@@ -2627,19 +2648,34 @@ void VeloxServer::AcceptLoop() {
             ReapRetiredWorkersLocked();
             // Teto de conexões: no total e por IP (127.0.0.1 tem teto próprio: relay e ponte chegam todos por ele)
             const bool local_ip = (peer_ip == "127.0.0.1" || peer_ip == "::1" || peer_ip == "::ffff:127.0.0.1");
-            size_t total = 0, same_ip = 0;
+            size_t total = 0, same_ip = 0, pending = 0, pending_ip = 0;
             for (const auto& w : conn_workers_) {
                 if (w->done.load()) continue;
                 const bool w_local = (w->peer_ip == "127.0.0.1" || w->peer_ip == "::1" || w->peer_ip == "::ffff:127.0.0.1");
-                if (w_local == local_ip) ++total;
-                if (w->peer_ip == peer_ip) ++same_ip;
+                const bool w_pending = !w->authed->load();
+                if (w_local == local_ip) {
+                    ++total;
+                    if (w_pending) ++pending;
+                }
+                if (w->peer_ip == peer_ip) {
+                    ++same_ip;
+                    if (w_pending) ++pending_ip;
+                }
+            }
+            bool flood = false;
+            if (!local_ip) {
+                if (accept_rate_.size() > 4096) accept_rate_.clear();
+                flood = !accept_rate_.try_emplace(peer_ip, kMaxNewConnectionsPerIp, 10000u).first->second.Allow(NowSteadyMs());
             }
             const bool over = local_ip ? (total >= kMaxLoopbackConnections)
-                                       : (total >= kMaxConnections || same_ip >= kMaxConnectionsPerIp);
+                                       : (flood || total >= kMaxConnections || same_ip >= kMaxConnectionsPerIp ||
+                                          pending >= kMaxPendingConnections || pending_ip >= kMaxPendingPerIp);
             if (over) {
                 if (ShouldNotifyLegacyClient("log:conn-limit:" + peer_ip, 60u * 1000u)) {
-                    Log("[Server] Conexão recusada de " + peer_ip + ": limite de conexões (" + std::to_string(total) +
-                        " no total, " + std::to_string(same_ip) + " deste IP).");
+                    Log("[Server] Conexão recusada de " + peer_ip + ": " +
+                        (flood ? std::string("conexões novas demais em 10 s")
+                               : "limite de conexões (" + std::to_string(total) + " no total, " + std::to_string(same_ip) +
+                                     " deste IP, " + std::to_string(pending_ip) + " sem login deste IP)") + ".");
                 }
                 cw->tcp.Close();
                 continue;
@@ -2722,7 +2758,7 @@ void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
 
     if (magic == kTcpFileMagic) {
         try {
-            HandleFileStreamConnection(cw->tcp);
+            HandleFileStreamConnection(cw->tcp, cw->authed.get());
         } catch (const std::exception& e) {
             Log(std::string("[Server] Exceção na transferência de arquivo: ") + e.what());
         } catch (...) {
@@ -2737,6 +2773,8 @@ void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
     auto session = std::make_shared<ClientSession>();
     session->tcp = std::move(cw->tcp);
     session->is_loopback = cw->is_loopback;
+    session->conn_authed = cw->authed;
+    session->connected_ms = NowSteadyMs();
     session->udp_token = GenerateRandomToken();
     session->udp_key_hex = SecureRandomHex(32);
     session->udp_cipher = UdpCipher::FromHex(session->udp_key_hex);
@@ -2782,9 +2820,20 @@ void VeloxServer::PaceDownload(size_t bytes) {
     std::this_thread::sleep_until(until);
 }
 
-void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
+void VeloxServer::HandleFileStreamConnection(TcpSocket& sock, std::atomic<bool>* authed) {
     uint8_t hdr[72]{};
-    if (!sock.RecvExact(hdr, sizeof(hdr), 10000)) return;
+    {
+        // 10 s para o cabeçalho INTEIRO: antes o prazo era por leitura, e 1 byte a cada 9 s segurava a conexão 11 min
+        const uint32_t hdr_deadline_ms = NowSteadyMs() + 10000u;
+        size_t got = 0;
+        while (got < sizeof(hdr)) {
+            const int32_t left = static_cast<int32_t>(hdr_deadline_ms - NowSteadyMs());
+            if (left <= 0) return;
+            const int n = sock.RecvSome(hdr + got, sizeof(hdr) - got, std::min<int32_t>(left, 1000));
+            if (n < 0) return;
+            got += static_cast<size_t>(n);
+        }
+    }
     uint32_t magic = 0;
     std::memcpy(&magic, hdr, 4);
     if (magic != kTcpFileMagic) return;
@@ -2810,6 +2859,7 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
         sock.SendAll(&fail, 1);
         return;
     }
+    if (authed) authed->store(true); // token de quem já fez login: não conta mais como conexão sem login
 
     std::vector<uint8_t> buf(kFileStreamChunkBytes);
 
@@ -3154,7 +3204,11 @@ void VeloxServer::ClientLoop(std::shared_ptr<ClientSession> session) {
         // Não aumentar: com a máquina sem CPU, quem dorme muito entra no fim da fila quando a mensagem chega. Medido com
         // o núcleo tomado por 2 a 6 s: 1 resposta atrasada (> 3 s) em 130 rodadas com 150 ms, 7 em 70 com 500 ms e 23 em
         // 126 com 2 s. Os ~7 despertares por segundo por pessoa custam bem menos que isso
-        int r = session->tcp.RecvJsonFrame(msg, 150);
+        // Antes do login: quadro pequeno e com prazo para chegar inteiro (robô que manda o cabeçalho e para no meio cai)
+        const bool pre_login = !session->authenticated && !allow_guests_for_testing_;
+        int r = session->tcp.RecvJsonFrame(msg, 150, pre_login ? kMaxPreLoginFrameBytes : kMaxTcpFrameBytes,
+                                           pre_login ? kPreLoginFrameDeadlineMs : 0);
+        if (pre_login && static_cast<int32_t>(NowSteadyMs() - session->connected_ms - kUnauthenticatedMaxMs) >= 0) break;
         if (r == 0) {
             // Conectou e não mandou hello/login em 20 s: cai (não segura vaga de conexão)
             if (!session->greeted && static_cast<int32_t>(NowSteadyMs() - login_deadline_ms) >= 0) break;
@@ -3580,7 +3634,7 @@ bool VeloxServer::BlockOutdatedClient(const std::shared_ptr<ClientSession>& sess
     const std::string ver = m.value("version", std::string{});
     const std::string url = m.value("url", std::string{});
     const std::string sha = m.value("sha256", std::string{});
-    if (ver.empty() || url.rfind(kOfficialUpdateUrlPrefix, 0) != 0 || !IsSha256Hex(sha)) return false;
+    if (ver.empty() || !IsOfficialUpdateUrl(url) || !IsSha256Hex(sha)) return false;
     std::string app_ver;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
@@ -3624,7 +3678,7 @@ void VeloxServer::SendUpdateOfferLocked(const std::shared_ptr<ClientSession>& se
     const std::string ver = m.value("version", std::string{});
     const std::string url = m.value("url", std::string{});
     const std::string sha = m.value("sha256", std::string{});
-    if (ver.empty() || url.rfind(kOfficialUpdateUrlPrefix, 0) != 0 || !IsSha256Hex(sha)) return;
+    if (ver.empty() || !IsOfficialUpdateUrl(url) || !IsSha256Hex(sha)) return;
     if (CompareVersions(session->app_version, ver) >= 0) return;
     if (session->app_version.empty()) {
         // v1.1 e anteriores não têm o atualizador: mostram "error" como aviso na tela (no máximo a cada 10 min)
@@ -3804,6 +3858,7 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
         // Dono do app vem do perfil no Supabase (is_app_owner, calculado no banco), nunca de e-mail no código
         bool is_owner = sb_ver.is_app_owner;
         session->authenticated = true;
+        if (session->conn_authed) session->conn_authed->store(true);
         session->account_id = aid;
         session->info.account_id = aid;
         session->info.handle = !sb_ver.handle.empty() ? sb_ver.handle : NormalizeHandle(msg.value("handle", std::string{}));
@@ -4924,6 +4979,17 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             fail("Arquivo grande demais: máximo 100 MB.");
             return;
         }
+        UploadQuota* quota = nullptr;
+        if (session->account_id != 0 && !session->info.is_app_owner) {
+            const int64_t qnow = NowEpochMs();
+            if (upload_quota_.size() > 10000) upload_quota_.clear();
+            quota = &upload_quota_[session->account_id];
+            if (qnow - quota->window_start_ms >= 24LL * 3600LL * 1000LL || qnow < quota->window_start_ms) *quota = UploadQuota{qnow, 0};
+            if (quota->bytes + size_bytes > kUploadQuotaBytesPerDay) {
+                fail("Você já mandou 3 GB de arquivos hoje. Espere algumas horas para mandar mais.");
+                return;
+            }
+        }
         // Cada pedido reserva espaço em disco por 5 min: sem teto, um cliente travava os envios de todo mundo
         if (CountPendingTransfersLocked(session->peer_id, true) >= kMaxPendingUploadsPerSession) {
             fail("Muitos envios em andamento. Espere os anteriores terminarem.");
@@ -4979,6 +5045,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         pt.thumb_hash = thumb_hash;
         pt.expires_ms = now_ms + 300000; // 5 minutos para começar o streaming
         pending_transfers_[token] = std::move(pt);
+        if (quota) quota->bytes += size_bytes;
 
         SendToClient(session, nlohmann::json{
             {"type", "file_upload_ready"},
@@ -5569,6 +5636,10 @@ void VeloxServer::HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoi
         uint16_t sport = 0;
         if (ParseStunBindingResponse(buf, n, sip, sport) && !sip.empty() && sport != 0) {
             std::lock_guard<std::mutex> nlk(nat_mtx_);
+            if (std::none_of(stun_tx_ids_.begin(), stun_tx_ids_.end(),
+                             [&](const std::array<uint8_t, 12>& t) { return StunResponseMatchesTx(buf, n, t.data()); })) {
+                return; // resposta de um pedido que não fizemos: forjada
+            }
             if (sip.find(':') != std::string::npos) {
                 stun_public_ipv6_ = sip;
                 stun_public_v6_port_ = sport;

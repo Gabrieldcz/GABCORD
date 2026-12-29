@@ -29,6 +29,10 @@ struct CameraSettings {
 // Retorna true se %LOCALAPPDATA%\GABCORD\server_state.json existe e tem pelo menos 1 guild salva.
 bool HasSavedLocalServerFile(const std::string& state_path = "");
 
+// Tokens no client.json: cifrados pela DPAPI do Windows ("dpapi1:<hex>"). Texto puro antigo continua sendo lido.
+std::string ProtectConfigSecret(const std::string& plain);
+std::string UnprotectConfigSecret(const std::string& stored);
+
 struct ClientConfig {
     std::string username = "Jogador";
     uint32_t accent_color = 0x5865F2;

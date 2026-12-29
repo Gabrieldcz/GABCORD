@@ -2,7 +2,7 @@
 # Gera o GABCORD.apk só com build-tools 34 + android.jar (API 28): sem Gradle, sem AndroidX, sem código nativo.
 set -euo pipefail
 cd "$(dirname "$0")"
-SDK=/c/Users/avkj1/FireTV-tools/sdk
+SDK=${ANDROID_SDK_DIR:-$HOME/FireTV-tools/sdk}
 BT=$SDK/android-14
 JAR=$SDK/android-9/android.jar
 VER_CODE=${VER_CODE:-3}
@@ -27,7 +27,7 @@ python -I -c "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1],'a',zipfile.ZIP_
 "$BT/zipalign.exe" -f -p 4 out/base.apk out/aligned.apk
 
 # Chave de assinatura: fica fora do repositório (nunca publicar)
-KS=${GABCORD_KEYSTORE:-/c/Users/avkj1/Documents/claude-trabalho/gabcord-mobile/gabcord-android.jks}
+KS=${GABCORD_KEYSTORE:-$HOME/Documents/claude-trabalho/gabcord-mobile/gabcord-android.jks}
 KP=${GABCORD_KEYPASS:-gabcord-mobile}
 mkdir -p "$(dirname "$KS")"
 [ -f "$KS" ] || keytool -genkeypair -keystore "$(cygpath -w "$KS")" -alias gabcord -keyalg RSA -keysize 2048 \

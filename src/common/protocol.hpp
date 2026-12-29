@@ -10,6 +10,8 @@ namespace velox {
 constexpr uint32_t kTcpFrameMagic = 0x31584C56u; // 'VLX1' (canal de controle JSON)
 constexpr uint32_t kTcpFileMagic  = 0x31464C56u; // 'VLF1' (canal binário bruto de arquivos por streaming, sem limite de tamanho)
 constexpr uint32_t kMaxTcpFrameBytes = 6u * 1024u * 1024u; // Limite de segurança de 6 MiB para quadros de controle JSON
+// Profundidade máxima de colchetes/chaves num quadro JSON (o protocolo usa no máximo ~8; o resto é ataque)
+constexpr int      kMaxJsonNesting = 64;
 constexpr size_t   kFileStreamChunkBytes = 256u * 1024u;   // Tamanho de pedaço de 256 KiB com RAM O(1) para o streaming de arquivos
 
 constexpr size_t kMaxUdpDatagramBytes = 1400;

@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <array>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -170,6 +171,9 @@ private:
         std::atomic<bool> cleaned{false};        // HandleDisconnect já rodou (a limpeza acontece uma vez só)
         // Usados só pela thread da própria sessão (ClientLoop/HandleControlMessage)
         bool greeted = false;        // já mandou hello/login (senão cai em 20 s)
+        uint32_t connected_ms = 0;   // quando a conexão abriu (sem login em 10 min, cai)
+        // Marca da conexão que trouxe a sessão: vira true no login e tira a conexão da conta de "sem login" por IP
+        std::shared_ptr<std::atomic<bool>> conn_authed;
         double rate_tokens = 400.0;  // balde de fichas (kRateBucketMax)
         uint32_t rate_last_ms = 0;
         uint32_t rate_warn_ms = 0;
@@ -235,6 +239,9 @@ private:
         std::string peer_ip;
         bool is_loopback = false;
         std::atomic<bool> done{false};
+        // Já mostrou quem é (login ou token de arquivo válido). Quem não mostrou tem teto próprio por IP e no total:
+        // robôs que abrem e ficam parados não tomam a vaga de quem já entrou (amigos atrás do mesmo IP/CGNAT)
+        std::shared_ptr<std::atomic<bool>> authed = std::make_shared<std::atomic<bool>>(false);
         std::thread worker_thread;
     };
 
@@ -281,7 +288,7 @@ private:
     void HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from, uint32_t envelope_peer_id);
     void SendSfuSealed(const uint8_t* data, size_t len, const Endpoint& dst, const std::shared_ptr<UdpCipher>& cipher);
     void ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw);
-    void HandleFileStreamConnection(TcpSocket& sock);
+    void HandleFileStreamConnection(TcpSocket& sock, std::atomic<bool>* authed = nullptr);
     // Com gente na call, os downloads somados ficam em ~4 MB/s: a VM tem 50 Mbps e um arquivo grande engasgava a voz
     void PaceDownload(size_t bytes);
     std::mutex pace_mtx_;
@@ -459,6 +466,7 @@ private:
     bool update_manifest_loaded_ = false;
     std::mutex legacy_notice_mtx_;
     std::unordered_map<std::string, uint32_t> legacy_notice_ms_;
+    std::unordered_map<std::string, SlidingRateLimit> accept_rate_; // conexões novas por IP (só a AcceptLoop mexe)
     std::atomic<bool> running_{false};
     bool is_failover_host_ = false;
     uint16_t tcp_port_ = 0;
@@ -486,6 +494,7 @@ private:
     };
     mutable std::mutex nat_mtx_;
     std::string stun_public_ipv4_;
+    std::deque<std::array<uint8_t, 12>> stun_tx_ids_; // ids dos últimos pedidos STUN (só a resposta deles vale)
     uint16_t stun_public_port_ = 0;
     std::string stun_public_ipv6_;
     uint16_t stun_public_v6_port_ = 0;
@@ -523,6 +532,9 @@ private:
     std::unordered_map<uint64_t, std::deque<ChatMessage>> channel_messages_;
     std::unordered_map<std::string, StoredFileRecord> stored_files_;
     std::unordered_map<std::string, PendingFileTransfer> pending_transfers_;
+    // Quanto cada conta já enviou na janela de 24 h (só memória: zera se o servidor reiniciar)
+    struct UploadQuota { int64_t window_start_ms = 0; uint64_t bytes = 0; };
+    std::unordered_map<uint64_t, UploadQuota> upload_quota_;
     uint64_t uploads_in_progress_bytes_ = 0; // envios de arquivo chegando agora (conta no espaço livre)
     std::unordered_map<std::string, std::string> media_blobs_; // hash -> bytes de imagem/GIF em base64
     std::deque<std::string> media_blob_order_;
