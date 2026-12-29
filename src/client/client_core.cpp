@@ -447,7 +447,7 @@ void ClientCore::StartCloudFriendsLoop() {
                 poll_errors, poll_jitter);
             AuthServerConfig cfg_copy;
             std::string tok, uuid;
-            bool invisible = false;
+            bool invisible = false, server_live = false;
             {
                 std::lock_guard<std::mutex> lk(state_mtx_);
                 // Deslogou: a thread termina. Logado mas ainda sem token (a renovação silenciosa da abertura
@@ -456,6 +456,7 @@ void ClientCore::StartCloudFriendsLoop() {
                 cfg_copy = auth_config_;
                 tok = cloud_access_token_;
                 uuid = self_account_.cloud_uuid;
+                server_live = conn_state_ == ConnectionState::Connected;
                 std::lock_guard<std::recursive_mutex> ck(config_mtx_);
                 invisible = (config_.presence_status == PresenceStatus::Invisible);
             }
@@ -476,8 +477,9 @@ void ClientCore::StartCloudFriendsLoop() {
 
             // 1. Sinal "estou online", no ritmo próprio dele (não depende da janela nem da lista de amigos)
             if (poll_now && hb_errors > 0) next_hb_ms = now_ms; // o PC voltou da suspensão: não espera o recuo
-            if (invisible) {
-                next_hb_ms = now_ms; // sem sinal de vida; ao sair do invisível o primeiro vai na hora
+            const bool hb_needed = PresenceHeartbeatNeeded(invisible, server_live);
+            if (!hb_needed) {
+                next_hb_ms = now_ms; // invisível ou visto pelo servidor; quando precisar de novo, o primeiro vai na hora
             } else if (can_poll && static_cast<int32_t>(now_ms - next_hb_ms) >= 0) {
                 const bool hb_ok = SupabaseSendPresenceHeartbeat(cfg_copy, tok, uuid);
                 // A primeira falha é repetida logo (ainda dá tempo de não aparecer offline); dali em diante espaça
@@ -560,9 +562,11 @@ void ClientCore::StartCloudFriendsLoop() {
                     const int32_t in = static_cast<int32_t>(d + kProfilePushDelayMs - now2);
                     wait_ms = std::min(wait_ms, in <= 250 ? 250u : static_cast<uint32_t>(in));
                 }
-                if (can_poll && !invisible) {
+                if (can_poll && hb_needed) {
                     const int32_t hb_in = static_cast<int32_t>(next_hb_ms - now2);
                     wait_ms = std::min(wait_ms, hb_in <= 250 ? 250u : static_cast<uint32_t>(hb_in));
+                } else if (can_poll && !invisible) {
+                    wait_ms = std::min(wait_ms, kServerLiveRecheckMs); // nota a queda do servidor e volta o sinal
                 }
                 int64_t refresh_at = 0;
                 {
@@ -2923,6 +2927,7 @@ void ClientCore::Disconnect(bool preserve_voice_resume) {
         status_message_ = "Desconectado";
         BumpStateVersion();
     }
+    RecheckCloudFriendsPace(); // fora do servidor o sinal "estou online" volta a sair
     {
         std::lock_guard<std::mutex> lk(media_mtx_);
         media_requested_.clear();
@@ -4912,6 +4917,7 @@ void ClientCore::TcpRecvLoop() {
         audio_.SetCallActive(false);
         if (dropped_from_call) audio_.PlaySoundCue(SoundCue::CallLeave);
         if (!drop_log.empty()) AppendAppLog(drop_log);
+        RecheckCloudFriendsPace(); // fora do servidor o sinal "estou online" volta a sair
     }
     net_running_.store(false);
 }

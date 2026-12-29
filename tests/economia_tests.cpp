@@ -6,12 +6,19 @@
 // mesmas funções que a thread da nuvem usa (client/cloud_poll_policy.hpp) e os pedidos são montados pelas
 // funções de verdade (common/supabase_client.cpp). A regra "antes" é a da 1.9.1, escrita aqui à mão.
 
+#include "rede_teste.hpp"
+
 #include "client/cloud_poll_policy.hpp"
+#include "server/velox_server.hpp"
 #include "common/protocol.hpp"
 #include "common/supabase_client.hpp"
 #include "common/types.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <thread>
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
@@ -231,7 +238,9 @@ Contagem SimulaDia(Regra regra) {
                 p.prox_renovacao_ms = t + 2700u * 1000u;
             }
             // Sinal "estou online"
-            if (t >= p.prox_sinal_ms) {
+            if (regra == Regra::Depois && !PresenceHeartbeatNeeded(false, m.no_servidor)) {
+                p.prox_sinal_ms = t; // visto pelo servidor; ao cair, o primeiro sai na hora
+            } else if (t >= p.prox_sinal_ms) {
                 SupabaseSendPresenceHeartbeat(cfg, p.tok, p.uuid);
                 p.prox_sinal_ms = t + (regra == Regra::Antes ? 70000u : PresenceHeartbeatDelayMs(true));
             }
@@ -373,6 +382,72 @@ void TestOnlineSoDeQuemNaoEstaNoServidor() {
     g_nuvem.conta = nullptr;
 }
 
+template <typename Pred>
+bool EsperaAte(Pred pred, int timeout_ms) {
+    const auto fim = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < fim) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return pred();
+}
+
+SupabaseAuthResult ContaDaEconomia() {
+    SupabaseAuthResult r;
+    r.ok = true;
+    r.user_uuid = UuidDe(0);
+    r.display_name = r.handle = "economia";
+    r.email = "economia@exemplo.com";
+    r.access_token = "acesso-economia";
+    r.refresh_token = "renova-economia";
+    r.email_verified = true;
+    return r;
+}
+
+// O app de verdade num servidor local: conectado, não manda o sinal "estou online"; caiu, manda na hora
+void TestSinalParadoNoServidor() {
+    std::atomic<int> sinais{0}, amizades{0};
+    SetSupabaseMockForTests([&](const std::string& m, const std::string& p, const std::string&) {
+        SupabaseMockReply r{200, "[]", 0};
+        if (m == "PATCH" && p.find("/profiles") != std::string::npos) {
+            ++sinais;
+            r.status = 204;
+            r.body.clear();
+        } else if (p.find("/friendships") != std::string::npos) {
+            ++amizades;
+        } else if (p.find("/auth/v1/user") != std::string::npos) {
+            r.status = 401; // o servidor de teste aceita convidados
+        }
+        return r;
+    });
+    const std::string arquivo = (std::filesystem::temp_directory_path() / "gabcord_economia_srv.json").string();
+    std::error_code ec;
+    std::filesystem::remove(arquivo, ec);
+    {
+        VeloxServer srv;
+        srv.SetAllowGuestsForTesting(true);
+        srv.SetSingleGuildMode(true);
+        const bool subiu = srv.Start(0, arquivo, "Economia", 0x5865F2, true);
+        ClientCore c;
+        c.Config().username = "economia";
+        if (subiu) c.ConnectAsync("127.0.0.1", srv.TcpPort(), "");
+        const bool conectou = subiu && EsperaAte([&] { return c.GetSnapshotPtr()->conn_state == ConnectionState::Connected; }, 5000);
+        RedeTeste::Entra(c, ContaDaEconomia());
+        const bool rodou = EsperaAte([&] { return amizades.load() >= 1; }, 3000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        ECHECK(conectou && rodou && sinais.load() == 0,
+               "Presença: conectado ao servidor, o app não manda o sinal \"estou online\" ao Supabase");
+        c.Disconnect();
+        const bool voltou = EsperaAte([&] { return sinais.load() >= 1; }, 3000);
+        ECHECK(voltou, "Presença: fora do servidor, o sinal volta na hora");
+        c.Shutdown();
+        srv.Stop();
+    }
+    SetSupabaseMockForTests({});
+    std::filesystem::remove(arquivo, ec);
+    std::filesystem::remove(arquivo + ".accounts.json", ec);
+}
+
 } // namespace
 
 int RunEconomiaTests() {
@@ -380,6 +455,7 @@ int RunEconomiaTests() {
     g_eco_failures = 0;
     TestConsultaSemDetalhe();
     TestOnlineSoDeQuemNaoEstaNoServidor();
+    TestSinalParadoNoServidor();
     TestDiaSimulado();
     return g_eco_failures;
 }
