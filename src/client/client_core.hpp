@@ -588,6 +588,7 @@ private:
     void RecheckCloudFriendsPace();
     void PingFriendChange(const std::string& other_uuid); // avisa a outra pessoa pelo servidor
     void SyncStreamVideoPause(); // conta ao servidor se a transmissão que assisto está à vista
+    void NoteUnreadableSavedLogin(); // token salvo que a DPAPI não abriu: avisa na tela de login, sem apagar
     // Último perfil que a nuvem confirmou; salvar sem mudar nada não gera pedido
     struct CloudProfileSent {
         bool valid = false;

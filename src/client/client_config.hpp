@@ -42,6 +42,11 @@ struct ClientConfig {
     std::string saved_email;
     std::string session_token;
     std::string supabase_refresh_token;
+    // Token cifrado que não abriu (client.json de outro usuário do Windows, DPAPI com problema): fica guardado como
+    // veio, para a próxima gravação não apagá-lo, e o app avisa para entrar de novo. Um login novo toma o lugar dele
+    std::string sealed_session_token;
+    std::string sealed_refresh_token;
+    bool HasUnreadableSecrets() const { return !sealed_session_token.empty() || !sealed_refresh_token.empty(); }
     // Identidade da conta autenticada em cache, para abrir direto no app principal em 0ms
     uint64_t cached_account_id = 0;
     std::string cached_cloud_uuid;

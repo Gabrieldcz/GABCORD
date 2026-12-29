@@ -252,8 +252,16 @@ bool ClientConfig::Load(const std::string& path) {
         custom_status = j.value("custom_status", custom_status);
         bio = j.value("bio", bio);
         saved_email = j.value("saved_email", saved_email);
-        session_token = UnprotectConfigSecret(j.value("session_token", session_token));
-        supabase_refresh_token = UnprotectConfigSecret(j.value("supabase_refresh_token", supabase_refresh_token));
+        {
+            // Cifrado que não abriu: guarda como veio (a gravação seguinte não apaga) e o app avisa
+            const auto open_secret = [](const std::string& stored, std::string& plain, std::string& sealed) {
+                plain = UnprotectConfigSecret(stored);
+                sealed = (plain.empty() && stored.rfind(kProtectedPrefix, 0) == 0) ? stored : std::string{};
+            };
+            open_secret(j.value("session_token", session_token), session_token, sealed_session_token);
+            open_secret(j.value("supabase_refresh_token", supabase_refresh_token), supabase_refresh_token,
+                        sealed_refresh_token);
+        }
         cached_account_id = j.value("cached_account_id", uint64_t{0});
         cached_cloud_uuid = j.value("cached_cloud_uuid", std::string{});
         cached_handle = j.value("cached_handle", std::string{});
@@ -408,8 +416,9 @@ std::string ClientConfig::ToText() const {
         j["custom_status"] = custom_status;
         j["bio"] = bio;
         j["saved_email"] = saved_email;
-        j["session_token"] = ProtectConfigSecret(session_token);
-        j["supabase_refresh_token"] = ProtectConfigSecret(supabase_refresh_token);
+        j["session_token"] = session_token.empty() ? sealed_session_token : ProtectConfigSecret(session_token);
+        j["supabase_refresh_token"] =
+            supabase_refresh_token.empty() ? sealed_refresh_token : ProtectConfigSecret(supabase_refresh_token);
         j["cached_account_id"] = cached_account_id;
         j["cached_cloud_uuid"] = cached_cloud_uuid;
         j["cached_handle"] = cached_handle;

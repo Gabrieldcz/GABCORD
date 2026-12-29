@@ -12,6 +12,7 @@
 #include "common/nat_traversal.hpp"
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"
+#include "common/supabase_client.hpp"
 #include "server/music_bot.hpp"
 #include "server/velox_server.hpp"
 
@@ -42,6 +43,26 @@ struct SegurancaTeste {
     static std::string VersaoOferecida(ClientCore& c) {
         std::lock_guard<std::mutex> lk(c.state_mtx_);
         return c.update_version_;
+    }
+    // O que o Initialize faz com o client.json ao abrir o app: lê, avisa se o token salvo não abriu e, com o token
+    // de renovação, entra direto e renova em silêncio (aqui sem a thread, para o teste esperar). Sem registro do
+    // protocolo gabcord:// nem nada fora da pasta de dados de teste
+    static bool AbreComoAoLigar(ClientCore& c, std::string& aviso) {
+        c.config_.Load();
+        c.auth_config_.Load();
+        c.config_loaded_ = true;
+        c.NoteUnreadableSavedLogin();
+        std::string ref;
+        {
+            std::lock_guard<std::mutex> lk(c.state_mtx_);
+            aviso = c.auth_feedback_msg_;
+            ref = c.config_.supabase_refresh_token;
+        }
+        if (ref.empty()) return false;
+        c.ApplySupabaseAuthResult(SupabaseRefreshSession(c.GetAuthConfig(), ref), true);
+        c.auto_resume_pending_.store(false); // nenhum servidor de verdade
+        std::lock_guard<std::mutex> lk(c.state_mtx_);
+        return c.authenticated_;
     }
 };
 
@@ -404,6 +425,101 @@ void TestPecas() {
         SCHECK(salvou && texto.find(tok) == std::string::npos && texto.find("renova-segredo") == std::string::npos &&
                    d.session_token == tok && d.supabase_refresh_token == "renova-segredo-456",
                "Tokens: o client.json gravado não tem o token em texto, e abre de novo com a conta");
+    }
+
+    // Tokens: client.json gravado pela 1.9.1 (texto puro) abre, renova o login sem pedir senha e passa a ficar
+    // cifrado. Token cifrado que não abre (outro usuário do Windows) não trava, não é apagado e o app avisa
+    {
+        std::error_code ec;
+        const std::filesystem::path dir =
+            std::filesystem::temp_directory_path(ec) / ("gabcord_seg_dpapi_" + std::to_string(GetCurrentProcessId()));
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+        const std::string antes = GetAppDataDirUtf8();
+        SetAppDataDirForTests(dir.string());
+        const std::string arq = GetClientConfigPath();
+        const auto le = [&]() {
+            std::ifstream f(PathFromUtf8(arq), std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(f), {});
+        };
+        const auto grava = [&](const nlohmann::json& j) {
+            std::ofstream f(PathFromUtf8(arq), std::ios::binary | std::ios::trunc);
+            f << j.dump(4);
+        };
+        // As chaves e o formato da 1.9.1 (ClientConfig::ToText da main 0bc5ad3), com os tokens em texto
+        nlohmann::json v191{{"username", "Gabriel"}, {"accent_color", 5793266}, {"banner_color", 5793266},
+                            {"custom_status", ""}, {"bio", ""}, {"saved_email", "gab@exemplo.com"},
+                            {"session_token", "sessao-da-191-em-texto"}, {"supabase_refresh_token", "renova-da-191-em-texto"},
+                            {"cached_account_id", 4242}, {"cached_cloud_uuid", "uuid-gab-191"}, {"cached_handle", "gab"},
+                            {"profile_uuid", "uuid-gab-191"}, {"profile_pending", false}, {"cached_is_app_owner", false},
+                            {"config_version", 9}, {"minimize_to_tray", true}, {"presence_status", 0},
+                            {"active_server_mode", "remote"}, {"recent_servers", nlohmann::json::array()}};
+        grava(v191);
+        std::string refresh_pedido;
+        std::atomic<int> pedidos_token{0};
+        SetSupabaseMockForTests([&](const std::string& m, const std::string& p, const std::string& b) {
+            SupabaseMockReply r;
+            r.body = "[]";
+            if (m == "POST" && p.find("/auth/v1/token") != std::string::npos) {
+                ++pedidos_token;
+                try { refresh_pedido = nlohmann::json::parse(b).value("refresh_token", std::string{}); } catch (...) {}
+                r.body = R"({"access_token":"acesso-novo","refresh_token":"renova-novo","expires_in":3600,)"
+                         R"("user":{"id":"uuid-gab-191","email":"gab@exemplo.com","email_confirmed_at":"2026-01-01T00:00:00Z"}})";
+            }
+            return r;
+        });
+        bool entrou = false;
+        std::string aviso;
+        {
+            ClientCore c;
+            entrou = SegurancaTeste::AbreComoAoLigar(c, aviso);
+            c.Shutdown();
+        }
+        const std::string depois = le();
+        ClientConfig d;
+        d.Load(arq);
+        SCHECK(entrou && pedidos_token.load() == 1 && refresh_pedido == "renova-da-191-em-texto" && aviso.empty(),
+               "Tokens: client.json da 1.9.1, em texto, abre direto na conta e renova o login sem pedir a senha");
+        SCHECK(depois.find("sessao-da-191-em-texto") == std::string::npos && depois.find("renova-novo") == std::string::npos &&
+                   depois.find("\"dpapi1:") != std::string::npos && d.session_token == "sessao-da-191-em-texto" &&
+                   d.supabase_refresh_token == "renova-novo" && !d.HasUnreadableSecrets(),
+               "Tokens: depois de abrir, o client.json fica cifrado e os dois tokens continuam valendo");
+
+        // Token cifrado por outro usuário do Windows (ou DPAPI quebrada): blob que não abre
+        const std::string alheio = "dpapi1:" + std::string(160, 'a');
+        v191["session_token"] = alheio;
+        v191["supabase_refresh_token"] = alheio;
+        grava(v191);
+        pedidos_token = 0;
+        bool entrou2 = true;
+        std::string aviso2;
+        {
+            ClientCore c;
+            entrou2 = SegurancaTeste::AbreComoAoLigar(c, aviso2);
+            c.SetPresenceStatus(PresenceStatus::Dnd); // qualquer coisa que grave o client.json de novo
+            c.Shutdown();
+        }
+        const std::string depois2 = le();
+        SCHECK(!entrou2 && pedidos_token.load() == 0 && aviso2.find("Entre de novo") != std::string::npos,
+               "Tokens: token que a DPAPI não abre não trava o app; a tela de login diz por que pede para entrar de novo");
+        SCHECK(depois2.find(alheio) != std::string::npos,
+               "Tokens: o token que não abriu continua no client.json (não é apagado na gravação seguinte)");
+        // Entrou de novo neste usuário: o login novo toma o lugar do que não abria
+        {
+            ClientConfig e;
+            e.Load(arq);
+            e.supabase_refresh_token = "renova-novo-login";
+            e.sealed_refresh_token.clear();
+            e.Save(arq);
+        }
+        ClientConfig f;
+        f.Load(arq);
+        SCHECK(f.supabase_refresh_token == "renova-novo-login" && le().find(alheio) != std::string::npos /* sessão antiga */ &&
+                   f.sealed_refresh_token.empty(),
+               "Tokens: com o login novo, o token de renovação novo vale e o que não abria sai");
+        SetSupabaseMockForTests({});
+        SetAppDataDirForTests(antes);
+        std::filesystem::remove_all(dir, ec);
     }
 
     // Bot de música: o que a pessoa digita nunca vira opção do yt-dlp nem arquivo local

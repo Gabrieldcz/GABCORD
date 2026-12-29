@@ -60,6 +60,7 @@ void ClientCore::Initialize() {
     config_.Load();
     auth_config_.Load();
     config_loaded_ = true;
+    NoteUnreadableSavedLogin();
     InitExtras();
     protocol_registered_ = RegisterGabcordUrlProtocol();
 
@@ -154,6 +155,22 @@ void ClientCore::Initialize() {
                (!cfg_copy.auth_server_host.empty() || cfg_copy.HasEmailProvider() || cfg_copy.HasGoogleOAuth())) {
         EnsureAuthBackendConnected();
     }
+}
+
+void ClientCore::NoteUnreadableSavedLogin() {
+    bool unreadable = false;
+    {
+        std::lock_guard<std::recursive_mutex> ck(config_mtx_);
+        unreadable = config_.HasUnreadableSecrets() && config_.supabase_refresh_token.empty();
+    }
+    if (!unreadable) return;
+    // client.json de outro usuário do Windows (ou a DPAPI falhou): o login guardado não abre. Não apaga nada
+    // (volta a valer se abrir no usuário certo) e diz por que está pedindo para entrar de novo
+    AppendAppLog("[Config] Token salvo não abriu (DPAPI): pedindo login de novo, sem apagar o salvo");
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    auth_feedback_msg_ = "O login salvo neste PC não abriu neste usuário do Windows. Entre de novo na sua conta.";
+    auth_feedback_is_error_ = true;
+    BumpStateVersion();
 }
 
 void ClientCore::StartVideoDecodeThread() {
@@ -422,7 +439,7 @@ void ClientCore::StartCloudFriendsLoop() {
                             cloud_access_token_ = rr.access_token;
                             if (!rr.refresh_token.empty()) {
                                 const std::string new_ref = rr.refresh_token;
-                                EditConfig([new_ref](ClientConfig& c) { c.supabase_refresh_token = new_ref; });
+                                EditConfig([new_ref](ClientConfig& c) { c.supabase_refresh_token = new_ref; c.sealed_refresh_token.clear(); });
                             }
                             const int delay_sec = std::clamp((rr.expires_in * 3) / 4, 240, 2700);
                             cloud_token_refresh_at_ms_ = NowEpochMs() + static_cast<int64_t>(delay_sec) * 1000LL;
@@ -1240,7 +1257,10 @@ void ClientCore::ApplySupabaseAuthResult(const SupabaseAuthResult& r, bool silen
             if (merge.other_account) c.profile_pending = false;
             c.profile_uuid = acc.cloud_uuid;
             c.saved_email = r.email;
-            if (!r.refresh_token.empty()) c.supabase_refresh_token = r.refresh_token;
+            if (!r.refresh_token.empty()) {
+                c.supabase_refresh_token = r.refresh_token;
+                c.sealed_refresh_token.clear(); // login novo: o antigo que não abria sai
+            }
             c.cached_account_id = acc.account_id;
             c.cached_cloud_uuid = acc.cloud_uuid;
             c.cached_handle = acc.handle;
@@ -3370,6 +3390,8 @@ void ClientCore::AuthLogout() {
             if (c.profile_uuid.empty()) c.profile_uuid = c.cached_cloud_uuid; // config de versão antiga
             c.session_token.clear();
             c.supabase_refresh_token.clear();
+            c.sealed_session_token.clear();
+            c.sealed_refresh_token.clear();
             c.cached_account_id = 0;
             c.cached_cloud_uuid.clear();
             c.cached_handle.clear();
@@ -5048,7 +5070,10 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
             EditConfig([acc = self_account_, stok](ClientConfig& c) {
                 if (!acc.display_name.empty()) c.username = acc.display_name;
                 c.saved_email = acc.email;
-                if (!stok.empty()) c.session_token = stok;
+                if (!stok.empty()) {
+                    c.session_token = stok;
+                    c.sealed_session_token.clear();
+                }
             });
             if (!fmsg.empty()) pending_notifications_.push_back(fmsg);
         }
