@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -195,6 +196,14 @@ bool ResolvePlayTarget(const std::string& arg, std::string& out_target, std::str
     }
     out_target = "ytsearch1:" + text;
     return true;
+}
+
+std::string FormatBotTime(uint32_t seconds) {
+    const uint32_t h = seconds / 3600u, m = (seconds / 60u) % 60u, s = seconds % 60u;
+    char buf[24];
+    if (h > 0) std::snprintf(buf, sizeof(buf), "%u:%02u:%02u", h, m, s);
+    else std::snprintf(buf, sizeof(buf), "%u:%02u", m, s);
+    return buf;
 }
 
 std::string MusicBotHelpText() {

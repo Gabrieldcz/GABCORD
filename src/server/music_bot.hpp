@@ -53,6 +53,9 @@ bool ResolvePlayTarget(const std::string& arg, std::string& out_target, std::str
 // Texto do /ajuda
 std::string MusicBotHelpText();
 
+// Tempo do /tocando: "3:07" ou, a partir de 1 hora, "1:02:03" (antes saía "62:03")
+std::string FormatBotTime(uint32_t seconds);
+
 // Fonte de áudio de uma música. Tudo NÃO bloqueante: a thread do bot chama a cada 20 ms.
 class BotAudioSource {
 public:

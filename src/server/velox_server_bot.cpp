@@ -201,10 +201,9 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
         if (bot) {
             std::lock_guard<std::mutex> lk(bot->mtx);
             if (bot->has_current) {
-                const std::string ss = std::to_string(bot->position_s % 60);
                 txt = (bot->paused ? "Pausado: " : "Tocando: ") +
                       (bot->current_title.empty() ? std::string("(carregando...)") : bot->current_title) + "\nTempo: " +
-                      std::to_string(bot->position_s / 60) + (ss.size() < 2 ? ":0" : ":") + ss +
+                      FormatBotTime(bot->position_s) +
                       "   Pedido por " + bot->current_by + "   Volume: " + std::to_string(bot->volume_pct) + "%";
             }
         }

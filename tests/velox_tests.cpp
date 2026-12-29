@@ -5369,6 +5369,10 @@ void TestMusicBotServer() {
             CHECK(ok1 && ok2 && t1 == "ytsearch1:" + std::string(149, 'a') && t2 == "ytsearch1:" + std::string(148, 'b'),
                   "Bot: busca cortada no limite não parte acento nem emoji no meio");
         }
+        // /tocando de música longa (até 2 h): saía "Tempo: 62:03" em vez de 1:02:03
+        CHECK(FormatBotTime(0) == "0:00" && FormatBotTime(187) == "3:07" && FormatBotTime(3599) == "59:59" &&
+                  FormatBotTime(3723) == "1:02:03" && FormatBotTime(7200) == "2:00:00",
+              "Bot: tempo do /tocando mostra a hora a partir de 1 hora");
         CHECK(FriendlyYtDlpError("ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies").find("bloqueou") != std::string::npos &&
               FriendlyYtDlpError("ERROR: [youtube] abc: Video unavailable").find("disponível") != std::string::npos &&
               FriendlyYtDlpError("ERROR: [youtube] abc: Private video. Sign in if you've been granted access. Use --cookies").find("privado") != std::string::npos,
