@@ -102,6 +102,7 @@ public final class Hub implements GabcordClient.Listener, GabcordClient.TokenSou
     // Rede do celular: trocou de Wi-Fi para 4G (ou a rede voltou) -> reconecta na hora
     // =====================================================================================
     private android.net.Network currentNet;
+    private boolean netLost;
 
     /**
      * Sem isto, ao trocar de rede o app ficava preso no socket velho até o keepalive desistir (26 s a 1 min) e ainda
@@ -116,11 +117,14 @@ public final class Hub implements GabcordClient.Listener, GabcordClient.TokenSou
                 public void onAvailable(android.net.Network n) {
                     main.post(() -> {
                         android.net.Network prev = currentNet;
+                        boolean lost = netLost;
                         currentNet = n;
+                        netLost = false;
                         GabcordClient c = client;
                         if (c == null || !c.isRunning()) return;
-                        // rede diferente: o socket velho morreu com a rede antiga. Mesma rede de volta: só se não está conectado
-                        if ((prev != null && !prev.equals(n)) || c.connection() != GabcordClient.Conn.CONNECTED) {
+                        // Rede diferente ou rede que caiu e voltou: o socket velho morreu junto (mesmo que ainda pareça
+                        // conectado). Sem queda (aviso repetido do sistema): só se não está conectado
+                        if ((prev != null && !prev.equals(n)) || lost || c.connection() != GabcordClient.Conn.CONNECTED) {
                             diag("rede mudou: reconectando");
                             c.kick();
                         }
@@ -130,7 +134,7 @@ public final class Hub implements GabcordClient.Listener, GabcordClient.TokenSou
                 @Override
                 public void onLost(android.net.Network n) {
                     main.post(() -> {
-                        if (n.equals(currentNet)) currentNet = null;
+                        if (n.equals(currentNet)) netLost = true; // a anterior fica guardada para comparar
                     });
                 }
             });
