@@ -29,6 +29,9 @@ std::string GetDownloadsDirUtf8();   // %LOCALAPPDATA%\GABCORD\downloads
 // %LOCALAPPDATA%\GABCORD\colados: prints, textos e áudios gravados aqui só para serem enviados. O que tem mais de 7 dias
 // é apagado na primeira vez que a pasta é usada (antes cada print colado ficava para sempre em downloads)
 std::string GetPastedDirUtf8();
+// Caminho de um arquivo que ainda não existe em utf8_dir: <stem><ext>, ou <stem>_2<ext>, <stem>_3<ext>... (dois textos
+// colados no mesmo segundo ganhavam o mesmo nome, e o segundo trocava o conteúdo do primeiro que ainda ia ser enviado)
+std::string NewFileInDirUtf8(const std::string& utf8_dir, const std::string& stem, const std::string& ext);
 // Apaga os arquivos (não as subpastas) que não mudam há mais de max_age. Devolve quantos saíram
 size_t RemoveOldFiles(const std::string& utf8_dir, std::chrono::hours max_age);
 std::string GetAppLogPath();         // %LOCALAPPDATA%\GABCORD\gabcord.log

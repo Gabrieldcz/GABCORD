@@ -220,6 +220,21 @@ std::string GetPastedDirUtf8() {
     return out;
 }
 
+std::string NewFileInDirUtf8(const std::string& utf8_dir, const std::string& stem, const std::string& ext) {
+    const std::filesystem::path dir = PathFromUtf8(utf8_dir);
+    std::filesystem::path p;
+    for (int n = 1; n <= 1000; ++n) {
+        p = dir / PathFromUtf8(stem + (n == 1 ? std::string{} : "_" + std::to_string(n)) + ext);
+        std::error_code ec;
+        if (!std::filesystem::exists(p, ec) && !ec) break;
+    }
+#ifdef _WIN32
+    return WideToUtf8Paths(p.wstring());
+#else
+    return p.string();
+#endif
+}
+
 size_t RemoveOldFiles(const std::string& utf8_dir, std::chrono::hours max_age) {
     std::error_code ec;
     size_t n = 0;

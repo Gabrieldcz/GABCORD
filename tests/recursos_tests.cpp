@@ -1489,6 +1489,17 @@ static void TestPastedDir() {
     RCHECK(n == 1 && !fs::exists(dir / "velho.png") && fs::exists(dir / "novo.png") && fs::exists(dir / "pasta"),
            "Colados: sai só o arquivo com mais de 7 dias");
     RCHECK(RemoveOldFiles((dir / "não existe").string(), std::chrono::hours(1)) == 0, "Colados: pasta que não existe não é erro");
+    // Dois textos compridos colados no mesmo segundo: o nome era só data e hora, e o segundo trocava o conteúdo do
+    // primeiro (que ainda estava na fila de envio)
+    const std::string t1 = NewFileInDirUtf8(dir.string(), "texto_20261229_101500", ".txt");
+    std::ofstream(PathFromUtf8(t1)) << "primeiro";
+    const std::string t2 = NewFileInDirUtf8(dir.string(), "texto_20261229_101500", ".txt");
+    std::ofstream(PathFromUtf8(t2)) << "segundo";
+    const std::string t3 = NewFileInDirUtf8(dir.string(), "texto_20261229_101500", ".txt");
+    std::string c1;
+    std::getline(std::ifstream(PathFromUtf8(t1)), c1);
+    RCHECK(t1 != t2 && t2 != t3 && t1 != t3 && c1 == "primeiro" && PathFromUtf8(t2).filename() == "texto_20261229_101500_2.txt",
+           "Colados: dois textos no mesmo segundo viram dois arquivos (o segundo não apaga o primeiro)");
     fs::remove_all(dir, ec);
 }
 
