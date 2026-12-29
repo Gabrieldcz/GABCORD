@@ -39,7 +39,10 @@ public final class Hub implements GabcordClient.Listener, GabcordClient.TokenSou
     private static Hub inst;
 
     public static synchronized Hub get(Context c) {
-        if (inst == null) inst = new Hub(c.getApplicationContext());
+        if (inst == null) {
+            installCrashRecorder(c);
+            inst = new Hub(c.getApplicationContext());
+        }
         return inst;
     }
 
@@ -118,6 +121,7 @@ public final class Hub implements GabcordClient.Listener, GabcordClient.TokenSou
                         if (c == null || !c.isRunning()) return;
                         // rede diferente: o socket velho morreu com a rede antiga. Mesma rede de volta: só se não está conectado
                         if ((prev != null && !prev.equals(n)) || c.connection() != GabcordClient.Conn.CONNECTED) {
+                            diag("rede mudou: reconectando");
                             c.kick();
                         }
                     });
@@ -132,6 +136,85 @@ public final class Hub implements GabcordClient.Listener, GabcordClient.TokenSou
             });
         } catch (RuntimeException e) {
             // aparelho sem o serviço: continua com o keepalive
+        }
+    }
+
+    // =====================================================================================
+    // Diagnóstico: últimos eventos da conexão e o último erro que fechou o app (para mandar ao dono)
+    // =====================================================================================
+    private final java.util.ArrayDeque<String> diagLog = new java.util.ArrayDeque<>();
+
+    public void diag(String s) {
+        String line = new java.text.SimpleDateFormat("dd/MM HH:mm:ss", java.util.Locale.US).format(new java.util.Date()) + " " + s;
+        synchronized (diagLog) {
+            diagLog.addLast(line);
+            while (diagLog.size() > 40) diagLog.removeFirst();
+        }
+    }
+
+    public File crashFile() { return new File(ctx.getFilesDir(), "ultimo-erro.txt"); }
+
+    /** Texto para copiar: versão, aparelho, eventos da conexão e o último erro (sem token nem e-mail). */
+    public String diagnostics() {
+        StringBuilder b = new StringBuilder();
+        b.append("GABCORD Android ").append(VERSION).append(" · Android ").append(Build.VERSION.RELEASE)
+                .append(" (API ").append(Build.VERSION.SDK_INT).append(") · ").append(Build.MANUFACTURER).append(' ')
+                .append(Build.MODEL).append('\n');
+        GabcordClient c = client;
+        b.append("Conexão: ").append(conn).append(' ').append(connDetail);
+        if (c != null && c.rttMs() > 0) b.append(" · ping ").append(c.rttMs()).append(" ms");
+        b.append("\n\n");
+        synchronized (diagLog) {
+            for (String s : diagLog) b.append(s).append('\n');
+        }
+        byte[] crash = readSmall(crashFile());
+        if (crash != null) {
+            try {
+                b.append("\nÚltimo erro que fechou o app:\n").append(new String(crash, "UTF-8"));
+            } catch (java.io.UnsupportedEncodingException ignored) {}
+        }
+        return b.toString();
+    }
+
+    private static byte[] readSmall(File f) {
+        if (!f.exists() || f.length() > 64 * 1024) return null;
+        try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
+            byte[] b = new byte[(int) r.length()];
+            r.readFully(b);
+            return b;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /** Guarda o erro que fecharia o app (o Android continua fechando: só fica o relatório). */
+    static void installCrashRecorder(Context c) {
+        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        if (prev instanceof CrashRecorder) return;
+        Thread.setDefaultUncaughtExceptionHandler(new CrashRecorder(c.getApplicationContext(), prev));
+    }
+
+    private static final class CrashRecorder implements Thread.UncaughtExceptionHandler {
+        final Context ctx;
+        final Thread.UncaughtExceptionHandler prev;
+
+        CrashRecorder(Context c, Thread.UncaughtExceptionHandler p) {
+            ctx = c;
+            prev = p;
+        }
+
+        @Override
+        public void uncaughtException(Thread t, Throwable e) {
+            try (FileOutputStream o = new FileOutputStream(new File(ctx.getFilesDir(), "ultimo-erro.txt"))) {
+                java.io.StringWriter sw = new java.io.StringWriter();
+                e.printStackTrace(new java.io.PrintWriter(sw));
+                String head = new java.text.SimpleDateFormat("dd/MM/yyyy HH:mm:ss", java.util.Locale.US).format(new java.util.Date())
+                        + " · versão " + VERSION + " · thread " + t.getName() + "\n";
+                String body = sw.toString();
+                if (body.length() > 16000) body = body.substring(0, 16000);
+                o.write((head + body).getBytes("UTF-8"));
+            } catch (Throwable ignored) {}
+            if (prev != null) prev.uncaughtException(t, e);
         }
     }
 
@@ -336,6 +419,9 @@ public final class Hub implements GabcordClient.Listener, GabcordClient.TokenSou
     // =====================================================================================
     @Override
     public void onConnection(GabcordClient.Conn state, String detail) {
+        if (!(state == GabcordClient.Conn.CONNECTING && ("Conectando...".equals(detail) || "Reconectando...".equals(detail)))) {
+            diag(state + (detail == null || detail.isEmpty() ? "" : ": " + detail));
+        }
         conn = state;
         connDetail = detail == null ? "" : detail;
         if (state == GabcordClient.Conn.CONNECTED) {

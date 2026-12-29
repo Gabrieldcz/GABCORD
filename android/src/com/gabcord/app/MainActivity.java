@@ -62,6 +62,11 @@ public final class MainActivity extends Activity implements Hub.View {
             push(new LoginScreen(this), false);
         }
         handleIntent(getIntent());
+        long crashAt = hub.crashFile().lastModified();
+        if (crashAt > hub.prefs.getLong("crash_visto", 0)) {
+            hub.prefs.edit().putLong("crash_visto", crashAt).apply();
+            hub.main.postDelayed(() -> toast("O GABCORD fechou por um erro da última vez. Em Ajustes, \"Copiar diagnóstico\" leva o relatório."), 800);
+        }
     }
 
     @Override
