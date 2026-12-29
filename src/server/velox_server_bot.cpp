@@ -548,6 +548,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
             track_start = Clock::now();
             last_data = track_start;
             frames_sent = 0;
+            was_paused = false; // pausa da música anterior não desconta do prazo desta
             announced = false;
             eof = false;
             fifo.clear();
@@ -595,6 +596,8 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
             next_tick = Clock::now();
             continue;
         }
+        // A pausa não conta no prazo do primeiro áudio: pausar enquanto carregava fazia a música ser pulada no /continuar
+        if (was_paused) track_start += now - paused_since;
         was_paused = false;
 
         // Puxa o PCM disponível (não bloqueia) até ter ~1 s guardado

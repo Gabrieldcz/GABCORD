@@ -5375,13 +5375,22 @@ void TestMusicBotServer() {
     MusicBotBackend be;
     std::atomic<int> opens{0};
     be.check = [] { return std::string{}; };
+    // Música que o YouTube ainda não começou a mandar (título já veio, áudio ainda não)
+    struct FonteMuda : BotAudioSource {
+        int ReadAvailable(int16_t*, int) override { return 0; }
+        std::string Title() override { return "Fonte muda de teste"; }
+        std::string ErrorText() override { return {}; }
+        void Kill() override {}
+    };
     be.open = [&opens](const std::string& target, std::string& err) -> std::unique_ptr<BotAudioSource> {
         ++opens;
         if (target.find("falha") != std::string::npos) { err = "Fonte de teste falhou."; return nullptr; }
+        if (target.find("muda") != std::string::npos) return std::make_unique<FonteMuda>();
         const uint32_t dur = (target.find("curta") != std::string::npos) ? 400u : 30000u;
         return MakeSineBotSource(440.0, 0.5f, dur, "Seno de teste 440 Hz");
     };
     be.idle_timeout_ms = 1500;
+    be.first_audio_timeout_ms = 1500;
     std::mutex pre_mtx;
     std::vector<std::string> prefetched;
     be.prefetch = [&](const std::string& t) {
@@ -5566,6 +5575,24 @@ void TestMusicBotServer() {
     say(a, "/play falha total");
     CHECK(a.WaitBotChat("Fonte de teste falhou", 4000), "Bot: erro ao abrir a música vira mensagem no chat");
     for (int i = 0; i < 80 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // Pausa enquanto a música ainda carrega: o tempo pausado contava como "o YouTube demorou" e, no /continuar, a
+    // música era pulada na hora
+    {
+        a.DropBacklog();
+        say(a, "/play musica muda");
+        const bool comecou = a.WaitBotChat("Tocando agora", 4000);
+        say(a, "/pause");
+        const bool pausou = a.WaitBotChat("Pausado", 3000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2000)); // mais que o prazo do primeiro áudio (1,5 s)
+        say(a, "/continuar");
+        const bool voltou = a.WaitBotChat("Voltando a tocar", 3000);
+        const bool pulou = a.WaitBotChat("demorou demais", 700);
+        CHECK(comecou && pausou && voltou && !pulou, "Bot: pausa durante o carregamento não faz a música ser pulada no /continuar");
+        say(a, "/parar");
+        a.WaitBotChat("Parei a música", 3000);
+        for (int i = 0; i < 80 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
 
     // Call sem humanos: o bot sai junto
     a.DropBacklog();
