@@ -41,6 +41,9 @@ bool DiscoverPublicIPv4ViaStun(std::string& out_ip, uint16_t* out_mapped_port = 
 
 // Helpers de STUN bruto para sockets UDP ativos (mantém viva a porta exata do mapeamento NAT de host/cliente!)
 void BuildStunBindingRequest(uint8_t out_pkt[20], uint8_t out_tx_id[12] = nullptr);
+// A resposta STUN é a NOSSA (mesmo id de transação do pedido)? Sem isto, qualquer um mandava uma "resposta" forjada
+// pela internet e trocava o IP público que anunciamos
+bool StunResponseMatchesTx(const uint8_t* data, size_t len, const uint8_t tx_id[12]);
 bool IsStunBindingResponse(const uint8_t* data, size_t len);
 bool ParseStunBindingResponse(const uint8_t* data, size_t len, std::string& out_ip, uint16_t& out_port);
 bool IsPrivateOrCgnatIPv4Addr(const std::string& ip);

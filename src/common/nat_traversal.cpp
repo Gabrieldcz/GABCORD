@@ -360,6 +360,10 @@ void BuildStunBindingRequest(uint8_t out_pkt[20], uint8_t out_tx_id[12]) {
     }
 }
 
+bool StunResponseMatchesTx(const uint8_t* data, size_t len, const uint8_t tx_id[12]) {
+    return data && tx_id && len >= 20 && std::memcmp(data + 8, tx_id, 12) == 0;
+}
+
 bool IsStunBindingResponse(const uint8_t* data, size_t len) {
     if (!data || len < 20) return false;
     if (data[0] != 0x01 || data[1] != 0x01) return false;

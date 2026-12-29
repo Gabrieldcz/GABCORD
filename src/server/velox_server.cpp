@@ -1860,14 +1860,22 @@ void VeloxServer::SendStunRefreshProbe() {
     };
     for (const auto& [host, port] : stun_servers) {
         uint8_t req4[20]{};
-        BuildStunBindingRequest(req4);
+        std::array<uint8_t, 12> tx4{};
+        BuildStunBindingRequest(req4, tx4.data());
         Endpoint ep4;
         if (ResolveEndpoint(host, port, ep4, AF_INET)) {
             std::lock_guard<std::mutex> lk(udp_send_mtx_);
             udp_socket_.SendTo(req4, sizeof(req4), ep4);
         }
         uint8_t req6[20]{};
-        BuildStunBindingRequest(req6);
+        std::array<uint8_t, 12> tx6{};
+        BuildStunBindingRequest(req6, tx6.data());
+        {
+            std::lock_guard<std::mutex> nlk(nat_mtx_);
+            stun_tx_ids_.push_back(tx4);
+            stun_tx_ids_.push_back(tx6);
+            while (stun_tx_ids_.size() > 32) stun_tx_ids_.pop_front();
+        }
         Endpoint ep6;
         if (ResolveEndpoint(host, port, ep6, AF_INET6)) {
             std::lock_guard<std::mutex> lk(udp_send_mtx_);
@@ -5628,6 +5636,10 @@ void VeloxServer::HandleIncomingUdpDatagram(uint8_t* buf, size_t n, const Endpoi
         uint16_t sport = 0;
         if (ParseStunBindingResponse(buf, n, sip, sport) && !sip.empty() && sport != 0) {
             std::lock_guard<std::mutex> nlk(nat_mtx_);
+            if (std::none_of(stun_tx_ids_.begin(), stun_tx_ids_.end(),
+                             [&](const std::array<uint8_t, 12>& t) { return StunResponseMatchesTx(buf, n, t.data()); })) {
+                return; // resposta de um pedido que não fizemos: forjada
+            }
             if (sip.find(':') != std::string::npos) {
                 stun_public_ipv6_ = sip;
                 stun_public_v6_port_ = sport;

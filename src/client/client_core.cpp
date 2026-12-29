@@ -1988,7 +1988,8 @@ bool ClientCore::TryNatPunchConnect(uint64_t gen,
     while (static_cast<int32_t>(NowSteadyMs() - stun_deadline) < 0 && !cancelled()) {
         Endpoint from;
         int n = u.RecvFrom(rxbuf, sizeof(rxbuf), from, 50);
-        if (n > 0 && IsStunBindingResponse(rxbuf, static_cast<size_t>(n))) {
+        if (n > 0 && IsStunBindingResponse(rxbuf, static_cast<size_t>(n)) &&
+            StunResponseMatchesTx(rxbuf, static_cast<size_t>(n), stun_req + 8)) {
             std::string sip;
             uint16_t sport = 0;
             if (ParseStunBindingResponse(rxbuf, static_cast<size_t>(n), sip, sport) && !sip.empty() && sport != 0) {

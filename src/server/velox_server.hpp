@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <array>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -493,6 +494,7 @@ private:
     };
     mutable std::mutex nat_mtx_;
     std::string stun_public_ipv4_;
+    std::deque<std::array<uint8_t, 12>> stun_tx_ids_; // ids dos últimos pedidos STUN (só a resposta deles vale)
     uint16_t stun_public_port_ = 0;
     std::string stun_public_ipv6_;
     uint16_t stun_public_v6_port_ = 0;
