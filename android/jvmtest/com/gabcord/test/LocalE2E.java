@@ -98,10 +98,19 @@ public class LocalE2E {
         // UDP: ping
         check(waitFor(() -> A.rttMs() >= 0, 4000), "UDP cifrado: ping volta (rtt " + A.rttMs() + " ms)");
 
+        // bateria: fora da call, nada de ping UDP por segundo
+        long p0 = A.udpPingsSent();
+        Thread.sleep(6000);
+        long idlePings = A.udpPingsSent() - p0;
+        check(idlePings <= 1, "fora da call quase não sai ping UDP (" + idlePings + " em 6 s; antes eram 6)");
+
         // voz
         A.joinVoice(g.id, voice.id);
         B.joinVoice(g.id, voice.id);
         check(waitFor(() -> A.voiceMembers(vid).size() == 2, 4000), "os dois entram na call");
+        long p1 = A.udpPingsSent();
+        Thread.sleep(3200);
+        check(A.udpPingsSent() - p1 >= 2, "na call o ping UDP volta a sair a cada segundo (" + (A.udpPingsSent() - p1) + " em 3 s)");
         Thread.sleep(400);
         byte[] opus = new byte[80];
         opus[0] = (byte) 0x78;

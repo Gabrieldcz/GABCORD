@@ -165,7 +165,13 @@ public final class GabcordClient {
     private void setConn(Conn c, String detail) {
         conn = c;
         Listener l = listener;
-        if (l != null) l.onConnection(c, detail);
+        if (l != null) {
+            try {
+                l.onConnection(c, detail);
+            } catch (RuntimeException e) {
+                // erro na tela não derruba a conexão
+            }
+        }
     }
 
     private void connLoop(int gen) {
@@ -194,7 +200,8 @@ public final class GabcordClient {
                     running = false;
                 }
                 break;
-            } catch (Exception e) {
+            } catch (Exception | Error e) {
+                // Error (ex.: falta de memória numa imagem enorme) também só encerra a sessão: sem isto o app fechava
                 failure = e.getMessage() == null ? e.toString() : e.getMessage();
             } finally {
                 if (generation == gen) closeUdp();
@@ -310,23 +317,35 @@ public final class GabcordClient {
         }
     }
 
+    /** Keepalive do TCP: 8 s na call (queda percebida em ~26 s); fora dela, 20 s, para o rádio do celular descansar. */
+    static final long KEEPALIVE_CALL_MS = 8000, KEEPALIVE_IDLE_MS = 20000;
+
     private void keepaliveLoop(SecureLink l) {
-        long lastKeep = 0;
+        long lastKeep = 0, lastPing = 0;
         try {
             while (running && link == l) {
                 long now = System.currentTimeMillis();
-                if (now - lastKeep >= 8000) {
+                boolean inCall = voiceChannelId() != 0;
+                long every = inCall ? KEEPALIVE_CALL_MS : KEEPALIVE_IDLE_MS;
+                if (now - lastKeep >= every) {
                     lastKeep = now;
                     l.send(Json.o("type", "keepalive"));
                 }
-                if (now - lastRxMs > 26000) {
+                if (now - lastRxMs > every * 3 + 2000) {
                     l.close(); // link morto: o laço de leitura cai e reconecta
                     return;
                 }
-                sendPing();
-                Thread.sleep(1000);
+                // Ping UDP a cada segundo só na call (ping e perda na tela da call). Fora dela, junto com o keepalive:
+                // antes saía um por segundo o tempo todo e o rádio do 4G nunca dormia
+                if (inCall || now - lastPing >= every) {
+                    lastPing = now;
+                    sendPing();
+                }
+                Thread.sleep(inCall ? 1000 : 2000);
             }
-        } catch (Exception ignored) {
+        } catch (InterruptedException e) {
+            // a sessão acabou
+        } catch (Exception e) {
             l.close();
         }
     }
@@ -353,7 +372,11 @@ public final class GabcordClient {
         }
         emit("welcome", m);
         Listener l = listener;
-        if (l != null) l.onStateChanged();
+        try {
+            if (l != null) l.onStateChanged();
+        } catch (RuntimeException e) {
+            // erro na tela não derruba a conexão
+        }
     }
 
     /** Depois do welcome (já conectado): histórico recente de cada canal de texto; o resto vem ao rolar para cima. */
@@ -510,7 +533,12 @@ public final class GabcordClient {
 
     private void emit(String type, Map<String, Object> m) {
         Listener l = listener;
-        if (l != null) l.onEvent(type, m);
+        if (l == null) return;
+        try {
+            l.onEvent(type, m);
+        } catch (RuntimeException e) {
+            // erro na tela não derruba a conexão
+        }
     }
 
     private List<Model.Message> channelListLocked(long cid) {
@@ -578,6 +606,9 @@ public final class GabcordClient {
     }
 
     public int rttMs() { return rttMs; }
+
+    /** Pings UDP mandados desde o início (para conferir o gasto de bateria nos testes). */
+    public long udpPingsSent() { return pingSeq.get(); }
 
     public int lossPct() { return lossPct; }
 
@@ -852,10 +883,20 @@ public final class GabcordClient {
                 if (udp != s) return;
                 continue;
             }
+            try {
+                handleUdp(buf, p.getLength());
+            } catch (RuntimeException e) {
+                // pacote estranho: ignora (uma exceção aqui matava a thread e fechava o app)
+            }
+        }
+    }
+
+    private void handleUdp(byte[] buf, int n) {
+        {
             UdpCrypto c = crypto;
-            if (c == null) continue;
-            byte[] in = c.open(buf, p.getLength());
-            if (in == null || in.length < 4) continue;
+            if (c == null) return;
+            byte[] in = c.open(buf, n);
+            if (in == null || in.length < 4) return;
             int type = in[0] & 0xff;
             Listener l = listener;
             switch (type) {
@@ -887,7 +928,7 @@ public final class GabcordClient {
                     if (in.length >= 28 && l != null) l.onVideoFragment(in, in.length);
                     break;
                 case Packets.PLI:
-                    if (l != null) {
+                    if (l != null && in.length >= 8) {
                         Map<String, Object> m = Json.o("type", "udp_pli", "camera", (in[1] & Packets.PLI_FLAG_CAMERA) != 0,
                                 "from", Bytes.u32(in, 4));
                         l.onEvent("udp_pli", m);
