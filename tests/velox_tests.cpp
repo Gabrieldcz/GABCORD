@@ -8393,7 +8393,14 @@ static void TestServerSessaoMorta() {
         server.SetAuthConfig(AuthServerConfig{});
         server.SetAllowGuestsForTesting(true);
         server.SetSingleGuildMode(true);
-        server.SetSessionSilenceForTesting(1500, 700); // no servidor de verdade: 45 s e 20 s (o app manda keepalive a cada 8 s)
+        // Valores de verdade: cai com 45 s sem nada; cede a vaga do IP só com 60 s. O PC 1.9.x manda keepalive a cada
+        // 8 s; o Android 1.0.2, fora da call, a cada 20 s (o 1.0.0/1.0.1, a cada 8 s)
+        const uint32_t android_idle_ka_ms = 20000, pc_ka_ms = 8000;
+        CHECK(server.SessionDropMs() == 45000 && server.SessionEvictMs() == 60000 &&
+                  server.SessionDropMs() >= 2 * android_idle_ka_ms + 2000 && server.SessionEvictMs() >= 3 * android_idle_ka_ms &&
+                  server.SessionDropMs() >= 5 * pc_ka_ms,
+              "Sessão morta: cai com 45 s sem nada e cede a vaga só com 60 s (o Android manda keepalive a cada 20 s fora da call)");
+        server.SetSessionSilenceForTesting(1500, 700); // encurtado para o teste
         CHECK(server.Start(0, st, "Morta"), "Sessão morta: servidor sobe");
         AudioTestClient viva, morta;
         const bool in = enter(viva, "127.0.0.1", server.TcpPort(), "Viva") && enter(morta, "127.0.0.1", server.TcpPort(), "Morta");
@@ -8434,6 +8441,20 @@ static void TestServerSessaoMorta() {
         const bool nona_vivas = enter(nona, lan, port, "Nona");
         nona.tcp.Close();
         CHECK(oito && !nona_vivas, "Vagas por IP: com 8 conexões vivas do mesmo IP, a 9ª continua recusada");
+        // Como um celular saudável: cada uma manda keepalive num ritmo menor que o prazo de ceder a vaga (aqui 500 ms
+        // contra 700 ms, como 20 s contra 60 s). Ninguém é despejado e quem chega continua recusado
+        bool despejada = false, entrou_viva = false;
+        for (int r = 0; r < 4; ++r) {
+            for (auto& c : cs) c->tcp.SendJsonFrame({{"type", "keepalive"}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(450));
+            AudioTestClient outra;
+            entrou_viva = entrou_viva || enter(outra, lan, port, "Outra");
+            outra.tcp.Close();
+        }
+        for (auto& c : cs) c->tcp.SendJsonFrame({{"type", "keepalive"}});
+        for (auto& c : cs) despejada = despejada || WaitClosed(*c, 50);
+        CHECK(!entrou_viva && !despejada,
+              "Vagas por IP: quem manda keepalive dentro do prazo não cede a vaga (celular com keepalive de 20 s fica)");
         // As 8 param de responder (o PC foi suspenso e voltou com conexões novas): a nova entra e a mais parada sai
         std::this_thread::sleep_for(std::chrono::milliseconds(1200));
         AudioTestClient volta;

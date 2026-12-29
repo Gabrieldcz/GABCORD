@@ -94,6 +94,8 @@ public:
     void SetOwnFilesDirForTesting(bool own) { own_files_dir_ = own; }
     // Tempo sem nada chegando até a sessão ser dada como morta (cai) e até poder ceder a vaga do IP (testes encurtam)
     void SetSessionSilenceForTesting(uint32_t drop_ms, uint32_t evict_ms) { silence_drop_ms_ = drop_ms; silence_evict_ms_ = evict_ms; }
+    uint32_t SessionDropMs() const { return silence_drop_ms_; }
+    uint32_t SessionEvictMs() const { return silence_evict_ms_; }
     // Apaga da pasta de arquivos os envios interrompidos (.part parado há 1 h) e, se known_ids vier, os .bin que nenhuma
     // mensagem usa há mais de 7 dias. Só mexe em nomes gerados pelo servidor. Devolve quantos apagou
     static size_t CleanupOrphanUploads(const std::string& dir_utf8, const std::unordered_set<std::string>* known_ids);
@@ -574,7 +576,9 @@ private:
     std::atomic<uint32_t> udp_stall_ms_{0};
     mutable size_t last_state_bytes_ = 0;     // tamanho do último estado montado: reserva o texto de uma vez
     uint32_t silence_drop_ms_ = 45000;        // sem nada chegando por isso: a conexão morreu (PC suspenso, troca de rede)
-    uint32_t silence_evict_ms_ = 20000;       // IP no limite de conexões: a mais quieta há mais que isso cede a vaga
+    // IP no limite de conexões: a mais quieta há mais que isso cede a vaga. 60 s, e não 20: o Android fora da call manda
+    // keepalive a cada 20 s, e um celular saudável não pode ser despejado entre dois keepalives
+    uint32_t silence_evict_ms_ = 60000;
     uint32_t state_flush_gap_ms_ = 1500;      // espera antes de gravar o chat; cresce quando a gravação fica cara
     std::string chat_journal_pending_;        // linhas do diário ainda não escritas (state_mtx_)
     size_t chat_journal_bytes_ = 0;           // tamanho do diário no disco (disk_io_mtx_)
