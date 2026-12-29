@@ -9,6 +9,7 @@
 #include "rede_teste.hpp"
 
 #include "client/cloud_poll_policy.hpp"
+#include "client/window_cover.hpp"
 #include "server/velox_server.hpp"
 #include "common/protocol.hpp"
 #include "common/supabase_client.hpp"
@@ -540,6 +541,21 @@ void TestPoliticaComAviso() {
            "Amigos: com o aviso do servidor, consulta a cada 1, 5 e 10 min; sem ele, como antes");
 }
 
+// Vídeo da transmissão: a conta de "janela tapada" só vale com tudo tapado. Jogo no monitor 1 e GABCORD no 2, ou
+// uma janela tapando só um pedaço, não contam (e, mesmo tapada de vez, o servidor não corta: ver SyncStreamVideoPause)
+void TestJanelaTapada() {
+    const RECT gabcord_m2{1920, 0, 3840, 1080};      // GABCORD maximizado no monitor 2
+    const RECT jogo_m1{0, 0, 1920, 1080};            // jogo em tela cheia no monitor 1
+    const RECT metade{1920, 0, 2880, 1080};          // navegador tapando metade
+    const RECT outra_metade{2880, 0, 3840, 1080};
+    const RECT tela2_inteira{1900, -10, 3850, 1090}; // jogo ou navegador maximizado no monitor 2
+    ECHECK(!RectsCoverAll(gabcord_m2, {jogo_m1}), "Transmissão: jogo no outro monitor não conta como janela tapada");
+    ECHECK(!RectsCoverAll(gabcord_m2, {metade}) && !RectsCoverAll(gabcord_m2, {jogo_m1, metade}),
+           "Transmissão: janela tapada só em parte continua à vista");
+    ECHECK(RectsCoverAll(gabcord_m2, {tela2_inteira}) && RectsCoverAll(gabcord_m2, {metade, outra_metade}),
+           "Transmissão: tapada por inteiro (uma janela ou duas lado a lado) conta como tapada");
+}
+
 } // namespace
 
 int RunEconomiaTests() {
@@ -551,6 +567,7 @@ int RunEconomiaTests() {
     TestSinalParadoNoServidor(false);
     TestAvisoDeAmizadePeloServidor();
     TestPoliticaComAviso();
+    TestJanelaTapada();
     TestDiaSimulado();
     return g_eco_failures;
 }

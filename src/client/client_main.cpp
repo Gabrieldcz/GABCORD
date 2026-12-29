@@ -990,7 +990,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             }
             if (was_background) trim_process_once();
             set_power(velox::PowerMode::Economy);
-            core.SetWindowVisible(false);
+            core.SetWindowVisible(false, /*only_covered=*/true); // não decodifica, mas o servidor segue mandando
             tick_if_due();
             if (g_swapchain_occluded && g_swap_chain && g_swap_chain->Present(0, DXGI_PRESENT_TEST) != DXGI_STATUS_OCCLUDED) {
                 g_swapchain_occluded = false;

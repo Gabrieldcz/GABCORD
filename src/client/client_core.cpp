@@ -684,7 +684,13 @@ void ClientCore::PingFriendChange(const std::string& other_uuid) {
 void ClientCore::SyncStreamVideoPause() {
     if (!server_stream_pause_.load(std::memory_order_relaxed)) return; // servidor antigo: manda o vídeo sempre
     if (watching_streamer_id_.load(std::memory_order_relaxed) == 0) return;
-    const bool paused = !stream_video_visible_.load(std::memory_order_relaxed);
+    // Critério conservador: corta só com a transmissão fora do palco ou a janela minimizada/na bandeja. Tapada por
+    // outra janela continua recebendo (a conta de "tapada" pode errar e a pessoa estar vendo no outro monitor).
+    // Voltando da bandeja, a liberação espera o palco aparecer de fato (stream_video_visible_), como antes: liberado
+    // mais cedo, o quadro-chave chegava antes da hora, era jogado fora e a imagem demorava
+    const bool paused = !stream_video_visible_.load(std::memory_order_relaxed) &&
+                        !(stream_on_stage_.load(std::memory_order_relaxed) &&
+                          window_covered_.load(std::memory_order_relaxed));
     if (stream_video_paused_sent_.load(std::memory_order_relaxed) == paused) return;
     if (SendControl({{"type", "stream_video"}, {"enabled", !paused}})) {
         stream_video_paused_sent_.store(paused, std::memory_order_relaxed);
@@ -4855,12 +4861,15 @@ void ClientCore::ReleaseHiddenMemory() {
     for (const auto& hash : loaded) ReleaseMediaBytes(hash);
 }
 
-void ClientCore::SetWindowVisible(bool visible) {
+void ClientCore::SetWindowVisible(bool visible, bool only_covered) {
     const bool prev = window_visible_.exchange(visible, std::memory_order_relaxed);
+    // Tapada fica marcada até o palco aparecer de novo (ApplyStreamVisibility): entre a janela voltar e o quadro
+    // seguinte da interface o servidor não corta nem libera nada à toa
+    if (!visible) window_covered_.store(only_covered, std::memory_order_relaxed);
     if (prev && !visible) ReleaseHiddenMemory();
     if (!visible) {
         SetCameraGridVisible(false); // janela escondida: não recebe nem decodifica câmeras
-        SetStreamVideoVisible(false);
+        ApplyStreamVisibility();     // para de decodificar; só minimizada/na bandeja o servidor corta o vídeo
     }
     if (visible && !prev) RecheckCloudFriendsPace();
     if (!prev && visible && streaming_active_.load() && local_preview_enabled_.load()) {
@@ -4872,7 +4881,17 @@ void ClientCore::SetWindowVisible(bool visible) {
 }
 
 void ClientCore::SetStreamVideoVisible(bool visible) {
-    if (stream_video_visible_.exchange(visible, std::memory_order_relaxed) == visible) return;
+    stream_on_stage_.store(visible, std::memory_order_relaxed);
+    ApplyStreamVisibility();
+}
+
+void ClientCore::ApplyStreamVisibility() {
+    const bool visible = stream_on_stage_.load(std::memory_order_relaxed) && window_visible_.load(std::memory_order_relaxed);
+    if (stream_video_visible_.exchange(visible, std::memory_order_relaxed) == visible) {
+        if (!visible) SyncStreamVideoPause(); // tapada -> minimizada: agora sim o servidor corta
+        return;
+    }
+    if (visible) window_covered_.store(false, std::memory_order_relaxed);
     if (!visible) {
         {
             std::lock_guard<std::mutex> lk(decode_q_mtx_);

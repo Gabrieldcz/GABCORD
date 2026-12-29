@@ -339,7 +339,10 @@ public:
     // Troca qualidade, monitor ou som com a transmissão no ar, sem tirar quem está assistindo
     bool ChangeScreenShare(const StreamSettings& settings);
     void WatchStream(uint32_t streamer_id); // 0 = parar de assistir
-    void SetWindowVisible(bool visible);
+    // only_covered: a janela continua aberta, mas outra a tapa (conta da tela ou DXGI_STATUS_OCCLUDED). Para de
+    // decodificar como antes, mas não pede ao servidor para cortar o vídeo: a conta de "tapada" pode errar
+    // (sobreposição sem estilo transparente, jogo em tela cheia exclusiva no outro monitor)
+    void SetWindowVisible(bool visible, bool only_covered = false);
     void ReleaseHiddenMemory(); // solta da RAM o que é fácil de refazer (janela escondida)
     // A interface avisa se a aba Amigos está na tela (decide o ritmo das consultas à nuvem)
     void SetFriendsViewOpen(bool open);
@@ -588,6 +591,7 @@ private:
     void RecheckCloudFriendsPace();
     void PingFriendChange(const std::string& other_uuid); // avisa a outra pessoa pelo servidor
     void SyncStreamVideoPause(); // conta ao servidor se a transmissão que assisto está à vista
+    void ApplyStreamVisibility(); // junta palco + janela: decide se decodifica e se o servidor corta o vídeo
     void NoteUnreadableSavedLogin(); // token salvo que a DPAPI não abriu: avisa na tela de login, sem apagar
     // Último perfil que a nuvem confirmou; salvar sem mudar nada não gera pedido
     struct CloudProfileSent {
@@ -861,7 +865,9 @@ private:
     std::atomic<bool> streaming_active_{false};
     std::atomic<bool> local_preview_enabled_{false};
     std::atomic<bool> window_visible_{true};
-    std::atomic<bool> stream_video_visible_{true};
+    std::atomic<bool> stream_video_visible_{true};  // decodifica a transmissão (palco na tela e janela à vista)
+    std::atomic<bool> stream_on_stage_{true};       // a interface mostra a transmissão (palco da call ou tela cheia)
+    std::atomic<bool> window_covered_{false};       // escondida só por estar tapada (não minimizada nem na bandeja)
     std::atomic<uint32_t> remote_stream_viewers_{0};       // todos que assistem a minha transmissão (o som vai para todos)
     std::atomic<uint32_t> remote_stream_video_viewers_{0}; // quem está vendo a imagem (servidor antigo: igual ao de cima)
     std::atomic<bool> server_stream_pause_{false};         // o servidor entende stream_video (welcome.stream_video_pause)

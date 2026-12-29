@@ -240,8 +240,23 @@ void TestTransmissaoEscondida(Chamada& c) {
         return c.srv.GetStats().udp_video_packets_relayed - a;
     };
     const uint64_t vendo = pacotes_em(1500);
-    c.bob.SetWindowVisible(false);
+    // Tapada por outra janela (ou jogo no outro monitor com DXGI dizendo "occluded"): o app não decodifica, mas o
+    // servidor continua mandando. A conta de "tapada" pode errar e a pessoa estar vendo
+    c.bob.SetWindowVisible(false, /*only_covered=*/true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    const uint64_t tapada = pacotes_em(1500);
+    const float fps_tapada = c.alice.GetVideoTelemetry().encode_fps;
+    const uint32_t vendo_tapada = c.alice.RemoteStreamViewers();
+    c.bob.SetWindowVisible(true);
+    c.bob.SetStreamVideoVisible(true);
+    // Janela à vista, mas lendo o chat (transmissão fora do palco): ninguém vê a imagem, o servidor corta
     c.bob.SetStreamVideoVisible(false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    const uint64_t fora_do_palco = pacotes_em(1500);
+    c.bob.SetStreamVideoVisible(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    // Minimizada ou na bandeja: o servidor corta
+    c.bob.SetWindowVisible(false);
     std::this_thread::sleep_for(std::chrono::milliseconds(800));
     const uint64_t escondida = pacotes_em(2000);
     const float fps_escondida = c.alice.GetVideoTelemetry().encode_fps;
@@ -254,6 +269,11 @@ void TestTransmissaoEscondida(Chamada& c) {
     std::printf("  transmissão escondida: %llu pacotes de vídeo em 1,5 s vendo, %llu em 2 s escondida (Alice a %.1f fps), "
                 "imagem de volta em %d ms\n",
                 static_cast<unsigned long long>(vendo), static_cast<unsigned long long>(escondida), fps_escondida, ms);
+    std::printf("  tapada por outra janela: %llu pacotes em 1,5 s (Alice a %.1f fps, %u assistindo); fora do palco: %llu\n",
+                static_cast<unsigned long long>(tapada), fps_tapada, vendo_tapada,
+                static_cast<unsigned long long>(fora_do_palco));
+    HCHECK(tapada > 0, "Transmissão escondida: janela só tapada (ou no outro monitor) continua recebendo o vídeo");
+    HCHECK(fora_do_palco == 0, "Transmissão escondida: lendo o chat, com a transmissão fora do palco, o vídeo é cortado");
     HCHECK(vendo > 0 && escondida == 0 && fps_escondida < 0.5f,
            "Transmissão escondida: o servidor não repassa o vídeo e quem transmite para de codificar");
     HCHECK(voltou && ms < 800, "Transmissão escondida: ao voltar, a imagem aparece em menos de 0,8 s");
