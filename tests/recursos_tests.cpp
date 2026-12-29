@@ -1558,7 +1558,66 @@ void TestSlashBotCommands() {
            "Bot: /ajuda lista /furar e /embaralhar");
 }
 
+// Dois apps de verdade num servidor local: recurso anunciado, resposta que avisa e "Marcar como lido"
+void TestRev3ClienteServidor() {
+    const auto until = [](auto pred, int ms) {
+        for (int t = 0; t < ms && !pred(); t += 10) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return static_cast<bool>(pred());
+    };
+    const std::string st = (std::filesystem::temp_directory_path() /
+                            ("gabcord-rev3-" + std::to_string(GetCurrentProcessId()) + ".json")).string();
+    VeloxServer srv;
+    srv.SetAllowGuestsForTesting(true);
+    srv.SetSingleGuildMode(true);
+    RCHECK(srv.Start(0, st, "Rodada 3", 0x5865F2, true), "Rodada 3: servidor de teste");
+    ClientCore ana, beto;
+    ana.Config().username = "AnaRev3";
+    beto.Config().username = "BetoRev3";
+    ana.ConnectAsync("127.0.0.1", srv.TcpPort(), "");
+    beto.ConnectAsync("127.0.0.1", srv.TcpPort(), "");
+    uint64_t gid = 0, cid = 0;
+    const bool online = until([&] {
+        for (auto* c : {&ana, &beto}) {
+            const auto s = c->GetSnapshotPtr();
+            if (s->conn_state != ConnectionState::Connected || s->guilds.empty()) return false;
+            gid = s->guilds[0].id;
+            for (const auto& ch : s->guilds[0].channels) if (ch.type == ChannelType::Text && cid == 0) cid = ch.id;
+        }
+        return cid != 0;
+    }, 6000);
+    RCHECK(online, "Rodada 3: dois apps conectados");
+    RCHECK(ana.ServerHasFeature(kServerFeatureGabbot2) && !ana.ServerHasFeature("inventado"),
+           "Rodada 3: o app guarda os recursos que o servidor anunciou");
+    const auto find_msg = [&](ClientCore& c, const std::string& text) -> uint64_t {
+        for (const auto& m : c.GetChannelMessagesPtr(cid)->messages) if (m.content == text) return m.id;
+        return 0;
+    };
+    beto.SendChatMessage(gid, cid, "bora de cs?");
+    uint64_t beto_msg = 0;
+    RCHECK(until([&] { return (beto_msg = find_msg(ana, "bora de cs?")) != 0; }, 4000), "Rodada 3: mensagem do Beto chega");
+    ana.SendChatMessage(gid, cid, "bora sim", beto_msg);
+    RCHECK(until([&] { return beto.MentionCount(cid) == 1 && beto.HasUnread(cid); }, 4000),
+           "Rodada 3: responder a mensagem do Beto acende o selo de menção dele");
+    RCHECK(ana.MentionCount(cid) == 0, "Rodada 3: quem respondeu não recebe selo");
+    ana.SendChatMessage(gid, cid, "vou pegar água");
+    uint64_t last = 0;
+    RCHECK(until([&] { return (last = find_msg(beto, "vou pegar água")) != 0; }, 4000) && beto.MentionCount(cid) == 1,
+           "Rodada 3: mensagem comum não conta como menção");
+    RCHECK(beto.MarkChannelsRead({cid, 999999}) == 1 && !beto.HasUnread(cid) && beto.MentionCount(cid) == 0 &&
+               beto.LastReadId(cid) == last,
+           "Rodada 3: Marcar como lido apaga a bolinha e o selo e guarda a última como lida");
+    RCHECK(beto.MarkChannelsRead({cid}) == 0, "Rodada 3: marcar de novo não conta nada");
+    ana.Shutdown();
+    beto.Shutdown();
+    srv.Stop();
+    std::error_code ec;
+    std::filesystem::remove(st, ec);
+    std::filesystem::remove(st + ".accounts.json", ec);
+    std::filesystem::remove(st + ".bak", ec);
+}
+
 void RunRev3Recursos() {
+    TestRev3ClienteServidor();
     TestReplyIsMention();
     TestSlashBotCommands();
 }

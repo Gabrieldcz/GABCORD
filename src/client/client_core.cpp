@@ -7189,6 +7189,26 @@ bool ClientCore::ConsumeHasUnread(uint64_t channel_id) {
     return false;
 }
 
+int ClientCore::MarkChannelsRead(const std::vector<uint64_t>& channel_ids) {
+    int had = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> last_ids; // canal -> última mensagem na memória
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        for (const uint64_t cid : channel_ids) {
+            auto uit = unread_channels_.find(cid);
+            const bool unread = uit != unread_channels_.end() && uit->second;
+            if (unread || mention_counts_.count(cid)) ++had;
+            if (uit != unread_channels_.end()) uit->second = false;
+            mention_counts_.erase(cid);
+            auto mit = messages_.find(cid);
+            if (mit != messages_.end() && !mit->second.empty()) last_ids.emplace_back(cid, mit->second.back().id);
+        }
+        if (had > 0) BumpStateVersion();
+    }
+    for (const auto& [cid, mid] : last_ids) SetLastReadId(cid, mid); // extras_mtx_ fora da trava do estado
+    return had;
+}
+
 std::vector<std::string> ClientCore::ServerFeatures() const {
     std::lock_guard<std::mutex> lk(state_mtx_);
     return server_features_;

@@ -3602,6 +3602,21 @@ void AppUI::RenderServerRail(const ClientSnapshot& snap) {
         }
 
         if (BeginMenuPopup("##guild_ctx", 0)) {
+            {
+                std::vector<uint64_t> text_ids;
+                bool any_unread = false;
+                for (const auto& ch : g.channels) {
+                    if (ch.type != ChannelType::Text) continue;
+                    text_ids.push_back(ch.id);
+                    any_unread = any_unread || core_->HasUnread(ch.id);
+                }
+                if (ImGui::MenuItem("Marcar tudo como lido", nullptr, false, any_unread)) {
+                    const int n = core_->MarkChannelsRead(text_ids);
+                    if (n > 0) ShowToast(n == 1 ? "1 canal marcado como lido" : std::to_string(n) + " canais marcados como lidos",
+                                         ToastKind::Success, 1600);
+                }
+                ImGui::Separator();
+            }
             if (ImGui::MenuItem("Cargos e moderação")) {
                 viewing_friends_ = false;
                 selected_guild_id_ = g.id;
@@ -4175,6 +4190,7 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
             if (selected || unread) { if (font_semibold_) ImGui::PopFont(); }
 
             if (BeginMenuPopup("##tch_ctx", 0)) {
+                if (unread && ImGui::MenuItem("Marcar como lido")) core_->MarkChannelsRead({ch.id});
                 RenderChannelNotifyMenuItems(ch.id);
                 bool can_manage_ch = snap.self_account.is_app_owner ||
                                      GuildMemberHasPermission(*active_guild, snap.self_account.account_id,

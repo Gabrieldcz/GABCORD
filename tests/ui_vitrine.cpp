@@ -1885,6 +1885,14 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         Mouse(600.0f, 208.0f);
         if (q == 2 || q == 3) ImGui::GetIO().AddMouseButtonEvent(1, q == 2);
     }});
+    cs.push_back({"canal-menu", logado, [](UiVitrine&, int q) { // clique direito num canal com mensagem não lida
+        Mouse(200.0f, 251.0f);
+        if (q == 2 || q == 3) ImGui::GetIO().AddMouseButtonEvent(1, q == 2);
+    }});
+    cs.push_back({"servidor-menu", logado, [](UiVitrine&, int q) { // clique direito no ícone do servidor
+        Mouse(38.0f, 106.0f);
+        if (q == 2 || q == 3) ImGui::GetIO().AddMouseButtonEvent(1, q == 2);
+    }});
     cs.push_back({"amigos-busca", [logado](UiVitrine& v) {
         logado(v);
         for (const char* nome : {"Marília", "Otávio", "Mariana"}) {

@@ -378,6 +378,9 @@ public:
     void ClearUiWakePending();
     bool ConsumeHasUnread(uint64_t channel_id);
     bool HasUnread(uint64_t channel_id) const;
+    // "Marcar como lido": apaga a bolinha e o selo de menções e lembra a última mensagem como lida (a linha
+    // "NOVAS MENSAGENS" não volta ao abrir). Devolve quantos canais tinham algo não lido
+    int MarkChannelsRead(const std::vector<uint64_t>& channel_ids);
     // Recursos que o servidor anunciou no welcome (kServerFeature...); servidor 1.9.1 não anuncia nenhum
     std::vector<std::string> ServerFeatures() const;
     bool ServerHasFeature(const char* name) const;
