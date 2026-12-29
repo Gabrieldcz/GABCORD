@@ -4,6 +4,7 @@
 #include "client/client_core.hpp"
 #include "server/velox_server.hpp"
 #include "video/driver_thread_rescue.hpp"
+#include "video/mf_decoder.hpp"
 #include "video/screen_capture.hpp"
 
 #include <windows.h>
@@ -317,6 +318,26 @@ void TestPlacaDeVideoReiniciada(Chamada& c) {
     std::printf("  placa de vídeo reiniciada: imagem antes %s, depois %s (%d ms), erro '%s'\n", antes ? "sim" : "não",
                 depois ? "sim" : "não", ms, ta.stream_error.c_str());
     HCHECK(antes && depois && ta.stream_error.empty(), "Placa de vídeo reiniciada no meio da transmissão: a imagem volta sozinha");
+
+    // Agora do lado de quem assiste, com os quadros direto da placa (anel de texturas compartilhadas com a interface):
+    // a placa do decodificador some; ele é aberto de novo e o anel volta recriado, com geração nova
+    c.bob.SetGpuFrameSharing(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    while (c.bob.ConsumeLatestVideoFrame(f)) {}
+    const bool vendo = Espera([&] { return c.bob.ConsumeLatestVideoFrame(f); }, 4000);
+    const void* h1 = f.gpu_shared;
+    const uint32_t g1 = f.gpu_gen;
+    MfVideoDecoder::SimulateDeviceLostForTesting();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    while (c.bob.ConsumeLatestVideoFrame(f)) {}
+    const auto t1 = std::chrono::steady_clock::now();
+    const bool voltou = Espera([&] { return c.bob.ConsumeLatestVideoFrame(f); }, 5000);
+    const int ms_dec = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t1).count());
+    std::printf("  placa de quem assiste reiniciada: imagem %s (%d ms), quadro direto da placa %s, geração %u -> %u\n",
+                voltou ? "voltou" : "não voltou", ms_dec, h1 ? "sim" : "não (decodificador sem DXVA)", g1, f.gpu_gen);
+    HCHECK(vendo && voltou && (!h1 || (f.gpu_shared && f.gpu_gen != g1)),
+           "Placa de quem assiste reiniciada: o decodificador abre de novo, com o anel de texturas recriado");
+    c.bob.SetGpuFrameSharing(false);
     c.bob.WatchStream(0);
     c.alice.StopScreenShare();
 }

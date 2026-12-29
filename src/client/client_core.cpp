@@ -6859,6 +6859,13 @@ void ClientCore::VideoDecodeLoop() {
         priority.Working(NowSteadyMs());
 
         if (!dec_ok) {
+            // Placa de vídeo reiniciada: o decodificador (e o anel de texturas compartilhadas com a interface) é
+            // aberto de novo no próximo quadro-chave. Sem isto, todo quadro falhava até mudar o codec ou o tamanho
+            if (decoder.DeviceLost()) {
+                AppendAppLog("[Video] Placa de vídeo reiniciada no decodificador: abrindo de novo.");
+                decoder.Shutdown();
+                dec_ready = false;
+            }
             // Quadro quebrado: não decodifica mais nada até o próximo quadro-chave
             {
                 std::lock_guard<std::mutex> qlk(decode_q_mtx_);

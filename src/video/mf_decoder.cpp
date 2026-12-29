@@ -17,6 +17,7 @@ namespace {
 
 const GUID kGuidDecLowLatencyMode = { STATIC_CODECAPI_AVLowLatencyMode };
 std::atomic<uint32_t> g_shared_gen{0}; // única entre decodificadores: quem mostra sabe quando refazer o cache
+std::atomic<int> g_dec_simulated_lost{0};  // SimulateDeviceLostForTesting
 
 std::string WideToUtf8Dec(const wchar_t* ws) {
     if (!ws || !*ws) return {};
@@ -294,6 +295,7 @@ void MfVideoDecoder::Shutdown() {
     if (staging_tex_) { staging_tex_->Release(); staging_tex_ = nullptr; }
     staging_w_ = staging_h_ = 0;
     ReleaseShared();
+    simulated_lost_ = false;
     if (sw_out_sample_) { sw_out_sample_->Release(); sw_out_sample_ = nullptr; }
     sw_out_bytes_ = 0;
     if (dxgi_mgr_) { dxgi_mgr_->Release(); dxgi_mgr_ = nullptr; }
@@ -339,9 +341,19 @@ IMFSample* MfVideoDecoder::GetSoftwareOutputSample(DWORD need_bytes) {
     return sw_out_sample_;
 }
 
+void MfVideoDecoder::SimulateDeviceLostForTesting() { g_dec_simulated_lost.fetch_add(1); }
+
+bool MfVideoDecoder::DeviceLost() const {
+    if (simulated_lost_) return true;
+    return d3d_device_ && d3d_device_->GetDeviceRemovedReason() != S_OK;
+}
+
 bool MfVideoDecoder::DecodeInto(const uint8_t* annexb_data, size_t len, uint64_t pts_100ns,
                                 std::vector<DecodedNv12Frame>& out_frames, size_t& out_count) {
     out_count = 0;
+    // Teste: a partir daqui este decodificador fica "sem placa", como de verdade, até ser fechado e aberto de novo
+    if (g_dec_simulated_lost.load() > 0 && g_dec_simulated_lost.fetch_sub(1) > 0) simulated_lost_ = true;
+    if (simulated_lost_) return false;
     if (!mft_ || !annexb_data || len == 0) return false;
     auto next_slot = [&]() -> DecodedNv12Frame& {
         if (out_count >= out_frames.size()) out_frames.emplace_back();

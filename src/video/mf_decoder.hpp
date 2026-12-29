@@ -54,6 +54,11 @@ public:
     // pela CPU sozinho (SharedOutputFailed)
     void SetSharedOutput(bool on);
     bool SharedOutputFailed() const { return shared_failed_; }
+    // A placa do DXVA foi reiniciada (driver atualizado, travou e voltou): nada mais decodifica até abrir de novo.
+    // Quem usa fecha e abre o decodificador (o anel de texturas compartilhadas é recriado, com geração nova)
+    bool DeviceLost() const;
+    // Testes: o próximo DecodeInto falha como se a placa tivesse sido reiniciada
+    static void SimulateDeviceLostForTesting();
 
     VideoCodec Codec() const { return codec_; }
     bool IsHardwareAccelerated() const { return d3d_accel_; }
@@ -98,6 +103,7 @@ private:
     int shared_next_ = 0;
     bool shared_wanted_ = false;
     bool shared_failed_ = false;
+    bool simulated_lost_ = false; // SimulateDeviceLostForTesting
 
     IMFDXGIDeviceManager* dxgi_mgr_ = nullptr;
     UINT dxgi_reset_token_ = 0;
