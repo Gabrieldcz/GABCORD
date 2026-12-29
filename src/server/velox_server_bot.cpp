@@ -342,8 +342,14 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
             else { bot->paused = false; answer = "Voltando a tocar."; }
             break;
         case BotCmd::Skip:
-            if (!bot->has_current) answer = "Não tem nada tocando.";
-            else {
+            if (!bot->has_current && !bot->queue.empty()) {
+                // A próxima ainda não começou (logo depois do primeiro /play, ou entre uma música e outra): pula ela
+                answer = "Pulando: " + bot->queue.front().label;
+                bot->queue.pop_front();
+                bot->repeat = false;
+            } else if (!bot->has_current) {
+                answer = "Não tem nada tocando.";
+            } else {
                 bot->skip = true;
                 bot->paused = false;
                 bot->repeat = false;

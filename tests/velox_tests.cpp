@@ -5602,6 +5602,25 @@ void TestMusicBotServer() {
     CHECK(a.WaitBotChat("Fonte de teste falhou", 4000), "Bot: erro ao abrir a música vira mensagem no chat");
     for (int i = 0; i < 80 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
+    // /pular colado no primeiro /play (a música ainda nem saiu da fila): respondia "Não tem nada tocando"
+    // (depende de quem chega primeiro, o /pular ou o bot pegando a música: 5 tentativas)
+    {
+        int pulos = 0, na_fila = 0;
+        for (int t = 0; t < 5; ++t) {
+            a.DropBacklog();
+            say(a, "/play musica pulada");
+            say(a, "/pular");
+            std::string resp;
+            const bool pulou = a.WaitBotChat("Pulando", 3000, &resp);
+            pulos += pulou ? 1 : 0;
+            na_fila += (pulou && resp.find("musica pulada") != std::string::npos) ? 1 : 0;
+            a.WaitBotChat("A fila acabou", 6000);
+            for (int i = 0; i < 80 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        std::printf("  /pular logo depois do /play: pulou %d de 5 (%d ainda na fila)\n", pulos, na_fila);
+        CHECK(pulos == 5 && server.ActiveMusicBotCount() == 0, "Bot: /pular logo depois do primeiro /play pula a música");
+    }
+
     // Pausa enquanto a música ainda carrega: o tempo pausado contava como "o YouTube demorou" e, no /continuar, a
     // música era pulada na hora
     {
