@@ -404,8 +404,10 @@ SupabaseAuthResult ContaDaEconomia() {
     return r;
 }
 
-// O app de verdade num servidor local: conectado, não manda o sinal "estou online"; caiu, manda na hora
-void TestSinalParadoNoServidor() {
+// O app de verdade num servidor local: conectado, não manda o sinal "estou online"; caiu, manda na hora.
+// Num servidor que não é o oficial (de um amigo), os amigos do oficial não me veem: o sinal continua
+void TestSinalParadoNoServidor(bool oficial) {
+    ClientCore::TreatServerAsOfficialForTests(oficial);
     std::atomic<int> sinais{0}, amizades{0};
     SetSupabaseMockForTests([&](const std::string& m, const std::string& p, const std::string&) {
         SupabaseMockReply r{200, "[]", 0};
@@ -435,15 +437,21 @@ void TestSinalParadoNoServidor() {
         RedeTeste::Entra(c, ContaDaEconomia());
         const bool rodou = EsperaAte([&] { return amizades.load() >= 1; }, 3000);
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
-        ECHECK(conectou && rodou && sinais.load() == 0,
-               "Presença: conectado ao servidor, o app não manda o sinal \"estou online\" ao Supabase");
-        c.Disconnect();
-        const bool voltou = EsperaAte([&] { return sinais.load() >= 1; }, 3000);
-        ECHECK(voltou, "Presença: fora do servidor, o sinal volta na hora");
+        if (oficial) {
+            ECHECK(conectou && rodou && sinais.load() == 0,
+                   "Presença: conectado ao servidor oficial, o app não manda o sinal \"estou online\" ao Supabase");
+            c.Disconnect();
+            const bool voltou = EsperaAte([&] { return sinais.load() >= 1; }, 3000);
+            ECHECK(voltou, "Presença: fora do servidor, o sinal volta na hora");
+        } else {
+            const bool mandou = EsperaAte([&] { return sinais.load() >= 1; }, 3000);
+            ECHECK(conectou && mandou, "Presença: no servidor de um amigo o sinal continua (os amigos do oficial não me veem lá)");
+        }
         c.Shutdown();
         srv.Stop();
     }
     SetSupabaseMockForTests({});
+    ClientCore::TreatServerAsOfficialForTests(false);
     std::filesystem::remove(arquivo, ec);
     std::filesystem::remove(arquivo + ".accounts.json", ec);
 }
@@ -451,6 +459,7 @@ void TestSinalParadoNoServidor() {
 // Ana manda um pedido de amizade para a Bia: o servidor avisa a Bia e ela vê o pedido na hora, mesmo com a
 // consulta periódica agora a cada 5 min
 void TestAvisoDeAmizadePeloServidor() {
+    ClientCore::TreatServerAsOfficialForTests(true);
     const std::string A = UuidDe(1), B = UuidDe(2);
     std::atomic<int> verificados{0}, consultas_bia{0};
     std::atomic<bool> pedido{false};
@@ -519,6 +528,7 @@ void TestAvisoDeAmizadePeloServidor() {
         srv.Stop();
     }
     SetSupabaseMockForTests({});
+    ClientCore::TreatServerAsOfficialForTests(false);
     std::filesystem::remove(arquivo, ec);
     std::filesystem::remove(arquivo + ".accounts.json", ec);
 }
@@ -537,7 +547,8 @@ int RunEconomiaTests() {
     g_eco_failures = 0;
     TestConsultaSemDetalhe();
     TestOnlineSoDeQuemNaoEstaNoServidor();
-    TestSinalParadoNoServidor();
+    TestSinalParadoNoServidor(true);
+    TestSinalParadoNoServidor(false);
     TestAvisoDeAmizadePeloServidor();
     TestPoliticaComAviso();
     TestDiaSimulado();

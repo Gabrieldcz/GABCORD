@@ -26,6 +26,7 @@
 namespace velox {
 
 namespace {
+std::atomic<bool> g_official_for_tests{false}; // ClientCore::TreatServerAsOfficialForTests
 
 bool ReadBinaryFile(const std::string& path, size_t max_bytes, std::vector<uint8_t>& out) {
     out.clear();
@@ -446,7 +447,9 @@ void ClientCore::StartCloudFriendsLoop() {
             bool friend_events = false;
             {
                 std::lock_guard<std::mutex> lk(state_mtx_);
+                // Aviso de amizade só chega de quem está no mesmo servidor: vale para o oficial
                 friend_events = conn_state_ == ConnectionState::Connected &&
+                                on_official_server_.load(std::memory_order_relaxed) &&
                                 server_friend_events_.load(std::memory_order_relaxed);
             }
             uint32_t poll_interval_ms = CloudBackoffMs(
@@ -464,7 +467,8 @@ void ClientCore::StartCloudFriendsLoop() {
                 cfg_copy = auth_config_;
                 tok = cloud_access_token_;
                 uuid = self_account_.cloud_uuid;
-                server_live = conn_state_ == ConnectionState::Connected;
+                // Só no servidor oficial: num servidor de um amigo, quem está no oficial não me vê por lá
+                server_live = conn_state_ == ConnectionState::Connected && on_official_server_.load(std::memory_order_relaxed);
                 std::lock_guard<std::recursive_mutex> ck(config_mtx_);
                 invisible = (config_.presence_status == PresenceStatus::Invisible);
             }
@@ -652,6 +656,8 @@ void ClientCore::RecheckCloudFriendsPace() {
     }
     cloud_friends_wake_cv_.notify_all();
 }
+
+void ClientCore::TreatServerAsOfficialForTests(bool on) { g_official_for_tests.store(on); }
 
 void ClientCore::PingFriendChange(const std::string& other_uuid) {
     if (other_uuid.empty()) return;
@@ -2789,6 +2795,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         tls_pin_for_session_ = is_official_dedicated ? std::string(kOfficialServerTlsPin) : std::string();
+        on_official_server_.store(is_official_dedicated || g_official_for_tests.load(), std::memory_order_relaxed);
     }
 
     std::string sess_tok;

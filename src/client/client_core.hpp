@@ -308,6 +308,8 @@ public:
     bool StartScreenShare(const StreamSettings& settings, std::string* why = nullptr);
     // Conexão pelo retransmissor da nuvem: a transmissão sai limitada a 60 FPS e 3,8 Mbps
     bool IsRelayConnection() const { return relay_mode_.load(std::memory_order_relaxed); }
+    // Testes: o servidor local conta como o servidor oficial (onde os amigos veem quem está conectado)
+    static void TreatServerAsOfficialForTests(bool on);
     void StopScreenShare();
     // Troca qualidade, monitor ou som com a transmissão no ar, sem tirar quem está assistindo
     bool ChangeScreenShare(const StreamSettings& settings);
@@ -713,6 +715,7 @@ private:
     std::atomic<bool> cloud_friends_recheck_{false};   // o ritmo mudou: refaz a conta do próximo prazo
     std::atomic<bool> friends_view_open_{false};
     std::atomic<bool> server_friend_events_{false}; // o servidor avisa de amizade mudada (welcome.friend_events)
+    std::atomic<bool> on_official_server_{false};   // conexão atual é no servidor oficial, onde estão os amigos
     std::atomic<uint32_t> friends_event_ms_{0};      // aviso de amizade mudada ainda não conferido (0 = nenhum)
     std::atomic<uint32_t> cloud_profile_dirty_ms_{0}; // hora da última edição do perfil ainda não gravada na nuvem
     std::mutex cloud_friends_wake_mtx_;            // a thread de amigos dorme até o próximo prazo
