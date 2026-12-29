@@ -5382,8 +5382,21 @@ void TestMusicBotServer() {
         std::string ErrorText() override { return {}; }
         void Kill() override {}
     };
-    be.open = [&opens](const std::string& target, std::string& err) -> std::unique_ptr<BotAudioSource> {
+    // Música cujo processo demora a morrer (yt-dlp/ffmpeg ocupados): segura o bot no meio da saída
+    std::atomic<bool> solta_trava{false};
+    struct FonteTrava : FonteMuda {
+        std::atomic<bool>* solta = nullptr;
+        void Kill() override {
+            while (!solta->load()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    };
+    be.open = [&opens, &solta_trava](const std::string& target, std::string& err) -> std::unique_ptr<BotAudioSource> {
         ++opens;
+        if (target.find("trava") != std::string::npos) {
+            auto f = std::make_unique<FonteTrava>();
+            f->solta = &solta_trava;
+            return f;
+        }
         if (target.find("falha") != std::string::npos) { err = "Fonte de teste falhou."; return nullptr; }
         if (target.find("muda") != std::string::npos) return std::make_unique<FonteMuda>();
         const uint32_t dur = (target.find("curta") != std::string::npos) ? 400u : 30000u;
@@ -5603,6 +5616,29 @@ void TestMusicBotServer() {
     const bool empty_left = a.WaitBotChat("Todo mundo saiu", 4000);
     for (int i = 0; i < 40 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     CHECK(empty_left && server.ActiveMusicBotCount() == 0, "Bot: sai sozinho quando a call fica sem humanos");
+
+    // /play no instante em que o bot está saindo sozinho: respondia "Adicionado à fila" e a música sumia com ele
+    {
+        a.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", v1}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        a.DropBacklog();
+        say(a, "/play musica trava");
+        const bool tocou = a.WaitBotChat("Tocando agora", 4000);
+        a.tcp.SendJsonFrame({{"type", "leave_voice"}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(1200)); // o bot vê a call vazia e fica fechando a música
+        a.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", v1}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        a.DropBacklog();
+        say(a, "/play pedido na saida");
+        std::string resp;
+        const bool respondeu = a.WaitBotChat("", 3000, &resp);
+        solta_trava.store(true);
+        for (int i = 0; i < 80 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(tocou && respondeu && resp.find("Adicionado à fila") == std::string::npos && resp.find("saindo") != std::string::npos &&
+                  server.ActiveMusicBotCount() == 0,
+              "Bot: /play enquanto o bot sai sozinho avisa para mandar de novo, em vez de prometer a música");
+        a.tcp.SendJsonFrame({{"type", "leave_voice"}});
+    }
 
     // Servidor desligando com bot tocando não trava
     a.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", v1}});

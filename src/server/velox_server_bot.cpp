@@ -41,6 +41,7 @@ struct VeloxServer::MusicBot {
     bool paused = false;
     bool skip = false;
     bool stop = false;
+    bool leaving = false;  // saiu sozinho do laço e está fechando a música: /play novo não entra mais na fila
     bool repeat = false; // /repetir: a música atual volta a tocar quando acaba
     int volume_pct = 100;
     bool speaking = false;
@@ -269,7 +270,7 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
 
         if (bot) {
             std::lock_guard<std::mutex> lk(bot->mtx);
-            if (bot->stop) {
+            if (bot->stop || bot->leaving) {
                 reply("Estou saindo da call, manda o /play de novo daqui a um segundo.");
                 return;
             }
@@ -756,6 +757,12 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
         std::this_thread::sleep_for(milliseconds(frames_sent == 0 ? 50 : 10));
     }
 
+    {
+        // Fechar o yt-dlp/ffmpeg pode demorar: até o bot sair da lista, quem der /play recebe "manda de novo" em vez
+        // de "Adicionado à fila" (a fila é apagada quando ele termina de sair)
+        std::lock_guard<std::mutex> lk(bot->mtx);
+        bot->leaving = true;
+    }
     if (src) src->Kill();
     src.reset();
     return exit_msg;
