@@ -341,6 +341,8 @@ private:
     }
     bool IsAccountAppOwnerLocked(uint64_t account_id) const;
     bool IsAccountBannedLocked(const StoredGuild& sg, uint64_t account_id) const;
+    // A conta ainda é membro do grupo (não foi expulsa nem banida): vale para quem já saiu da conexão de controle
+    bool AccountInGuildLocked(const StoredGuild& sg, uint64_t account_id) const;
     std::string MakeUniqueHandleLocked(const std::string& base) const;
     void EnsureDefaultRolesLocked(GuildInfo& g);
 

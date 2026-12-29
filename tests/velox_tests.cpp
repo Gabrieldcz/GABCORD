@@ -5006,6 +5006,76 @@ void TestV31SecurityHardening() {
         CHECK(starts_lowest && moved && bob_cant_move,
               "New roles start at the bottom and can be reordered only by role managers");
 
+        // Expulso depois de pegar o token do canal de arquivo: não baixa nem posta mais nada no grupo
+        {
+            auto up_init = [&](const std::string& nome, uint64_t tam, std::string& file_id) -> std::string {
+                cb.SendJsonFrame({{"type", "file_upload_init"}, {"client_req_id", nome}, {"guild_id", priv.id},
+                                  {"channel_id", priv_text}, {"filename", nome}, {"size_bytes", tam},
+                                  {"mime_type", "text/plain"}, {"caption", ""}, {"is_image", false}, {"is_gif", false}});
+                nlohmann::json r;
+                for (int i = 0; i < 40; ++i) {
+                    if (!wait_type(cb, "file_upload_ready", r, 5)) continue;
+                    if (r.value("client_req_id", std::string{}) != nome) continue;
+                    file_id = r.value("file_id", std::string{});
+                    return r.value("ok", false) ? r.value("transfer_token", std::string{}) : std::string{};
+                }
+                return {};
+            };
+            auto stream_up = [&](const std::string& token, uint64_t tam) -> int {
+                TcpSocket d;
+                if (!ConnectTls(d, "127.0.0.1", port, 2000)) return -1;
+                uint8_t h[72]{};
+                std::memcpy(h, &kTcpFileMagic, 4);
+                h[4] = 1;
+                std::memcpy(h + 8, token.data(), 64);
+                std::vector<uint8_t> dados(static_cast<size_t>(tam), 'x');
+                if (!d.SendAll(h, sizeof(h)) || !d.SendAll(dados.data(), dados.size())) return -1;
+                uint8_t first = 0xFF;
+                if (!d.RecvExact(&first, 1, 10000)) return -1;
+                return first;
+            };
+            std::string fid1, fid2;
+            const std::string tok1 = up_init("antes.txt", 64, fid1);
+            const bool subiu = tok1.size() == 64 && stream_up(tok1, 64) == 1;
+            cb.SendJsonFrame({{"type", "file_download_init"}, {"client_req_id", "dl_antes"}, {"file_id", fid1}});
+            nlohmann::json dr;
+            bool dl_ok = false;
+            for (int i = 0; i < 40 && !dl_ok; ++i) {
+                if (wait_type(cb, "file_download_ready", dr, 5)) dl_ok = dr.value("ok", false);
+            }
+            const std::string dl_tok = dl_ok ? dr.value("transfer_token", std::string{}) : std::string{};
+            const std::string tok2 = up_init("depois.txt", 64, fid2);
+
+            ca.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", priv.id}, {"target_peer_id", wb.value("peer_id", 0u)},
+                              {"target_account_id", bob_aid}, {"action", "kick_guild"}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            for (int i = 0; i < 400; ++i) { nlohmann::json junk; if (ca.RecvJsonFrame(junk, 5) != 1) break; }
+
+            int dl_resp = -1;
+            {
+                TcpSocket d;
+                if (dl_tok.size() == 64 && ConnectTls(d, "127.0.0.1", port, 2000)) {
+                    uint8_t h[72]{};
+                    std::memcpy(h, &kTcpFileMagic, 4);
+                    h[4] = 2;
+                    std::memcpy(h + 8, dl_tok.data(), 64);
+                    uint8_t first = 0xFF;
+                    if (d.SendAll(h, sizeof(h)) && d.RecvExact(&first, 1, 10000)) dl_resp = first;
+                }
+            }
+            const int up_resp = tok2.size() == 64 ? stream_up(tok2, 64) : -1;
+            bool postou = false;
+            for (int i = 0; i < 20 && !postou; ++i) {
+                nlohmann::json m;
+                if (ca.RecvJsonFrame(m, 50) != 1) continue;
+                postou = m.value("type", std::string{}) == "chat_message" && m.dump().find("depois.txt") != std::string::npos;
+            }
+            std::printf("    (canal de arquivo depois da expulsão: download=%d upload=%d postou=%d)\n", dl_resp, up_resp, postou ? 1 : 0);
+            CHECK(subiu && dl_tok.size() == 64 && tok2.size() == 64 && dl_resp == 0 && up_resp == 0 && !postou,
+                  "Kicked member cannot use a file token taken before the kick (no download, no post)");
+            cb.SendJsonFrame({{"type", "join_guild"}, {"invite_code", priv.invite_code}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        }
     }
 
     // 2d3. Reconexão leve: foto por hash (só manda a imagem se o servidor pedir) e histórico só das últimas mensagens
@@ -8805,6 +8875,12 @@ int main(int argc, char** argv) {
         TestServerPaginaAntigaBarrada();
         CoUninitialize();
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "REVISÃO DO SERVIDOR OK" : "REVISÃO DO SERVIDOR COM FALHAS", g_failures);
+        return (g_failures == 0) ? 0 : 1;
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--seguranca-only") {
+        TestV31SecurityHardening();
+        CoUninitialize();
+        std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "SEGURANÇA OK" : "SEGURANÇA COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
     }
     if (argc >= 2 && std::string(argv[1]) == "--server-rev2-only") {

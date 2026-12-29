@@ -1368,6 +1368,13 @@ void VeloxServer::StoreMediaBlobLocked(const std::string& hash, std::string data
     }
 }
 
+bool VeloxServer::AccountInGuildLocked(const StoredGuild& sg, uint64_t account_id) const {
+    if (account_id == 0) return true; // convidado: não tem como ser expulso por conta (o init já conferiu)
+    if (IsAccountAppOwnerLocked(account_id)) return true;
+    if (IsAccountBannedLocked(sg, account_id)) return false;
+    return sg.open_to_all || sg.allowed_accounts.count(account_id) > 0;
+}
+
 bool VeloxServer::CanAccessGuildLocked(const ClientSession& s, uint64_t gid) {
     auto git = guilds_.find(gid);
     if (gid == 0 || git == guilds_.end()) return false;
@@ -3013,7 +3020,12 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
             // O grupo ou o canal sumiram (ou a pessoa foi banida) durante o envio: o arquivo não fica órfão no disco
             bool channel_ok = false;
             auto cgit = guilds_.find(xfer.guild_id);
-            if (cgit != guilds_.end() && !IsAccountBannedLocked(cgit->second, xfer.account_id)) {
+            // Expulso do grupo ou sem permissão de mandar mensagem durante o envio também não posta: o token foi
+            // dado antes e o arquivo era postado e mandado para o grupo mesmo assim
+            if (cgit != guilds_.end() && AccountInGuildLocked(cgit->second, xfer.account_id) &&
+                (xfer.account_id == 0 ||
+                 GuildMemberHasPermission(cgit->second.info, xfer.account_id, IsAccountAppOwnerLocked(xfer.account_id),
+                                          Perm_SendMessages))) {
                 for (const auto& ch : cgit->second.info.channels) {
                     if (ch.id == xfer.channel_id && ch.type == ChannelType::Text) { channel_ok = true; break; }
                 }
@@ -3114,7 +3126,9 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
             auto fit = stored_files_.find(xfer.file_id);
-            if (fit != stored_files_.end()) {
+            // Quem foi expulso ou banido depois de pedir o download não baixa mais (o token vale 5 min)
+            auto dgit = fit != stored_files_.end() ? guilds_.find(fit->second.guild_id) : guilds_.end();
+            if (dgit != guilds_.end() && AccountInGuildLocked(dgit->second, xfer.account_id)) {
                 disk_path = fit->second.disk_path;
             }
         }
