@@ -530,6 +530,9 @@ private:
     std::unordered_map<uint64_t, std::deque<ChatMessage>> channel_messages_;
     std::unordered_map<std::string, StoredFileRecord> stored_files_;
     std::unordered_map<std::string, PendingFileTransfer> pending_transfers_;
+    // Quanto cada conta já enviou na janela de 24 h (só memória: zera se o servidor reiniciar)
+    struct UploadQuota { int64_t window_start_ms = 0; uint64_t bytes = 0; };
+    std::unordered_map<uint64_t, UploadQuota> upload_quota_;
     uint64_t uploads_in_progress_bytes_ = 0; // envios de arquivo chegando agora (conta no espaço livre)
     std::unordered_map<std::string, std::string> media_blobs_; // hash -> bytes de imagem/GIF em base64
     std::deque<std::string> media_blob_order_;

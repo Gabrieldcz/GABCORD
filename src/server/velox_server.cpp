@@ -85,6 +85,9 @@ constexpr double kCallBucketPerSec = 40.0;
 
 constexpr uint64_t kMaxUploadBytes = 100ULL * 1024ULL * 1024ULL;     // anexo: até 100 MB por arquivo
 constexpr uint64_t kUploadDiskReserve = 1024ULL * 1024ULL * 1024ULL; // sempre sobra 1 GB livre no disco
+// Cota por conta: 3 GB a cada 24 h (30 vídeos de 100 MB). Sem ela, uma conta enchia o disco da VM até a folga de 1 GB
+// e ninguém mais mandava nada
+constexpr uint64_t kUploadQuotaBytesPerDay = 3ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr uint32_t kPliMinGapMs = 120; // pedidos de quadro-chave ao mesmo streamer dentro deste tempo viram um só
 constexpr size_t kMergeFramesUpTo = 16u * 1024u; // quadros de controle na fila são juntados até este tamanho
 constexpr uint32_t kStateSyncMinGapMs = 150; // intervalo mínimo entre dois state_sync para todos
@@ -4968,6 +4971,17 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             fail("Arquivo grande demais: máximo 100 MB.");
             return;
         }
+        UploadQuota* quota = nullptr;
+        if (session->account_id != 0 && !session->info.is_app_owner) {
+            const int64_t qnow = NowEpochMs();
+            if (upload_quota_.size() > 10000) upload_quota_.clear();
+            quota = &upload_quota_[session->account_id];
+            if (qnow - quota->window_start_ms >= 24LL * 3600LL * 1000LL || qnow < quota->window_start_ms) *quota = UploadQuota{qnow, 0};
+            if (quota->bytes + size_bytes > kUploadQuotaBytesPerDay) {
+                fail("Você já mandou 3 GB de arquivos hoje. Espere algumas horas para mandar mais.");
+                return;
+            }
+        }
         // Cada pedido reserva espaço em disco por 5 min: sem teto, um cliente travava os envios de todo mundo
         if (CountPendingTransfersLocked(session->peer_id, true) >= kMaxPendingUploadsPerSession) {
             fail("Muitos envios em andamento. Espere os anteriores terminarem.");
@@ -5023,6 +5037,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         pt.thumb_hash = thumb_hash;
         pt.expires_ms = now_ms + 300000; // 5 minutos para começar o streaming
         pending_transfers_[token] = std::move(pt);
+        if (quota) quota->bytes += size_bytes;
 
         SendToClient(session, nlohmann::json{
             {"type", "file_upload_ready"},
