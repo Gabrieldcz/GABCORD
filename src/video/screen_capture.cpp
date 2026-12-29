@@ -1,4 +1,5 @@
 #include "video/screen_capture.hpp"
+#include "video/driver_thread_rescue.hpp"
 
 #include <windows.h>
 #include <algorithm>
@@ -72,6 +73,7 @@ std::vector<MonitorInfo> ScreenCapture::EnumerateMonitors() {
 }
 
 bool ScreenCapture::Init(int monitor_index) {
+    const DriverThreadRescue rescue; // o D3D novo cria as threads do driver em prioridade ociosa
     Shutdown();
     auto monitors = EnumerateMonitors();
     if (monitors.empty()) {

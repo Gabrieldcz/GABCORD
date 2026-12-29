@@ -5,6 +5,7 @@
 #include "client/link_watchdog.hpp"
 #include "client/cloud_poll_policy.hpp"
 #include "common/realtime_thread.hpp"
+#include "video/driver_thread_rescue.hpp"
 #include "video/video_load_guard.hpp"
 #include "client/media_cache.hpp"
 #include "common/app_paths.hpp"
@@ -157,6 +158,7 @@ void ClientCore::Initialize() {
 
 void ClientCore::StartVideoDecodeThread() {
     if (decode_running_.exchange(true)) return;
+    DriverThreadRescue::Prepare(); // a guardiã nasce agora, com a CPU folgada, e dorme até a primeira abertura
     decode_thread_ = std::thread(&ClientCore::VideoDecodeLoop, this);
 }
 

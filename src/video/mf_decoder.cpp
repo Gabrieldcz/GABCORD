@@ -1,4 +1,5 @@
 #include "video/mf_decoder.hpp"
+#include "video/driver_thread_rescue.hpp"
 #include "common/realtime_thread.hpp"
 
 #include <strmif.h>
@@ -72,6 +73,8 @@ bool MfVideoDecoder::Init(VideoCodec codec, uint32_t initial_width, uint32_t ini
     // etapa da abertura ficava esperando a vez, e a imagem chegava a demorar 6 s para aparecer. Abrir é
     // raro e curto: só aqui a thread passa na frente
     const ThreadPriorityScope opening(THREAD_PRIORITY_ABOVE_NORMAL);
+    // E o D3D do DXVA cria as threads do driver em prioridade ociosa, que a abertura espera: ver driver_thread_rescue.hpp
+    const DriverThreadRescue rescue;
     Shutdown();
     if (FAILED(MFStartup(MF_VERSION))) {
         last_error_ = "MFStartup falhou no decoder.";

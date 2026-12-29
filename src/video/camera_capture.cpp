@@ -1,4 +1,5 @@
 #include "video/camera_capture.hpp"
+#include "video/driver_thread_rescue.hpp"
 
 #include <windows.h>
 #include <mfapi.h>
@@ -222,6 +223,7 @@ std::vector<CameraDeviceInfo> CameraCapture::EnumerateDevices() {
 }
 
 bool CameraCapture::Open(const std::string& device_id, uint32_t want_w, uint32_t want_h, uint32_t want_fps) {
+    const DriverThreadRescue rescue; // abrir com a CPU cheia: ver driver_thread_rescue.hpp
     Close();
     last_error_.clear();
     open_id_ = device_id;

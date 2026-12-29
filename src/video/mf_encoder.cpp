@@ -1,4 +1,5 @@
 #include "video/mf_encoder.hpp"
+#include "video/driver_thread_rescue.hpp"
 
 #include <strmif.h>
 #include <codecapi.h>
@@ -80,6 +81,7 @@ bool MfVideoEncoder::IsHardwareEncoderAvailable(VideoCodec codec) {
 
 bool MfVideoEncoder::Init(VideoCodec codec, uint32_t width, uint32_t height, uint32_t fps,
                           uint32_t bitrate_kbps, ID3D11Device* d3d_device, bool allow_hardware) {
+    const DriverThreadRescue rescue; // abrir com a CPU cheia: ver driver_thread_rescue.hpp
     Shutdown();
     if (FAILED(MFStartup(MF_VERSION))) {
         last_error_ = "MFStartup falhou.";

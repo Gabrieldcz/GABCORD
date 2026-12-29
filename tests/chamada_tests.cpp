@@ -3,6 +3,7 @@
 
 #include "client/client_core.hpp"
 #include "server/velox_server.hpp"
+#include "video/driver_thread_rescue.hpp"
 
 #include <windows.h>
 #include <psapi.h>
@@ -135,7 +136,8 @@ void TestPrimeiraImagemComCpuCheia(Chamada& c) {
         std::printf("  [PULADO] não deu para capturar a tela neste PC\n");
         return;
     }
-    std::printf("  primeira transmissão com todos os núcleos ocupados: %s em %d ms\n", viu ? "imagem" : "nada", ms);
+    std::printf("  primeira transmissão com todos os núcleos ocupados: %s em %d ms (%u thread(s) do driver socorrida(s))\n",
+                viu ? "imagem" : "nada", ms, DriverThreadRescue::RescuedCount());
     HCHECK(viu && ms < 4000, "Com a CPU toda ocupada, a transmissão abre e quem assiste vê a imagem logo");
     c.bob.WatchStream(0);
     c.alice.StopScreenShare();

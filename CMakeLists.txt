@@ -222,6 +222,7 @@ add_library(velox_video STATIC
     src/video/mf_decoder.cpp
     src/video/video_transport.cpp
     src/video/camera_capture.cpp
+    src/video/driver_thread_rescue.cpp
 )
 target_include_directories(velox_video PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(velox_video PUBLIC
