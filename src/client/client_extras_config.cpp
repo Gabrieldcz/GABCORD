@@ -73,6 +73,9 @@ bool ExtrasConfig::Load(const std::string& path_in) {
             if (sb_hotkeys.size() >= 32) break;
         }
     }
+    join_sound_key = j.value("join_sound_key", std::string{}).substr(0, 96);
+    join_sound_guild = j.value("join_sound_guild", uint64_t{0});
+    join_sound_label = j.value("join_sound_label", std::string{}).substr(0, 64);
     return true;
 }
 
@@ -106,6 +109,9 @@ std::string ExtrasConfig::ToText() const {
         {"ptt_beep", ptt_beep},
         {"streamer_mode", streamer_mode},
         {"sb_hotkeys", hks},
+        {"join_sound_key", join_sound_key},
+        {"join_sound_guild", join_sound_guild},
+        {"join_sound_label", join_sound_label},
     };
     return j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
 }

@@ -295,6 +295,24 @@ void AppUI::RenderExtrasSettings() {
     changed |= ImGui::Checkbox("Modo partida", &e.match_mode);
     hint("Com um jogo aberto, as mensagens do chat chegam sem som e sem balão do Windows. Quem chamar você pra call continua aparecendo.");
 
+    section("SOM DE ENTRADA NA CALL");
+    if (e.join_sound_key.empty()) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_muted), "Nenhum");
+    } else {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.green), "%s", e.join_sound_label.c_str());
+        ImGui::SameLine(0.0f, S(12.0f));
+        if (ImGui::Button("Tirar##join_snd")) {
+            core_->UpdateExtras([](ExtrasConfig& x) {
+                x.join_sound_key.clear();
+                x.join_sound_label.clear();
+                x.join_sound_guild = 0;
+            });
+        }
+    }
+    hint("Toca para todos da call quando você entra num canal de voz. Para escolher: abra o soundboard na call, clique "
+         "direito num som e \"Usar como som de entrada\". Não toca se você entrar mutado.");
+
     section("STATUS");
     changed |= ImGui::Checkbox("Ficar \"Ausente\" sozinho quando eu sair do PC", &e.auto_away);
     if (e.auto_away) {

@@ -31,6 +31,11 @@ void ClientCore::ShutdownExtras() {
     }
 }
 
+std::string ClientCore::JoinSoundKey() const {
+    std::lock_guard<std::mutex> lk(extras_mtx_);
+    return extras_.join_sound_key;
+}
+
 ExtrasConfig ClientCore::ExtrasSnapshot() const {
     std::lock_guard<std::mutex> lk(extras_mtx_);
     return extras_;
@@ -225,13 +230,14 @@ void ClientCore::TickExtras(uint32_t now_ms) {
     }
 
     bool connected = false, authed = false;
-    uint64_t vch = 0;
+    uint64_t vch = 0, vguild = 0;
     PresenceStatus presence = PresenceStatus::Online;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         connected = conn_state_ == ConnectionState::Connected;
         authed = authenticated_;
         vch = active_voice_channel_id_;
+        vguild = active_voice_guild_id_;
         std::lock_guard<std::recursive_mutex> ck(config_mtx_);
         presence = config_.presence_status;
     }
@@ -287,6 +293,40 @@ void ClientCore::TickExtras(uint32_t now_ms) {
 
     // 6) Atalhos de som do soundboard
     TickSoundboardHotkeys(authed);
+
+    // 7) Som de entrada: mixado na sua voz como um som do soundboard (não passa pelo servidor)
+    if (JoinSoundTick(extras_join_sound_, connected ? vch : 0, now_ms,
+                      audio_.IsCallActive() && !audio_.IsMuted() && !audio_.IsDeafened())) {
+        std::string key;
+        uint64_t sgid = 0;
+        {
+            std::lock_guard<std::mutex> lk(extras_mtx_);
+            key = extras_.join_sound_key;
+            sgid = extras_.join_sound_guild;
+        }
+        // Som do grupo só toca nas calls daquele grupo; os padrão servem em qualquer uma
+        if (!key.empty() && (key.rfind("builtin:", 0) == 0 || sgid == vguild)) PlaySoundboard(vguild, key);
+    }
+}
+
+bool JoinSoundTick(JoinSoundState& st, uint64_t vc, uint32_t now_ms, bool call_ready) {
+    if (vc != st.last_vc) {
+        st.last_vc = vc;
+        const bool reconnect = vc != 0 && vc == st.played_vc && now_ms - st.played_ms < 60000u;
+        st.armed = vc != 0 && !reconnect;
+        st.joined_ms = now_ms;
+        st.due_ms = now_ms + 1200u;
+    }
+    if (!st.armed || static_cast<int32_t>(now_ms - st.due_ms) < 0) return false;
+    if (call_ready) {
+        st.armed = false;
+        st.played_vc = vc;
+        st.played_ms = now_ms;
+        return true;
+    }
+    if (now_ms - st.joined_ms > 8000u) st.armed = false; // mutado ou a voz não ficou pronta: deixa pra lá
+    else st.due_ms = now_ms + 300u;
+    return false;
 }
 
 // ============================================================================

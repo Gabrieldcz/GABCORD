@@ -2,6 +2,7 @@
 // e as mensagens novas do servidor). Rodam junto com a suíte toda ou sozinhos com --recursos-only.
 
 #include "audio/audio_dsp.hpp"
+#include "audio/soundboard.hpp"
 #include "client/chat_rows.hpp"
 #include "client/friend_list.hpp"
 #include "client/voice_note_cache.hpp"
@@ -1607,6 +1608,25 @@ void TestRev3ClienteServidor() {
                beto.LastReadId(cid) == last,
            "Rodada 3: Marcar como lido apaga a bolinha e o selo e guarda a última como lida");
     RCHECK(beto.MarkChannelsRead({cid}) == 0, "Rodada 3: marcar de novo não conta nada");
+
+    // Som de entrada de verdade: entrar no canal de voz toca o som escolhido (o soundboard entra em espera de 2,5 s)
+    uint64_t vch = 0;
+    for (const auto& ch : ana.GetSnapshotPtr()->guilds[0].channels) if (ch.type == ChannelType::Voice && vch == 0) vch = ch.id;
+    ana.Config().audio.master_output_volume = 0.0f;
+    ana.UpdateExtras([](ExtrasConfig& x) {
+        x.join_sound_key = BuiltinSounds()[0].id;
+        x.join_sound_label = BuiltinSounds()[0].name;
+        x.join_sound_guild = 0;
+    }, false);
+    ana.JoinVoiceChannel(gid, vch);
+    const bool entrou = until([&] {
+        ana.TickUi();
+        return ana.Audio().SoundboardCooldownRemainingMs() > 0;
+    }, 6000);
+    RCHECK(entrou || !ana.Audio().IsCallActive(), "Rodada 3: entrar na call toca o som de entrada escolhido");
+    if (!ana.Audio().IsCallActive()) std::printf("    (sem aparelho de áudio neste PC: som de entrada não conferido)\n");
+    ana.LeaveVoiceChannel();
+    ana.UpdateExtras([](ExtrasConfig& x) { x.join_sound_key.clear(); x.join_sound_label.clear(); }, false);
     ana.Shutdown();
     beto.Shutdown();
     srv.Stop();
@@ -1646,7 +1666,42 @@ void TestMaisJogos() {
     RCHECK(minusculo && unico && g.size() >= 35, "Jogo: lista com 35+ jogos, nomes em minúsculas e sem repetir");
 }
 
+void TestJoinSound() {
+    JoinSoundState st;
+    RCHECK(!JoinSoundTick(st, 0, 1000, true), "Som de entrada: fora da call não toca");
+    RCHECK(!JoinSoundTick(st, 7, 2000, true) && !JoinSoundTick(st, 7, 3100, true),
+           "Som de entrada: espera ~1,2 s depois de entrar (a voz ficar pronta)");
+    RCHECK(JoinSoundTick(st, 7, 3250, true) && !JoinSoundTick(st, 7, 3600, true), "Som de entrada: toca uma vez só");
+    // Caiu e voltou para o mesmo canal em menos de 1 min: reconexão não toca de novo
+    JoinSoundTick(st, 0, 20000, true);
+    JoinSoundTick(st, 7, 21000, true);
+    RCHECK(!JoinSoundTick(st, 7, 23000, true), "Som de entrada: voltar da queda para o mesmo canal não repete");
+    JoinSoundTick(st, 9, 30000, true);
+    RCHECK(JoinSoundTick(st, 9, 31300, true), "Som de entrada: trocar de canal toca de novo");
+    // Mutado (voz não pronta) por mais de 8 s: desiste em vez de tocar quando desmutar muito depois
+    JoinSoundState m;
+    JoinSoundTick(m, 5, 0, false);
+    bool tocou = false;
+    for (uint32_t t = 0; t <= 9000; t += 100) tocou |= JoinSoundTick(m, 5, t, false);
+    RCHECK(!tocou && !JoinSoundTick(m, 5, 9500, true), "Som de entrada: entrou mutado e desmutou bem depois, não toca");
+    JoinSoundState r;
+    JoinSoundTick(r, 5, 0, false);
+    RCHECK(!JoinSoundTick(r, 5, 1300, false) && JoinSoundTick(r, 5, 1700, true),
+           "Som de entrada: voz que demora um pouco a ficar pronta ainda toca");
+
+    const std::string path = "velox_test_entrada.json";
+    ExtrasConfig e;
+    e.join_sound_key = "builtin:airhorn";
+    e.join_sound_label = "Buzina";
+    e.join_sound_guild = 0;
+    ExtrasConfig l;
+    RCHECK(e.Save(path) && l.Load(path) && l.join_sound_key == "builtin:airhorn" && l.join_sound_label == "Buzina",
+           "Som de entrada: escolha fica salva no recursos.json");
+    std::remove(path.c_str());
+}
+
 void RunRev3Recursos() {
+    TestJoinSound();
     TestMaisJogos();
     TestYoutubeNoChat();
     TestRev3ClienteServidor();

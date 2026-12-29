@@ -42,6 +42,10 @@ struct ExtrasConfig {
 
     // Soundboard
     std::vector<SoundboardHotkey> sb_hotkeys;
+    // Som de entrada: toca sozinho (na call, para todos) quando você entra num canal de voz. Vazio = nenhum
+    std::string join_sound_key;     // "builtin:..." ou id do som do grupo
+    uint64_t join_sound_guild = 0;  // grupo do som (0 nos sons padrão, que servem em qualquer grupo)
+    std::string join_sound_label;
 
     // Modo streamer: esconde link de convite, e-mail e o texto das mensagens nos balões
     bool streamer_mode = false;

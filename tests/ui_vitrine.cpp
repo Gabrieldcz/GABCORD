@@ -1864,6 +1864,12 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         v.ui.viewing_voice_stage_ = true;
         if (q == 2) v.ui.sb_panel_open_ = true;
     }});
+    cs.push_back({"soundboard-menu", em_call, [](UiVitrine& v, int q) { // clique direito num som: som de entrada
+        v.ui.viewing_voice_stage_ = true;
+        if (q == 2) v.ui.sb_panel_open_ = true;
+        Mouse(918.0f, 360.0f);
+        if (q == 5 || q == 6) ImGui::GetIO().AddMouseButtonEvent(1, q == 5);
+    }});
     cs.push_back({"amigos", logado, [](UiVitrine& v, int) { v.ui.viewing_friends_ = true; }});
     cs.push_back({"amigos-muitos", logado, [](UiVitrine& v, int q) {
         v.ui.viewing_friends_ = true;

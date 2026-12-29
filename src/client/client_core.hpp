@@ -50,6 +50,19 @@ namespace velox {
 bool ReplyIsToSelf(const std::vector<ChatMessage>& channel_msgs, const ChatMessage& reply, uint64_t self_account_id,
                    uint32_t self_peer_id, const std::string& self_name);
 
+// Som de entrada: quando tocar depois de entrar num canal de voz. Espera ~1,2 s (a voz ficar pronta), tenta por até
+// 8 s e não repete se a pessoa caiu e voltou para o mesmo canal em menos de 1 min (reconexão não toca de novo)
+struct JoinSoundState {
+    uint64_t last_vc = 0;
+    bool armed = false;
+    uint32_t due_ms = 0;
+    uint32_t joined_ms = 0;
+    uint64_t played_vc = 0;
+    uint32_t played_ms = 0;
+};
+// true = toque agora (vc = canal de voz atual, 0 fora da call)
+bool JoinSoundTick(JoinSoundState& st, uint64_t vc, uint32_t now_ms, bool call_ready);
+
 enum class ConnectionState {
     Disconnected = 0,
     Connecting   = 1,
@@ -398,6 +411,7 @@ public:
 
     // ---- Recursos extras (client_core_extras.cpp) ----
     ExtrasConfig ExtrasSnapshot() const;
+    std::string JoinSoundKey() const; // sem copiar o resto das preferências (o painel do soundboard pede a cada quadro)
     // Muda as preferências extras; save_now = false só marca para salvar depois (FlushExtrasIfDirty)
     void UpdateExtras(const std::function<void(ExtrasConfig&)>& fn, bool save_now = true);
     void FlushExtrasIfDirty();
@@ -478,6 +492,7 @@ private:
     // Mensagens novas do servidor (call_invite, call_ping_result); true = tratou
     bool HandleExtrasMessage(const std::string& type, const nlohmann::json& msg);
     uint32_t extras_next_game_check_ms_ = 0;
+    JoinSoundState extras_join_sound_;
     std::future<std::string> extras_game_scan_;
     uint32_t extras_next_ping_ms_ = 0;
     uint32_t extras_next_idle_check_ms_ = 0;
