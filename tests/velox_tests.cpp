@@ -303,6 +303,7 @@ void TestServerLoopback() {
 
     const std::string tmp_state = "velox_test_state.json";
     std::remove(tmp_state.c_str());
+    std::remove((tmp_state + ".diario").c_str());
 
     VeloxServer server;
     server.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
@@ -491,6 +492,7 @@ void TestServerLoopback() {
 
     server.Stop();
     std::remove(tmp_state.c_str());
+    std::remove((tmp_state + ".diario").c_str());
 }
 
 void TestInviteLinksAndNatDiscovery() {
@@ -925,6 +927,7 @@ void TestUnlimitedStreamingFileTransfer() {
 
     const std::string tmp_state = (temp_dir / "gabcord_test_files_state.json").string();
     std::remove(tmp_state.c_str());
+    std::remove((tmp_state + ".diario").c_str());
 
     VeloxServer server;
     server.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
@@ -1101,6 +1104,7 @@ void TestUnlimitedStreamingFileTransfer() {
     std::error_code ec;
     std::filesystem::remove(src_path, ec);
     std::filesystem::remove(tmp_state, ec);
+    std::filesystem::remove(tmp_state + ".diario", ec);
 }
 
 void TestAutoResumeAndSavedServers() {
