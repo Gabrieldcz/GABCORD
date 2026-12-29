@@ -565,6 +565,10 @@ void to_json(nlohmann::json& j, const PeerInfo& p) {
     if (p.np_active) {
         j["np"] = nlohmann::json{{"title", p.np_title}, {"by", p.np_by}, {"paused", p.np_paused},
                                  {"volume", p.np_volume}, {"queue", p.np_queue}};
+        if (p.np_dur_s > 0) { // servidor antigo não manda; app antigo ignora
+            j["np"]["pos"] = p.np_pos_s;
+            j["np"]["dur"] = p.np_dur_s;
+        }
     }
 }
 
@@ -606,6 +610,7 @@ void from_json(const nlohmann::json& j, PeerInfo& p) {
     p.np_active = false;
     p.np_title.clear();
     p.np_by.clear();
+    p.np_pos_s = p.np_dur_s = 0;
     if (j.contains("np") && j["np"].is_object()) {
         const auto& n = j["np"];
         p.np_active = true;
@@ -615,6 +620,12 @@ void from_json(const nlohmann::json& j, PeerInfo& p) {
         p.np_paused = n.value("paused", false);
         p.np_volume = std::clamp(n.value("volume", 100), 0, 200);
         p.np_queue = std::clamp(n.value("queue", 0), 0, 999);
+        const auto num = [&](const char* k) {
+            return n.contains(k) && n[k].is_number() ? static_cast<uint32_t>(std::clamp(n[k].get<double>(), 0.0, 6.0 * 3600.0)) : 0u;
+        };
+        p.np_dur_s = num("dur");
+        p.np_pos_s = std::min(num("pos"), p.np_dur_s);
+        p.np_rx_ms = NowSteadyMs();
     }
 }
 

@@ -263,6 +263,7 @@ public:
         return n;
     }
     std::string Title() override { return title_; }
+    uint32_t DurationS() override { return static_cast<uint32_t>((total_frames_ + 47999u) / 48000u); }
     std::string ErrorText() override { return {}; }
     void Kill() override { killed_ = true; }
 
@@ -394,6 +395,8 @@ public:
         cookie_copy_ = tag + "_cookies.txt";
         title_file_ = tag + "_title.txt";
         ::unlink(title_file_.c_str());
+        dur_file_ = tag + "_dur.txt";
+        ::unlink(dur_file_.c_str());
         // O yt-dlp reescreve o arquivo de cookies no fim: ele recebe uma CÓPIA, o original nunca é tocado
         if (!CopyFileTo(cfg.cookies_path, cookie_copy_)) {
             err = "Não consegui ler o arquivo de cookies do YouTube no servidor.";
@@ -437,6 +440,7 @@ public:
             cfg.ytdlp_path,
             "--no-playlist", "--no-part", "--quiet", "--no-warnings", "--no-progress",
             "--no-simulate", "--print-to-file", "%(title)s", title_file_,
+            "--print-to-file", "%(duration)s", dur_file_,
             "--match-filters", filter,
             "-f", "bestaudio/best",
             "--socket-timeout", "15",
@@ -538,6 +542,23 @@ public:
         return title_;
     }
 
+    // Escrita pelo yt-dlp junto com o título ("212" ou "NA" quando o vídeo não informa)
+    uint32_t DurationS() override {
+        if (duration_s_ == 0 && !dur_file_.empty()) {
+            const int fd = ::open(dur_file_.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                char buf[32] = {};
+                const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+                ::close(fd);
+                if (n > 0 && std::memchr(buf, '\n', static_cast<size_t>(n)) != nullptr) {
+                    const double d = std::strtod(buf, nullptr);
+                    if (d >= 1.0 && d <= 6.0 * 3600.0) duration_s_ = static_cast<uint32_t>(std::lround(d));
+                }
+            }
+        }
+        return duration_s_;
+    }
+
     std::string ErrorText() override {
         DrainStderr();
         return stderr_.empty() ? std::string{} : FriendlyYtDlpError(stderr_);
@@ -563,6 +584,7 @@ public:
         if (err_fd_ >= 0) { DrainStderr(); ::close(err_fd_); err_fd_ = -1; }
         if (!cookie_copy_.empty()) { ::unlink(cookie_copy_.c_str()); cookie_copy_.clear(); }
         if (!title_file_.empty()) { Title(); ::unlink(title_file_.c_str()); title_file_.clear(); }
+        if (!dur_file_.empty()) { DurationS(); ::unlink(dur_file_.c_str()); dur_file_.clear(); }
     }
 
 private:
@@ -591,6 +613,8 @@ private:
     std::string title_;
     std::string cookie_copy_;
     std::string title_file_;
+    std::string dur_file_;
+    uint32_t duration_s_ = 0;
 };
 
 // Resolve links no YouTube em segundo plano (um por vez, prioridade baixa) e guarda o resultado (info.json).

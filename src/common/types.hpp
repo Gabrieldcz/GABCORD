@@ -265,6 +265,9 @@ struct PeerInfo {
     int np_queue = 0;
     std::string np_title;
     std::string np_by;
+    uint32_t np_pos_s = 0;  // segundos já tocados quando o servidor mandou (só com np_dur_s)
+    uint32_t np_dur_s = 0;  // duração da música (0 = servidor antigo ou ainda não sabe)
+    uint32_t np_rx_ms = 0;  // só no app: quando chegou (NowSteadyMs), para o card contar o tempo sozinho
 };
 
 // A sessão está num celular (Android ou iOS)

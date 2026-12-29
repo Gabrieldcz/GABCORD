@@ -504,6 +504,9 @@ struct UiVitrine {
             b.np_title = "Uma música com nome bem comprido para cortar";
             b.np_by = "Bia";
             b.np_queue = 3;
+            b.np_pos_s = 84;
+            b.np_dur_s = 212;
+            b.np_rx_ms = NowSteadyMs();
             core.peers_.push_back(b);
         }
         core.BumpStateVersion();
@@ -1798,6 +1801,7 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         v.NinguemFala();
     }, nullptr});
     cs.push_back({"chat-janela-pequena", em_call, nullptr, 840.0f, 560.0f});
+    cs.push_back({"gabbot-card", em_call, nullptr, 1320.0f, 1180.0f}); // janela alta: o card do GABBOT na lista da call
     cs.push_back({"chat-dica", logado, [](UiVitrine&, int) { Mouse(38.0f, 112.0f); }});
     cs.push_back({"call", em_call, [](UiVitrine& v, int) { v.ui.viewing_voice_stage_ = true; }});
     cs.push_back({"call-cameras", [](UiVitrine& v) {

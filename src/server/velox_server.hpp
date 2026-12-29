@@ -410,6 +410,8 @@ public:
         size_t queue = 0;
         const std::string& title;
         const std::string& by;
+        uint32_t pos = 0; // segundos já tocados
+        uint32_t dur = 0; // duração (0 = não sabe)
     };
 
 private:

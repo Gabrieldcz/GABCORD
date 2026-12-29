@@ -63,6 +63,13 @@ struct JoinSoundState {
 // true = toque agora (vc = canal de voz atual, 0 fora da call)
 bool JoinSoundTick(JoinSoundState& st, uint64_t vc, uint32_t now_ms, bool call_ready);
 
+// Card do GABBOT: segundos tocados agora, contados a partir do que o servidor mandou (pausado não anda)
+inline uint32_t BotCardPosition(const PeerInfo& bot, uint32_t now_ms) {
+    if (bot.np_dur_s == 0) return 0;
+    const uint32_t elapsed = bot.np_paused ? 0u : (now_ms - bot.np_rx_ms) / 1000u;
+    return std::min(bot.np_dur_s, bot.np_pos_s + elapsed);
+}
+
 enum class ConnectionState {
     Disconnected = 0,
     Connecting   = 1,

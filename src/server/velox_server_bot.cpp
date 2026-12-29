@@ -39,6 +39,7 @@ struct VeloxServer::MusicBot {
     std::string current_title;
     std::string current_by; // quem pediu a música atual (card "Tocando agora")
     uint32_t position_s = 0; // quanto já tocou da música atual
+    uint32_t duration_s = 0; // duração da atual (0 = o yt-dlp ainda não disse)
     bool paused = false;
     bool skip = false;
     bool stop = false;
@@ -68,6 +69,14 @@ static PeerInfo BuildBotPeerInfo(uint32_t peer_id, uint64_t gid, uint64_t vcid, 
 }
 
 // Card "Tocando agora" do app: título, quem pediu, pausa, volume e tamanho da fila (chamar com b.mtx travado)
+// "3:07" / "1:02:15"
+static std::string BotClock(uint32_t s) {
+    char b[24];
+    if (s >= 3600) std::snprintf(b, sizeof(b), "%u:%02u:%02u", s / 3600, (s / 60) % 60, s % 60);
+    else std::snprintf(b, sizeof(b), "%u:%02u", s / 60, s % 60);
+    return b;
+}
+
 static void FillBotNowPlaying(PeerInfo& p, const VeloxServer::MusicBotView& b) {
     p.np_active = b.has_current;
     if (!b.has_current) return;
@@ -76,6 +85,8 @@ static void FillBotNowPlaying(PeerInfo& p, const VeloxServer::MusicBotView& b) {
     p.np_paused = b.paused;
     p.np_volume = b.volume;
     p.np_queue = static_cast<int>(std::min<size_t>(b.queue, 999));
+    p.np_dur_s = b.dur;
+    p.np_pos_s = b.dur > 0 ? std::min(b.pos, b.dur) : 0;
 }
 
 void VeloxServer::SetMusicBotBackend(MusicBotBackend backend) {
@@ -96,7 +107,7 @@ void VeloxServer::AppendBotPeersLocked(std::vector<PeerInfo>& out) const {
         std::lock_guard<std::mutex> lk(b->mtx);
         if (b->stop) continue;
         out.push_back(BuildBotPeerInfo(b->peer_id, b->guild_id, b->voice_channel_id, b->speaking, b->current_title));
-        FillBotNowPlaying(out.back(), {b->has_current, b->paused, b->volume_pct, b->queue.size(), b->current_title, b->current_by});
+        FillBotNowPlaying(out.back(), {b->has_current, b->paused, b->volume_pct, b->queue.size(), b->current_title, b->current_by, b->position_s, b->duration_s});
     }
 }
 
@@ -150,7 +161,7 @@ void VeloxServer::BotBroadcastPeer(const std::shared_ptr<MusicBot>& bot) {
         std::lock_guard<std::mutex> blk(bot->mtx);
         if (bot->stop) return;
         p = BuildBotPeerInfo(bot->peer_id, bot->guild_id, bot->voice_channel_id, bot->speaking, bot->current_title);
-        FillBotNowPlaying(p, {bot->has_current, bot->paused, bot->volume_pct, bot->queue.size(), bot->current_title, bot->current_by});
+        FillBotNowPlaying(p, {bot->has_current, bot->paused, bot->volume_pct, bot->queue.size(), bot->current_title, bot->current_by, bot->position_s, bot->duration_s});
     }
     BroadcastPeerUpdateLocked(p);
 }
@@ -168,7 +179,7 @@ void VeloxServer::BroadcastBotPeerLocked(uint64_t gid) {
         std::lock_guard<std::mutex> lk(bot->mtx);
         if (bot->stop) return;
         p = BuildBotPeerInfo(bot->peer_id, bot->guild_id, bot->voice_channel_id, bot->speaking, bot->current_title);
-        FillBotNowPlaying(p, {bot->has_current, bot->paused, bot->volume_pct, bot->queue.size(), bot->current_title, bot->current_by});
+        FillBotNowPlaying(p, {bot->has_current, bot->paused, bot->volume_pct, bot->queue.size(), bot->current_title, bot->current_by, bot->position_s, bot->duration_s});
     }
     BroadcastPeerUpdateLocked(p);
 }
@@ -201,10 +212,9 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
         if (bot) {
             std::lock_guard<std::mutex> lk(bot->mtx);
             if (bot->has_current) {
-                const std::string ss = std::to_string(bot->position_s % 60);
                 txt = (bot->paused ? "Pausado: " : "Tocando: ") +
                       (bot->current_title.empty() ? std::string("(carregando...)") : bot->current_title) + "\nTempo: " +
-                      std::to_string(bot->position_s / 60) + (ss.size() < 2 ? ":0" : ":") + ss +
+                      BotClock(bot->position_s) + (bot->duration_s > 0 ? " de " + BotClock(bot->duration_s) : std::string{}) +
                       "   Pedido por " + bot->current_by + "   Volume: " + std::to_string(bot->volume_pct) + "%";
             }
         }
@@ -220,6 +230,7 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
             if (bot->has_current) {
                 txt = std::string(bot->paused ? "Pausado: " : "Tocando agora: ") +
                       (bot->current_title.empty() ? std::string("(carregando...)") : bot->current_title);
+                if (bot->duration_s > bot->position_s) txt += "  (faltam " + BotClock(bot->duration_s - bot->position_s) + ")";
             } else {
                 txt = "Nada tocando agora.";
             }
@@ -506,6 +517,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
             bot->current_title.clear();
             bot->current_by.clear();
             bot->paused = false;
+            bot->duration_s = 0;
         }
         idle_since = Clock::now();
         set_speaking(false);
@@ -535,6 +547,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
                 bot->current_title.clear();
                 bot->current_by = next.requested_by;
                 bot->position_s = 0;
+                bot->duration_s = 0;
                 bot->paused = false;
                 paused = false;
                 got_next = true;
@@ -633,6 +646,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
                 {
                     std::lock_guard<std::mutex> lk(bot->mtx);
                     bot->current_title = title;
+                    bot->duration_s = src->DurationS();
                 }
                 announced = true;
                 if (!cur.again) BotPostChat(bot, "Tocando agora: " + title + "  (pedido por " + cur.requested_by + ")");
@@ -697,8 +711,18 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
             }
             ++frames_sent;
             if (frames_sent % 50 == 0) {
-                std::lock_guard<std::mutex> lk(bot->mtx);
-                bot->position_s = static_cast<uint32_t>(frames_sent / 50);
+                bool dur_found = false;
+                {
+                    std::lock_guard<std::mutex> lk(bot->mtx);
+                    bot->position_s = static_cast<uint32_t>(frames_sent / 50);
+                    // A duração às vezes chega depois do título: o card ganha a barra de tempo quando ela aparecer
+                    // (um aviso só; depois o app conta o tempo sozinho, sem o servidor mandar nada a cada segundo)
+                    if (announced && bot->duration_s == 0 && frames_sent <= 50u * 30u) {
+                        bot->duration_s = src->DurationS();
+                        dur_found = bot->duration_s > 0;
+                    }
+                }
+                if (dur_found) BotBroadcastPeer(bot);
             }
             // Depois de 5 s tocando, resolve no YouTube SÓ a próxima da fila (quando chegar a vez, começa na hora).
             // Antes cada /play resolvia na hora: ~12 s de CPU por música, disputando com a atual, e tudo jogado fora

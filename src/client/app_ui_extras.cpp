@@ -157,6 +157,32 @@ void AppUI::RenderBotNowPlayingCard(const PeerInfo& bot, const ClientSnapshot& s
     std::string sub = bot.np_by.empty() ? std::string{} : ("pedido por " + bot.np_by);
     if (bot.np_queue > 0) sub += (sub.empty() ? "" : " · ") + std::to_string(bot.np_queue) + " na fila";
     if (!sub.empty()) ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_muted), "%s", TruncateToWidth(sub, inner).c_str());
+    // Barra de tempo: o servidor manda onde estava e a duração; daqui em diante o app conta sozinho
+    if (bot.np_dur_s > 0) {
+        const uint32_t pos = BotCardPosition(bot, NowSteadyMs());
+        const auto clock = [](uint32_t s) {
+            char b[24];
+            if (s >= 3600) std::snprintf(b, sizeof(b), "%u:%02u:%02u", s / 3600, (s / 60) % 60, s % 60);
+            else std::snprintf(b, sizeof(b), "%u:%02u", s / 60, s % 60);
+            return std::string(b);
+        };
+        const std::string lt = clock(pos), rt = clock(bot.np_dur_s);
+        const float lw = ImGui::CalcTextSize(lt.c_str()).x, rw = ImGui::CalcTextSize(rt.c_str()).x;
+        const float row_h = ImGui::GetTextLineHeight();
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddText(p0, pal.text_muted, lt.c_str());
+        dl->AddText(ImVec2(p0.x + inner - rw, p0.y), pal.text_muted, rt.c_str());
+        const float bx0 = p0.x + lw + S(8.0f), bx1 = p0.x + inner - rw - S(8.0f);
+        if (bx1 > bx0 + S(10.0f)) {
+            const float by = std::round(p0.y + row_h * 0.5f);
+            const float frac = std::clamp(static_cast<float>(pos) / static_cast<float>(bot.np_dur_s), 0.0f, 1.0f);
+            dl->AddRectFilled(ImVec2(bx0, by - S(2.0f)), ImVec2(bx1, by + S(2.0f)), pal.border_elev, S(2.0f));
+            dl->AddRectFilled(ImVec2(bx0, by - S(2.0f)), ImVec2(bx0 + (bx1 - bx0) * frac, by + S(2.0f)),
+                              bot.np_paused ? pal.amber : pal.green, S(2.0f));
+        }
+        ImGui::Dummy(ImVec2(inner, row_h));
+    }
     if (font_small_) ImGui::PopFont();
 
     ImGui::BeginDisabled(!can_ctl);

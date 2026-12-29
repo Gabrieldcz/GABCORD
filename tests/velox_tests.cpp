@@ -5494,10 +5494,13 @@ void TestMusicBotServer() {
     say(a, "/play segunda musica");
     CHECK(a.WaitBotChat("Adicionado à fila (#1)", 3000), "Bot: /play com música tocando entra na fila");
     say(a, "/fila");
-    CHECK(a.WaitBotChat("segunda musica", 3000), "Bot: /fila mostra a música esperando");
+    std::string fila0;
+    CHECK(a.WaitBotChat("segunda musica", 3000, &fila0), "Bot: /fila mostra a música esperando");
+    CHECK(fila0.find("(faltam 0:") != std::string::npos, "Bot: /fila mostra quanto falta da música atual");
     std::string np;
     say(c, "/tocando");
     CHECK(a.WaitBotChat("Tempo: 0:0", 3000, &np) && np.find("Tempo: 0:00") == std::string::npos &&
+              np.find(" de 0:30") != std::string::npos &&
               np.find("Seno de teste 440 Hz") != std::string::npos && np.find("Pedido por Ana") != std::string::npos,
           "Bot: /tocando mostra a música, o tempo e quem pediu (de qualquer canal)");
     say(a, "/play terceira musica");
@@ -6293,9 +6296,9 @@ void TestRecursosServidor() {
     const uint32_t bot_id = BotPeerIdForGuild(gid);
     const bool np = b.WaitFor(peer_upd(bot_id, [](const nlohmann::json& p) {
         return p.contains("np") && p["np"].value("title", std::string{}) == "Seno de teste 440 Hz" &&
-               p["np"].value("by", std::string{}) == "Ana";
+               p["np"].value("by", std::string{}) == "Ana" && p["np"].value("dur", 0) == 30;
     }), 8000);
-    CHECK(np, "Recursos: card do GABBOT recebe o título e quem pediu");
+    CHECK(np, "Recursos: card do GABBOT recebe o título, quem pediu e a duração (barra de tempo)");
     a.tcp.SendJsonFrame({{"type", "bot_control"}, {"guild_id", gid}, {"action", "pause"}});
     const bool paused = b.WaitFor(peer_upd(bot_id, [](const nlohmann::json& p) {
         return p.contains("np") && p["np"].value("paused", false); }), 3000);

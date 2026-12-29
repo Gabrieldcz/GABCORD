@@ -66,6 +66,7 @@ public:
     // Devolve quantos quadros leu (0 = nada ainda) ou -1 quando a música acabou / falhou.
     virtual int ReadAvailable(int16_t* out_stereo, int max_frames) = 0;
     virtual std::string Title() = 0;      // "" enquanto ainda não souber
+    virtual uint32_t DurationS() { return 0; } // duração em segundos (0 = ainda não sabe)
     virtual std::string ErrorText() = 0;  // motivo amigável se acabou sem tocar nada
     virtual void Kill() = 0;              // mata processos / libera recursos (idempotente)
 };

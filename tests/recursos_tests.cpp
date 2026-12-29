@@ -1700,7 +1700,33 @@ void TestJoinSound() {
     std::remove(path.c_str());
 }
 
+void TestBotTempo() {
+    PeerInfo b;
+    b.np_active = true;
+    b.np_title = "lofi";
+    b.np_pos_s = 30;
+    b.np_dur_s = 200;
+    nlohmann::json j = b;
+    PeerInfo r = j.get<PeerInfo>();
+    RCHECK(j["np"].value("dur", 0) == 200 && r.np_dur_s == 200 && r.np_pos_s == 30 && r.np_rx_ms != 0,
+           "GABBOT tempo: posição e duração vão e voltam no peer do bot");
+    PeerInfo velho; // servidor 1.9.1: sem "pos" e "dur"
+    velho.np_active = true;
+    nlohmann::json jv = velho;
+    RCHECK(!jv["np"].contains("dur") && jv.get<PeerInfo>().np_dur_s == 0, "GABBOT tempo: servidor antigo não manda e o card fica sem barra");
+    nlohmann::json lixo = j;
+    lixo["np"]["pos"] = 999999;
+    lixo["np"]["dur"] = "x";
+    RCHECK(lixo.get<PeerInfo>().np_dur_s == 0 && lixo.get<PeerInfo>().np_pos_s == 0, "GABBOT tempo: valor estranho é ignorado");
+    r.np_rx_ms = 1000;
+    RCHECK(BotCardPosition(r, 1000) == 30 && BotCardPosition(r, 11500) == 40 && BotCardPosition(r, 1000 + 999000) == 200,
+           "GABBOT tempo: o app conta o tempo sozinho e para no fim da música");
+    r.np_paused = true;
+    RCHECK(BotCardPosition(r, 61000) == 30, "GABBOT tempo: pausado não anda");
+}
+
 void RunRev3Recursos() {
+    TestBotTempo();
     TestJoinSound();
     TestMaisJogos();
     TestYoutubeNoChat();
