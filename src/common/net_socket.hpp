@@ -24,7 +24,12 @@ inline constexpr int SOCKET_ERROR = -1;
 #include <vector>
 #include <nlohmann/json.hpp>
 
+#include "common/protocol.hpp"
+
 namespace velox {
+
+// true se o JSON (texto) passa de max_depth níveis de [ ] e { } fora de strings
+bool JsonNestingTooDeep(const std::string& text, int max_depth);
 
 class TlsSession;
 class TlsServerIdentity;
@@ -98,8 +103,12 @@ public:
     int PeekMagic(uint32_t& out_magic, int timeout_ms = 150);
 
     bool SendJsonFrame(const nlohmann::json& j);
-    // Retorna 1 quando recebeu um quadro, 0 no timeout, -1 em erro/desconexão
-    int RecvJsonFrame(nlohmann::json& out, int timeout_ms = 100);
+    // Retorna 1 quando recebeu um quadro, 0 no timeout, -1 em erro/desconexão.
+    // max_bytes: maior quadro aceito (o servidor usa um teto pequeno antes do login). frame_deadline_ms > 0: o quadro
+    // inteiro, do cabeçalho ao último byte, precisa chegar nesse prazo (quem manda 1 byte a cada 4 s não segura a
+    // conexão para sempre). JSON aninhado demais é recusado antes de virar objeto.
+    int RecvJsonFrame(nlohmann::json& out, int timeout_ms = 100, uint32_t max_bytes = kMaxTcpFrameBytes,
+                      int frame_deadline_ms = 0);
 
     // TLS 1.2 sobre o socket já conectado. pin_hex vazio = criptografa sem fixar a chave do servidor.
     bool StartTlsClient(const std::string& pin_hex, int timeout_ms = 8000, std::string* out_error = nullptr);
