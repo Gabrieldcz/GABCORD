@@ -1075,7 +1075,8 @@ bool SupabaseSendPresenceHeartbeat(const AuthServerConfig& cfg,
 SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
                                            const std::string& access_token,
                                            const std::string& self_uuid,
-                                           SupabaseFriendsCache* cache) {
+                                           SupabaseFriendsCache* cache,
+                                           const SupabaseFriendsWant* want) {
     SupabaseFriendsResult res{};
     if (access_token.empty() || self_uuid.empty()) return res;
 
@@ -1095,7 +1096,7 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
         struct Edge { std::string other_uuid; std::string status; bool incoming; };
         std::vector<Edge> edges;
         std::vector<std::string> ids;
-        std::string all_list, friends_list;
+        std::string all_list;
         for (const auto& r : rows) {
             std::string req_id = r.value("requester_id", std::string{});
             std::string add_id = r.value("addressee_id", std::string{});
@@ -1104,10 +1105,6 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
             if (other.empty()) continue;
             if (!all_list.empty()) all_list += ",";
             all_list += other;
-            if (st == "accepted") {
-                if (!friends_list.empty()) friends_list += ",";
-                friends_list += other;
-            }
             ids.push_back(other);
             edges.push_back(Edge{other, st, add_id == self_uuid});
         }
@@ -1121,13 +1118,29 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
         SupabaseFriendsCache& store = cache ? *cache : local;
         std::sort(ids.begin(), ids.end());
         std::unordered_set<std::string> online;
+        const uint32_t max_age = (!want || want->profiles) ? SupabaseFriendsCache::kProfilesMaxAgeMs
+                                                          : SupabaseFriendsCache::kProfilesIdleMaxAgeMs;
         const bool fresh = store.valid && store.self_uuid == self_uuid && store.ids == ids &&
-                           (NowSteadyMs() - store.fetched_ms) < SupabaseFriendsCache::kProfilesMaxAgeMs;
-        if (fresh) {
+                           (NowSteadyMs() - store.fetched_ms) < max_age;
+        if (fresh && want && !want->online) {
+            // Ninguém está vendo quem está online: fica o que já sabia, sem perguntar
+            online = store.online;
+        } else if (fresh) {
+            // Amigo conectado no servidor já aparece online por lá; só pergunta pelos outros
+            std::string ask;
+            for (const auto& e : edges) {
+                if (e.status != "accepted") continue;
+                if (want && want->live_accounts.count(UuidToAccountId(e.other_uuid))) {
+                    online.insert(e.other_uuid);
+                    continue;
+                }
+                if (!ask.empty()) ask += ",";
+                ask += e.other_uuid;
+            }
             // Só quem deu sinal nos últimos 100 s volta na resposta; amigo offline não custa nada
-            if (!friends_list.empty()) {
+            if (!ask.empty()) {
                 SbHttpResp ohr = SupabaseHttp(cfg, "GET",
-                                              "/rest/v1/profiles?id=in.(" + UrlEnc(friends_list) +
+                                              "/rest/v1/profiles?id=in.(" + UrlEnc(ask) +
                                                   ")&last_seen_at=gte." + UrlEnc(Iso8601Utc(CloudNow() - kFriendOnlineSeconds)) +
                                                   "&select=id",
                                               "", access_token);
@@ -1137,6 +1150,7 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
                 }
                 for (const auto& p : nlohmann::json::parse(ohr.body)) online.insert(p.value("id", std::string{}));
             }
+            store.online = online;
         } else {
             SbHttpResp phr = SupabaseHttp(cfg, "GET",
                                           "/rest/v1/profiles?id=in.(" + UrlEnc(all_list) +
@@ -1163,12 +1177,16 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
                 fe.avatar_hash = p.value("avatar_hash", std::string{});
                 fe.banner_hash = p.value("banner_hash", std::string{});
                 fe.is_app_owner = p.value("is_app_owner", false);
-                if (IsIsoTimestampRecent(p.value("last_seen_at", std::string{}), kFriendOnlineSeconds)) online.insert(pid);
+                if (IsIsoTimestampRecent(p.value("last_seen_at", std::string{}), kFriendOnlineSeconds) ||
+                    (want && want->live_accounts.count(fe.account_id))) {
+                    online.insert(pid);
+                }
                 store.profiles.emplace(pid, std::move(fe));
             }
             store.self_uuid = self_uuid;
             store.ids = std::move(ids);
             store.fetched_ms = NowSteadyMs();
+            store.online = online;
             store.valid = true;
         }
 
@@ -1208,7 +1226,8 @@ bool SupabaseSendFriendRequest(const AuthServerConfig& cfg,
                                const std::string& access_token,
                                const std::string& self_uuid,
                                const std::string& handle_or_email,
-                               std::string& out_message) {
+                               std::string& out_message,
+                               std::string* out_target_uuid) {
     out_message.clear();
     std::string norm_email = NormalizeEmail(handle_or_email);
     std::string norm_handle = NormalizeHandle(handle_or_email);
@@ -1248,6 +1267,7 @@ bool SupabaseSendFriendRequest(const AuthServerConfig& cfg,
         out_message = "Você não pode adicionar a si mesmo.";
         return false;
     }
+    if (out_target_uuid) *out_target_uuid = target_uuid;
 
     // Verifica se a pessoa já nos mandou um pedido pendente -> aceita sozinho!
     SbHttpResp rev = SupabaseHttp(cfg, "GET",

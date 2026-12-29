@@ -165,6 +165,9 @@ private:
         PeerInfo info{};
         uint32_t watching_streamer_id = 0;
         bool camera_view = false;        // está com a tela da call aberta: recebe as câmeras do canal de voz
+        bool stream_video_paused = false; // assiste uma transmissão sem vê-la (janela escondida): só o som chega
+        uint32_t friend_ping_window_ms = 0; // avisos de amizade mudada: no máximo 10 por minuto por sessão
+        uint32_t friend_ping_count = 0;
         uint32_t camera_viewers_sent = 0; // último número de quem vê a câmera avisado a esta sessão
         std::unordered_set<uint64_t> member_guilds;
         std::atomic<bool> alive{true};
@@ -258,6 +261,7 @@ private:
         bool deafened = false;
         bool camera_on = false;
         bool camera_view = false;
+        bool stream_video_paused = false;
         uint32_t last_pli_ms[2] = {0, 0}; // último pedido de quadro-chave repassado a ela (0 = tela, 1 = câmera)
         uint32_t last_udp_ms = 0; // último pacote UDP recebido desta pessoa (os apps mandam um ping por segundo)
     };

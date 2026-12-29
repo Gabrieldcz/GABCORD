@@ -205,6 +205,63 @@ void TestVoltarParaAJanela(Chamada& c) {
     c.alice.StopScreenShare();
 }
 
+// Bob assiste a tela da Alice e esconde a janela: o servidor para de repassar o vídeo e a Alice para de codificar.
+// Ao voltar, a imagem reaparece logo
+void TestTransmissaoEscondida(Chamada& c) {
+    StreamSettings s;
+    s.preset = ResolutionPreset::HD_720p;
+    s.fps = 30;
+    s.local_preview = false;
+    s.capture_system_audio = false;
+    if (!c.alice.StartScreenShare(s)) {
+        std::printf("  [PULADO] não deu para capturar a tela neste PC\n");
+        return;
+    }
+    c.bob.SetWindowVisible(true);
+    c.bob.SetStreamVideoVisible(true);
+    Espera([&] {
+        for (const auto& p : c.bob.GetSnapshotPtr()->peers) {
+            if (p.id == c.alice_id && p.streaming) return true;
+        }
+        return false;
+    }, 3000);
+    c.bob.WatchStream(c.alice_id);
+    DecodedNv12Frame f;
+    const bool abriu = Espera([&] { return c.bob.ConsumeLatestVideoFrame(f); }, 6000);
+    HCHECK(abriu, "Transmissão escondida: Bob vê a tela da Alice");
+    if (!abriu) {
+        c.bob.WatchStream(0);
+        c.alice.StopScreenShare();
+        return;
+    }
+    auto pacotes_em = [&](int ms) {
+        const uint64_t a = c.srv.GetStats().udp_video_packets_relayed;
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        return c.srv.GetStats().udp_video_packets_relayed - a;
+    };
+    const uint64_t vendo = pacotes_em(1500);
+    c.bob.SetWindowVisible(false);
+    c.bob.SetStreamVideoVisible(false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    const uint64_t escondida = pacotes_em(2000);
+    const float fps_escondida = c.alice.GetVideoTelemetry().encode_fps;
+    const auto t0 = std::chrono::steady_clock::now();
+    c.bob.SetWindowVisible(true);
+    c.bob.SetStreamVideoVisible(true);
+    while (c.bob.ConsumeLatestVideoFrame(f)) {}
+    const bool voltou = Espera([&] { return c.bob.ConsumeLatestVideoFrame(f); }, 3000);
+    const int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    std::printf("  transmissão escondida: %llu pacotes de vídeo em 1,5 s vendo, %llu em 2 s escondida (Alice a %.1f fps), "
+                "imagem de volta em %d ms\n",
+                static_cast<unsigned long long>(vendo), static_cast<unsigned long long>(escondida), fps_escondida, ms);
+    HCHECK(vendo > 0 && escondida == 0 && fps_escondida < 0.5f,
+           "Transmissão escondida: o servidor não repassa o vídeo e quem transmite para de codificar");
+    HCHECK(voltou && ms < 800, "Transmissão escondida: ao voltar, a imagem aparece em menos de 0,8 s");
+    c.bob.WatchStream(0);
+    c.alice.StopScreenShare();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+}
+
 // Compartilhar e parar muitas vezes com alguém assistindo: nada pode sobrar nos dois lados
 void TestCompartilharMuitasVezes(Chamada& c) {
     const char* pedido = std::getenv("GABCORD_CICLOS"); // rodada longa à mão; na suíte são poucos
@@ -277,6 +334,7 @@ int RunChamadaTests() {
         if (c.ok) TestPrimeiraImagemComCpuCheia(c);
         if (c.ok) TestVoltarParaAJanela(c);
         c.alice.StopScreenShare();
+        if (c.ok) TestTransmissaoEscondida(c);
         TestCompartilharMuitasVezes(c);
     }
     return g_chamada_failures;

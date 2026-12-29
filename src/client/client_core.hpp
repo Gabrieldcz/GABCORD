@@ -308,6 +308,8 @@ public:
     bool StartScreenShare(const StreamSettings& settings, std::string* why = nullptr);
     // Conexão pelo retransmissor da nuvem: a transmissão sai limitada a 60 FPS e 3,8 Mbps
     bool IsRelayConnection() const { return relay_mode_.load(std::memory_order_relaxed); }
+    // Testes: o servidor local conta como o servidor oficial (onde os amigos veem quem está conectado)
+    static void TreatServerAsOfficialForTests(bool on);
     void StopScreenShare();
     // Troca qualidade, monitor ou som com a transmissão no ar, sem tirar quem está assistindo
     bool ChangeScreenShare(const StreamSettings& settings);
@@ -551,6 +553,8 @@ private:
     void SwapProfileMedia(const std::string& from_uuid, const std::string& to_uuid);
     void RefreshCloudFriendsAsync();
     void RecheckCloudFriendsPace();
+    void PingFriendChange(const std::string& other_uuid); // avisa a outra pessoa pelo servidor
+    void SyncStreamVideoPause(); // conta ao servidor se a transmissão que assisto está à vista
     // Último perfil que a nuvem confirmou; salvar sem mudar nada não gera pedido
     struct CloudProfileSent {
         bool valid = false;
@@ -711,6 +715,9 @@ private:
     std::atomic<bool> cloud_friends_poll_now_{false};
     std::atomic<bool> cloud_friends_recheck_{false};   // o ritmo mudou: refaz a conta do próximo prazo
     std::atomic<bool> friends_view_open_{false};
+    std::atomic<bool> server_friend_events_{false}; // o servidor avisa de amizade mudada (welcome.friend_events)
+    std::atomic<bool> on_official_server_{false};   // conexão atual é no servidor oficial, onde estão os amigos
+    std::atomic<uint32_t> friends_event_ms_{0};      // aviso de amizade mudada ainda não conferido (0 = nenhum)
     std::atomic<uint32_t> cloud_profile_dirty_ms_{0}; // hora da última edição do perfil ainda não gravada na nuvem
     std::mutex cloud_friends_wake_mtx_;            // a thread de amigos dorme até o próximo prazo
     std::condition_variable cloud_friends_wake_cv_;
@@ -820,7 +827,10 @@ private:
     std::atomic<bool> local_preview_enabled_{false};
     std::atomic<bool> window_visible_{true};
     std::atomic<bool> stream_video_visible_{true};
-    std::atomic<uint32_t> remote_stream_viewers_{0};
+    std::atomic<uint32_t> remote_stream_viewers_{0};       // todos que assistem a minha transmissão (o som vai para todos)
+    std::atomic<uint32_t> remote_stream_video_viewers_{0}; // quem está vendo a imagem (servidor antigo: igual ao de cima)
+    std::atomic<bool> server_stream_pause_{false};         // o servidor entende stream_video (welcome.stream_video_pause)
+    std::atomic<bool> stream_video_paused_sent_{false};    // o servidor sabe que escondi a transmissão
     std::atomic<bool> force_keyframe_{false};
     std::atomic<bool> fallback_h264_requested_{false};
     std::atomic<uint32_t> pli_rx_count_{0};

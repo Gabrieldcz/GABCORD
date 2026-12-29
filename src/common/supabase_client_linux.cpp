@@ -198,7 +198,9 @@ bool SupabaseFetchOwnProfile(const AuthServerConfig& cfg,
                              SupabaseAuthResult& inout_auth) {
     if (access_token.empty() || inout_auth.user_uuid.empty()) return false;
     SbCurlResp hr = SupabaseGetCurl(cfg,
-                                    "/rest/v1/profiles?id=eq." + UrlEncSb(inout_auth.user_uuid) + "&select=*",
+                                    // Só as colunas lidas abaixo, como no Windows: select=* trazia o perfil inteiro
+                                    "/rest/v1/profiles?id=eq." + UrlEncSb(inout_auth.user_uuid) +
+                                        "&select=handle,display_name,accent_color,banner_color,custom_status,bio,is_app_owner",
                                     access_token);
     if (!hr.ok || hr.status != 200) return false;
     try {

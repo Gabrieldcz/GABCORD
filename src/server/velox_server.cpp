@@ -49,7 +49,7 @@ double ControlMessageCost(const std::string& type) {
         return 1.0;
     }
     if (type == "file_upload_init" || type == "file_download_init" || type == "friend_request" ||
-        type == "friend_respond" || type == "friend_remove") {
+        type == "friend_respond" || type == "friend_remove" || type == "friend_ping") {
         return 2.0;
     }
     if (type == "create_guild" || type == "join_guild" || type == "delete_guild" || type == "create_channel" ||
@@ -78,7 +78,7 @@ std::string ClientReqId(const nlohmann::json& msg) {
 bool IsCallControlMessage(const std::string& type) {
     return type == "voice_state" || type == "set_presence" || type == "join_voice" || type == "leave_voice" ||
            type == "start_stream" || type == "stop_stream" || type == "watch_stream" || type == "request_keyframe" ||
-           type == "stream_codec_fallback" || type == "camera_state" || type == "camera_view";
+           type == "stream_codec_fallback" || type == "camera_state" || type == "camera_view" || type == "stream_video";
 }
 constexpr double kCallBucketMax = 240.0;
 constexpr double kCallBucketPerSec = 40.0;
@@ -856,7 +856,8 @@ void VeloxServer::CompleteAuthenticatedLoginLocked(const std::shared_ptr<ClientS
         {"server_name", server_name_},
         {"account", ap},
         {"guilds", VisibleGuildsForLocked(*session)},
-        {"peers", SnapshotPeersLocked()}
+        {"peers", SnapshotPeersLocked()},
+        {"stream_video_pause", true}
     });
     SendUpdateOfferLocked(session);
 
@@ -1439,6 +1440,7 @@ void VeloxServer::SyncSfuRoutesLocked() {
         r.deafened = (s->info.deafened || s->info.server_deafened);
         r.camera_on = s->info.camera_on;
         r.camera_view = s->camera_view;
+        r.stream_video_paused = s->stream_video_paused;
         // Preserva o endpoint UDP ativo já aprendido da tabela de roteamento atual
         for (const auto& prev : sfu_routes_) {
             if (prev.peer_id == r.peer_id) {
@@ -3945,7 +3947,9 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
         {"udp_port", udp_port_},
         {"server_name", server_name_},
         {"guilds", VisibleGuildsForLocked(*session)},
-        {"peers", SnapshotPeersLocked()}
+        {"peers", SnapshotPeersLocked()},
+        {"friend_events", true}, // avisa na hora de amizade mudada (friend_ping): o app consulta menos o Supabase
+        {"stream_video_pause", true} // entende stream_video: não manda o vídeo de transmissão a quem a escondeu
     };
     SendToClient(session, welcome);
     SendUpdateOfferLocked(session);
@@ -4230,6 +4234,25 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
 
         BroadcastPeerUpdateLocked(session->info);
         MirrorProfileToAccountSessionsLocked(session);
+        return;
+    }
+
+    // Amizade mudou no Supabase (pedido, aceite, remoção): avisa a outra pessoa, se estiver conectada, para ela
+    // conferir na hora em vez de esperar a próxima consulta. Não diz a quem pediu se havia alguém para avisar
+    if (type == "friend_ping") {
+        if (!session->authenticated || session->account_id == 0) return;
+        const auto it = msg.find("account_id");
+        if (it == msg.end() || !it->is_number_unsigned() || it->get<uint64_t>() == session->account_id) return;
+        // Cada aviso faz a outra pessoa consultar o Supabase: sem teto, alguém podia gastar a cota dela de propósito
+        const uint32_t now_ms = NowSteadyMs();
+        if (session->friend_ping_window_ms == 0 || now_ms - session->friend_ping_window_ms >= 60000u) {
+            session->friend_ping_window_ms = std::max(1u, now_ms);
+            session->friend_ping_count = 0;
+        }
+        if (++session->friend_ping_count > 10) return;
+        for (const auto& s : AccountSessionsLocked(it->get<uint64_t>())) {
+            if (s->authenticated) SendToClient(s, nlohmann::json{{"type", "friends_changed"}});
+        }
         return;
     }
 
@@ -5518,6 +5541,25 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
         return;
     }
 
+    // Quem assiste escondeu ou voltou a mostrar a transmissão. Na volta o servidor pede o quadro-chave depois de
+    // liberar o vídeo, para ele não chegar antes e ser jogado fora
+    if (type == "stream_video") {
+        const auto it = msg.find("enabled");
+        if (it == msg.end() || !it->is_boolean()) return;
+        const bool paused = !it->get<bool>();
+        if (session->stream_video_paused == paused) return;
+        session->stream_video_paused = paused;
+        SyncSfuRoutesLocked();
+        const uint32_t sid = session->watching_streamer_id;
+        if (sid == 0) return;
+        NotifyStreamerViewerCountLocked(sid);
+        auto sit = sessions_.find(sid);
+        if (!paused && sit != sessions_.end() && sit->second->alive.load() && sit->second->info.streaming) {
+            SendToClient(sit->second, nlohmann::json{{"type", "keyframe_requested"}, {"requester_id", session->peer_id}});
+        }
+        return;
+    }
+
     if (type == "stop_stream") {
         if (!session->info.streaming) return;
         session->info.streaming = false;
@@ -5615,15 +5657,19 @@ void VeloxServer::NotifyStreamerViewerCountLocked(uint32_t streamer_id) {
     if (streamer_id == 0) return;
     auto sit = sessions_.find(streamer_id);
     if (sit == sessions_.end() || !sit->second->alive.load() || !sit->second->info.streaming) return;
-    uint32_t count = 0;
+    uint32_t count = 0, video_count = 0;
     for (const auto& [pid, peer] : sessions_) {
         if (pid != streamer_id && peer->alive.load() && peer->watching_streamer_id == streamer_id) {
             ++count;
+            if (!peer->stream_video_paused) ++video_count;
         }
     }
+    // count: todos que assistem (o som vai para todos); video_count: quem está vendo a imagem. O app novo só
+    // codifica e divide a banda entre estes; o antigo continua usando count
     SendToClient(sit->second, nlohmann::json{
         {"type", "stream_viewers"},
-        {"count", count}
+        {"count", count},
+        {"video_count", video_count}
     });
 }
 
@@ -5793,8 +5839,9 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
                         // Pedido de quadro-chave da câmera: só entre quem está no mesmo canal de voz e com a câmera ligada
                         if (cam && (!r.camera_on || r.voice_channel_id == 0 ||
                                     r.voice_channel_id != sender->voice_channel_id)) break;
-                        // Da tela: só quem está assistindo essa transmissão
-                        if (!cam && (!r.streaming || sender->watching_streamer_id != r.peer_id)) break;
+                        // Da tela: só quem está assistindo essa transmissão (e vendo: com ela escondida não recebe vídeo)
+                        if (!cam && (!r.streaming || sender->watching_streamer_id != r.peer_id ||
+                                     sender->stream_video_paused)) break;
                         // Perda na rede faz todos pedirem juntos, e um quadro-chave (enorme) já serve a todos: só o
                         // primeiro pedido passa; quem continuar sem imagem pede de novo
                         if (sender->last_udp_ms - r.last_pli_ms[cam ? 1 : 0] < kPliMinGapMs) break;
@@ -5889,7 +5936,10 @@ void VeloxServer::HandleSfuDatagram(uint8_t* buf, size_t n, const Endpoint& from
                 if (!sender->streaming) return;
                 for (const auto& peer : sfu_routes_) {
                     if (peer.peer_id == hdr.sender_id || !CanReceiveMedia(peer, now_ms)) continue;
-                    if (peer.watching_streamer_id == hdr.sender_id) targets.emplace_back(peer.udp_ep, peer.cipher);
+                    // Quem escondeu a transmissão continua com o som dela, mas não recebe o vídeo (o mais caro da VM)
+                    if (peer.watching_streamer_id == hdr.sender_id && !peer.stream_video_paused) {
+                        targets.emplace_back(peer.udp_ep, peer.cipher);
+                    }
                 }
             }
         }

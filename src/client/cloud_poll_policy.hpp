@@ -14,12 +14,31 @@ inline uint32_t PresenceHeartbeatDelayMs(bool last_ok) {
     return last_ok ? 70000u : 15000u;
 }
 
+// O sinal só serve para quem não me vê pelo servidor do GABCORD. Conectado nele, apareço na lista de quem está lá
+// para todo amigo que também está (a 1.9.1 já preferia essa lista à do Supabase). Fora dele (queda, servidor
+// reiniciando) o sinal volta na hora. Com o sinal parado a thread acorda de 30 em 30 s para notar a queda.
+inline bool PresenceHeartbeatNeeded(bool invisible, bool server_live) { return !invisible && !server_live; }
+constexpr uint32_t kServerLiveRecheckMs = 30000;
+
 // Lista de amigos e pedidos. Só a aba Amigos aberta mostra quem está online; com ela fechada basta saber de
 // pedido novo, e na bandeja menos ainda. Ao abrir a janela ou a aba, o que estiver vencido é buscado na hora.
-inline uint32_t FriendsPollIntervalMs(bool window_visible, bool friends_open) {
+// Conectado a um servidor que avisa de amizade mudada (friend_events), pedido e aceite chegam na hora pelo aviso
+// e a consulta fica só para o aviso que não veio (de quem ainda está na 1.9.1, por exemplo).
+inline uint32_t FriendsPollIntervalMs(bool window_visible, bool friends_open, bool friend_events = false) {
+    if (friend_events) {
+        if (!window_visible) return 600000u;
+        return friends_open ? 60000u : 300000u;
+    }
     if (!window_visible) return 180000u;
     return friends_open ? 20000u : 60000u;
 }
+
+// Aviso de amizade mudada: confere logo, mas no máximo uma vez a cada 3 s (vários avisos juntos viram uma consulta)
+constexpr uint32_t kFriendEventMinGapMs = 3000;
+
+// Quem está online e o perfil completo dos amigos só aparecem na aba Amigos aberta, com a janela à vista. Fora
+// dela a consulta só procura pedido novo ou amizade aceita, e o resto é buscado na hora em que a aba abre.
+inline bool FriendsDetailsWanted(bool window_visible, bool friends_open) { return window_visible && friends_open; }
 
 // Depois de erros seguidos o intervalo dobra até 10 min, com ±20% de variação para os clientes não voltarem
 // todos no mesmo instante quando a nuvem cai. jitter_pct vem de um sorteio entre -20 e 20.

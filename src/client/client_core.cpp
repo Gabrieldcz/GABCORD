@@ -26,6 +26,7 @@
 namespace velox {
 
 namespace {
+std::atomic<bool> g_official_for_tests{false}; // ClientCore::TreatServerAsOfficialForTests
 
 bool ReadBinaryFile(const std::string& path, size_t max_bytes, std::vector<uint8_t>& out) {
     out.clear();
@@ -386,6 +387,9 @@ void ClientCore::StartCloudFriendsLoop() {
         std::mt19937 rng{std::random_device{}()};
         std::uniform_int_distribution<int> jitter(-20, 20);
         uint32_t last_srv_poll_ms = 0;
+        uint32_t last_details_ms = 0; // última consulta que trouxe quem está online e os perfis
+        double event_tokens = 5.0;    // consultas por aviso de amizade mudada (ver abaixo)
+        uint32_t event_tokens_ms = NowSteadyMs();
         SupabaseFriendsCache friends_cache;
         CloudProfileSent profile_sent;
         while (cloud_friends_running_.load()) {
@@ -440,13 +444,21 @@ void ClientCore::StartCloudFriendsLoop() {
 
             bool poll_now = cloud_friends_poll_now_.exchange(false);
             cloud_friends_recheck_.store(false);
+            bool friend_events = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                // Aviso de amizade só chega de quem está no mesmo servidor: vale para o oficial
+                friend_events = conn_state_ == ConnectionState::Connected &&
+                                on_official_server_.load(std::memory_order_relaxed) &&
+                                server_friend_events_.load(std::memory_order_relaxed);
+            }
             uint32_t poll_interval_ms = CloudBackoffMs(
                 FriendsPollIntervalMs(window_visible_.load(std::memory_order_relaxed),
-                                      friends_view_open_.load(std::memory_order_relaxed)),
+                                      friends_view_open_.load(std::memory_order_relaxed), friend_events),
                 poll_errors, poll_jitter);
             AuthServerConfig cfg_copy;
             std::string tok, uuid;
-            bool invisible = false;
+            bool invisible = false, server_live = false;
             {
                 std::lock_guard<std::mutex> lk(state_mtx_);
                 // Deslogou: a thread termina. Logado mas ainda sem token (a renovação silenciosa da abertura
@@ -455,6 +467,8 @@ void ClientCore::StartCloudFriendsLoop() {
                 cfg_copy = auth_config_;
                 tok = cloud_access_token_;
                 uuid = self_account_.cloud_uuid;
+                // Só no servidor oficial: num servidor de um amigo, quem está no oficial não me vê por lá
+                server_live = conn_state_ == ConnectionState::Connected && on_official_server_.load(std::memory_order_relaxed);
                 std::lock_guard<std::recursive_mutex> ck(config_mtx_);
                 invisible = (config_.presence_status == PresenceStatus::Invisible);
             }
@@ -475,8 +489,9 @@ void ClientCore::StartCloudFriendsLoop() {
 
             // 1. Sinal "estou online", no ritmo próprio dele (não depende da janela nem da lista de amigos)
             if (poll_now && hb_errors > 0) next_hb_ms = now_ms; // o PC voltou da suspensão: não espera o recuo
-            if (invisible) {
-                next_hb_ms = now_ms; // sem sinal de vida; ao sair do invisível o primeiro vai na hora
+            const bool hb_needed = PresenceHeartbeatNeeded(invisible, server_live);
+            if (!hb_needed) {
+                next_hb_ms = now_ms; // invisível ou visto pelo servidor; quando precisar de novo, o primeiro vai na hora
             } else if (can_poll && static_cast<int32_t>(now_ms - next_hb_ms) >= 0) {
                 const bool hb_ok = SupabaseSendPresenceHeartbeat(cfg_copy, tok, uuid);
                 // A primeira falha é repetida logo (ainda dá tempo de não aparecer offline); dali em diante espaça
@@ -485,8 +500,28 @@ void ClientCore::StartCloudFriendsLoop() {
                                                             hb_errors > 1 ? hb_errors - 1 : 0, jitter(rng));
             }
 
-            // 2. Amigos, pedidos e servidores salvos
-            if (can_poll && (poll_now || last_poll_ms == 0 || (now_ms - last_poll_ms) >= poll_interval_ms)) {
+            // 2. Amigos, pedidos e servidores salvos. Com a aba Amigos aberta, também quem está online; ao abrir a
+            //    aba, o que estiver velho é buscado na hora
+            const bool details = FriendsDetailsWanted(window_visible_.load(std::memory_order_relaxed),
+                                                      friends_view_open_.load(std::memory_order_relaxed));
+            const bool details_stale = details && (last_details_ms == 0 || (now_ms - last_details_ms) >= poll_interval_ms);
+            // Aviso do servidor de que uma amizade mudou: confere já (juntando avisos seguidos). No máximo 5 seguidos e
+            // depois 1 por minuto: avisos de mais (alguém insistindo) não gastam a cota do Supabase
+            event_tokens = std::min(5.0, event_tokens + static_cast<double>(now_ms - event_tokens_ms) / 60000.0);
+            event_tokens_ms = now_ms;
+            uint32_t event_ms = friends_event_ms_.load();
+            if (event_ms != 0 && event_tokens < 1.0) {
+                friends_event_ms_.compare_exchange_strong(event_ms, 0u); // fica para a próxima consulta normal
+                event_ms = 0;
+            }
+            const bool event_due = event_ms != 0 && (last_poll_ms == 0 || (now_ms - last_poll_ms) >= kFriendEventMinGapMs);
+            if (event_due) event_tokens -= 1.0;
+            if (can_poll && (poll_now || last_poll_ms == 0 || (now_ms - last_poll_ms) >= poll_interval_ms || details_stale ||
+                             event_due)) {
+                if (event_ms != 0) {
+                    uint32_t ev = event_ms;
+                    friends_event_ms_.compare_exchange_strong(ev, 0u); // aviso novo durante a consulta continua valendo
+                }
                 std::vector<std::string> saved_codes;
                 // No modo de servidor oficial único a barra não mostra servidores salvos: nem pergunta por eles
                 if (!kSingleOfficialServerMode) {
@@ -500,7 +535,17 @@ void ClientCore::StartCloudFriendsLoop() {
                         }
                     }
                 }
-                SupabaseFriendsResult fr = SupabaseFetchFriends(cfg_copy, tok, uuid, &friends_cache);
+                SupabaseFriendsWant want;
+                want.online = details;
+                want.profiles = details;
+                if (details) {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    if (conn_state_ == ConnectionState::Connected) {
+                        for (const auto& p : peers_) if (p.account_id != 0) want.live_accounts.insert(p.account_id);
+                    }
+                }
+                SupabaseFriendsResult fr = SupabaseFetchFriends(cfg_copy, tok, uuid, &friends_cache, &want);
+                if (fr.ok && details) last_details_ms = now_ms;
                 poll_errors = fr.ok ? 0 : poll_errors + 1;
                 poll_jitter = jitter(rng);
                 // Token recusado (venceu com o PC dormindo, relógio mudado): renova já, em vez de insistir com o
@@ -529,7 +574,8 @@ void ClientCore::StartCloudFriendsLoop() {
                 }
                 last_poll_ms = now_ms;
                 poll_interval_ms = CloudBackoffMs(FriendsPollIntervalMs(window_visible_.load(std::memory_order_relaxed),
-                                                                        friends_view_open_.load(std::memory_order_relaxed)),
+                                                                        friends_view_open_.load(std::memory_order_relaxed),
+                                                                        friend_events),
                                                   poll_errors, poll_jitter);
             }
             // Dorme até o próximo prazo (próxima consulta ou renovação do token), em vez de acordar 4x por segundo.
@@ -541,13 +587,18 @@ void ClientCore::StartCloudFriendsLoop() {
                 const uint32_t since = now2 - last_poll_ms;
                 // Sem token ainda não há o que consultar: quem marca o próximo acordar é a renovação
                 if (can_poll) wait_ms = std::min(wait_ms, since >= iv ? 250u : (iv - since));
+                if (can_poll && friends_event_ms_.load() != 0) {
+                    wait_ms = std::min(wait_ms, since >= kFriendEventMinGapMs ? 250u : (kFriendEventMinGapMs - since));
+                }
                 if (const uint32_t d = cloud_profile_dirty_ms_.load(); can_poll && d != 0) {
                     const int32_t in = static_cast<int32_t>(d + kProfilePushDelayMs - now2);
                     wait_ms = std::min(wait_ms, in <= 250 ? 250u : static_cast<uint32_t>(in));
                 }
-                if (can_poll && !invisible) {
+                if (can_poll && hb_needed) {
                     const int32_t hb_in = static_cast<int32_t>(next_hb_ms - now2);
                     wait_ms = std::min(wait_ms, hb_in <= 250 ? 250u : static_cast<uint32_t>(hb_in));
+                } else if (can_poll && !invisible) {
+                    wait_ms = std::min(wait_ms, kServerLiveRecheckMs); // nota a queda do servidor e volta o sinal
                 }
                 int64_t refresh_at = 0;
                 {
@@ -604,6 +655,23 @@ void ClientCore::RecheckCloudFriendsPace() {
         cloud_friends_recheck_.store(true);
     }
     cloud_friends_wake_cv_.notify_all();
+}
+
+void ClientCore::TreatServerAsOfficialForTests(bool on) { g_official_for_tests.store(on); }
+
+void ClientCore::PingFriendChange(const std::string& other_uuid) {
+    if (other_uuid.empty()) return;
+    SendControl({{"type", "friend_ping"}, {"account_id", UuidToAccountId(other_uuid)}}); // servidor antigo ignora
+}
+
+void ClientCore::SyncStreamVideoPause() {
+    if (!server_stream_pause_.load(std::memory_order_relaxed)) return; // servidor antigo: manda o vídeo sempre
+    if (watching_streamer_id_.load(std::memory_order_relaxed) == 0) return;
+    const bool paused = !stream_video_visible_.load(std::memory_order_relaxed);
+    if (stream_video_paused_sent_.load(std::memory_order_relaxed) == paused) return;
+    if (SendControl({{"type", "stream_video"}, {"enabled", !paused}})) {
+        stream_video_paused_sent_.store(paused, std::memory_order_relaxed);
+    }
 }
 
 bool ClientCore::ApplyFriendsLocked(std::vector<FriendEntry> friends, std::vector<FriendRequestEntry> requests) {
@@ -2728,6 +2796,7 @@ void ClientCore::ConnectCandidatesWorker(uint64_t gen,
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         tls_pin_for_session_ = is_official_dedicated ? std::string(kOfficialServerTlsPin) : std::string();
+        on_official_server_.store(is_official_dedicated || g_official_for_tests.load(), std::memory_order_relaxed);
     }
 
     std::string sess_tok;
@@ -2909,6 +2978,7 @@ void ClientCore::Disconnect(bool preserve_voice_resume) {
         status_message_ = "Desconectado";
         BumpStateVersion();
     }
+    RecheckCloudFriendsPace(); // fora do servidor o sinal "estou online" volta a sair
     {
         std::lock_guard<std::mutex> lk(media_mtx_);
         media_requested_.clear();
@@ -3355,14 +3425,17 @@ void ClientCore::SendFriendRequest(const std::string& handle_or_email) {
     }
     if (sb_cfg.HasSupabaseConfigured() && !sb_tok.empty() && !sb_uuid.empty()) {
         RunFriendJob([this, sb_cfg, sb_tok, sb_uuid, handle_or_email]() {
-            std::string msg;
-            bool ok = SupabaseSendFriendRequest(sb_cfg, sb_tok, sb_uuid, handle_or_email, msg);
+            std::string msg, target_uuid;
+            bool ok = SupabaseSendFriendRequest(sb_cfg, sb_tok, sb_uuid, handle_or_email, msg, &target_uuid);
             if (!msg.empty()) {
                 std::lock_guard<std::mutex> lk(state_mtx_);
                 pending_notifications_.push_back(msg);
                 BumpStateVersion();
             }
-            if (ok) RefreshCloudFriendsAsync();
+            if (ok) {
+                PingFriendChange(target_uuid);
+                RefreshCloudFriendsAsync();
+            }
         });
         return;
     }
@@ -3384,10 +3457,14 @@ void ClientCore::RespondFriendRequest(uint64_t account_id, bool accept) {
     if (sb_cfg.HasSupabaseConfigured() && !sb_tok.empty() && !sb_uuid.empty() && !other_uuid.empty()) {
         RunFriendJob([this, sb_cfg, sb_tok, sb_uuid, other_uuid, accept]() {
             std::string err;
-            if (!SupabaseRespondFriendRequest(sb_cfg, sb_tok, sb_uuid, other_uuid, accept, err) && !err.empty()) {
-                std::lock_guard<std::mutex> lk(state_mtx_);
-                pending_notifications_.push_back(err);
-                BumpStateVersion();
+            if (!SupabaseRespondFriendRequest(sb_cfg, sb_tok, sb_uuid, other_uuid, accept, err)) {
+                if (!err.empty()) {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    pending_notifications_.push_back(err);
+                    BumpStateVersion();
+                }
+            } else {
+                PingFriendChange(other_uuid);
             }
             RefreshCloudFriendsAsync();
         });
@@ -3411,10 +3488,14 @@ void ClientCore::RemoveFriend(uint64_t account_id) {
     if (sb_cfg.HasSupabaseConfigured() && !sb_tok.empty() && !sb_uuid.empty() && !other_uuid.empty()) {
         RunFriendJob([this, sb_cfg, sb_tok, sb_uuid, other_uuid]() {
             std::string err;
-            if (!SupabaseRemoveFriend(sb_cfg, sb_tok, sb_uuid, other_uuid, err) && !err.empty()) {
-                std::lock_guard<std::mutex> lk(state_mtx_);
-                pending_notifications_.push_back(err);
-                BumpStateVersion();
+            if (!SupabaseRemoveFriend(sb_cfg, sb_tok, sb_uuid, other_uuid, err)) {
+                if (!err.empty()) {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    pending_notifications_.push_back(err);
+                    BumpStateVersion();
+                }
+            } else {
+                PingFriendChange(other_uuid);
             }
             RefreshCloudFriendsAsync();
         });
@@ -4612,6 +4693,7 @@ bool ClientCore::StartScreenShare(const StreamSettings& settings, std::string* w
     }
 
     remote_stream_viewers_.store(0, std::memory_order_relaxed);
+        remote_stream_video_viewers_.store(0, std::memory_order_relaxed);
     stream_change_pending_.store(false);
     streaming_active_.store(true);
     local_preview_enabled_.store(resolved.local_preview);
@@ -4643,6 +4725,7 @@ void ClientCore::StopScreenShareLocked() {
     bool was_streaming = streaming_active_.exchange(false);
     local_preview_enabled_.store(false);
     remote_stream_viewers_.store(0, std::memory_order_relaxed);
+        remote_stream_video_viewers_.store(0, std::memory_order_relaxed);
     audio_.StopLoopbackCapture();
     WakeStreamThread();
     if (stream_thread_.joinable()) {
@@ -4707,6 +4790,7 @@ void ClientCore::WatchStream(uint32_t streamer_id) {
         telem_.stream_error.clear();
     }
 
+    SyncStreamVideoPause(); // escondida desde já: o servidor nem começa a mandar o vídeo
     SendControl({
         {"type", "watch_stream"},
         {"streamer_id", streamer_id}
@@ -4768,13 +4852,27 @@ void ClientCore::SetWindowVisible(bool visible) {
 void ClientCore::SetStreamVideoVisible(bool visible) {
     if (stream_video_visible_.exchange(visible, std::memory_order_relaxed) == visible) return;
     if (!visible) {
-        std::lock_guard<std::mutex> lk(decode_q_mtx_);
-        decode_queue_.clear();
-        decode_wait_keyframe_ = true;
+        {
+            std::lock_guard<std::mutex> lk(decode_q_mtx_);
+            decode_queue_.clear();
+            decode_wait_keyframe_ = true;
+        }
+        SyncStreamVideoPause(); // ninguém vê: o servidor para de mandar o vídeo (o som continua)
         return;
     }
-    // Voltou para a tela: sem os quadros pulados não dá para continuar do meio, então pede um quadro-chave
-    if (watching_streamer_id_.load(std::memory_order_relaxed) != 0) RequestStreamKeyframeThrottled();
+    // Voltou para a tela: sem os quadros pulados não dá para continuar do meio, então pede um quadro-chave. Se o
+    // vídeo estava parado no servidor, quem pede é ele, logo depois de liberar (pedido daqui podia chegar antes)
+    const bool server_asks = stream_video_paused_sent_.load(std::memory_order_relaxed);
+    SyncStreamVideoPause();
+    if (watching_streamer_id_.load(std::memory_order_relaxed) != 0) {
+        if (server_asks && !stream_video_paused_sent_.load(std::memory_order_relaxed)) {
+            const uint32_t now = std::max<uint32_t>(1u, NowSteadyMs());
+            last_decode_pli_ms_.store(now, std::memory_order_relaxed); // conta como pedido feito
+            last_video_rx_ms_.store(now, std::memory_order_relaxed);   // o vigia espera a imagem chegar
+        } else {
+            RequestStreamKeyframeThrottled();
+        }
+    }
     if (streaming_active_.load() && local_preview_enabled_.load()) {
         force_keyframe_.store(true);
         WakeStreamThread();
@@ -4852,6 +4950,7 @@ void ClientCore::TcpRecvLoop() {
         streaming_active_.store(false);
         local_preview_enabled_.store(false);
         remote_stream_viewers_.store(0, std::memory_order_relaxed);
+        remote_stream_video_viewers_.store(0, std::memory_order_relaxed);
         watch_gen_.fetch_add(1);
         audio_.StopLoopbackCapture();
         audio_.ClearRemoteStreamAudio();
@@ -4898,6 +4997,7 @@ void ClientCore::TcpRecvLoop() {
         audio_.SetCallActive(false);
         if (dropped_from_call) audio_.PlaySoundCue(SoundCue::CallLeave);
         if (!drop_log.empty()) AppendAppLog(drop_log);
+        RecheckCloudFriendsPace(); // fora do servidor o sinal "estou online" volta a sair
     }
     net_running_.store(false);
 }
@@ -4910,6 +5010,12 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         return;
     }
     if (HandleExtrasMessage(type, msg)) return; // client_core_extras.cpp
+
+    if (type == "friends_changed") {
+        friends_event_ms_.store(std::max<uint32_t>(1u, NowSteadyMs()));
+        RecheckCloudFriendsPace();
+        return;
+    }
 
     if (type == "auth_result") {
         bool ok = msg.value("ok", false);
@@ -5045,6 +5151,9 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
     }
 
     if (type == "welcome") {
+        server_friend_events_.store(msg.value("friend_events", false), std::memory_order_relaxed);
+        server_stream_pause_.store(msg.value("stream_video_pause", false), std::memory_order_relaxed);
+        stream_video_paused_sent_.store(false, std::memory_order_relaxed); // sessão nova no servidor: vídeo liberado
         uint32_t pid = msg.value("peer_id", 0u);
         uint32_t tok = msg.value("udp_token", 0u);
         {
@@ -5587,11 +5696,13 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
 
     if (type == "stream_viewers") {
         const uint32_t cnt = msg.value("count", 0u);
+        const uint32_t vcnt = std::min(cnt, msg.value("video_count", cnt)); // servidor antigo não manda
         const uint32_t prev = remote_stream_viewers_.exchange(cnt, std::memory_order_relaxed);
-        if (cnt > prev) {
-            force_keyframe_.store(true);
+        const uint32_t vprev = remote_stream_video_viewers_.exchange(vcnt, std::memory_order_relaxed);
+        if (cnt > prev || vcnt > vprev) {
+            force_keyframe_.store(true); // alguém começou a ver: precisa de um quadro-chave para abrir a imagem
         }
-        if (cnt != prev) WakeStreamThread();
+        if (cnt != prev || vcnt != vprev) WakeStreamThread();
         return;
     }
 
@@ -5855,10 +5966,14 @@ void ClientCore::UdpRecvLoop() {
             watch_id = watching_streamer_id_;
         }
         if (!connected) return;
+        // Depois de reconectar ou trocar de transmissão o servidor começa mandando o vídeo: acerta se está escondida
+        if (watch_id != 0) SyncStreamVideoPause();
 
         // Watchdog de espectador com vários peers: se está assistindo um stream e nenhum pacote nem quadro decodificado chegou em >1.3s,
         // renova o endpoint UDP de NAT (Hello) e pede um keyframe IDR novo, para NENHUM espectador ficar preso numa tela preta!
+        // Vídeo parado no servidor de propósito (transmissão escondida): não é travamento
         if (watch_id != 0 && !local_preview_enabled_.load(std::memory_order_relaxed) &&
+            !stream_video_paused_sent_.load(std::memory_order_relaxed) &&
             (last_watch_recovery_ms == 0 || (now_ms - last_watch_recovery_ms) >= 1300u)) {
             const uint32_t start_ms = watching_started_ms_.load(std::memory_order_relaxed);
             const uint32_t rx_ms = last_video_rx_ms_.load(std::memory_order_relaxed);
@@ -6072,6 +6187,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
         streaming_active_.store(false);
         local_preview_enabled_.store(false);
         remote_stream_viewers_.store(0, std::memory_order_relaxed);
+        remote_stream_video_viewers_.store(0, std::memory_order_relaxed);
         audio_.StopLoopbackCapture();
         if (net_running_.load()) {
             SendControl({{"type", "stop_stream"}});
@@ -6278,7 +6394,8 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
             }
         }
 
-        const bool has_viewers = (remote_stream_viewers_.load(std::memory_order_relaxed) > 0);
+        // Só codifica e manda vídeo se alguém está vendo a imagem; quem escondeu a transmissão recebe só o som
+        const bool has_viewers = (remote_stream_video_viewers_.load(std::memory_order_relaxed) > 0);
         const bool want_preview = local_preview_enabled_.load(std::memory_order_relaxed) &&
                                   window_visible_.load(std::memory_order_relaxed) &&
                                   stream_video_visible_.load(std::memory_order_relaxed);
@@ -6294,7 +6411,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
                 std::unique_lock<std::mutex> wlk(stream_wake_mtx_);
                 stream_wake_cv_.wait_for(wlk, std::chrono::milliseconds(1000), [&] {
                     return !streaming_active_.load() || stream_change_pending_.load() ||
-                           remote_stream_viewers_.load(std::memory_order_relaxed) > 0 ||
+                           remote_stream_video_viewers_.load(std::memory_order_relaxed) > 0 ||
                            (local_preview_enabled_.load(std::memory_order_relaxed) &&
                             window_visible_.load(std::memory_order_relaxed) &&
                             stream_video_visible_.load(std::memory_order_relaxed));
@@ -6490,7 +6607,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
                 // O servidor repassa o vídeo uma vez por espectador e a VM grátis tem ~50 Mbps de rede no total:
                 // divide um orçamento de 36 Mbps entre quem assiste (mínimo 2,5 Mbps, que ainda é 1080p decente)
                 {
-                    const uint32_t viewers = std::max<uint32_t>(1u, remote_stream_viewers_.load(std::memory_order_relaxed));
+                    const uint32_t viewers = std::max<uint32_t>(1u, remote_stream_video_viewers_.load(std::memory_order_relaxed));
                     const uint32_t share_kbps = std::max<uint32_t>(2500u, kServerVideoBudgetKbps / viewers);
                     effective_max_kbps = std::min(effective_max_kbps, share_kbps);
                 }
