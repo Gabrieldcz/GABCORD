@@ -4736,6 +4736,13 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             SendToClient(session, {{"type", "error"}, {"message", "Você não pode atribuir um cargo igual ou superior ao seu."}});
             return;
         }
+        // Nem dar um cargo com permissão que você não tem: todo cargo novo entra logo acima do @everyone, então um
+        // "Administrador" criado pelo dono ficava abaixo do gerente, que o atribuía a si mesmo
+        if (assign && !session->info.is_app_owner &&
+            (role_ptr->permissions & ~ComputeGuildPermissions(it->second.info, session->account_id, false)) != 0) {
+            SendToClient(session, {{"type", "error"}, {"message", "Você não pode atribuir um cargo com permissões que você não tem."}});
+            return;
+        }
         // Mexer nos cargos de outra pessoa só se ela estiver abaixo de você na hierarquia
         if (!session->info.is_app_owner && target_aid != session->account_id &&
             GetHighestRolePosition(it->second.info, target_aid, false) >= actor_pos) {

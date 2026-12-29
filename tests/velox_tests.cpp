@@ -6169,6 +6169,27 @@ void TestServerReviewHardening() {
         c.DropBacklog();
         c.tcp.SendJsonFrame({{"type", "update_role"}, {"guild_id", gid}, {"role_id", everyone}, {"permissions", 0}});
         CHECK(everyone != 0 && c.WaitType("error", 2000), "Revisão: só dono/administrador edita o @everyone");
+        // O dono cria um cargo com tudo: ele entra abaixo do Gerente, que tentava dá-lo a si mesmo
+        own.tcp.SendJsonFrame({{"type", "create_role"}, {"guild_id", gid}, {"name", "Super"}, {"color", 0xFFD700},
+                               {"permissions", kAllRolePerms}});
+        uint64_t super_id = 0;
+        own.WaitFor([&](const nlohmann::json& m) {
+            if (m.value("type", std::string{}) != "state_sync" || !m.contains("guilds")) return false;
+            for (const auto& g : m["guilds"].get<std::vector<GuildInfo>>()) {
+                for (const auto& r : g.roles) if (r.name == "Super") super_id = r.id;
+            }
+            return super_id != 0;
+        }, 3000);
+        c.DropBacklog();
+        c.tcp.SendJsonFrame({{"type", "assign_role"}, {"guild_id", gid}, {"target_account_id", c_aid}, {"role_id", super_id},
+                             {"assign", true}});
+        const bool recusou = c.WaitType("error", 2000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        c.DropBacklog();
+        c.tcp.SendJsonFrame({{"type", "update_role"}, {"guild_id", gid}, {"role_id", everyone}, {"permissions", 0}});
+        CHECK(super_id != 0 && recusou && c.WaitType("error", 2000),
+              "Revisão: quem gerencia cargos não se dá um cargo com permissões que não tem");
+
 
         // Banido não manda mais mensagem
         own.tcp.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", gid}, {"target_peer_id", c.pid},
