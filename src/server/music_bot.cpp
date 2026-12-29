@@ -61,6 +61,16 @@ std::string SanitizeSearchText(const std::string& s, size_t max_len) {
         out.push_back(static_cast<char>(c));
         if (out.size() >= max_len) break;
     }
+    // O corte é por byte: não deixa um acento ou emoji partido no fim (o yt-dlp recebia UTF-8 inválido)
+    if (out.size() >= max_len) {
+        size_t lead = out.size();
+        while (lead > 0 && (static_cast<unsigned char>(out[lead - 1]) & 0xC0) == 0x80) --lead;
+        if (lead > 0) {
+            const unsigned char b = static_cast<unsigned char>(out[lead - 1]);
+            const size_t need = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
+            if (out.size() - (lead - 1) < need) out.resize(lead - 1);
+        }
+    }
     return Trim(out);
 }
 

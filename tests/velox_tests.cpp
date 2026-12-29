@@ -5353,6 +5353,14 @@ void TestMusicBotServer() {
               "Bot: nome da música vira ytsearch1:<texto>");
         CHECK(ResolvePlayTarget("--exec rm -rf /", tgt, err) && tgt == "ytsearch1:--exec rm -rf /",
               "Bot: texto que parece opção vira só busca (vai depois do -- para o yt-dlp)");
+        {
+            // Busca comprida com acento ou emoji bem no limite de 150 bytes: o corte partia o caractere no meio
+            std::string t1, t2;
+            const bool ok1 = ResolvePlayTarget(std::string(149, 'a') + "\xC3\xA9 fim", t1, err);
+            const bool ok2 = ResolvePlayTarget(std::string(148, 'b') + "\xF0\x9F\x8E\xB5 fim", t2, err);
+            CHECK(ok1 && ok2 && t1 == "ytsearch1:" + std::string(149, 'a') && t2 == "ytsearch1:" + std::string(148, 'b'),
+                  "Bot: busca cortada no limite não parte acento nem emoji no meio");
+        }
         CHECK(FriendlyYtDlpError("ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies").find("bloqueou") != std::string::npos &&
               FriendlyYtDlpError("ERROR: [youtube] abc: Video unavailable").find("disponível") != std::string::npos &&
               FriendlyYtDlpError("ERROR: [youtube] abc: Private video. Sign in if you've been granted access. Use --cookies").find("privado") != std::string::npos,
