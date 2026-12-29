@@ -387,6 +387,8 @@ void ClientCore::StartCloudFriendsLoop() {
         std::uniform_int_distribution<int> jitter(-20, 20);
         uint32_t last_srv_poll_ms = 0;
         uint32_t last_details_ms = 0; // última consulta que trouxe quem está online e os perfis
+        double event_tokens = 5.0;    // consultas por aviso de amizade mudada (ver abaixo)
+        uint32_t event_tokens_ms = NowSteadyMs();
         SupabaseFriendsCache friends_cache;
         CloudProfileSent profile_sent;
         while (cloud_friends_running_.load()) {
@@ -499,9 +501,17 @@ void ClientCore::StartCloudFriendsLoop() {
             const bool details = FriendsDetailsWanted(window_visible_.load(std::memory_order_relaxed),
                                                       friends_view_open_.load(std::memory_order_relaxed));
             const bool details_stale = details && (last_details_ms == 0 || (now_ms - last_details_ms) >= poll_interval_ms);
-            // Aviso do servidor de que uma amizade mudou: confere já (juntando avisos seguidos)
-            const uint32_t event_ms = friends_event_ms_.load();
+            // Aviso do servidor de que uma amizade mudou: confere já (juntando avisos seguidos). No máximo 5 seguidos e
+            // depois 1 por minuto: avisos de mais (alguém insistindo) não gastam a cota do Supabase
+            event_tokens = std::min(5.0, event_tokens + static_cast<double>(now_ms - event_tokens_ms) / 60000.0);
+            event_tokens_ms = now_ms;
+            uint32_t event_ms = friends_event_ms_.load();
+            if (event_ms != 0 && event_tokens < 1.0) {
+                friends_event_ms_.compare_exchange_strong(event_ms, 0u); // fica para a próxima consulta normal
+                event_ms = 0;
+            }
             const bool event_due = event_ms != 0 && (last_poll_ms == 0 || (now_ms - last_poll_ms) >= kFriendEventMinGapMs);
+            if (event_due) event_tokens -= 1.0;
             if (can_poll && (poll_now || last_poll_ms == 0 || (now_ms - last_poll_ms) >= poll_interval_ms || details_stale ||
                              event_due)) {
                 if (event_ms != 0) {

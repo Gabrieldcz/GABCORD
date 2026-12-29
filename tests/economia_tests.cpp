@@ -452,7 +452,7 @@ void TestSinalParadoNoServidor() {
 // consulta periódica agora a cada 5 min
 void TestAvisoDeAmizadePeloServidor() {
     const std::string A = UuidDe(1), B = UuidDe(2);
-    std::atomic<int> verificados{0};
+    std::atomic<int> verificados{0}, consultas_bia{0};
     std::atomic<bool> pedido{false};
     SetSupabaseMockForTests([&](const std::string& m, const std::string& p, const std::string&) {
         SupabaseMockReply r{200, "[]", 0};
@@ -467,6 +467,7 @@ void TestAvisoDeAmizadePeloServidor() {
             r.status = 201;
             r.body.clear();
         } else if (m == "GET" && p.find("/friendships?or=") != std::string::npos) {
+            if (p.find(B) != std::string::npos) ++consultas_bia;
             if (pedido) r.body = R"([{"requester_id":")" + A + R"(","addressee_id":")" + B + R"(","status":"pending"}])";
         } else if (p.find("/profiles?id=in.") != std::string::npos) {
             r.body = "[" + g_nuvem.LinhaPerfil(1) + "," + g_nuvem.LinhaPerfil(2) + "]";
@@ -504,6 +505,15 @@ void TestAvisoDeAmizadePeloServidor() {
         const bool chegou = EsperaAte([&] { return bia.GetSnapshotPtr()->friend_requests.size() == 1; }, 5000);
         ECHECK(conectaram && verificados.load() == 2 && vazio && sem_aviso && chegou,
                "Amigos: pedido novo chega na hora pelo aviso do servidor, sem esperar a consulta de 5 min");
+        // Ana insiste: 40 pedidos seguidos. Cada um vira aviso, mas a Bia não consulta o Supabase 40 vezes
+        std::this_thread::sleep_for(std::chrono::milliseconds(3200));
+        const int antes = consultas_bia.load();
+        for (int i = 0; i < 40; ++i) ana.SendFriendRequest("bia");
+        std::this_thread::sleep_for(std::chrono::milliseconds(16000));
+        const int insistencia = consultas_bia.load() - antes;
+        std::printf("  40 avisos seguidos: a Bia consultou %d vez(es) em 16 s\n", insistencia);
+        ECHECK(insistencia >= 1 && insistencia <= 5,
+               "Amigos: aviso repetido de propósito não faz a outra pessoa gastar a cota do Supabase");
         ana.Shutdown();
         bia.Shutdown();
         srv.Stop();

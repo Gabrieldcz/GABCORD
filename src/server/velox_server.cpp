@@ -4187,7 +4187,14 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
     if (type == "friend_ping") {
         if (!session->authenticated || session->account_id == 0) return;
         const auto it = msg.find("account_id");
-        if (it == msg.end() || !it->is_number_unsigned()) return;
+        if (it == msg.end() || !it->is_number_unsigned() || it->get<uint64_t>() == session->account_id) return;
+        // Cada aviso faz a outra pessoa consultar o Supabase: sem teto, alguém podia gastar a cota dela de propósito
+        const uint32_t now_ms = NowSteadyMs();
+        if (session->friend_ping_window_ms == 0 || now_ms - session->friend_ping_window_ms >= 60000u) {
+            session->friend_ping_window_ms = std::max(1u, now_ms);
+            session->friend_ping_count = 0;
+        }
+        if (++session->friend_ping_count > 10) return;
         for (const auto& s : AccountSessionsLocked(it->get<uint64_t>())) {
             if (s->authenticated) SendToClient(s, nlohmann::json{{"type", "friends_changed"}});
         }
