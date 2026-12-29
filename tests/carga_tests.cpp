@@ -45,7 +45,7 @@ int g_carga_failures = 0;
 // Processo filho que come a CPU; o job mata o filho se o teste cair no meio
 class Jogo {
 public:
-    explicit Jogo(int ms) {
+    explicit Jogo(int ms, DWORD prioridade = HIGH_PRIORITY_CLASS) {
         job_ = CreateJobObjectW(nullptr, nullptr);
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
         li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -56,7 +56,7 @@ public:
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         ok_ = CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE,
-                             HIGH_PRIORITY_CLASS | CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi_) != 0;
+                             prioridade | CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi_) != 0;
         if (ok_) {
             AssignProcessToJobObject(job_, pi_.hProcess);
             ResumeThread(pi_.hThread);
@@ -80,7 +80,7 @@ private:
 
 constexpr int kPessoas = 3;
 
-AudioEngine::Health RodaCenario(const char* nome, int ms, bool com_jogo) {
+AudioEngine::Health RodaCenario(const char* nome, int ms, bool com_jogo, DWORD prioridade = HIGH_PRIORITY_CLASS) {
     // Voz pronta: 1 s de Opus por pessoa, tocado em círculo
     std::vector<std::vector<uint8_t>> pacotes;
     {
@@ -173,7 +173,7 @@ AudioEngine::Health RodaCenario(const char* nome, int ms, bool com_jogo) {
     {
         std::unique_ptr<Jogo> jogo;
         if (com_jogo) {
-            jogo = std::make_unique<Jogo>(ms + 5000);
+            jogo = std::make_unique<Jogo>(ms + 5000, prioridade);
             if (!jogo->Ok()) std::printf("  (não consegui abrir o processo de carga)\n");
         }
         // Quem mede também precisa acordar no meio da carga
@@ -320,6 +320,27 @@ int RunCargaFilho(int ms) {
     }
     for (auto& t : ts) t.join();
     return 0;
+}
+
+// --medidas: a voz de 3 pessoas tocando com todos os núcleos ocupados por um programa em prioridade acima do normal
+struct VozSobCarga {
+    bool ok = false;
+    double tocou_pct = 0;
+    uint32_t inventados = 0, sem_som = 0, fila_max_ms = 0, buracos = 0, maior_espera_ms = 0, fila_saida_ms = 0;
+};
+VozSobCarga MedeVozSobCarga(int ms) {
+    VozSobCarga r;
+    if (AudioEngine::EnumerateDevices(false).empty()) return r;
+    const auto h = RodaCenario("CPU toda ocupada", ms, true, ABOVE_NORMAL_PRIORITY_CLASS);
+    r.ok = true;
+    r.tocou_pct = 100.0 * h.voice_ok / std::max(1, kPessoas * ms / 20);
+    r.inventados = h.voice_concealed;
+    r.sem_som = h.voice_missing;
+    r.fila_max_ms = h.voice_backlog_max * 20u;
+    r.buracos = h.render_underruns;
+    r.maior_espera_ms = h.render_max_gap_ms;
+    r.fila_saida_ms = h.render_queue_ms;
+    return r;
 }
 
 int RunCargaTests(int ms) {

@@ -348,6 +348,8 @@ public:
     void SetFriendsViewOpen(bool open);
     // O vídeo da transmissão está aparecendo agora? Fora da tela ele chega, mas não é decodificado (o som continua)
     void SetStreamVideoVisible(bool visible);
+    // A interface lê o quadro direto da placa de vídeo (textura compartilhada): o decodificador não copia para a CPU
+    void SetGpuFrameSharing(bool on) { gpu_frame_sharing_.store(on, std::memory_order_relaxed); }
     uint32_t StreamKeyframeRequests() const { return pli_rx_count_.load(std::memory_order_relaxed); } // recebidos de quem assiste
     uint32_t RemoteStreamViewers() const { return remote_stream_viewers_.load(std::memory_order_relaxed); }
 
@@ -868,6 +870,7 @@ private:
     std::atomic<bool> stream_video_visible_{true};  // decodifica a transmissão (palco na tela e janela à vista)
     std::atomic<bool> stream_on_stage_{true};       // a interface mostra a transmissão (palco da call ou tela cheia)
     std::atomic<bool> window_covered_{false};       // escondida só por estar tapada (não minimizada nem na bandeja)
+    std::atomic<bool> gpu_frame_sharing_{false};
     std::atomic<uint32_t> remote_stream_viewers_{0};       // todos que assistem a minha transmissão (o som vai para todos)
     std::atomic<uint32_t> remote_stream_video_viewers_{0}; // quem está vendo a imagem (servidor antigo: igual ao de cima)
     std::atomic<bool> server_stream_pause_{false};         // o servidor entende stream_video (welcome.stream_video_pause)

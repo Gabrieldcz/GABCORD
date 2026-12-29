@@ -17,6 +17,9 @@
 #include "client/client_core.hpp"
 #include "client/frame_pacing.hpp"
 #include "client/media_cache.hpp"
+#include "client/process_power.hpp"
+#include "common/global_keys.hpp"
+#include "video/screen_capture.hpp"
 #include "common/app_paths.hpp"
 #include "common/external_launch.hpp"
 #include "common/auth_crypto.hpp"
@@ -30,6 +33,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <d3d11.h>
+#include <dxgi1_3.h>
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
 #include <psapi.h>
@@ -82,6 +86,10 @@ VITRINE_SEM_INLINE void operator delete(void* p) noexcept { std::free(p); }
 VITRINE_SEM_INLINE void operator delete[](void* p) noexcept { std::free(p); }
 VITRINE_SEM_INLINE void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 VITRINE_SEM_INLINE void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+void MostraPilhasDasThreadsQueMaisAcordam(int segundos); // tests/medidas_tests.cpp
+unsigned long TrocasDaThreadAtual();                        // tests/medidas_tests.cpp
+void MostraMemoriaPrivada();                                // tests/medidas_tests.cpp
 
 namespace velox {
 
@@ -563,7 +571,9 @@ struct UiVitrine {
 
     // Antes de cada quadro: o relógio da call fica parado em 12:34 para os PNGs serem comparáveis,
     // e a medida de CPU/RAM do próprio processo também
+    bool de_verdade = false; // --medidas: nada inventado, a interface mede e trabalha como no app
     void AntesDoQuadro() {
+        if (de_verdade) return;
         const uint32_t agora = NowSteadyMs();
         if (core.active_voice_channel_id_ != 0) core.voice_joined_at_ms_ = agora - 754000u;
         core.last_mem_check_ms_ = agora;
@@ -589,6 +599,7 @@ struct UiVitrine {
     struct Alvo;
     static int TestaJanelaParada(Alvo& a);
     static int DiaDeUso(int segundos);
+    static int ClienteMedido(uint16_t porta, const std::string& nome, const std::string& modo, int na_call);
     static void MandaVideo(ClientCore& de, bool camera, const std::atomic<bool>& para);
 
     static float s_escala;
@@ -617,10 +628,12 @@ struct UiVitrine {
             Solta(rtv);
             Solta(tex);
         }
-        bool Cria() {
+        // como_app: as mesmas opções do CreateDeviceD3D do client_main (sem as threads do driver)
+        bool Cria(bool como_app = false) {
             const D3D_FEATURE_LEVEL lv[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+            const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | (como_app ? static_cast<UINT>(D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS) : 0u);
             for (D3D_DRIVER_TYPE t : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
-                if (SUCCEEDED(D3D11CreateDevice(nullptr, t, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, lv, 2,
+                if (SUCCEEDED(D3D11CreateDevice(nullptr, t, nullptr, flags, lv, 2,
                                                 D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
                     return true;
                 }
@@ -844,6 +857,12 @@ struct UiVitrine {
             const float dt = ultimo_quadro ? std::clamp(static_cast<float>(agora - ultimo_quadro) / 1000.0f, 0.001f, 1.0f) : 0.03f;
             Quadro(a, *v, {"", nullptr, nullptr}, quadros++, dt, nullptr, nullptr);
             ultimo_quadro = ultimo_tick = NowSteadyMs();
+            // Como o client_main: com o atlas das letras já na placa, a cópia RGBA sai da RAM
+            ImGuiIO& io = ImGui::GetIO();
+            if (io.Fonts->TexPixelsRGBA32 && io.Fonts->TexID) {
+                IM_FREE(io.Fonts->TexPixelsRGBA32);
+                io.Fonts->TexPixelsRGBA32 = nullptr;
+            }
         }
         // Faz o que o laço do aplicativo faz com a janela parada (sem mouse nem teclado): só desenha quando alguém
         // pede. Volta quando não há mais nada pedido para os próximos 150 ms, ou no fim do prazo.
@@ -1584,6 +1603,251 @@ int UiVitrine::DiaDeUso(int segundos) {
     return falhas;
 }
 
+// --ui-medidas-cliente <porta> <nome> <modo> <na_call>: um cliente de verdade para o --medidas, num processo só dele.
+// A janela é desenhada fora da tela, no ritmo do laço do app. Modos:
+//   ocioso       conectado, sem call, janela aberta atrás de outra (sem foco)
+//   bandeja      conectado, sem call, janela escondida na bandeja
+//   voz          na call, falando o tempo todo (segura o falar-apertando; a captura do microfone roda, mas o som é
+//                trocado por uma voz sintética antes do tratamento e do Opus), janela sem foco, como com um jogo na frente
+//   tela-envia   na call, mudo, transmitindo uma tela sintética de 1080p a 60 fps
+//   tela-assiste na call, mudo, assistindo a transmissão com a janela em foco
+// Escreve PRONTO quando chegou no estado pedido e segue até receber "fim" (ou a entrada fechar).
+int UiVitrine::ClienteMedido(uint16_t porta, const std::string& nome, const std::string& modo, int na_call) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    WinsockGuard wsa;
+    const bool fala = modo == "voz", envia = modo == "tela-envia", assiste = modo == "tela-assiste";
+    const bool bandeja = modo == "bandeja", em_call = fala || envia || assiste;
+    if (envia) ScreenCapture::UseSyntheticSourceForTests(true);
+    if (fala) AudioEngine::UseTestVoiceForTests(true); // fala de verdade, sem depender do microfone do PC
+    Alvo alvo;
+    if (!alvo.Cria(true)) {
+        std::printf("ERRO sem placa de vídeo\n");
+        return 1;
+    }
+    SessaoParada s(alvo, [&](UiVitrine& v) {
+        v.de_verdade = true;
+        ClientCore& c = v.core;
+        c.config_.username = nome;
+        c.config_.audio.master_output_volume = c.config_.audio.call_sounds_volume = 0.0f; // ninguém escuta o teste
+        if (fala) c.config_.audio.dsp.use_push_to_talk = true;
+        c.authenticated_ = true; // sem conta não há reconexão automática
+        // O que o Initialize faz, menos ler a conta de quem usa o PC, registrar o gabcord:// e procurar o servidor oficial.
+        // config_loaded_ fica falso de propósito: com ele o convite seria trocado pelo do servidor oficial.
+        c.InitExtras();
+        c.audio_.Start(c.config_.audio, [&c](const uint8_t* opus, size_t len, uint32_t seq, bool speaking) {
+            c.SendVoiceFrame(opus, len, seq, speaking);
+        });
+        c.StartVideoDecodeThread();
+    });
+    UiVitrine& v = *s.v;
+    ClientCore& c = v.core;
+    if (fala) {
+        global_keys::SetActiveForTest(true);
+        global_keys::InjectForTest(c.config_.audio.ptt_virtual_key, true);
+    }
+    std::atomic<bool> fim{false};
+    std::atomic<HWND> caixa_fim{nullptr};
+    std::thread leitor([&] {
+        char l[64];
+        while (std::fgets(l, sizeof(l), stdin)) {
+            if (std::string(l).rfind("fim", 0) == 0) break;
+        }
+        fim = true;
+        if (HWND h = caixa_fim.load()) PostMessageW(h, WM_NULL, 0, 0); // acorda o laço, que não fica olhando
+    });
+    leitor.detach();
+
+    // O laço do client_main.cpp, sem a janela de verdade: o ClientCore acorda a interface por uma mensagem, a ronda do
+    // TickUi e o ritmo dos quadros são os mesmos, e a espera é a mesma (sem o teto de 10 ms do Laco dos outros testes)
+    constexpr UINT kAcorda = WM_APP + 102;
+    const HWND caixa = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+    c.SetUiWakeWindow(caixa, kAcorda);
+    caixa_fim = caixa;
+    uint32_t ultimo_tick = NowSteadyMs();
+    bool mudou = false;
+    int n_acorda = 0, n_outras = 0, n_ticks = 0; // por que o laço acordou (sai na linha FIM)
+    const auto passa = [&](uint32_t ms) {
+        const uint32_t ini = NowSteadyMs();
+        while (NowSteadyMs() - ini < ms && !fim) {
+            MSG m;
+            while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+                if (m.message != kAcorda) ++n_outras;
+                if (m.message == kAcorda) {
+                    ++n_acorda;
+                    mudou = true;
+                    c.ClearUiWakePending();
+                }
+            }
+            const bool conectado = c.GetSnapshotPtr()->conn_state == ConnectionState::Connected;
+            const uint32_t tick_ms = UiTickMs(c.active_voice_channel_id_ != 0, !conectado); // atalhos pelo Raw Input
+            const uint32_t agora = NowSteadyMs();
+            const uint32_t desde = agora - ultimo_tick;
+            const uint32_t falta_tick = desde >= tick_ms ? 1u : tick_ms - desde;
+            const uint32_t resto = ms - std::min(ms, agora - ini);
+            if (bandeja) { // escondida: só a ronda do TickUi, ou na hora quando o estado muda
+                if (mudou || desde + 16u >= tick_ms) {
+                    mudou = false;
+                    ultimo_tick = NowSteadyMs();
+                    c.TickUi();
+                    ++n_ticks;
+                    continue;
+                }
+                MsgWaitForMultipleObjects(0, nullptr, FALSE, std::min(falta_tick, resto), QS_ALLINPUT);
+                continue;
+            }
+            FramePace p;
+            p.changed = v.ui.HasUndrawnChange();
+            p.video = v.ui.WantsHighFps();
+            p.animating = v.ui.WantsActiveAnimation();
+            p.fluid = v.ui.WantsFluidMotion();
+            p.game_open = c.GameIsOpen();
+            p.due_in_ms = v.ui.MsUntilRedrawDue();
+            p.focused = assiste;
+            p.low_power = c.ModoLeveAtivo(p.focused);
+            p.since_input_ms = 60000;
+            p.since_draw_ms = agora - s.ultimo_quadro;
+            const uint32_t espera = MsUntilNextFrame(p);
+            if (espera == 0) {
+                s.Desenha(); // o Render também faz a ronda do TickUi
+                ultimo_tick = NowSteadyMs();
+                mudou = false;
+                continue;
+            }
+            if (desde >= tick_ms) {
+                ultimo_tick = NowSteadyMs();
+                mudou = false;
+                c.TickUi();
+                ++n_ticks;
+                continue;
+            }
+            HANDLE vev = p.video ? c.VideoFrameEvent() : nullptr;
+            const DWORD wr = MsgWaitForMultipleObjects(vev ? 1u : 0u, vev ? &vev : nullptr, FALSE,
+                                                       std::min({espera, falta_tick, resto}), QS_ALLINPUT);
+            if (vev && wr == WAIT_OBJECT_0) {
+                s.Desenha(); // quadro novo da transmissão sai na hora
+                ultimo_tick = NowSteadyMs();
+            }
+        }
+    };
+    const auto ate = [&](auto pred, uint32_t ms) {
+        const uint32_t ini = NowSteadyMs();
+        while (!pred()) {
+            if (NowSteadyMs() - ini > ms || fim) return false;
+            passa(20);
+        }
+        return true;
+    };
+    InviteLinkData d;
+    d.custom_host = "127.0.0.2"; // o repassador do --medidas, que conta os bytes
+    d.port = porta;
+    d.server_name = "Medidas";
+    c.JoinByInviteLink(EncodeInviteLink(d));
+    bool ok = ate([&] {
+        const auto r = c.GetSnapshotPtr();
+        return r->conn_state == ConnectionState::Connected && !r->guilds.empty();
+    }, 20000);
+    uint64_t gid = 0, voz = 0;
+    if (ok && em_call) {
+        const auto r = c.GetSnapshotPtr();
+        gid = r->guilds[0].id;
+        for (const auto& ch : r->guilds[0].channels) {
+            if (ch.type == ChannelType::Voice && voz == 0) voz = ch.id;
+        }
+        c.SetMuted(!fala);
+        c.JoinVoiceChannel(gid, voz);
+        ok = ate([&] {
+            const auto r2 = c.GetSnapshotPtr();
+            int n = 0;
+            for (const auto& p : r2->peers) n += p.voice_channel_id == voz ? 1 : 0;
+            return r2->active_voice_channel_id == voz && n >= na_call;
+        }, 30000);
+    }
+    if (ok && envia) {
+        StreamSettings st; // padrão do app: 1080p, 60 fps, 8 Mbps
+        st.local_preview = false;
+        st.capture_system_audio = false; // o som do PC de quem roda o teste não entra
+        std::string why;
+        ok = c.StartScreenShare(st, &why);
+        if (!ok) std::printf("ERRO transmissão: %s\n", why.c_str());
+    }
+    if (ok && assiste) {
+        uint32_t quem = 0;
+        ok = ate([&] {
+            for (const auto& p : c.GetSnapshotPtr()->peers) {
+                if (p.streaming) quem = p.id;
+            }
+            return quem != 0;
+        }, 30000);
+        v.ui.viewing_voice_stage_ = true;
+        c.SetStreamVideoVisible(true);
+        c.WatchStream(quem);
+        ok = ok && ate([&] { return v.ui.nv12_renderer_.Width() > 0 && v.ui.WantsHighFps(); }, 30000);
+    }
+    if (bandeja) { // o que o client_main faz ao ir para a bandeja
+        v.ui.OnEnterBackground();
+        IDXGIDevice3* dxgi3 = nullptr;
+        if (SUCCEEDED(alvo.dev->QueryInterface(__uuidof(IDXGIDevice3), reinterpret_cast<void**>(&dxgi3))) && dxgi3) {
+            dxgi3->Trim();
+            dxgi3->Release();
+        }
+        SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0);
+        c.SetWindowVisible(false);
+    }
+    ApplyPowerMode(em_call ? PowerMode::Call : bandeja ? PowerMode::Economy : PowerMode::Normal);
+    std::printf("%s\n", ok ? "PRONTO" : "ERRO não chegou no estado pedido");
+    if (!ok) std::printf("  estado: %s\n", c.GetSnapshotPtr()->status_message.c_str());
+
+    if (std::getenv("GABCORD_MEDIDAS_MEMORIA")) {
+        std::thread([] {
+            Sleep(6000);
+            MostraMemoriaPrivada();
+            const ImGuiIO& io = ImGui::GetIO();
+            std::printf("MEMORIA atlas das letras %dx%d (%.1f MB por byte de ponto), RGBA na RAM: %s\n", io.Fonts->TexWidth,
+                        io.Fonts->TexHeight, io.Fonts->TexWidth * io.Fonts->TexHeight / 1048576.0,
+                        io.Fonts->TexPixelsRGBA32 ? "sim" : "não");
+        }).detach();
+    }
+    if (std::getenv("GABCORD_MEDIDAS_PILHAS")) {
+        std::thread([] {
+            Sleep(8000);
+            MostraPilhasDasThreadsQueMaisAcordam(10);
+        }).detach();
+        // E quanto custa uma ronda do TickUi e um quadro em trocas de contexto da thread da interface
+        const unsigned long t0 = TrocasDaThreadAtual();
+        for (int i = 0; i < 200; ++i) c.TickUi();
+        const unsigned long t1 = TrocasDaThreadAtual();
+        unsigned long t2 = t1;
+        if (!bandeja) {
+            for (int i = 0; i < 50; ++i) s.Desenha();
+            t2 = TrocasDaThreadAtual();
+        }
+        std::printf("  | TROCAS por TickUi %.2f, por quadro %.2f\n", (t1 - t0) / 200.0, bandeja ? 0.0 : (t2 - t1) / 50.0);
+    }
+    const uint32_t ini = NowSteadyMs();
+    const int q0 = s.quadros;
+    bool foto_solta = false;
+    while (!fim) {
+        // O laço só volta aqui para a tecla do "jogo" (modo voz) e para a hora da bandeja: sem acordar à toa, que
+        // isso entraria na conta do app
+        passa(fala ? 250u : 5000u);
+        if (fala) { // o "jogo" não solta a tecla: renova antes de o app achar que ela ficou presa
+            global_keys::InjectForTest(c.config_.audio.ptt_virtual_key, false);
+            global_keys::InjectForTest(c.config_.audio.ptt_virtual_key, true);
+        }
+        if (bandeja && !foto_solta && NowSteadyMs() - ini >= 60000u) {
+            foto_solta = true;
+            v.ui.OnLongBackground();
+        }
+    }
+    const auto tv = c.GetVideoTelemetry();
+    std::printf("FIM quadros=%d segundos=%.1f decode_fps=%.1f encode_fps=%.1f tx=%.2f rx=%.2f avisos=%d outras=%d rondas=%d\n",
+                s.quadros - q0, (NowSteadyMs() - ini) / 1000.0, tv.decode_fps, tv.encode_fps, tv.tx_bitrate_mbps,
+                tv.rx_bitrate_mbps, n_acorda, n_outras, n_ticks);
+    std::fflush(stdout);
+    TerminateProcess(GetCurrentProcess(), 0); // sem esperar a despedida: quem mede já terminou
+    return 0;
+}
+
 std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
     std::vector<Cena> cs;
     const auto logado = [](UiVitrine& v) { v.MontaLogado(); };
@@ -2247,6 +2511,8 @@ int RunUiVitrine(int argc, char** argv) {
         rc = ConfereLayoutDasCenas(p1) == 0 ? 0 : 1;
     } else if (modo == "--ui-itens") {
         rc = ListaItensDaCena(p1, p2);
+    } else if (modo == "--ui-medidas-cliente" && argc >= 6) {
+        rc = UiVitrine::ClienteMedido(static_cast<uint16_t>(std::atoi(p1.c_str())), p2, p3, std::atoi(argv[5]));
     } else if (modo == "--ui-bench") {
         rc = Mede(p1, p2.empty() ? 400 : std::max(10, std::atoi(p2.c_str())));
     } else {

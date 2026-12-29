@@ -8184,6 +8184,8 @@ int RunLevezaTests();   // tests/leveza_tests.cpp
 int RunSegurancaTests(); // tests/seguranca_tests.cpp
 int RunFuzzTests(int mensagens);
 int RunEconomiaTests(); // tests/economia_tests.cpp
+int RunMedidas(int rodadas, const std::string& filtro); // tests/medidas_tests.cpp
+int RunMedidasServidor();
 int RunRedeArgs(int argc, char** argv);  // tests/rede_tests.cpp (-1 = argumento não é dele)
 // Revisão do app (rev-app): jitter buffer, drenagem, FEC do Opus e o resto das correções do cliente
 void TestAppRevisionFixes() {
@@ -8899,6 +8901,13 @@ int main(int argc, char** argv) {
         const int f = RunEconomiaTests();
         std::printf("\n%s (%d falha(s))\n", f == 0 ? "ECONOMIA OK" : "ECONOMIA COM FALHAS", f);
         return f == 0 ? 0 : 1;
+    }
+    // Medidor de leveza (CPU, memória, rede e voz com a CPU cheia): --medidas [rodadas] [cenário]
+    if (argc >= 2 && std::string(argv[1]) == "--medidas-servidor") return RunMedidasServidor();
+    if (argc >= 2 && std::string(argv[1]) == "--medidas") {
+        const int rc = RunMedidas(argc >= 3 ? std::max(1, std::atoi(argv[2])) : 3, argc >= 4 ? argv[3] : "");
+        CoUninitialize();
+        return rc;
     }
     if (argc >= 2 && std::string(argv[1]) == "--leveza-only") {
         const int f = RunLevezaTests();

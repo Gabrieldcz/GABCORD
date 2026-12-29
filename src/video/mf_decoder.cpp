@@ -7,6 +7,7 @@
 #include <mferror.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -15,6 +16,7 @@ namespace velox {
 namespace {
 
 const GUID kGuidDecLowLatencyMode = { STATIC_CODECAPI_AVLowLatencyMode };
+std::atomic<uint32_t> g_shared_gen{0}; // única entre decodificadores: quem mostra sabe quando refazer o cache
 
 std::string WideToUtf8Dec(const wchar_t* ws) {
     if (!ws || !*ws) return {};
@@ -291,6 +293,7 @@ void MfVideoDecoder::Shutdown() {
     }
     if (staging_tex_) { staging_tex_->Release(); staging_tex_ = nullptr; }
     staging_w_ = staging_h_ = 0;
+    ReleaseShared();
     if (sw_out_sample_) { sw_out_sample_->Release(); sw_out_sample_ = nullptr; }
     sw_out_bytes_ = 0;
     if (dxgi_mgr_) { dxgi_mgr_->Release(); dxgi_mgr_ = nullptr; }
@@ -417,6 +420,85 @@ bool MfVideoDecoder::DecodeInto(const uint8_t* annexb_data, size_t len, uint64_t
     return true;
 }
 
+void MfVideoDecoder::SetSharedOutput(bool on) {
+    if (on == shared_wanted_) return;
+    shared_wanted_ = on;
+    if (!on) ReleaseShared();
+}
+
+void MfVideoDecoder::ReleaseShared() {
+    for (auto& sl : shared_) {
+        if (sl.key) { sl.key->Release(); sl.key = nullptr; }
+        if (sl.tex) { sl.tex->Release(); sl.tex = nullptr; }
+        sl.handle = nullptr;
+    }
+    shared_w_ = shared_h_ = 0;
+    shared_next_ = 0;
+}
+
+// O quadro decodificado vai para uma textura compartilhada com a interface: nada passa pela CPU (antes eram ~3 MB
+// lidos da placa e mais ~3 MB devolvidos a ela a cada quadro, com a thread parada esperando a leitura)
+bool MfVideoDecoder::CopyD3D11Nv12ToShared(ID3D11Texture2D* tex, UINT subresource, DecodedNv12Frame& out) {
+    if (!d3d_device_ || !d3d_ctx_ || !tex) return false;
+    D3D11_TEXTURE2D_DESC td{};
+    tex->GetDesc(&td);
+    if (td.Format != DXGI_FORMAT_NV12) return false;
+    const uint32_t w = std::min(display_w_, td.Width) & ~1u; // NV12 copia em pares de pixels
+    const uint32_t h = std::min(display_h_, td.Height) & ~1u;
+    if (w < 16 || h < 16) return false;
+
+    if (!shared_[0].tex || shared_w_ != w || shared_h_ != h) {
+        ReleaseShared();
+        D3D11_TEXTURE2D_DESC sd{};
+        sd.Width = w;
+        sd.Height = h;
+        sd.MipLevels = 1;
+        sd.ArraySize = 1;
+        sd.Format = DXGI_FORMAT_NV12;
+        sd.SampleDesc.Count = 1;
+        sd.Usage = D3D11_USAGE_DEFAULT;
+        sd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        sd.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+        for (auto& sl : shared_) {
+            IDXGIResource* res = nullptr;
+            const bool ok = SUCCEEDED(d3d_device_->CreateTexture2D(&sd, nullptr, &sl.tex)) && sl.tex &&
+                            SUCCEEDED(sl.tex->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&sl.key))) && sl.key &&
+                            SUCCEEDED(sl.tex->QueryInterface(__uuidof(IDXGIResource), reinterpret_cast<void**>(&res))) && res &&
+                            SUCCEEDED(res->GetSharedHandle(&sl.handle)) && sl.handle;
+            if (res) res->Release();
+            if (!ok) {
+                ReleaseShared();
+                shared_failed_ = true; // placa sem textura NV12 compartilhada: segue pela CPU
+                return false;
+            }
+        }
+        shared_w_ = w;
+        shared_h_ = h;
+        shared_gen_ = g_shared_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    // Uma textura livre (0) ou com um quadro que ninguém pegou (1); a que está sendo lida agora fica para depois
+    for (int k = 0; k < kSharedSlots; ++k) {
+        const int i = (shared_next_ + k) % kSharedSlots;
+        SharedSlot& sl = shared_[i];
+        if (sl.key->AcquireSync(0, 0) != S_OK && sl.key->AcquireSync(1, 0) != S_OK) continue;
+        const D3D11_BOX box{0, 0, 0, w, h, 1};
+        d3d_ctx_->CopySubresourceRegion(sl.tex, 0, 0, 0, 0, tex, subresource, &box);
+        sl.key->ReleaseSync(1);
+        shared_next_ = (i + 1) % kSharedSlots;
+        out.width = w;
+        out.height = h;
+        out.y_stride = 0;
+        out.uv_stride = 0;
+        if (out.y_plane.capacity() != 0) std::vector<uint8_t>().swap(out.y_plane);
+        if (out.uv_plane.capacity() != 0) std::vector<uint8_t>().swap(out.uv_plane);
+        out.gpu_shared = sl.handle;
+        out.gpu_gen = shared_gen_;
+        return true;
+    }
+    return false;
+}
+
 bool MfVideoDecoder::CopyD3D11Nv12ToCpu(ID3D11Texture2D* tex, UINT subresource, DecodedNv12Frame& out) {
     if (!d3d_device_ || !d3d_ctx_ || !tex) return false;
     D3D11_TEXTURE2D_DESC td{};
@@ -480,6 +562,7 @@ bool MfVideoDecoder::CopyD3D11Nv12ToCpu(ID3D11Texture2D* tex, UINT subresource, 
 }
 
 bool MfVideoDecoder::ExtractNv12Sample(IMFSample* sample, DecodedNv12Frame& out) {
+    out.gpu_shared = nullptr; // o pool é reaproveitado: só o caminho compartilhado põe de volta
     IMFMediaBuffer* buf = nullptr;
     if (FAILED(sample->GetBufferByIndex(0, &buf)) || !buf) return false;
 
@@ -491,7 +574,8 @@ bool MfVideoDecoder::ExtractNv12Sample(IMFSample* sample, DecodedNv12Frame& out)
         bool ok = false;
         if (SUCCEEDED(dxgi_buf->GetResource(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))) && tex) {
             dxgi_buf->GetSubresourceIndex(&sub);
-            ok = CopyD3D11Nv12ToCpu(tex, sub, out);
+            ok = (shared_wanted_ && !shared_failed_ && CopyD3D11Nv12ToShared(tex, sub, out)) ||
+                 CopyD3D11Nv12ToCpu(tex, sub, out);
             tex->Release();
         }
         dxgi_buf->Release();

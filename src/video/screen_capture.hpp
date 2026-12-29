@@ -29,6 +29,10 @@ public:
 
     static std::vector<MonitorInfo> EnumerateMonitors();
 
+    // Só os testes ligam: no lugar da tela, uma imagem 1080p que muda a cada quadro (desenhada na placa, sem custo
+    // de CPU), para medir a transmissão sem depender do que está aberto no PC
+    static void UseSyntheticSourceForTests(bool on);
+
     bool Init(int monitor_index);
     void Shutdown();
 
@@ -55,6 +59,8 @@ private:
     bool CreateCachedTexture(DXGI_FORMAT format);
     // Desenha o cursor do mouse por cima do quadro (a duplicação do DXGI entrega a tela sem ele)
     void DrawCursorOverlay();
+    bool InitSynthetic();
+    bool AcquireSynthetic(ID3D11Texture2D** out_tex, bool& out_new_frame);
 
     int monitor_index_ = 0;
     int adapter_index_ = 0;
@@ -73,6 +79,8 @@ private:
     bool needs_reopen_ = false;
     uint32_t last_dupl_retry_ms_ = 0; // última tentativa de recriar a duplicação (tela do UAC, bloqueio, troca de modo)
     std::string last_error_;
+    ID3D11Texture2D* synth_src_[4] = {};
+    uint32_t synth_frame_ = 0;
 };
 
 } // namespace velox

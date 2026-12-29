@@ -5,9 +5,18 @@
 #include "common/global_keys.hpp"
 #include "client/process_power.hpp"
 #include "client/window_cover.hpp"
+#include "video/mf_decoder.hpp"
+#include "video/mf_encoder.hpp"
+#include "video/video_processor.hpp"
 
+#include <objbase.h>
+
+#include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <functional>
+#include <set>
 
 namespace velox {
 namespace {
@@ -170,6 +179,189 @@ void TestPowerMode() {
     LCHECK(ApplyPowerMode(PowerMode::Normal) && state().ControlMask == 0, "janela aberta sem call: o Windows decide");
 }
 
+// Lê a imagem BGRA do renderizador para a CPU (média dos canais e os pixels, para comparar)
+bool LeBgra(ID3D11Device* dev, ID3D11DeviceContext* ctx, const GpuNv12Renderer& r, std::vector<uint8_t>& px) {
+    if (!r.BgraSrv()) return false;
+    ID3D11Resource* res = nullptr;
+    r.BgraSrv()->GetResource(&res);
+    if (!res) return false;
+    D3D11_TEXTURE2D_DESC sd{};
+    sd.Width = r.Width();
+    sd.Height = r.Height();
+    sd.MipLevels = 1;
+    sd.ArraySize = 1;
+    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.SampleDesc.Count = 1;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Texture2D* stg = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, &stg)) && stg) {
+        ctx->CopyResource(stg, res);
+        D3D11_MAPPED_SUBRESOURCE mp{};
+        if (SUCCEEDED(ctx->Map(stg, 0, D3D11_MAP_READ, 0, &mp)) && mp.pData) {
+            px.resize(static_cast<size_t>(sd.Width) * sd.Height * 4);
+            for (uint32_t y = 0; y < sd.Height; ++y)
+                std::memcpy(px.data() + static_cast<size_t>(y) * sd.Width * 4, static_cast<const uint8_t*>(mp.pData) + static_cast<size_t>(y) * mp.RowPitch, sd.Width * 4);
+            ctx->Unmap(stg, 0);
+            ok = true;
+        }
+        stg->Release();
+    }
+    res->Release();
+    return ok;
+}
+
+// Quem assiste uma transmissão: o quadro decodificado pela placa vai direto para a interface, sem passar pela CPU,
+// e a imagem é a mesma do caminho antigo (que continua valendo quando a placa não deixa)
+void TestQuadroNaPlaca() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    constexpr uint32_t W = 1280, H = 720;
+    ID3D11Device* dev = nullptr; // o de quem transmite (codifica)
+    ID3D11DeviceContext* ctx = nullptr;
+    ID3D11Device* ui = nullptr; // o da janela, com as mesmas opções do client_main (sem VIDEO_SUPPORT)
+    ID3D11DeviceContext* ui_ctx = nullptr;
+    const D3D_FEATURE_LEVEL lv[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                 lv, 2, D3D11_SDK_VERSION, &dev, nullptr, &ctx)) || !dev ||
+        FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+                                 lv, 2, D3D11_SDK_VERSION, &ui, nullptr, &ui_ctx)) || !ui) {
+        std::printf("  [PULA] sem placa de vídeo: quadro na placa não testado\n");
+        if (ctx) ctx->Release();
+        if (dev) dev->Release();
+        return;
+    }
+    // Imagem com detalhe (blocos, degradê e texto fino) para a diferença aparecer se algo sair torto
+    std::vector<uint8_t> src(static_cast<size_t>(W) * H * 4);
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x) {
+            uint8_t* p = &src[(static_cast<size_t>(y) * W + x) * 4];
+            const bool bloco = ((x / 32) + (y / 32)) % 2;
+            p[0] = static_cast<uint8_t>(bloco ? 200 : (x * 255) / W);
+            p[1] = static_cast<uint8_t>((y * 255) / H);
+            p[2] = static_cast<uint8_t>((x % 7 == 0 || y % 9 == 0) ? 240 : 40);
+            p[3] = 255;
+        }
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = W;
+    td.Height = H;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    const D3D11_SUBRESOURCE_DATA init{src.data(), W * 4, 0};
+    ID3D11Texture2D* bgra = nullptr;
+    dev->CreateTexture2D(&td, &init, &bgra);
+    GpuVideoProcessor vp;
+    MfVideoEncoder enc;
+    const bool pronto = bgra && vp.Init(dev, ctx, W, H, W, H) && enc.Init(VideoCodec::H264, W, H, 60, 6000, dev);
+    LCHECK(pronto, "codificador da transmissão abre (%s)", enc.EncoderName().c_str());
+    std::vector<EncodedVideoFrame> quadros, saida;
+    std::vector<uint8_t> cpu_nv12;
+    for (int i = 0; pronto && i < 12; ++i) {
+        ID3D11Texture2D* nv12 = vp.ProcessBgraToNv12(bgra);
+        const auto limite = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        bool ok = false;
+        do {
+            if (enc.UsesD3D11Input()) {
+                ok = nv12 && enc.EncodeD3D11Texture(nv12, i * 166666ull, 166666ull, i == 0, saida);
+            } else {
+                uint32_t stride = 0;
+                ok = nv12 && vp.ReadbackNv12ToCpu(nv12, cpu_nv12, stride) &&
+                     enc.EncodeCpuNv12(cpu_nv12.data(), stride, i * 166666ull, 166666ull, i == 0, saida);
+            }
+            for (auto& f : saida) quadros.push_back(std::move(f));
+            saida.clear();
+        } while (!ok && std::chrono::steady_clock::now() < limite);
+    }
+    LCHECK(quadros.size() >= 6, "%zu quadros codificados", quadros.size());
+
+    // Os dois caminhos, cada um com o seu decodificador, e a interface num terceiro dispositivo (o da janela)
+    const auto decodifica = [&](MfVideoDecoder& d, bool placa, std::vector<DecodedNv12Frame>& pool, size_t& n,
+                                std::set<void*>* texturas) {
+        d.SetSharedOutput(placa);
+        DecodedNv12Frame ultimo;
+        bool tem = false;
+        for (const auto& q : quadros) {
+            if (!d.DecodeInto(q.data.data(), q.data.size(), q.pts_100ns, pool, n)) return false;
+            for (size_t i = 0; i < n; ++i) {
+                if (texturas && pool[i].gpu_shared) texturas->insert(pool[i].gpu_shared);
+                std::swap(ultimo, pool[i]);
+                tem = true;
+            }
+        }
+        if (tem) std::swap(pool[0], ultimo);
+        n = tem ? 1 : 0;
+        return tem;
+    };
+    MfVideoDecoder dec_cpu, dec_placa;
+    std::vector<DecodedNv12Frame> pool_cpu, pool_placa;
+    size_t n_cpu = 0, n_placa = 0;
+    std::set<void*> texturas;
+    const bool ok_cpu = dec_cpu.Init(VideoCodec::H264, W, H) && decodifica(dec_cpu, false, pool_cpu, n_cpu, nullptr);
+    const bool ok_placa = dec_placa.Init(VideoCodec::H264, W, H) && decodifica(dec_placa, true, pool_placa, n_placa, &texturas);
+    LCHECK(ok_cpu && ok_placa, "os dois decodificadores entregam quadros");
+    GpuNv12Renderer r_cpu, r_placa;
+    r_cpu.Init(ui, ui_ctx);
+    r_placa.Init(ui, ui_ctx);
+    if (ok_cpu && ok_placa && dec_placa.IsHardwareAccelerated() && r_placa.CanSampleNv12()) {
+        const DecodedNv12Frame& fc = pool_cpu[0];
+        const DecodedNv12Frame& fp = pool_placa[0];
+        LCHECK(fc.gpu_shared == nullptr && !fc.y_plane.empty(), "sem pedir, o quadro vem pela CPU como antes");
+        LCHECK(fp.gpu_shared != nullptr && fp.y_plane.capacity() == 0 && !dec_placa.SharedOutputFailed(),
+               "pedindo, o quadro fica na placa (sem os ~1,4 MB na CPU deste tamanho)");
+        LCHECK(texturas.size() >= 2 && texturas.size() <= 3, "o decodificador gira num anel de %zu texturas sem ninguém ler", texturas.size());
+        const bool up = r_cpu.UploadAndConvert(fc.y_plane.data(), fc.y_stride, fc.uv_plane.data(), fc.uv_stride, fc.width, fc.height);
+        const bool sh = r_placa.ConvertShared(fp.gpu_shared, fp.gpu_gen, fp.width, fp.height);
+        std::vector<uint8_t> a, b;
+        const bool lidos = up && sh && LeBgra(ui, ui_ctx, r_cpu, a) && LeBgra(ui, ui_ctx, r_placa, b) && a.size() == b.size();
+        double dif = 1e9, media = 0;
+        if (lidos) {
+            uint64_t soma = 0, soma_a = 0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                soma += static_cast<uint64_t>(std::abs(int(a[i]) - int(b[i])));
+                soma_a += a[i];
+            }
+            dif = static_cast<double>(soma) / a.size();
+            media = static_cast<double>(soma_a) / a.size();
+        }
+        LCHECK(lidos && dif < 0.5 && media > 40, "a imagem direto da placa é a mesma da CPU (diferença média %.3f, brilho %.0f)", dif, media);
+        // O mesmo quadro de novo: a chave já voltou para o decodificador, a interface fica com a imagem que tem
+        LCHECK(r_placa.ConvertShared(fp.gpu_shared, fp.gpu_gen, fp.width, fp.height), "quadro repetido não trava nem falha");
+        // Desligou (a interface recusou): os próximos quadros voltam a vir pela CPU, no mesmo decodificador
+        size_t n2 = 0;
+        dec_placa.SetSharedOutput(false);
+        bool voltou = false;
+        for (const auto& q : quadros) {
+            dec_placa.DecodeInto(q.data.data(), q.data.size(), q.pts_100ns, pool_placa, n2);
+            for (size_t i = 0; i < n2; ++i) voltou = voltou || (pool_placa[i].gpu_shared == nullptr && !pool_placa[i].y_plane.empty());
+        }
+        LCHECK(voltou, "desligado no meio, volta para a CPU sem recriar nada");
+    } else {
+        std::printf("  [PULA] esta placa não decodifica na GPU ou não lê NV12: fica o caminho pela CPU\n");
+    }
+    // Um handle que não abre: falha (para a interface voltar para a CPU), sem quebrar o renderizador
+    GpuNv12Renderer r_ruim;
+    r_ruim.Init(ui, ui_ctx);
+    LCHECK(!r_ruim.ConvertShared(reinterpret_cast<void*>(static_cast<uintptr_t>(0x12345678)), 1, W, H), "textura que não abre é recusada");
+    r_cpu.Shutdown();
+    r_placa.Shutdown();
+    r_ruim.Shutdown();
+    dec_cpu.Shutdown();
+    dec_placa.Shutdown();
+    enc.Shutdown();
+    vp.Shutdown();
+    if (bgra) bgra->Release();
+    ui_ctx->Release();
+    ui->Release();
+    ctx->Release();
+    dev->Release();
+}
+
 } // namespace
 } // namespace velox
 
@@ -181,5 +373,6 @@ int RunLevezaTests() {
     TestFramePacing();
     TestWindowCover();
     TestPowerMode();
+    TestQuadroNaPlaca();
     return g_lev_failures;
 }

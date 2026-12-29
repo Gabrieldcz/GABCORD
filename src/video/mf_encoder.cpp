@@ -55,6 +55,27 @@ void SetCodecApiBool(ICodecAPI* api, const GUID& guid, bool val) {
 
 MfVideoEncoder::~MfVideoEncoder() {
     Shutdown();
+    if (brief_timer_) CloseHandle(brief_timer_);
+}
+
+void MfVideoEncoder::WaitBrief() {
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    if (!brief_timer_tried_) {
+        brief_timer_tried_ = true;
+        brief_timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    }
+    if (brief_timer_) {
+        LARGE_INTEGER due{};
+        due.QuadPart = -3000; // 0,3 ms (intervalos de 100 ns, relativo)
+        if (SetWaitableTimer(brief_timer_, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(brief_timer_, 5);
+            return;
+        }
+    }
+    // Windows antigo, sem timer de alta resolução: um Sleep(1) podia virar 15 ms e atrasar o quadro; cede a vez
+    SwitchToThread();
 }
 
 bool MfVideoEncoder::IsHardwareEncoderAvailable(VideoCodec codec) {
@@ -448,7 +469,7 @@ void MfVideoEncoder::PumpAsyncEvents(uint32_t max_wait_ms, bool wait_for_need_in
         if (std::chrono::steady_clock::now() >= deadline) {
             break;
         }
-        std::this_thread::sleep_for(std::chrono::microseconds(250));
+        WaitBrief();
     }
 }
 

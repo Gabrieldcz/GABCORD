@@ -339,8 +339,19 @@ void GpuNv12Renderer::ReleaseTextures() {
     width_ = height_ = 0;
 }
 
+void GpuNv12Renderer::ReleaseShared() {
+    for (auto& si : shared_in_) {
+        if (si.y) si.y->Release();
+        if (si.uv) si.uv->Release();
+        if (si.key) si.key->Release();
+        if (si.tex) si.tex->Release();
+        si = SharedIn{};
+    }
+}
+
 void GpuNv12Renderer::Shutdown() {
     ReleaseTextures();
+    ReleaseShared();
     if (rs_state_) { rs_state_->Release(); rs_state_ = nullptr; }
     if (sampler_) { sampler_->Release(); sampler_ = nullptr; }
     if (ps_) { ps_->Release(); ps_ = nullptr; }
@@ -349,8 +360,89 @@ void GpuNv12Renderer::Shutdown() {
     ctx_ = nullptr;
 }
 
-bool GpuNv12Renderer::EnsureTextures(uint32_t width, uint32_t height) {
+bool GpuNv12Renderer::CanSampleNv12() const {
+    if (!device_ || device_->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) return false;
+    UINT sup = 0;
+    if (FAILED(device_->CheckFormatSupport(DXGI_FORMAT_NV12, &sup))) return false;
+    return (sup & D3D11_FORMAT_SUPPORT_TEXTURE2D) && (sup & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE);
+}
+
+// Só a imagem de saída (BGRA), sem os planos de envio pela CPU: com os quadros compartilhados eles sobram (~3 MB)
+bool GpuNv12Renderer::EnsureOutput(uint32_t width, uint32_t height) {
     if (width == width_ && height == height_ && bgra_srv_) return true;
+    ReleaseTextures();
+    if (!device_ || width < 2 || height < 2) return false;
+    D3D11_TEXTURE2D_DESC bd{};
+    bd.Width = width;
+    bd.Height = height;
+    bd.MipLevels = 1;
+    bd.ArraySize = 1;
+    bd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    bd.SampleDesc.Count = 1;
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(device_->CreateTexture2D(&bd, nullptr, &bgra_tex_)) ||
+        FAILED(device_->CreateRenderTargetView(bgra_tex_, nullptr, &bgra_rtv_)) ||
+        FAILED(device_->CreateShaderResourceView(bgra_tex_, nullptr, &bgra_srv_))) {
+        ReleaseTextures();
+        return false;
+    }
+    width_ = width;
+    height_ = height;
+    return true;
+}
+
+bool GpuNv12Renderer::ConvertShared(void* shared_handle, uint32_t gen, uint32_t width, uint32_t height) {
+    if (!device_ || !ctx_ || !shared_handle) return false;
+    if (!EnsureShaders()) return false;
+    if (gen != shared_gen_) { // o decodificador recriou o anel: as abertas são de antes
+        ReleaseShared();
+        shared_gen_ = gen;
+    }
+    SharedIn* in = nullptr;
+    for (auto& si : shared_in_) {
+        if (si.handle == shared_handle) { in = &si; break; }
+    }
+    if (!in) {
+        for (auto& si : shared_in_) {
+            if (!si.handle) { in = &si; break; }
+        }
+        if (!in) { // mais texturas do que o anel: começa de novo
+            ReleaseShared();
+            in = &shared_in_[0];
+        }
+        ID3D11Texture2D* tex = nullptr;
+        if (FAILED(device_->OpenSharedResource(shared_handle, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))) || !tex) {
+            last_error_ = "Não abri a textura compartilhada do vídeo.";
+            return false;
+        }
+        in->handle = shared_handle;
+        in->tex = tex;
+        D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
+        vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        vd.Texture2D.MipLevels = 1;
+        vd.Format = DXGI_FORMAT_R8_UNORM; // plano Y
+        const bool ok_y = SUCCEEDED(device_->CreateShaderResourceView(tex, &vd, &in->y)) && in->y;
+        vd.Format = DXGI_FORMAT_R8G8_UNORM; // plano UV
+        const bool ok_uv = ok_y && SUCCEEDED(device_->CreateShaderResourceView(tex, &vd, &in->uv)) && in->uv;
+        const bool ok_key = ok_uv && SUCCEEDED(tex->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&in->key))) && in->key;
+        if (!ok_key) {
+            last_error_ = "A placa de vídeo não lê a textura NV12 compartilhada.";
+            ReleaseShared();
+            return false;
+        }
+    }
+    if (!EnsureOutput(width, height)) return false;
+    // Chave 1 = quadro pronto. Ocupada (o decodificador já está escrevendo um mais novo nela): fica com a imagem
+    // anterior, o próximo quadro chega em seguida
+    if (in->key->AcquireSync(1, 0) != S_OK) return true;
+    const bool ok = Convert(in->y, in->uv, width, height);
+    in->key->ReleaseSync(0);
+    return ok;
+}
+
+bool GpuNv12Renderer::EnsureTextures(uint32_t width, uint32_t height) {
+    if (width == width_ && height == height_ && bgra_srv_ && y_tex_ && uv_tex_) return true;
     ReleaseTextures();
     if (!device_ || width < 2 || height < 2) return false;
 
@@ -438,7 +530,11 @@ bool GpuNv12Renderer::UploadAndConvert(const uint8_t* y_data, uint32_t y_stride,
     } else {
         return false;
     }
+    return Convert(y_srv_, uv_srv_, width, height);
+}
 
+bool GpuNv12Renderer::Convert(ID3D11ShaderResourceView* y_srv, ID3D11ShaderResourceView* uv_srv,
+                              uint32_t width, uint32_t height) {
     // Salva e reseta todo o estado de rasterizer/blend/depth do D3D11!
     // ESSENCIAL: o ImGui deixa ScissorEnable=TRUE com o retângulo de recorte do seu último draw call no contexto D3D11 compartilhado;
     // resetar RSSetState/OMSetBlendState/OMSetDepthStencilState impede que o triângulo de tela cheia NV12->BGRA
@@ -478,7 +574,7 @@ bool GpuNv12Renderer::UploadAndConvert(const uint8_t* y_data, uint32_t y_stride,
     ctx_->HSSetShader(nullptr, nullptr, 0);
     ctx_->DSSetShader(nullptr, nullptr, 0);
     ctx_->PSSetShader(ps_, nullptr, 0);
-    ID3D11ShaderResourceView* srvs[2] = { y_srv_, uv_srv_ };
+    ID3D11ShaderResourceView* srvs[2] = { y_srv, uv_srv };
     ctx_->PSSetShaderResources(0, 2, srvs);
     ctx_->PSSetSamplers(0, 1, &sampler_);
 

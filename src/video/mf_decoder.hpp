@@ -3,6 +3,7 @@
 #include "common/types.hpp"
 
 #include <d3d11.h>
+#include <dxgi.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mftransform.h>
@@ -20,6 +21,11 @@ struct DecodedNv12Frame {
     uint32_t uv_stride = 0;
     std::vector<uint8_t> y_plane;
     std::vector<uint8_t> uv_plane;
+    // Com SetSharedOutput, o quadro fica na placa de vídeo numa textura NV12 compartilhada (handle do Windows,
+    // com trava de chave: 1 = quadro pronto para quem mostra, 0 = livre) e os planos acima ficam vazios.
+    // gpu_gen muda quando o decodificador recria as texturas.
+    void* gpu_shared = nullptr;
+    uint32_t gpu_gen = 0;
 };
 
 class MfVideoDecoder {
@@ -44,6 +50,11 @@ public:
     bool DecodeInto(const uint8_t* annexb_data, size_t len, uint64_t pts_100ns,
                     std::vector<DecodedNv12Frame>& pool, size_t& out_count);
 
+    // Entrega os quadros do DXVA numa textura compartilhada em vez de copiar para a CPU. Se a placa recusar, segue
+    // pela CPU sozinho (SharedOutputFailed)
+    void SetSharedOutput(bool on);
+    bool SharedOutputFailed() const { return shared_failed_; }
+
     VideoCodec Codec() const { return codec_; }
     bool IsHardwareAccelerated() const { return d3d_accel_; }
     const std::string& DecoderName() const { return decoder_name_; }
@@ -53,6 +64,8 @@ private:
     bool ConfigureOutputType();
     bool ExtractNv12Sample(IMFSample* sample, DecodedNv12Frame& out);
     bool CopyD3D11Nv12ToCpu(ID3D11Texture2D* tex, UINT subresource, DecodedNv12Frame& out);
+    bool CopyD3D11Nv12ToShared(ID3D11Texture2D* tex, UINT subresource, DecodedNv12Frame& out);
+    void ReleaseShared();
 
     bool mf_started_ = false;
     bool d3d_accel_ = false;
@@ -70,6 +83,21 @@ private:
     ID3D11Texture2D* staging_tex_ = nullptr;
     uint32_t staging_w_ = 0;
     uint32_t staging_h_ = 0;
+
+    // Anel de texturas compartilhadas (o decodificador escreve numa enquanto a interface lê outra)
+    struct SharedSlot {
+        ID3D11Texture2D* tex = nullptr;
+        IDXGIKeyedMutex* key = nullptr;
+        HANDLE handle = nullptr;
+    };
+    static constexpr int kSharedSlots = 3;
+    SharedSlot shared_[kSharedSlots];
+    uint32_t shared_w_ = 0;
+    uint32_t shared_h_ = 0;
+    uint32_t shared_gen_ = 0;
+    int shared_next_ = 0;
+    bool shared_wanted_ = false;
+    bool shared_failed_ = false;
 
     IMFDXGIDeviceManager* dxgi_mgr_ = nullptr;
     UINT dxgi_reset_token_ = 0;
