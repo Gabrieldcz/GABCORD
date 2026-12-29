@@ -6146,6 +6146,8 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
     auto followup_base_tp = stream_start_tp; // o reforço sai 450 ms depois do começo ou da última troca de qualidade
     auto next_tick = stat_t0;
     int open_monitor = settings.monitor_index;
+    constexpr int kMonitorFechado = -1000; // força reabrir a captura no próximo reopen
+    uint32_t lost_since_ms = 0, last_reopen_try_ms = 0;
     bool viewer_needs_h264 = false;
 
     // Reabre captura, escala e encoder com outras opções. A numeração dos quadros continua, então quem assiste
@@ -6334,6 +6336,30 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
         ID3D11Texture2D* bgra = nullptr;
         bool new_frame = false;
         if (!capture.AcquireFrame(&bgra, 4, new_frame) || !bgra) {
+            // Placa de vídeo reiniciada (driver atualizado, travou e voltou) ou monitor desligado: a captura não volta
+            // sozinha. Antes a transmissão congelava sem aviso; agora reabre tudo (no monitor pedido ou no principal),
+            // tentando 1x por segundo, e só desiste depois de 20 s
+            if (capture.NeedsReopen()) {
+                const uint32_t t = NowSteadyMs();
+                if (lost_since_ms == 0) {
+                    lost_since_ms = t;
+                    AppendAppLog("[Stream] A placa de vídeo ou o monitor mudou: reabrindo a captura.");
+                }
+                if (last_reopen_try_ms == 0 || t - last_reopen_try_ms >= 1000u) {
+                    last_reopen_try_ms = t;
+                    open_monitor = kMonitorFechado;
+                    if (reopen(settings)) {
+                        AppendAppLog("[Stream] Captura reaberta em " + std::to_string(t - lost_since_ms) + " ms.");
+                        lost_since_ms = last_reopen_try_ms = 0;
+                        load_guard = VideoLoadGuard{};
+                        applied_scale_pct = 100;
+                        next_tick = std::chrono::steady_clock::now();
+                    } else if (t - lost_since_ms >= 20000u) {
+                        report_err("A placa de vídeo ou o monitor mudou e não consegui reabrir a captura: " + capture.LastError());
+                        break;
+                    }
+                }
+            }
             continue;
         }
 

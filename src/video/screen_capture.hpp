@@ -43,6 +43,11 @@ public:
     uint32_t Height() const { return height_; }
     int MonitorIndex() const { return monitor_index_; }
     const std::string& LastError() const { return last_error_; }
+    // A placa de vídeo foi reiniciada (driver atualizado, travou e voltou) ou o monitor sumiu: a captura não volta
+    // sozinha, quem usa precisa fechar e abrir de novo (Shutdown + Init), junto com o que usa o mesmo dispositivo
+    bool NeedsReopen() const { return needs_reopen_; }
+    // Teste: a próxima captura (de qualquer instância) age como se a placa de vídeo tivesse sido removida
+    static void SimulateDeviceLostForTesting();
 
 private:
     bool InitDuplicationOnly();
@@ -65,6 +70,7 @@ private:
     IDXGIOutputDuplication* dupl_ = nullptr;
     ID3D11Texture2D* cached_tex_ = nullptr;
     bool has_cached_frame_ = false;
+    bool needs_reopen_ = false;
     uint32_t last_dupl_retry_ms_ = 0; // última tentativa de recriar a duplicação (tela do UAC, bloqueio, troca de modo)
     std::string last_error_;
 };
