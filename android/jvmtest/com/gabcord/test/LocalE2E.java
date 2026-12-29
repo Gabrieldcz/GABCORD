@@ -92,7 +92,17 @@ public class LocalE2E {
         // histórico por um terceiro que entra depois
         L lc = new L("C");
         GabcordClient C = client(port, pin, "Carla", "dev-c", lc);
-        check(waitFor(() -> C.messages(tid).size() >= 31, 6000), "quem entra depois recebe o histórico (" + C.messages(tid).size() + ")");
+        check(waitFor(() -> lc.conn == GabcordClient.Conn.CONNECTED, 6000), "o terceiro conecta");
+        Thread.sleep(500);
+        check(C.messages(tid).isEmpty(), "ao conectar não baixa o histórico de canal que ninguém abriu");
+        C.openChannel(g.id, tid);
+        check(waitFor(() -> C.messages(tid).size() >= 31, 6000), "quem entra depois e abre o canal recebe o histórico (" + C.messages(tid).size() + ")");
+        C.kick();
+        check(waitFor(() -> lc.events.contains("conn:CONNECTING"), 3000), "o terceiro cai");
+        lc.events.clear();
+        B.sendMessage(g.id, tid, "enquanto estava fora", 0);
+        check(waitFor(() -> { for (Model.Message m : C.messages(tid)) if (m.content.equals("enquanto estava fora")) return true; return false; }, 10000),
+                "ao voltar, o canal aberto se atualiza sozinho");
         C.stop();
 
         // UDP: ping

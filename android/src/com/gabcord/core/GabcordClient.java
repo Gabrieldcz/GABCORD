@@ -379,14 +379,30 @@ public final class GabcordClient {
         }
     }
 
-    /** Depois do welcome (já conectado): histórico recente de cada canal de texto; o resto vem ao rolar para cima. */
+    /**
+     * Depois do welcome: recarrega só os canais que a pessoa já abriu nesta sessão do app (para pegar o que chegou
+     * enquanto estava sem rede). Antes vinham 80 mensagens de TODOS os canais a cada reconexão, mesmo sem abrir nenhum.
+     */
     private void fetchInitialHistory() {
-        synchronized (this) { historyLoading.clear(); }
         List<long[]> chans = new ArrayList<>();
         synchronized (this) {
-            for (Model.Guild g : guilds) for (Model.Channel c : g.channels) if (!c.isVoice()) chans.add(new long[]{g.id, c.id});
+            historyLoading.clear();
+            historyLoaded.clear();
+            for (Model.Guild g : guilds) for (Model.Channel c : g.channels) if (!c.isVoice() && historyWanted.contains(c.id)) chans.add(new long[]{g.id, c.id});
         }
         for (long[] gc : chans) fetchHistory(gc[0], gc[1], 0);
+    }
+
+    /** Canais que a pessoa abriu (o histórico deles é mantido em dia) e os já carregados nesta conexão. */
+    private final java.util.Set<Long> historyWanted = new java.util.HashSet<>(), historyLoaded = new java.util.HashSet<>();
+
+    /** A tela do chat abriu este canal: busca o histórico se ainda não veio nesta conexão. */
+    public void openChannel(long guildId, long channelId) {
+        synchronized (this) {
+            historyWanted.add(channelId);
+            if (historyLoaded.contains(channelId)) return;
+        }
+        fetchHistory(guildId, channelId, 0);
     }
 
     private void applyGuildsLocked(List<Map<String, Object>> gl) {
@@ -676,7 +692,9 @@ public final class GabcordClient {
         synchronized (this) {
             Boolean busy = historyLoading.get(channelId);
             if (beforeId != 0 && busy != null && busy) return;
+            if (conn != Conn.CONNECTED) return; // sem conexão o pedido não sai; o welcome recarrega os canais abertos
             historyLoading.put(channelId, true);
+            if (beforeId == 0) historyLoaded.add(channelId);
         }
         send(Json.o("type", "fetch_history", "guild_id", id(guildId), "channel_id", id(channelId),
                 "limit", beforeId == 0 ? 80 : 100, "before_id", id(beforeId), "merge", false));

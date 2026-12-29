@@ -167,7 +167,7 @@ public final class ChatScreen extends Screen {
         reload(false);
         callBar.update();
         GabcordClient c = hub.client;
-        if (c != null && c.messages(channelId).isEmpty()) c.fetchHistory(guildId, channelId, 0);
+        if (c != null) c.openChannel(guildId, channelId);
     }
 
     @Override
