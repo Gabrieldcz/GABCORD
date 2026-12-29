@@ -62,6 +62,11 @@ public final class MainActivity extends Activity implements Hub.View {
             push(new LoginScreen(this), false);
         }
         handleIntent(getIntent());
+        long crashAt = hub.crashFile().lastModified();
+        if (crashAt > hub.prefs.getLong("crash_visto", 0)) {
+            hub.prefs.edit().putLong("crash_visto", crashAt).apply();
+            hub.main.postDelayed(() -> toast("O GABCORD fechou por um erro da última vez. Em Ajustes, \"Copiar diagnóstico\" leva o relatório."), 800);
+        }
     }
 
     @Override
@@ -73,6 +78,15 @@ public final class MainActivity extends Activity implements Hub.View {
     private void handleIntent(Intent i) {
         if (i == null || i.getAction() == null) return;
         switch (i.getAction()) {
+            case Intent.ACTION_VIEW: {
+                Uri d = i.getData();
+                com.gabcord.core.Supabase.Callback cb = d == null ? null : com.gabcord.core.Supabase.parseCallback(d.toString());
+                if (cb == null) break; // outro link do app (ex.: gabcord://login, do 1.0.1): só abre
+                Screen t = top();
+                if (t instanceof LoginScreen) ((LoginScreen) t).finishGoogle(cb);
+                // já logado: volta atrasada de um login antigo, nada a fazer
+                break;
+            }
             case "gabcord.ENTRAR_CALL": {
                 long g = i.getLongExtra("guild", 0), ch = i.getLongExtra("channel", 0);
                 if (ch != 0) hub.main.postDelayed(() -> joinCall(g, ch), hub.connected() ? 0 : 2500);
@@ -94,16 +108,34 @@ public final class MainActivity extends Activity implements Hub.View {
         i.setAction(null);
     }
 
+    /** A tela do topo foi pausada no onStop (some do ar: sem relógios de interface rodando no fundo). */
+    private boolean topPaused, stopped;
+
     @Override
     protected void onStart() {
         super.onStart();
+        stopped = false;
         hub.onForeground();
+        Screen t = top();
+        if (topPaused && t != null) {
+            topPaused = false;
+            t.onShow();
+        }
     }
 
     @Override
     protected void onStop() {
         super.onStop();
-        if (!isChangingConfigurations()) hub.onBackground();
+        if (isChangingConfigurations()) return;
+        stopped = true;
+        // Sem isto, a tela da call redesenhava a cada 150 ms e o início a cada 2 s com o app no fundo (a call segura a
+        // CPU acordada): bateria gasta à toa com a tela apagada
+        Screen t = top();
+        if (t != null && !topPaused) {
+            topPaused = true;
+            t.onHide();
+        }
+        hub.onBackground();
     }
 
     @Override
@@ -138,7 +170,8 @@ public final class MainActivity extends Activity implements Hub.View {
             }
         }
         hub.addView(s);
-        s.onShow();
+        if (stopped) topPaused = true; // abriu com o app no fundo (ex.: pela notificação): mostra ao voltar
+        else s.onShow();
     }
 
     public void pop() {
@@ -156,7 +189,8 @@ public final class MainActivity extends Activity implements Hub.View {
         v.animate().translationX(getResources().getDisplayMetrics().widthPixels * 0.25f).alpha(0f).setDuration(150)
                 .withEndAction(() -> stackHost.removeView(v)).start();
         hub.addView(under);
-        under.onShow();
+        if (stopped) topPaused = true;
+        else under.onShow();
     }
 
     public void resetTo(Screen s) {
@@ -264,6 +298,23 @@ public final class MainActivity extends Activity implements Hub.View {
             pendingFile.onFile(data.getData());
         }
         pendingFile = null;
+    }
+
+    /**
+     * Abre o login numa aba do Chrome por cima do app (Custom Tab, sem biblioteca: só o extra que o Chrome reconhece).
+     * Sem Chrome, abre no navegador padrão; a volta por gabcord:// funciona nos dois.
+     */
+    public void openLoginPage(String url) {
+        Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+        Bundle extras = new Bundle();
+        extras.putBinder("android.support.customtabs.extra.SESSION", null);
+        i.putExtras(extras);
+        i.putExtra("android.support.customtabs.extra.TOOLBAR_COLOR", Ui.PANEL);
+        try {
+            startActivity(i);
+        } catch (Exception e) {
+            toast("Não achei um navegador para abrir o login.");
+        }
     }
 
     public void openUrl(String url) {

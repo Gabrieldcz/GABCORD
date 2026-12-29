@@ -92,16 +92,35 @@ public class LocalE2E {
         // histórico por um terceiro que entra depois
         L lc = new L("C");
         GabcordClient C = client(port, pin, "Carla", "dev-c", lc);
-        check(waitFor(() -> C.messages(tid).size() >= 31, 6000), "quem entra depois recebe o histórico (" + C.messages(tid).size() + ")");
+        check(waitFor(() -> lc.conn == GabcordClient.Conn.CONNECTED, 6000), "o terceiro conecta");
+        Thread.sleep(500);
+        check(C.messages(tid).isEmpty(), "ao conectar não baixa o histórico de canal que ninguém abriu");
+        C.openChannel(g.id, tid);
+        check(waitFor(() -> C.messages(tid).size() >= 31, 6000), "quem entra depois e abre o canal recebe o histórico (" + C.messages(tid).size() + ")");
+        C.kick();
+        check(waitFor(() -> lc.events.contains("conn:CONNECTING"), 3000), "o terceiro cai");
+        lc.events.clear();
+        B.sendMessage(g.id, tid, "enquanto estava fora", 0);
+        check(waitFor(() -> { for (Model.Message m : C.messages(tid)) if (m.content.equals("enquanto estava fora")) return true; return false; }, 10000),
+                "ao voltar, o canal aberto se atualiza sozinho");
         C.stop();
 
         // UDP: ping
         check(waitFor(() -> A.rttMs() >= 0, 4000), "UDP cifrado: ping volta (rtt " + A.rttMs() + " ms)");
 
+        // bateria: fora da call, nada de ping UDP por segundo
+        long p0 = A.udpPingsSent();
+        Thread.sleep(6000);
+        long idlePings = A.udpPingsSent() - p0;
+        check(idlePings <= 1, "fora da call quase não sai ping UDP (" + idlePings + " em 6 s; antes eram 6)");
+
         // voz
         A.joinVoice(g.id, voice.id);
         B.joinVoice(g.id, voice.id);
         check(waitFor(() -> A.voiceMembers(vid).size() == 2, 4000), "os dois entram na call");
+        long p1 = A.udpPingsSent();
+        Thread.sleep(3200);
+        check(A.udpPingsSent() - p1 >= 2, "na call o ping UDP volta a sair a cada segundo (" + (A.udpPingsSent() - p1) + " em 3 s)");
         Thread.sleep(400);
         byte[] opus = new byte[80];
         opus[0] = (byte) 0x78;

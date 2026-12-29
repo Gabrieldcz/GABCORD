@@ -1,6 +1,5 @@
 package com.gabcord.app;
 
-import android.content.Intent;
 import android.graphics.BitmapFactory;
 import android.text.InputType;
 import android.view.Gravity;
@@ -15,12 +14,7 @@ import android.widget.TextView;
 import com.gabcord.core.Supabase;
 
 import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.InetAddress;
-import java.net.InetSocketAddress;
-import java.net.ServerSocket;
-import java.net.Socket;
-import java.net.URLDecoder;
+
 
 /** Entrar, criar conta, confirmar código e "esqueci a senha". A conta é a mesma do PC. */
 public final class LoginScreen extends Screen {
@@ -237,109 +231,49 @@ public final class LoginScreen extends Screen {
         return false;
     }
 
-    // ------------------------------------------------------------------ Google (mesmo retorno do PC: 127.0.0.1:47891)
-    private static volatile ServerSocket googleServer;
-    /** Link que o Chrome entende para abrir o app de volta (gabcord:// já está no manifesto). */
-    private static final String VOLTAR = "intent://login#Intent;scheme=gabcord;package=com.gabcord.app;end";
+    // ------------------------------------------------------------------ Google (PKCE com volta em gabcord://login-callback)
+    // O verificador fica guardado no aparelho até a volta: se o Android fechar o app enquanto o navegador está aberto,
+    // o link de volta abre o app de novo e o login termina do mesmo jeito. Nada de servidor local nem serviço no fundo
+    static final String PREF_VERIFIER = "google_pkce_verifier", PREF_STARTED = "google_pkce_inicio";
 
     private void google() {
         if (working) return;
-        final Supabase.Pkce pkce = new Supabase.Pkce();
-        ServerSocket ss;
+        Supabase.Pkce pkce = new Supabase.Pkce();
+        String url;
         try {
-            ServerSocket old = googleServer;
-            if (old != null) old.close();
-            ss = new ServerSocket();
-            ss.setReuseAddress(true);
-            ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 47891));
-            ss.setSoTimeout(300_000);
-            googleServer = ss;
+            url = Supabase.googleUrl(pkce, Supabase.MOBILE_REDIRECT);
         } catch (Exception e) {
             showError("Não consegui preparar o login com o Google. Use e-mail e senha.");
             return;
         }
-        final ServerSocket server = ss;
-        String url;
-        try {
-            url = Supabase.googleUrl(pkce, "http://127.0.0.1:47891/callback");
-        } catch (Exception e) {
+        // commit (e não apply): o navegador abre por cima e o Android pode matar o app logo em seguida
+        hub.prefs.edit().putString(PREF_VERIFIER, pkce.verifier).putLong(PREF_STARTED, System.currentTimeMillis()).commit();
+        showError("");
+        act.openLoginPage(url);
+    }
+
+    /**
+     * O navegador voltou para o app (gabcord://login-callback). Troca o código pela sessão. O verificador só é apagado
+     * quando a troca dá certo: um link falso mandado por outro app (com erro ou código inventado) não estraga o login
+     * de verdade que ainda está no navegador. Um código de outra pessoa não troca, porque não bate com o verificador.
+     */
+    void finishGoogle(Supabase.Callback cb) {
+        final String verifier = hub.prefs.getString(PREF_VERIFIER, "");
+        long started = hub.prefs.getLong(PREF_STARTED, 0);
+        if (verifier.isEmpty() || !Supabase.pkceStillValid(started, System.currentTimeMillis())) {
+            hub.prefs.edit().remove(PREF_VERIFIER).remove(PREF_STARTED).apply();
+            showError("Esse login com o Google venceu ou não começou neste celular. Toque em \"Entrar com o Google\" de novo.");
             return;
         }
-        setBusy(true);
-        hub.bg.execute(() -> {
-            String codeStr = null, err = null;
-            try {
-                while (codeStr == null && err == null) {
-                    try (Socket s = server.accept()) {
-                        s.setSoTimeout(5000);
-                        InputStream in = s.getInputStream();
-                        StringBuilder req = new StringBuilder();
-                        int ch;
-                        while ((ch = in.read()) >= 0 && ch != '\n') req.append((char) ch);
-                        String line = req.toString();
-                        // Lê o resto do pedido (cabeçalhos, até a linha vazia) antes de responder: fechar com
-                        // dados não lidos derruba a conexão (RST) e o navegador fica sem resposta
-                        try {
-                            int lineLen = 0;
-                            while ((ch = in.read()) >= 0) {
-                                if (ch == '\n') {
-                                    if (lineLen == 0) break;
-                                    lineLen = 0;
-                                } else if (ch != '\r') {
-                                    lineLen++;
-                                }
-                            }
-                        } catch (java.net.SocketTimeoutException ignored) {}
-                        String target = line.split(" ").length > 1 ? line.split(" ")[1] : "";
-                        if (target.startsWith("/callback")) {
-                            int q = target.indexOf('?');
-                            if (q >= 0) for (String kv : target.substring(q + 1).split("&")) {
-                                int e = kv.indexOf('=');
-                                if (e < 0) continue;
-                                String k = kv.substring(0, e), v = URLDecoder.decode(kv.substring(e + 1), "UTF-8");
-                                if (k.equals("code")) codeStr = v;
-                                if (k.equals("error_description") || (k.equals("error") && err == null)) err = v;
-                            }
-                        }
-                        String html = "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
-                                + "<body style='background:#111214;color:#f2f3f5;font-family:sans-serif;text-align:center;padding-top:30vh'>"
-                                + "<h2>" + (codeStr != null ? "Pronto! Pode voltar para o GABCORD." : "Algo deu errado. Volte ao app.") + "</h2>"
-                                + "<a href='" + VOLTAR + "' style='display:inline-block;margin-top:24px;padding:14px 28px;"
-                                + "background:#e0393e;color:#fff;border-radius:12px;text-decoration:none;font-size:18px'>"
-                                + "Voltar para o GABCORD</a></body>";
-                        byte[] body = html.getBytes("UTF-8");
-                        OutputStream o = s.getOutputStream();
-                        o.write(("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + body.length
-                                + "\r\nConnection: close\r\n\r\n").getBytes("UTF-8"));
-                        o.write(body);
-                        o.flush();
-                        if (!target.startsWith("/callback")) continue;
-                        if (codeStr == null && err == null) err = "O Google não devolveu a autorização.";
-                    }
-                }
-                if (err != null) throw new Exception(err);
-                Supabase.Session s = Supabase.exchangePkce(codeStr, pkce);
-                hub.main.post(() -> {
-                    setBusy(false);
-                    Intent back = new Intent(act, MainActivity.class);
-                    back.setFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-                    act.startActivity(back);
-                    loggedIn(s);
-                });
-            } catch (Exception e) {
-                final String m = e instanceof java.net.SocketTimeoutException ? "O login com o Google demorou demais." : e.getMessage();
-                hub.main.post(() -> {
-                    setBusy(false);
-                    showError(m);
-                });
-            } finally {
-                try {
-                    server.close();
-                } catch (Exception ignored) {}
-                LoginService.stop(act.getApplicationContext());
-            }
-        });
-        LoginService.start(act.getApplicationContext());
-        act.openUrl(url);
+        if (!cb.error.isEmpty()) {
+            showError(cb.error.contains("access_denied") ? "Login com o Google cancelado." : "Google: " + cb.error);
+            return;
+        }
+        final String code = cb.code;
+        run(() -> {
+            Supabase.Session s = Supabase.exchangePkce(code, new Supabase.Pkce(verifier));
+            hub.prefs.edit().remove(PREF_VERIFIER).remove(PREF_STARTED).apply();
+            return s;
+        }, null);
     }
 }

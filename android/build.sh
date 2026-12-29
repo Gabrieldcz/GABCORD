@@ -5,8 +5,8 @@ cd "$(dirname "$0")"
 SDK=/c/Users/avkj1/FireTV-tools/sdk
 BT=$SDK/android-14
 JAR=$SDK/android-9/android.jar
-VER_CODE=${VER_CODE:-2}
-VER_NAME=${VER_NAME:-1.0.1}
+VER_CODE=${VER_CODE:-3}
+VER_NAME=${VER_NAME:-1.0.2}
 rm -rf out && mkdir -p out/gen out/obj out/dex
 
 "$BT/aapt2.exe" compile --dir res -o out/res.zip

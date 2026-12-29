@@ -31,7 +31,7 @@ public final class SettingsScreen extends Screen {
             levelBar.setBackgroundColor(v != null && v.selfSpeaking() ? Ui.GREEN : Ui.FAINT);
             levelBar.requestLayout();
         }
-        hub.main.postDelayed(meter, 80);
+        hub.main.postDelayed(meter, v != null ? 80 : 1000); // sem call a barra fica parada: confere 1 vez por segundo
     }
 
     public SettingsScreen(MainActivity a) { super(a); }
@@ -158,6 +158,11 @@ public final class SettingsScreen extends Screen {
 
         section("SOBRE");
         list.addView(hint("GABCORD para celular " + Hub.VERSION + ". Mesma conta, mesmos canais e as mesmas calls do PC."));
+        item("Copiar diagnóstico da conexão", () -> {
+            android.content.ClipboardManager cb = (android.content.ClipboardManager) act.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+            if (cb != null) cb.setPrimaryClip(android.content.ClipData.newPlainText("GABCORD", hub.diagnostics()));
+            act.toast("Copiado. Cole no WhatsApp para mandar a quem cuida do GABCORD.");
+        });
         TextView out = Ui.button(act, "Sair da conta", Ui.CARD2);
         out.setTextColor(0xFFFF7B7F);
         out.setOnClickListener(v -> Dialogs.confirm(act, "Sair da conta", "Você vai precisar entrar de novo neste celular.", "Sair", hub::logout));
@@ -169,6 +174,7 @@ public final class SettingsScreen extends Screen {
     @Override
     public void onShow() {
         refresh();
+        hub.main.removeCallbacks(meter);
         hub.main.post(meter);
     }
 

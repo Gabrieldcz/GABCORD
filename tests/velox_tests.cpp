@@ -8257,6 +8257,8 @@ int main(int argc, char** argv) {
         return (g_failures == 0) ? 0 : 1;
     }
     // Servidor local com convidados (sem Supabase) para testar o app Android/JVM: --servidor-teste <porta> <segundos>
+    // [caixa.json]. Com o 3º argumento, também aceita contas locais: o código de confirmação do cadastro vai para esse
+    // arquivo (é como o teste do celular entra com conta de verdade, e a regra de "um aparelho por vez" vale)
     if (argc >= 2 && std::string(argv[1]) == "--servidor-teste") {
         WinsockGuard wsa;
         const uint16_t port = argc >= 3 ? static_cast<uint16_t>(std::stoi(argv[2])) : 47990;
@@ -8264,6 +8266,11 @@ int main(int argc, char** argv) {
         const std::string st = "velox_test_mobile_state.json";
         std::remove(st.c_str());
         VeloxServer server;
+        if (argc >= 5) {
+            AuthServerConfig acfg{};
+            acfg.dev_local_outbox_path = argv[4];
+            server.SetAuthConfig(acfg);
+        }
         server.SetSingleGuildMode(true);
         server.SetAllowGuestsForTesting(true); // só os testes ligam isso
         if (!server.Start(port, st, "Teste Celular")) return 1;

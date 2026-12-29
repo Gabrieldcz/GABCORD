@@ -99,22 +99,55 @@ public final class GabcordClient {
     // =====================================================================================
     // Ciclo de vida
     // =====================================================================================
-    public synchronized void start() {
-        if (running) return;
-        running = true;
-        connThread = new Thread(this::connLoop, "gabcord-conexao");
-        connThread.setDaemon(true);
-        connThread.start();
+    /**
+     * Sessão viva de cada aparelho neste processo. O servidor derruba a sessão antiga do mesmo device_id quando
+     * entra outra: duas instâncias vivas com o mesmo aparelho se derrubavam sem parar, cada uma voltando na espera da
+     * outra (1, 2, 4 s...). Agora a nova encerra a velha antes de conectar.
+     */
+    private static final Map<String, GabcordClient> ACTIVE = new HashMap<>();
+    private volatile int generation;
+
+    private String deviceKey() {
+        return cfg.host + ":" + cfg.port + "|" + (cfg.deviceId.isEmpty() ? "plataforma:" + cfg.platform : cfg.deviceId);
+    }
+
+    public void start() {
+        GabcordClient prev;
+        synchronized (ACTIVE) {
+            prev = ACTIVE.put(deviceKey(), this);
+        }
+        if (prev != null && prev != this) {
+            prev.listener = null; // os avisos dela não podem mais mexer na tela
+            prev.stop();
+        }
+        synchronized (this) {
+            if (running) return;
+            running = true;
+            final int gen = ++generation;
+            connThread = new Thread(() -> connLoop(gen), "gabcord-conexao");
+            connThread.setDaemon(true);
+            connThread.start();
+        }
     }
 
     public void stop() {
-        running = false;
+        synchronized (this) {
+            running = false;
+            generation++; // a thread antiga, se ainda estiver saindo, não volta a conectar nem com start() de novo
+        }
+        synchronized (ACTIVE) {
+            if (ACTIVE.get(deviceKey()) == this) ACTIVE.remove(deviceKey());
+        }
         SecureLink l = link;
         if (l != null) l.close();
         closeUdp();
         Thread t = connThread;
         if (t != null) t.interrupt();
         setConn(Conn.OFFLINE, "");
+    }
+
+    private boolean alive(int gen) {
+        return running && generation == gen;
     }
 
     /** Força reconectar agora (ex.: a rede do celular voltou). */
@@ -132,41 +165,51 @@ public final class GabcordClient {
     private void setConn(Conn c, String detail) {
         conn = c;
         Listener l = listener;
-        if (l != null) l.onConnection(c, detail);
+        if (l != null) {
+            try {
+                l.onConnection(c, detail);
+            } catch (RuntimeException e) {
+                // erro na tela não derruba a conexão
+            }
+        }
     }
 
-    private void connLoop() {
+    private void connLoop(int gen) {
         int attempt = 0;
         boolean forceRefresh = false;
-        while (running) {
+        while (alive(gen)) {
             setConn(Conn.CONNECTING, attempt == 0 ? "Conectando..." : "Reconectando...");
             String failure;
             try {
-                runSession(forceRefresh);
+                runSession(gen, forceRefresh);
                 failure = "Conexão caiu.";
-                attempt = 0;
                 forceRefresh = false;
             } catch (AuthException e) {
                 if (!forceRefresh) {
                     forceRefresh = true; // tenta uma vez com token novo
                     continue;
                 }
-                setConn(Conn.AUTH_FAILED, e.getMessage());
-                running = false;
+                if (alive(gen)) {
+                    setConn(Conn.AUTH_FAILED, e.getMessage());
+                    running = false;
+                }
                 break;
             } catch (UpdateRequired e) {
-                setConn(Conn.UPDATE_REQUIRED, e.getMessage());
-                running = false;
+                if (alive(gen)) {
+                    setConn(Conn.UPDATE_REQUIRED, e.getMessage());
+                    running = false;
+                }
                 break;
-            } catch (Exception e) {
+            } catch (Exception | Error e) {
+                // Error (ex.: falta de memória numa imagem enorme) também só encerra a sessão: sem isto o app fechava
                 failure = e.getMessage() == null ? e.toString() : e.getMessage();
             } finally {
-                SecureLink l = link;
-                link = null;
-                if (l != null) l.close();
-                closeUdp();
+                if (generation == gen) closeUdp();
             }
-            if (!running) break;
+            if (!alive(gen)) break;
+            // Sessão que ficou de pé um tempo caiu por causa da rede: volta já, sem herdar a espera das quedas antigas
+            if (connectedSinceMs != 0 && System.currentTimeMillis() - connectedSinceMs >= HEALTHY_SESSION_MS) attempt = 0;
+            connectedSinceMs = 0;
             attempt++;
             long wait = Math.min(15000, 1000L << Math.min(attempt - 1, 4));
             setConn(Conn.CONNECTING, failure + " Tentando de novo em " + (wait / 1000) + " s...");
@@ -176,8 +219,12 @@ public final class GabcordClient {
                 // kick(): tenta já
             }
         }
-        setConn(conn == Conn.AUTH_FAILED || conn == Conn.UPDATE_REQUIRED ? conn : Conn.OFFLINE, "");
+        if (generation == gen) setConn(conn == Conn.AUTH_FAILED || conn == Conn.UPDATE_REQUIRED ? conn : Conn.OFFLINE, "");
     }
+
+    /** Sessão que durou isto conectada conta como saudável: a próxima queda reconecta em 1 s. */
+    static final long HEALTHY_SESSION_MS = 20000;
+    private volatile long connectedSinceMs;
 
     private static final class AuthException extends IOException {
         AuthException(String m) { super(m); }
@@ -187,9 +234,20 @@ public final class GabcordClient {
         UpdateRequired(String m) { super(m); }
     }
 
-    private void runSession(boolean forceRefresh) throws Exception {
+    private void runSession(int gen, boolean forceRefresh) throws Exception {
         SecureLink l = SecureLink.connect(cfg.host, cfg.port, cfg.pin, 8000);
         link = l;
+        try {
+            runSession(gen, forceRefresh, l);
+        } finally {
+            if (link == l) link = null;
+            l.close();
+        }
+    }
+
+    private void runSession(int gen, boolean forceRefresh, SecureLink l) throws Exception {
+        // stop() no meio da conexão: esta tentativa não pode entrar (ela derrubaria a sessão nova do mesmo aparelho)
+        if (!alive(gen)) throw new IOException("Parado.");
         Map<String, Object> hello;
         if (cfg.localAuth != null) {
             hello = new LinkedHashMap<>(cfg.localAuth);
@@ -206,6 +264,7 @@ public final class GabcordClient {
         hello.put("protocol_version", 1);
         hello.put("presence", cfg.presence);
         for (Map.Entry<String, Object> e : cfg.profile.entrySet()) if (!hello.containsKey(e.getKey())) hello.put(e.getKey(), e.getValue());
+        if (!alive(gen)) throw new IOException("Parado.");
         l.send(hello);
 
         // Espera o welcome (até 20 s)
@@ -226,6 +285,7 @@ public final class GabcordClient {
             } else if ("update_required".equals(type)) {
                 throw new UpdateRequired("Esta versão do app ficou desatualizada. Baixe a nova versão do GABCORD para celular.");
             } else if ("welcome".equals(type)) {
+                if (!alive(gen)) throw new IOException("Parado.");
                 onWelcome(m);
                 welcomed = true;
             } else if ("error".equals(type)) {
@@ -233,7 +293,9 @@ public final class GabcordClient {
             }
         }
         l.setReadTimeout(0);
+        if (!alive(gen)) throw new IOException("Parado.");
         lastRxMs = System.currentTimeMillis();
+        connectedSinceMs = lastRxMs;
         setConn(Conn.CONNECTED, "Conectado");
         fetchInitialHistory();
 
@@ -241,7 +303,7 @@ public final class GabcordClient {
         keeper.setDaemon(true);
         keeper.start();
         try {
-            while (running && link == l) {
+            while (alive(gen) && link == l) {
                 Map<String, Object> m = l.read();
                 lastRxMs = System.currentTimeMillis();
                 try {
@@ -255,23 +317,35 @@ public final class GabcordClient {
         }
     }
 
+    /** Keepalive do TCP: 8 s na call (queda percebida em ~26 s); fora dela, 20 s, para o rádio do celular descansar. */
+    static final long KEEPALIVE_CALL_MS = 8000, KEEPALIVE_IDLE_MS = 20000;
+
     private void keepaliveLoop(SecureLink l) {
-        long lastKeep = 0;
+        long lastKeep = 0, lastPing = 0;
         try {
             while (running && link == l) {
                 long now = System.currentTimeMillis();
-                if (now - lastKeep >= 8000) {
+                boolean inCall = voiceChannelId() != 0;
+                long every = inCall ? KEEPALIVE_CALL_MS : KEEPALIVE_IDLE_MS;
+                if (now - lastKeep >= every) {
                     lastKeep = now;
                     l.send(Json.o("type", "keepalive"));
                 }
-                if (now - lastRxMs > 26000) {
+                if (now - lastRxMs > every * 3 + 2000) {
                     l.close(); // link morto: o laço de leitura cai e reconecta
                     return;
                 }
-                sendPing();
-                Thread.sleep(1000);
+                // Ping UDP a cada segundo só na call (ping e perda na tela da call). Fora dela, junto com o keepalive:
+                // antes saía um por segundo o tempo todo e o rádio do 4G nunca dormia
+                if (inCall || now - lastPing >= every) {
+                    lastPing = now;
+                    sendPing();
+                }
+                Thread.sleep(inCall ? 1000 : 2000);
             }
-        } catch (Exception ignored) {
+        } catch (InterruptedException e) {
+            // a sessão acabou
+        } catch (Exception e) {
             l.close();
         }
     }
@@ -298,17 +372,37 @@ public final class GabcordClient {
         }
         emit("welcome", m);
         Listener l = listener;
-        if (l != null) l.onStateChanged();
+        try {
+            if (l != null) l.onStateChanged();
+        } catch (RuntimeException e) {
+            // erro na tela não derruba a conexão
+        }
     }
 
-    /** Depois do welcome (já conectado): histórico recente de cada canal de texto; o resto vem ao rolar para cima. */
+    /**
+     * Depois do welcome: recarrega só os canais que a pessoa já abriu nesta sessão do app (para pegar o que chegou
+     * enquanto estava sem rede). Antes vinham 80 mensagens de TODOS os canais a cada reconexão, mesmo sem abrir nenhum.
+     */
     private void fetchInitialHistory() {
-        synchronized (this) { historyLoading.clear(); }
         List<long[]> chans = new ArrayList<>();
         synchronized (this) {
-            for (Model.Guild g : guilds) for (Model.Channel c : g.channels) if (!c.isVoice()) chans.add(new long[]{g.id, c.id});
+            historyLoading.clear();
+            historyLoaded.clear();
+            for (Model.Guild g : guilds) for (Model.Channel c : g.channels) if (!c.isVoice() && historyWanted.contains(c.id)) chans.add(new long[]{g.id, c.id});
         }
         for (long[] gc : chans) fetchHistory(gc[0], gc[1], 0);
+    }
+
+    /** Canais que a pessoa abriu (o histórico deles é mantido em dia) e os já carregados nesta conexão. */
+    private final java.util.Set<Long> historyWanted = new java.util.HashSet<>(), historyLoaded = new java.util.HashSet<>();
+
+    /** A tela do chat abriu este canal: busca o histórico se ainda não veio nesta conexão. */
+    public void openChannel(long guildId, long channelId) {
+        synchronized (this) {
+            historyWanted.add(channelId);
+            if (historyLoaded.contains(channelId)) return;
+        }
+        fetchHistory(guildId, channelId, 0);
     }
 
     private void applyGuildsLocked(List<Map<String, Object>> gl) {
@@ -455,7 +549,12 @@ public final class GabcordClient {
 
     private void emit(String type, Map<String, Object> m) {
         Listener l = listener;
-        if (l != null) l.onEvent(type, m);
+        if (l == null) return;
+        try {
+            l.onEvent(type, m);
+        } catch (RuntimeException e) {
+            // erro na tela não derruba a conexão
+        }
     }
 
     private List<Model.Message> channelListLocked(long cid) {
@@ -524,6 +623,9 @@ public final class GabcordClient {
 
     public int rttMs() { return rttMs; }
 
+    /** Pings UDP mandados desde o início (para conferir o gasto de bateria nos testes). */
+    public long udpPingsSent() { return pingSeq.get(); }
+
     public int lossPct() { return lossPct; }
 
     public int jitterMs() { return jitterMs; }
@@ -590,7 +692,9 @@ public final class GabcordClient {
         synchronized (this) {
             Boolean busy = historyLoading.get(channelId);
             if (beforeId != 0 && busy != null && busy) return;
+            if (conn != Conn.CONNECTED) return; // sem conexão o pedido não sai; o welcome recarrega os canais abertos
             historyLoading.put(channelId, true);
+            if (beforeId == 0) historyLoaded.add(channelId);
         }
         send(Json.o("type", "fetch_history", "guild_id", id(guildId), "channel_id", id(channelId),
                 "limit", beforeId == 0 ? 80 : 100, "before_id", id(beforeId), "merge", false));
@@ -610,8 +714,15 @@ public final class GabcordClient {
             voiceGuildId = guildId;
             voiceChannelId = channelId;
         }
+        // a perda mostrada na call conta só os pings da call (fora dela sai um a cada 20 s)
+        synchronized (rttHist) {
+            pingsInWindow = 0;
+            pongsInWindow = 0;
+            lossPct = 0;
+        }
         boolean ok = send(Json.o("type", "join_voice", "guild_id", id(guildId), "channel_id", id(channelId)));
         sendUdpHello();
+        sendPing();
         return ok;
     }
 
@@ -797,10 +908,20 @@ public final class GabcordClient {
                 if (udp != s) return;
                 continue;
             }
+            try {
+                handleUdp(buf, p.getLength());
+            } catch (RuntimeException e) {
+                // pacote estranho: ignora (uma exceção aqui matava a thread e fechava o app)
+            }
+        }
+    }
+
+    private void handleUdp(byte[] buf, int n) {
+        {
             UdpCrypto c = crypto;
-            if (c == null) continue;
-            byte[] in = c.open(buf, p.getLength());
-            if (in == null || in.length < 4) continue;
+            if (c == null) return;
+            byte[] in = c.open(buf, n);
+            if (in == null || in.length < 4) return;
             int type = in[0] & 0xff;
             Listener l = listener;
             switch (type) {
@@ -832,7 +953,7 @@ public final class GabcordClient {
                     if (in.length >= 28 && l != null) l.onVideoFragment(in, in.length);
                     break;
                 case Packets.PLI:
-                    if (l != null) {
+                    if (l != null && in.length >= 8) {
                         Map<String, Object> m = Json.o("type", "udp_pli", "camera", (in[1] & Packets.PLI_FLAG_CAMERA) != 0,
                                 "from", Bytes.u32(in, 4));
                         l.onEvent("udp_pli", m);
