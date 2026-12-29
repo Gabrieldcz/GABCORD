@@ -192,7 +192,8 @@ bool SupabaseSendFriendRequest(const AuthServerConfig& cfg,
                                const std::string& access_token,
                                const std::string& self_uuid,
                                const std::string& handle_or_email,
-                               std::string& out_message);
+                               std::string& out_message,
+                               std::string* out_target_uuid = nullptr);
 
 bool SupabaseRespondFriendRequest(const AuthServerConfig& cfg,
                                   const std::string& access_token,

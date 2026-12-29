@@ -22,10 +22,19 @@ constexpr uint32_t kServerLiveRecheckMs = 30000;
 
 // Lista de amigos e pedidos. Só a aba Amigos aberta mostra quem está online; com ela fechada basta saber de
 // pedido novo, e na bandeja menos ainda. Ao abrir a janela ou a aba, o que estiver vencido é buscado na hora.
-inline uint32_t FriendsPollIntervalMs(bool window_visible, bool friends_open) {
+// Conectado a um servidor que avisa de amizade mudada (friend_events), pedido e aceite chegam na hora pelo aviso
+// e a consulta fica só para o aviso que não veio (de quem ainda está na 1.9.1, por exemplo).
+inline uint32_t FriendsPollIntervalMs(bool window_visible, bool friends_open, bool friend_events = false) {
+    if (friend_events) {
+        if (!window_visible) return 600000u;
+        return friends_open ? 60000u : 300000u;
+    }
     if (!window_visible) return 180000u;
     return friends_open ? 20000u : 60000u;
 }
+
+// Aviso de amizade mudada: confere logo, mas no máximo uma vez a cada 3 s (vários avisos juntos viram uma consulta)
+constexpr uint32_t kFriendEventMinGapMs = 3000;
 
 // Quem está online e o perfil completo dos amigos só aparecem na aba Amigos aberta, com a janela à vista. Fora
 // dela a consulta só procura pedido novo ou amizade aceita, e o resto é buscado na hora em que a aba abre.

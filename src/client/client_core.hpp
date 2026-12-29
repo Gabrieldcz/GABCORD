@@ -550,6 +550,7 @@ private:
     void SwapProfileMedia(const std::string& from_uuid, const std::string& to_uuid);
     void RefreshCloudFriendsAsync();
     void RecheckCloudFriendsPace();
+    void PingFriendChange(const std::string& other_uuid); // avisa a outra pessoa pelo servidor
     // Último perfil que a nuvem confirmou; salvar sem mudar nada não gera pedido
     struct CloudProfileSent {
         bool valid = false;
@@ -710,6 +711,8 @@ private:
     std::atomic<bool> cloud_friends_poll_now_{false};
     std::atomic<bool> cloud_friends_recheck_{false};   // o ritmo mudou: refaz a conta do próximo prazo
     std::atomic<bool> friends_view_open_{false};
+    std::atomic<bool> server_friend_events_{false}; // o servidor avisa de amizade mudada (welcome.friend_events)
+    std::atomic<uint32_t> friends_event_ms_{0};      // aviso de amizade mudada ainda não conferido (0 = nenhum)
     std::atomic<uint32_t> cloud_profile_dirty_ms_{0}; // hora da última edição do perfil ainda não gravada na nuvem
     std::mutex cloud_friends_wake_mtx_;            // a thread de amigos dorme até o próximo prazo
     std::condition_variable cloud_friends_wake_cv_;

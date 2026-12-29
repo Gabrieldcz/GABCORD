@@ -246,7 +246,7 @@ Contagem SimulaDia(Regra regra) {
             }
             // Amigos
             const uint32_t intervalo = regra == Regra::Antes ? (!m.janela ? 180000u : (m.aba_amigos ? 20000u : 60000u))
-                                                              : FriendsPollIntervalMs(m.janela, m.aba_amigos);
+                                                              : FriendsPollIntervalMs(m.janela, m.aba_amigos, m.no_servidor);
             const bool detalhe = regra == Regra::Depois && FriendsDetailsWanted(m.janela, m.aba_amigos);
             const bool detalhe_velho = detalhe && (!p.detalhou || t - p.ultimo_detalhe_ms >= intervalo);
             if (!p.consultou || t - p.ultima_consulta_ms >= intervalo || detalhe_velho) {
@@ -448,6 +448,78 @@ void TestSinalParadoNoServidor() {
     std::filesystem::remove(arquivo + ".accounts.json", ec);
 }
 
+// Ana manda um pedido de amizade para a Bia: o servidor avisa a Bia e ela vê o pedido na hora, mesmo com a
+// consulta periódica agora a cada 5 min
+void TestAvisoDeAmizadePeloServidor() {
+    const std::string A = UuidDe(1), B = UuidDe(2);
+    std::atomic<int> verificados{0};
+    std::atomic<bool> pedido{false};
+    SetSupabaseMockForTests([&](const std::string& m, const std::string& p, const std::string&) {
+        SupabaseMockReply r{200, "[]", 0};
+        if (p.find("/auth/v1/user") != std::string::npos) {
+            const std::string u = verificados++ == 0 ? A : B;
+            r.body = R"({"id":")" + u + R"(","email":"p)" + u.substr(34) + R"(@exemplo.com",)"
+                     R"("email_confirmed_at":"2026-12-01T00:00:00Z","user_metadata":{"handle":"p)" + u.substr(34) + R"("}})";
+        } else if (p.find("find_profile_by_handle") != std::string::npos) {
+            r.body = R"([{"id":")" + B + R"(","handle":"bia"}])";
+        } else if (m == "POST" && p.find("/friendships") != std::string::npos) {
+            pedido = true;
+            r.status = 201;
+            r.body.clear();
+        } else if (m == "GET" && p.find("/friendships?or=") != std::string::npos) {
+            if (pedido) r.body = R"([{"requester_id":")" + A + R"(","addressee_id":")" + B + R"(","status":"pending"}])";
+        } else if (p.find("/profiles?id=in.") != std::string::npos) {
+            r.body = "[" + g_nuvem.LinhaPerfil(1) + "," + g_nuvem.LinhaPerfil(2) + "]";
+        } else if (m == "PATCH") {
+            r.status = 204;
+            r.body.clear();
+        }
+        return r;
+    });
+    const std::string arquivo = (std::filesystem::temp_directory_path() / "gabcord_economia_aviso.json").string();
+    std::error_code ec;
+    std::filesystem::remove(arquivo, ec);
+    {
+        VeloxServer srv;
+        srv.SetSingleGuildMode(true);
+        const bool subiu = srv.Start(0, arquivo, "Economia", 0x5865F2, true);
+        ClientCore ana, bia;
+        auto entra = [&](ClientCore& c, const std::string& uuid, const char* assinatura) {
+            SupabaseAuthResult r = ContaDaEconomia();
+            r.user_uuid = uuid;
+            r.handle = r.display_name = uuid == A ? "ana" : "bia";
+            r.access_token = std::string("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.") + assinatura; // JWT sem "exp"
+            RedeTeste::Entra(c, r);
+            if (subiu) c.ConnectAsync("127.0.0.1", srv.TcpPort(), "");
+            return EsperaAte([&] { return c.GetSnapshotPtr()->conn_state == ConnectionState::Connected; }, 5000);
+        };
+        const bool conectaram = entra(ana, A, "YXNzaW5hdHVyYUFuYQ") && entra(bia, B, "YXNzaW5hdHVyYUJpYQ");
+        std::this_thread::sleep_for(std::chrono::milliseconds(800)); // a primeira consulta da Bia já passou
+        const bool vazio = bia.GetSnapshotPtr()->friend_requests.empty();
+        // Controle: o pedido já está no Supabase, mas sem aviso a Bia só veria na consulta de 5 min
+        pedido = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+        const bool sem_aviso = bia.GetSnapshotPtr()->friend_requests.empty();
+        ana.SendFriendRequest("bia");
+        const bool chegou = EsperaAte([&] { return bia.GetSnapshotPtr()->friend_requests.size() == 1; }, 5000);
+        ECHECK(conectaram && verificados.load() == 2 && vazio && sem_aviso && chegou,
+               "Amigos: pedido novo chega na hora pelo aviso do servidor, sem esperar a consulta de 5 min");
+        ana.Shutdown();
+        bia.Shutdown();
+        srv.Stop();
+    }
+    SetSupabaseMockForTests({});
+    std::filesystem::remove(arquivo, ec);
+    std::filesystem::remove(arquivo + ".accounts.json", ec);
+}
+
+// A conta do dia com o servidor avisando: a consulta de amizades fica bem mais espaçada
+void TestPoliticaComAviso() {
+    ECHECK(FriendsPollIntervalMs(true, true, true) == 60000u && FriendsPollIntervalMs(true, false, true) == 300000u &&
+               FriendsPollIntervalMs(false, false, true) == 600000u && FriendsPollIntervalMs(true, false) == 60000u,
+           "Amigos: com o aviso do servidor, consulta a cada 1, 5 e 10 min; sem ele, como antes");
+}
+
 } // namespace
 
 int RunEconomiaTests() {
@@ -456,6 +528,8 @@ int RunEconomiaTests() {
     TestConsultaSemDetalhe();
     TestOnlineSoDeQuemNaoEstaNoServidor();
     TestSinalParadoNoServidor();
+    TestAvisoDeAmizadePeloServidor();
+    TestPoliticaComAviso();
     TestDiaSimulado();
     return g_eco_failures;
 }

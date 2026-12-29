@@ -441,9 +441,15 @@ void ClientCore::StartCloudFriendsLoop() {
 
             bool poll_now = cloud_friends_poll_now_.exchange(false);
             cloud_friends_recheck_.store(false);
+            bool friend_events = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                friend_events = conn_state_ == ConnectionState::Connected &&
+                                server_friend_events_.load(std::memory_order_relaxed);
+            }
             uint32_t poll_interval_ms = CloudBackoffMs(
                 FriendsPollIntervalMs(window_visible_.load(std::memory_order_relaxed),
-                                      friends_view_open_.load(std::memory_order_relaxed)),
+                                      friends_view_open_.load(std::memory_order_relaxed), friend_events),
                 poll_errors, poll_jitter);
             AuthServerConfig cfg_copy;
             std::string tok, uuid;
@@ -493,7 +499,15 @@ void ClientCore::StartCloudFriendsLoop() {
             const bool details = FriendsDetailsWanted(window_visible_.load(std::memory_order_relaxed),
                                                       friends_view_open_.load(std::memory_order_relaxed));
             const bool details_stale = details && (last_details_ms == 0 || (now_ms - last_details_ms) >= poll_interval_ms);
-            if (can_poll && (poll_now || last_poll_ms == 0 || (now_ms - last_poll_ms) >= poll_interval_ms || details_stale)) {
+            // Aviso do servidor de que uma amizade mudou: confere já (juntando avisos seguidos)
+            const uint32_t event_ms = friends_event_ms_.load();
+            const bool event_due = event_ms != 0 && (last_poll_ms == 0 || (now_ms - last_poll_ms) >= kFriendEventMinGapMs);
+            if (can_poll && (poll_now || last_poll_ms == 0 || (now_ms - last_poll_ms) >= poll_interval_ms || details_stale ||
+                             event_due)) {
+                if (event_ms != 0) {
+                    uint32_t ev = event_ms;
+                    friends_event_ms_.compare_exchange_strong(ev, 0u); // aviso novo durante a consulta continua valendo
+                }
                 std::vector<std::string> saved_codes;
                 // No modo de servidor oficial único a barra não mostra servidores salvos: nem pergunta por eles
                 if (!kSingleOfficialServerMode) {
@@ -546,7 +560,8 @@ void ClientCore::StartCloudFriendsLoop() {
                 }
                 last_poll_ms = now_ms;
                 poll_interval_ms = CloudBackoffMs(FriendsPollIntervalMs(window_visible_.load(std::memory_order_relaxed),
-                                                                        friends_view_open_.load(std::memory_order_relaxed)),
+                                                                        friends_view_open_.load(std::memory_order_relaxed),
+                                                                        friend_events),
                                                   poll_errors, poll_jitter);
             }
             // Dorme até o próximo prazo (próxima consulta ou renovação do token), em vez de acordar 4x por segundo.
@@ -558,6 +573,9 @@ void ClientCore::StartCloudFriendsLoop() {
                 const uint32_t since = now2 - last_poll_ms;
                 // Sem token ainda não há o que consultar: quem marca o próximo acordar é a renovação
                 if (can_poll) wait_ms = std::min(wait_ms, since >= iv ? 250u : (iv - since));
+                if (can_poll && friends_event_ms_.load() != 0) {
+                    wait_ms = std::min(wait_ms, since >= kFriendEventMinGapMs ? 250u : (kFriendEventMinGapMs - since));
+                }
                 if (const uint32_t d = cloud_profile_dirty_ms_.load(); can_poll && d != 0) {
                     const int32_t in = static_cast<int32_t>(d + kProfilePushDelayMs - now2);
                     wait_ms = std::min(wait_ms, in <= 250 ? 250u : static_cast<uint32_t>(in));
@@ -623,6 +641,11 @@ void ClientCore::RecheckCloudFriendsPace() {
         cloud_friends_recheck_.store(true);
     }
     cloud_friends_wake_cv_.notify_all();
+}
+
+void ClientCore::PingFriendChange(const std::string& other_uuid) {
+    if (other_uuid.empty()) return;
+    SendControl({{"type", "friend_ping"}, {"account_id", UuidToAccountId(other_uuid)}}); // servidor antigo ignora
 }
 
 bool ClientCore::ApplyFriendsLocked(std::vector<FriendEntry> friends, std::vector<FriendRequestEntry> requests) {
@@ -3374,14 +3397,17 @@ void ClientCore::SendFriendRequest(const std::string& handle_or_email) {
     }
     if (sb_cfg.HasSupabaseConfigured() && !sb_tok.empty() && !sb_uuid.empty()) {
         RunFriendJob([this, sb_cfg, sb_tok, sb_uuid, handle_or_email]() {
-            std::string msg;
-            bool ok = SupabaseSendFriendRequest(sb_cfg, sb_tok, sb_uuid, handle_or_email, msg);
+            std::string msg, target_uuid;
+            bool ok = SupabaseSendFriendRequest(sb_cfg, sb_tok, sb_uuid, handle_or_email, msg, &target_uuid);
             if (!msg.empty()) {
                 std::lock_guard<std::mutex> lk(state_mtx_);
                 pending_notifications_.push_back(msg);
                 BumpStateVersion();
             }
-            if (ok) RefreshCloudFriendsAsync();
+            if (ok) {
+                PingFriendChange(target_uuid);
+                RefreshCloudFriendsAsync();
+            }
         });
         return;
     }
@@ -3403,10 +3429,14 @@ void ClientCore::RespondFriendRequest(uint64_t account_id, bool accept) {
     if (sb_cfg.HasSupabaseConfigured() && !sb_tok.empty() && !sb_uuid.empty() && !other_uuid.empty()) {
         RunFriendJob([this, sb_cfg, sb_tok, sb_uuid, other_uuid, accept]() {
             std::string err;
-            if (!SupabaseRespondFriendRequest(sb_cfg, sb_tok, sb_uuid, other_uuid, accept, err) && !err.empty()) {
-                std::lock_guard<std::mutex> lk(state_mtx_);
-                pending_notifications_.push_back(err);
-                BumpStateVersion();
+            if (!SupabaseRespondFriendRequest(sb_cfg, sb_tok, sb_uuid, other_uuid, accept, err)) {
+                if (!err.empty()) {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    pending_notifications_.push_back(err);
+                    BumpStateVersion();
+                }
+            } else {
+                PingFriendChange(other_uuid);
             }
             RefreshCloudFriendsAsync();
         });
@@ -3430,10 +3460,14 @@ void ClientCore::RemoveFriend(uint64_t account_id) {
     if (sb_cfg.HasSupabaseConfigured() && !sb_tok.empty() && !sb_uuid.empty() && !other_uuid.empty()) {
         RunFriendJob([this, sb_cfg, sb_tok, sb_uuid, other_uuid]() {
             std::string err;
-            if (!SupabaseRemoveFriend(sb_cfg, sb_tok, sb_uuid, other_uuid, err) && !err.empty()) {
-                std::lock_guard<std::mutex> lk(state_mtx_);
-                pending_notifications_.push_back(err);
-                BumpStateVersion();
+            if (!SupabaseRemoveFriend(sb_cfg, sb_tok, sb_uuid, other_uuid, err)) {
+                if (!err.empty()) {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    pending_notifications_.push_back(err);
+                    BumpStateVersion();
+                }
+            } else {
+                PingFriendChange(other_uuid);
             }
             RefreshCloudFriendsAsync();
         });
@@ -4931,6 +4965,12 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
     }
     if (HandleExtrasMessage(type, msg)) return; // client_core_extras.cpp
 
+    if (type == "friends_changed") {
+        friends_event_ms_.store(std::max<uint32_t>(1u, NowSteadyMs()));
+        RecheckCloudFriendsPace();
+        return;
+    }
+
     if (type == "auth_result") {
         bool ok = msg.value("ok", false);
         bool needs_ver = msg.value("needs_verification", false);
@@ -5065,6 +5105,7 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
     }
 
     if (type == "welcome") {
+        server_friend_events_.store(msg.value("friend_events", false), std::memory_order_relaxed);
         uint32_t pid = msg.value("peer_id", 0u);
         uint32_t tok = msg.value("udp_token", 0u);
         {

@@ -40,7 +40,7 @@ double ControlMessageCost(const std::string& type) {
         return 1.0;
     }
     if (type == "file_upload_init" || type == "file_download_init" || type == "friend_request" ||
-        type == "friend_respond" || type == "friend_remove") {
+        type == "friend_respond" || type == "friend_remove" || type == "friend_ping") {
         return 2.0;
     }
     if (type == "create_guild" || type == "join_guild" || type == "delete_guild" || type == "create_channel" ||
@@ -3890,7 +3890,8 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
         {"udp_port", udp_port_},
         {"server_name", server_name_},
         {"guilds", VisibleGuildsForLocked(*session)},
-        {"peers", SnapshotPeersLocked()}
+        {"peers", SnapshotPeersLocked()},
+        {"friend_events", true} // avisa na hora de amizade mudada (friend_ping): o app consulta menos o Supabase
     };
     SendToClient(session, welcome);
     SendUpdateOfferLocked(session);
@@ -4175,6 +4176,18 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
 
         BroadcastPeerUpdateLocked(session->info);
         MirrorProfileToAccountSessionsLocked(session);
+        return;
+    }
+
+    // Amizade mudou no Supabase (pedido, aceite, remoção): avisa a outra pessoa, se estiver conectada, para ela
+    // conferir na hora em vez de esperar a próxima consulta. Não diz a quem pediu se havia alguém para avisar
+    if (type == "friend_ping") {
+        if (!session->authenticated || session->account_id == 0) return;
+        const auto it = msg.find("account_id");
+        if (it == msg.end() || !it->is_number_unsigned()) return;
+        for (const auto& s : AccountSessionsLocked(it->get<uint64_t>())) {
+            if (s->authenticated) SendToClient(s, nlohmann::json{{"type", "friends_changed"}});
+        }
         return;
     }
 

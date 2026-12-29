@@ -1226,7 +1226,8 @@ bool SupabaseSendFriendRequest(const AuthServerConfig& cfg,
                                const std::string& access_token,
                                const std::string& self_uuid,
                                const std::string& handle_or_email,
-                               std::string& out_message) {
+                               std::string& out_message,
+                               std::string* out_target_uuid) {
     out_message.clear();
     std::string norm_email = NormalizeEmail(handle_or_email);
     std::string norm_handle = NormalizeHandle(handle_or_email);
@@ -1266,6 +1267,7 @@ bool SupabaseSendFriendRequest(const AuthServerConfig& cfg,
         out_message = "Você não pode adicionar a si mesmo.";
         return false;
     }
+    if (out_target_uuid) *out_target_uuid = target_uuid;
 
     // Verifica se a pessoa já nos mandou um pedido pendente -> aceita sozinho!
     SbHttpResp rev = SupabaseHttp(cfg, "GET",
