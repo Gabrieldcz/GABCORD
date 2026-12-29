@@ -85,6 +85,11 @@ private:
     IMFDXGIDeviceManager* dxgi_mgr_ = nullptr;
     UINT dxgi_reset_token_ = 0;
     int pending_need_input_ = 0;
+    // Espera curta de verdade (~0,3 ms) entre uma olhada e outra nos avisos do encoder assíncrono. O sleep_for de
+    // menos de 1 ms deste compilador volta na hora: a thread da transmissão girava sem parar até o quadro sair
+    HANDLE brief_timer_ = nullptr;
+    bool brief_timer_tried_ = false;
+    void WaitBrief();
     int in_flight_ = 0; // quadros entregues ao MFT assíncrono que ainda não viraram METransformHaveOutput
     IMFSample* out_sample_ = nullptr; // amostra de saída reaproveitada nos encoders que não alocam a própria
     DWORD out_sample_bytes_ = 0;

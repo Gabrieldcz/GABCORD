@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <filesystem>
 #include <map>
@@ -404,6 +405,59 @@ void MostraPilhasDasThreadsQueMaisAcordam(int segundos) {
         }
         std::printf("PILHA tid %lu acorda %.0f/s CPU %.1f%%:%s\n", static_cast<unsigned long>(tid), ordem[i].first, cpu[tid], pilha.c_str());
     }
+    // Amostras da thread que mais gasta: onde ela está a cada ~5 ms (perfil pobre, mas sem instalar nada)
+    if (por_cpu.empty() || !std::getenv("GABCORD_MEDIDAS_AMOSTRAS")) return;
+    const DWORD alvo = por_cpu[0].second;
+    std::map<std::string, int> contagem;
+    int total = 0;
+    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, alvo);
+    for (int n = 0; h && n < 2000; ++n) {
+        Sleep(5);
+        if (SuspendThread(h) == static_cast<DWORD>(-1)) break;
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_FULL;
+        std::string chave;
+        if (GetThreadContext(h, &ctx)) {
+            int achados = 0;
+            for (int f = 0; f < 40 && ctx.Rip && achados < 3; ++f) {
+                HMODULE m = nullptr;
+                char b2[96];
+                if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       reinterpret_cast<LPCWSTR>(ctx.Rip), &m) && m) {
+                    if (reinterpret_cast<uintptr_t>(m) == base_exe) {
+                        std::snprintf(b2, sizeof(b2), " exe+0x%llx", static_cast<unsigned long long>(ctx.Rip - base_exe));
+                        ++achados;
+                    } else if (f == 0) {
+                        wchar_t nome[MAX_PATH]{};
+                        GetModuleFileNameW(m, nome, MAX_PATH);
+                        std::snprintf(b2, sizeof(b2), " [%ls]", std::filesystem::path(nome).filename().wstring().c_str());
+                    } else {
+                        b2[0] = 0;
+                    }
+                    chave += b2;
+                }
+                DWORD64 img = 0;
+                PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(ctx.Rip, &img, nullptr);
+                if (!fe) {
+                    ctx.Rip = *reinterpret_cast<DWORD64*>(ctx.Rsp);
+                    ctx.Rsp += 8;
+                    continue;
+                }
+                PVOID dados = nullptr;
+                DWORD64 quadro = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, img, ctx.Rip, fe, &ctx, &dados, &quadro, nullptr);
+            }
+        }
+        ResumeThread(h);
+        ++contagem[chave];
+        ++total;
+    }
+    if (h) CloseHandle(h);
+    std::vector<std::pair<int, std::string>> top;
+    for (const auto& [k, v] : contagem) top.push_back({v, k});
+    std::sort(top.rbegin(), top.rend());
+    for (size_t i = 0; i < top.size() && i < 15; ++i)
+        std::printf("AMOSTRA tid %lu %4.1f%%:%s\n", static_cast<unsigned long>(alvo), 100.0 * top[i].first / std::max(1, total), top[i].second.c_str());
 }
 
 // Processo filho: o servidor, sozinho, até receber "fim"
