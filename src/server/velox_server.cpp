@@ -1275,6 +1275,9 @@ void VeloxServer::SaveStateNowLocked() {
         if (!WriteStateFileToDisk(state_file_, payload)) {
             state_dirty_ = true;
             Log("[Server] ERRO: não consegui gravar o estado em disco (" + state_file_ + ").");
+        } else {
+            ResetChatJournal(payload); // o estado gravado já tem tudo que estava no diário
+            chat_journal_pending_.clear();
         }
     } catch (const std::exception& e) {
         Log(std::string("[Server] ERRO ao montar o estado: ") + e.what());
@@ -1307,6 +1310,7 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
     if (state_file_.empty()) return;
     std::string payload, target_file;
     uint32_t t0 = 0;
+    size_t journal_cut = 0; // linhas do diário que este estado já leva
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         if (!state_dirty_) return;
@@ -1315,6 +1319,7 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
         try {
             payload = BuildStateTextLocked();
             target_file = state_file_;
+            journal_cut = chat_journal_pending_.size();
             state_dirty_ = false;
             state_flush_asap_ = false;
         } catch (const std::exception& e) {
@@ -1332,6 +1337,12 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
         if (ShouldNotifyLegacyClient("log:state-write", 60u * 1000u)) {
             Log("[Server] ERRO: não consegui gravar o estado em disco (" + target_file + "); vou tentar de novo.");
         }
+    } else {
+        // O diário recomeça sobre o estado novo. O que chegou depois de o estado ser montado continua na fila e
+        // vai para o diário novo na próxima volta
+        ResetChatJournal(payload);
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        chat_journal_pending_.erase(0, std::min(journal_cut, chat_journal_pending_.size()));
     }
     // O arquivo tem o histórico inteiro e era regravado a cada 1,5 s de conversa. A espera passa a ser 20x o que a
     // gravação custou (ela nunca ocupa mais que ~5% do tempo) ou o tamanho a 400 KB/s, o que for maior, até 10 s.
@@ -1370,6 +1381,13 @@ void VeloxServer::StoreMediaBlobLocked(const std::string& hash, std::string data
             media_blobs_.erase(oit);
         }
     }
+}
+
+bool VeloxServer::AccountInGuildLocked(const StoredGuild& sg, uint64_t account_id) const {
+    if (account_id == 0) return true; // convidado: não tem como ser expulso por conta (o init já conferiu)
+    if (IsAccountAppOwnerLocked(account_id)) return true;
+    if (IsAccountBannedLocked(sg, account_id)) return false;
+    return sg.open_to_all || sg.allowed_accounts.count(account_id) > 0;
 }
 
 bool VeloxServer::CanAccessGuildLocked(const ClientSession& s, uint64_t gid) {
@@ -1468,6 +1486,7 @@ void VeloxServer::MarkGuildCloudDirtyLocked(uint64_t guild_id) {
 
 void VeloxServer::QueueCloudMessageDirtyLocked(uint64_t guild_id, uint64_t channel_id,
                                                const ChatMessage& msg, bool deleted) {
+    JournalChatLocked(channel_id, msg, deleted); // toda mudança de mensagem passa por aqui
     // A fila da nuvem é esvaziada pelo app do PC que hospeda o grupo (PopDirtyCloudWork). O servidor dedicado
     // (modo de grupo único) não tem quem esvazie: cada mensagem ficava na memória para sempre
     if (single_guild_mode_) return;
@@ -1778,6 +1797,8 @@ bool VeloxServer::Start(uint16_t port, const std::string& state_file, const std:
         std::lock_guard<std::mutex> dlk(disk_io_mtx_);
         saved_state_ = {};
         saved_accounts_ = {};
+        chat_journal_ready_ = false;
+        chat_journal_bytes_ = 0;
     }
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
@@ -1794,6 +1815,11 @@ bool VeloxServer::Start(uint16_t port, const std::string& state_file, const std:
         LoadAccounts();
         const bool intact = LoadState();
         std::lock_guard<std::mutex> lk(state_mtx_);
+        chat_journal_pending_.clear();
+        // O chat dos últimos instantes antes de uma queda feia está no diário (só vale por cima do estado inteiro)
+        if (const size_t n = intact ? ReplayChatJournalLocked() : 0; n > 0) {
+            Log("[Server] " + std::to_string(n) + " mudança(s) do chat recuperada(s) do diário depois de uma queda.");
+        }
         {
             const auto ids = KnownUploadsLocked(intact);
             const size_t n = CleanupOrphanUploads(GetServerFilesDirUtf8(), own_files_dir_ && !ids.empty() ? &ids : nullptr);
@@ -2574,6 +2600,7 @@ void VeloxServer::SaveLoop() {
     // avisos de estado para todos. Pedidos "já" saem em até ~100 ms; o resto com 1,5 s de atraso
     while (running_.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        FlushChatJournal();
         FlushDeferredStateIfNeeded(false);
         FlushAccountsIfNeeded();
     }
@@ -2670,9 +2697,40 @@ void VeloxServer::AcceptLoop() {
                 if (accept_rate_.size() > 4096) accept_rate_.clear();
                 flood = !accept_rate_.try_emplace(peer_ip, kMaxNewConnectionsPerIp, 10000u).first->second.Allow(NowSteadyMs());
             }
-            const bool over = local_ip ? (total >= kMaxLoopbackConnections)
-                                       : (flood || total >= kMaxConnections || same_ip >= kMaxConnectionsPerIp ||
-                                          pending >= kMaxPendingConnections || pending_ip >= kMaxPendingPerIp);
+            bool over = local_ip ? (total >= kMaxLoopbackConnections)
+                                 : (flood || total >= kMaxConnections || same_ip >= kMaxConnectionsPerIp ||
+                                    pending >= kMaxPendingConnections || pending_ip >= kMaxPendingPerIp);
+            // Vagas do IP tomadas: a sessão que não manda nada há mais tempo (o PC que voltou da suspensão ou trocou de
+            // rede e deixou a conexão velha para trás) cede a vaga, em vez de quem está chegando ser recusado. Rajada de
+            // conexões e teto geral continuam valendo. Quem chega ainda não fez login: se o que falta é vaga "sem login"
+            // (8 por IP, 48 no total), só uma sessão parada também sem login pode ceder; a de quem já entrou não libera
+            // essa vaga. Se o que falta é só a vaga do IP (24), qualquer sessão parada daquele IP serve
+            if (over && !local_ip && !flood && total < kMaxConnections) {
+                const bool need_pending_slot = pending_ip >= kMaxPendingPerIp || pending >= kMaxPendingConnections;
+                const uint32_t now_ms = NowSteadyMs();
+                std::shared_ptr<ClientSession> stale;
+                uint32_t stale_quiet = 0;
+                for (const auto& w : conn_workers_) {
+                    if (w->done.load() || w->peer_ip != peer_ip) continue;
+                    if (need_pending_slot && w->authed->load()) continue;
+                    auto s = w->session.lock();
+                    if (!s || !s->alive.load()) continue;
+                    const uint32_t quiet = now_ms - s->last_rx_ms.load();
+                    if (quiet >= silence_evict_ms_ && quiet > stale_quiet) {
+                        stale = std::move(s);
+                        stale_quiet = quiet;
+                    }
+                }
+                if (stale) {
+                    stale->alive.store(false);
+                    stale->tcp.Shutdown(); // a thread dela faz a limpeza (HandleDisconnect)
+                    over = false;
+                    if (ShouldNotifyLegacyClient("log:conn-stale:" + peer_ip, 60u * 1000u)) {
+                        Log("[Server] " + peer_ip + " no limite de conexões: a mais parada (" + std::to_string(stale_quiet / 1000u) +
+                            " s sem resposta) foi encerrada para a nova entrar.");
+                    }
+                }
+            }
             if (over) {
                 if (ShouldNotifyLegacyClient("log:conn-limit:" + peer_ip, 60u * 1000u)) {
                     Log("[Server] Conexão recusada de " + peer_ip + ": " +
@@ -2792,7 +2850,9 @@ void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
         session->info.id = session->peer_id;
         session->info.username = "Jogador" + std::to_string(session->peer_id);
         session->info.online = true;
+        session->last_rx_ms.store(NowSteadyMs());
         sessions_[session->peer_id] = session;
+        cw->session = session;
         SyncSfuRoutesLocked();
     }
     session->writer_thread = std::thread(&VeloxServer::SessionWriterLoop, this, session);
@@ -3018,7 +3078,12 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock, std::atomic<bool>*
             // O grupo ou o canal sumiram (ou a pessoa foi banida) durante o envio: o arquivo não fica órfão no disco
             bool channel_ok = false;
             auto cgit = guilds_.find(xfer.guild_id);
-            if (cgit != guilds_.end() && !IsAccountBannedLocked(cgit->second, xfer.account_id)) {
+            // Expulso do grupo ou sem permissão de mandar mensagem durante o envio também não posta: o token foi
+            // dado antes e o arquivo era postado e mandado para o grupo mesmo assim
+            if (cgit != guilds_.end() && AccountInGuildLocked(cgit->second, xfer.account_id) &&
+                (xfer.account_id == 0 ||
+                 GuildMemberHasPermission(cgit->second.info, xfer.account_id, IsAccountAppOwnerLocked(xfer.account_id),
+                                          Perm_SendMessages))) {
                 for (const auto& ch : cgit->second.info.channels) {
                     if (ch.id == xfer.channel_id && ch.type == ChannelType::Text) { channel_ok = true; break; }
                 }
@@ -3119,7 +3184,9 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock, std::atomic<bool>*
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
             auto fit = stored_files_.find(xfer.file_id);
-            if (fit != stored_files_.end()) {
+            // Quem foi expulso ou banido depois de pedir o download não baixa mais (o token vale 5 min)
+            auto dgit = fit != stored_files_.end() ? guilds_.find(fit->second.guild_id) : guilds_.end();
+            if (dgit != guilds_.end() && AccountInGuildLocked(dgit->second, xfer.account_id)) {
                 disk_path = fit->second.disk_path;
             }
         }
@@ -3202,6 +3269,7 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock, std::atomic<bool>*
 void VeloxServer::ClientLoop(std::shared_ptr<ClientSession> session) {
     const uint32_t login_deadline_ms = NowSteadyMs() + kLoginDeadlineMs;
     session->rate_last_ms = NowSteadyMs();
+    session->last_rx_ms.store(session->rate_last_ms);
     while (running_.load() && session->alive.load()) {
         nlohmann::json msg;
         // Não aumentar: com a máquina sem CPU, quem dorme muito entra no fim da fila quando a mensagem chega. Medido com
@@ -3215,9 +3283,20 @@ void VeloxServer::ClientLoop(std::shared_ptr<ClientSession> session) {
         if (r == 0) {
             // Conectou e não mandou hello/login em 20 s: cai (não segura vaga de conexão)
             if (!session->greeted && static_cast<int32_t>(NowSteadyMs() - login_deadline_ms) >= 0) break;
+            // O PC e o celular mandam keepalive a cada 8 s. Nada em 45 s: o outro lado sumiu sem fechar (PC suspenso,
+            // troca de Wi-Fi, celular sem sinal). O TCP do servidor só percebia isso depois de até 15 min, e enquanto
+            // isso a conexão morta ocupava uma das 8 vagas do IP ("limite de conexões")
+            if (NowSteadyMs() - session->last_rx_ms.load() >= silence_drop_ms_) {
+                if (ShouldNotifyLegacyClient("log:silent", 60u * 1000u)) {
+                    Log("[Server] Conexão de " + session->info.username + " sem resposta há " +
+                        std::to_string(silence_drop_ms_ / 1000u) + " s: encerrada.");
+                }
+                break;
+            }
             continue;
         }
         if (r < 0) break;
+        session->last_rx_ms.store(NowSteadyMs());
         if (!msg.is_object()) continue;
         try {
             HandleControlMessage(session, msg);
@@ -4004,6 +4083,15 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                     {"client_req_id", rid != msg.end() && rid->is_primitive() ? *rid : nlohmann::json("")},
                     {"error", "Muitos arquivos de uma vez. Espere um pouco e tente de novo."}});
             }
+            // Página antiga sem resposta: o app (PC e celular) espera por ela e não pede mais nenhuma naquele canal até
+            // reconectar ("carregar mensagens antigas" parava de vez). Volta uma página vazia que ainda deixa pedir de novo
+            if (type == "fetch_history" && msg.value("before_id", uint64_t{0}) != 0) {
+                SendToClient(session, nlohmann::json{
+                    {"type", "chat_history"}, {"guild_id", msg.value("guild_id", uint64_t{0})},
+                    {"channel_id", msg.value("channel_id", uint64_t{0})}, {"append", true}, {"merge", false},
+                    {"chunk_index", 0}, {"total_count", 0}, {"done", true}, {"has_more", true},
+                    {"messages", nlohmann::json::array()}});
+            }
             return;
         }
         session->rate_tokens -= cost;
@@ -4747,6 +4835,13 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             SendToClient(session, {{"type", "error"}, {"message", "Você não pode atribuir um cargo igual ou superior ao seu."}});
             return;
         }
+        // Nem dar um cargo com permissão que você não tem: todo cargo novo entra logo acima do @everyone, então um
+        // "Administrador" criado pelo dono ficava abaixo do gerente, que o atribuía a si mesmo
+        if (assign && !session->info.is_app_owner &&
+            (role_ptr->permissions & ~ComputeGuildPermissions(it->second.info, session->account_id, false)) != 0) {
+            SendToClient(session, {{"type", "error"}, {"message", "Você não pode atribuir um cargo com permissões que você não tem."}});
+            return;
+        }
         // Mexer nos cargos de outra pessoa só se ela estiver abaixo de você na hierarquia
         if (!session->info.is_app_owner && target_aid != session->account_id &&
             GetHighestRolePosition(it->second.info, target_aid, false) >= actor_pos) {
@@ -4837,6 +4932,20 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                                target_aid, target_is_owner, req_perm)) {
             SendToClient(session, {{"type", "error"}, {"message", "Sem permissão ou hierarquia insuficiente para esta ação."}});
             return;
+        }
+
+        // Silenciar, ensurdecer e tirar da call só vale para quem está numa call DESTE grupo: o cargo é do grupo, e
+        // qualquer um criava um grupo próprio e silenciava ou derrubava da call gente de outro grupo
+        if (action == "server_mute" || action == "server_unmute" || action == "server_deafen" ||
+            action == "server_undeafen" || action == "kick_voice") {
+            targets.erase(std::remove_if(targets.begin(), targets.end(), [&](const std::shared_ptr<ClientSession>& t) {
+                return !t || t->info.voice_guild_id != gid;
+            }), targets.end());
+            if (target_sess && target_sess->info.voice_guild_id != gid) target_sess.reset();
+            if (targets.empty() && !target_sess) {
+                SendToClient(session, {{"type", "error"}, {"message", "Essa pessoa não está numa call deste grupo."}});
+                return;
+            }
         }
 
         if (action == "server_mute" || action == "server_unmute") {
@@ -5201,7 +5310,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             {"message", cm}
         });
         // Comandos do bot de música (/play, /pause...): a mensagem fica visível no chat e o GABBOT responde logo abaixo
-        if (content[0] == '/') {
+        if (const size_t lead = content.find_first_not_of(" \t\n"); lead != std::string::npos && content[lead] == '/') {
             const ParsedBotCommand bc = ParseBotCommand(content);
             if (bc.cmd != BotCmd::None) HandleMusicBotCommandLocked(session, gid, cid, bc);
         }

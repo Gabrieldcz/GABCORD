@@ -304,6 +304,7 @@ void TestServerLoopback() {
 
     const std::string tmp_state = "velox_test_state.json";
     std::remove(tmp_state.c_str());
+    std::remove((tmp_state + ".diario").c_str());
 
     VeloxServer server;
     server.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
@@ -492,6 +493,7 @@ void TestServerLoopback() {
 
     server.Stop();
     std::remove(tmp_state.c_str());
+    std::remove((tmp_state + ".diario").c_str());
 }
 
 void TestInviteLinksAndNatDiscovery() {
@@ -628,6 +630,7 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
     const std::string acc_file = st_file + ".accounts.json";
     const std::string outbox_file = "velox_test_outbox.json";
     std::remove(st_file.c_str());
+    std::remove((st_file + ".diario").c_str()); // diário do chat que fica ao lado do estado
     std::remove(acc_file.c_str());
     std::remove(outbox_file.c_str());
 
@@ -878,6 +881,7 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
     s_member.Close();
     server.Stop();
     std::remove(st_file.c_str());
+    std::remove((st_file + ".diario").c_str()); // diário do chat que fica ao lado do estado
     std::remove(acc_file.c_str());
     std::remove(outbox_file.c_str());
 }
@@ -924,6 +928,7 @@ void TestUnlimitedStreamingFileTransfer() {
 
     const std::string tmp_state = (temp_dir / "gabcord_test_files_state.json").string();
     std::remove(tmp_state.c_str());
+    std::remove((tmp_state + ".diario").c_str());
 
     VeloxServer server;
     server.SetAllowGuestsForTesting(true); // teste antigo sem login: só os testes podem ligar isso
@@ -1100,6 +1105,7 @@ void TestUnlimitedStreamingFileTransfer() {
     std::error_code ec;
     std::filesystem::remove(src_path, ec);
     std::filesystem::remove(tmp_state, ec);
+    std::filesystem::remove(tmp_state + ".diario", ec);
 }
 
 void TestAutoResumeAndSavedServers() {
@@ -2168,6 +2174,7 @@ void TestV2OptimizationsRosterAndChatFeatures() {
     const std::string outbox_file = (temp_dir / "gabcord_test_v2_outbox.json").string();
     const std::string cfg_file = (temp_dir / "gabcord_test_v2_client.json").string();
     std::remove(st_file.c_str());
+    std::remove((st_file + ".diario").c_str()); // diário do chat que fica ao lado do estado
     std::remove(acc_file.c_str());
     std::remove(outbox_file.c_str());
     std::remove(cfg_file.c_str());
@@ -2596,6 +2603,7 @@ void TestV23FullHistoryInstantLoginAndThemeIcons() {
     const std::string cfg_file = (temp_dir / "gabcord_v23_cfg.json").string();
     const std::string ico_file = (temp_dir / "gabcord_v23_crimson.ico").string();
     std::remove(st_file.c_str());
+    std::remove((st_file + ".diario").c_str()); // diário do chat que fica ao lado do estado
     std::remove(cfg_file.c_str());
     std::remove(ico_file.c_str());
 
@@ -4998,6 +5006,77 @@ void TestV31SecurityHardening() {
         const bool bob_cant_move = wait_type(cb, "error", err3, 20);
         CHECK(starts_lowest && moved && bob_cant_move,
               "New roles start at the bottom and can be reordered only by role managers");
+
+        // Expulso depois de pegar o token do canal de arquivo: não baixa nem posta mais nada no grupo
+        {
+            auto up_init = [&](const std::string& nome, uint64_t tam, std::string& file_id) -> std::string {
+                cb.SendJsonFrame({{"type", "file_upload_init"}, {"client_req_id", nome}, {"guild_id", priv.id},
+                                  {"channel_id", priv_text}, {"filename", nome}, {"size_bytes", tam},
+                                  {"mime_type", "text/plain"}, {"caption", ""}, {"is_image", false}, {"is_gif", false}});
+                nlohmann::json r;
+                for (int i = 0; i < 40; ++i) {
+                    if (!wait_type(cb, "file_upload_ready", r, 5)) continue;
+                    if (r.value("client_req_id", std::string{}) != nome) continue;
+                    file_id = r.value("file_id", std::string{});
+                    return r.value("ok", false) ? r.value("transfer_token", std::string{}) : std::string{};
+                }
+                return {};
+            };
+            auto stream_up = [&](const std::string& token, uint64_t tam) -> int {
+                TcpSocket d;
+                if (!ConnectTls(d, "127.0.0.1", port, 2000)) return -1;
+                uint8_t h[72]{};
+                std::memcpy(h, &kTcpFileMagic, 4);
+                h[4] = 1;
+                std::memcpy(h + 8, token.data(), 64);
+                std::vector<uint8_t> dados(static_cast<size_t>(tam), 'x');
+                if (!d.SendAll(h, sizeof(h)) || !d.SendAll(dados.data(), dados.size())) return -1;
+                uint8_t first = 0xFF;
+                if (!d.RecvExact(&first, 1, 10000)) return -1;
+                return first;
+            };
+            std::string fid1, fid2;
+            const std::string tok1 = up_init("antes.txt", 64, fid1);
+            const bool subiu = tok1.size() == 64 && stream_up(tok1, 64) == 1;
+            cb.SendJsonFrame({{"type", "file_download_init"}, {"client_req_id", "dl_antes"}, {"file_id", fid1}});
+            nlohmann::json dr;
+            bool dl_ok = false;
+            for (int i = 0; i < 40 && !dl_ok; ++i) {
+                if (wait_type(cb, "file_download_ready", dr, 5)) dl_ok = dr.value("ok", false);
+            }
+            const std::string dl_tok = dl_ok ? dr.value("transfer_token", std::string{}) : std::string{};
+            const std::string tok2 = up_init("depois.txt", 64, fid2);
+
+            ca.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", priv.id}, {"target_peer_id", wb.value("peer_id", 0u)},
+                              {"target_account_id", bob_aid}, {"action", "kick_guild"}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            for (int i = 0; i < 400; ++i) { nlohmann::json junk; if (ca.RecvJsonFrame(junk, 5) != 1) break; }
+
+            int dl_resp = -1;
+            {
+                TcpSocket d;
+                if (dl_tok.size() == 64 && ConnectTls(d, "127.0.0.1", port, 2000)) {
+                    uint8_t h[72]{};
+                    std::memcpy(h, &kTcpFileMagic, 4);
+                    h[4] = 2;
+                    std::memcpy(h + 8, dl_tok.data(), 64);
+                    uint8_t first = 0xFF;
+                    if (d.SendAll(h, sizeof(h)) && d.RecvExact(&first, 1, 10000)) dl_resp = first;
+                }
+            }
+            const int up_resp = tok2.size() == 64 ? stream_up(tok2, 64) : -1;
+            bool postou = false;
+            for (int i = 0; i < 20 && !postou; ++i) {
+                nlohmann::json m;
+                if (ca.RecvJsonFrame(m, 50) != 1) continue;
+                postou = m.value("type", std::string{}) == "chat_message" && m.dump().find("depois.txt") != std::string::npos;
+            }
+            std::printf("    (canal de arquivo depois da expulsão: download=%d upload=%d postou=%d)\n", dl_resp, up_resp, postou ? 1 : 0);
+            CHECK(subiu && dl_tok.size() == 64 && tok2.size() == 64 && dl_resp == 0 && up_resp == 0 && !postou,
+                  "Kicked member cannot use a file token taken before the kick (no download, no post)");
+            cb.SendJsonFrame({{"type", "join_guild"}, {"invite_code", priv.invite_code}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        }
     }
 
     // 2d3. Reconexão leve: foto por hash (só manda a imagem se o servidor pedir) e histórico só das últimas mensagens
@@ -5361,6 +5440,18 @@ void TestMusicBotServer() {
               "Bot: nome da música vira ytsearch1:<texto>");
         CHECK(ResolvePlayTarget("--exec rm -rf /", tgt, err) && tgt == "ytsearch1:--exec rm -rf /",
               "Bot: texto que parece opção vira só busca (vai depois do -- para o yt-dlp)");
+        {
+            // Busca comprida com acento ou emoji bem no limite de 150 bytes: o corte partia o caractere no meio
+            std::string t1, t2;
+            const bool ok1 = ResolvePlayTarget(std::string(149, 'a') + "\xC3\xA9 fim", t1, err);
+            const bool ok2 = ResolvePlayTarget(std::string(148, 'b') + "\xF0\x9F\x8E\xB5 fim", t2, err);
+            CHECK(ok1 && ok2 && t1 == "ytsearch1:" + std::string(149, 'a') && t2 == "ytsearch1:" + std::string(148, 'b'),
+                  "Bot: busca cortada no limite não parte acento nem emoji no meio");
+        }
+        // /tocando de música longa (até 2 h): saía "Tempo: 62:03" em vez de 1:02:03
+        CHECK(FormatBotTime(0) == "0:00" && FormatBotTime(187) == "3:07" && FormatBotTime(3599) == "59:59" &&
+                  FormatBotTime(3723) == "1:02:03" && FormatBotTime(7200) == "2:00:00",
+              "Bot: tempo do /tocando mostra a hora a partir de 1 hora");
         CHECK(FriendlyYtDlpError("ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies").find("bloqueou") != std::string::npos &&
               FriendlyYtDlpError("ERROR: [youtube] abc: Video unavailable").find("disponível") != std::string::npos &&
               FriendlyYtDlpError("ERROR: [youtube] abc: Private video. Sign in if you've been granted access. Use --cookies").find("privado") != std::string::npos,
@@ -5370,18 +5461,62 @@ void TestMusicBotServer() {
     // 2. Servidor com fonte de seno injetada (sem yt-dlp)
     const std::string st_file = "velox_test_musicbot_state.json";
     std::remove(st_file.c_str());
+    std::remove((st_file + ".diario").c_str()); // diário do chat que fica ao lado do estado
     VeloxServer server;
     server.SetAllowGuestsForTesting(true);
     MusicBotBackend be;
     std::atomic<int> opens{0};
     be.check = [] { return std::string{}; };
-    be.open = [&opens](const std::string& target, std::string& err) -> std::unique_ptr<BotAudioSource> {
+    // Música que o YouTube ainda não começou a mandar (título já veio, áudio ainda não)
+    struct FonteMuda : BotAudioSource {
+        int ReadAvailable(int16_t*, int) override { return 0; }
+        std::string Title() override { return "Fonte muda de teste"; }
+        std::string ErrorText() override { return {}; }
+        void Kill() override {}
+    };
+    // Música cujo processo demora a morrer (yt-dlp/ffmpeg ocupados): segura o bot no meio da saída
+    std::atomic<bool> solta_trava{false};
+    struct FonteTrava : FonteMuda {
+        std::atomic<bool>* solta = nullptr;
+        void Kill() override {
+            while (!solta->load()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    };
+    // Música curta que demora a fechar no fim: segura o bot entre o fim da música e a próxima
+    std::atomic<bool> solta_fim{true};
+    std::atomic<int> opens_fim{0};
+    struct FonteFimLento : BotAudioSource {
+        std::unique_ptr<BotAudioSource> seno;
+        std::atomic<bool>* solta = nullptr;
+        int ReadAvailable(int16_t* out, int max) override { return seno->ReadAvailable(out, max); }
+        std::string Title() override { return seno->Title(); }
+        std::string ErrorText() override { return seno->ErrorText(); }
+        void Kill() override {
+            while (!solta->load()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            seno->Kill();
+        }
+    };
+    be.open = [&opens, &solta_trava, &solta_fim, &opens_fim](const std::string& target, std::string& err) -> std::unique_ptr<BotAudioSource> {
         ++opens;
+        if (target.find("fimlento") != std::string::npos) {
+            ++opens_fim;
+            auto f = std::make_unique<FonteFimLento>();
+            f->seno = MakeSineBotSource(440.0, 0.5f, 400u, "Fim lento");
+            f->solta = &solta_fim;
+            return f;
+        }
+        if (target.find("trava") != std::string::npos) {
+            auto f = std::make_unique<FonteTrava>();
+            f->solta = &solta_trava;
+            return f;
+        }
         if (target.find("falha") != std::string::npos) { err = "Fonte de teste falhou."; return nullptr; }
+        if (target.find("muda") != std::string::npos) return std::make_unique<FonteMuda>();
         const uint32_t dur = (target.find("curta") != std::string::npos) ? 400u : 30000u;
         return MakeSineBotSource(440.0, 0.5f, dur, "Seno de teste 440 Hz");
     };
     be.idle_timeout_ms = 1500;
+    be.first_audio_timeout_ms = 4000;
     std::mutex pre_mtx;
     std::vector<std::string> prefetched;
     be.prefetch = [&](const std::string& t) {
@@ -5495,6 +5630,11 @@ void TestMusicBotServer() {
     BotRxStats sp = CollectBotAudio(b, 400);
     say(a, "/continuar");
     CHECK(sp.from_bot == 0 && a.WaitBotChat("Voltando a tocar", 3000), "Bot: pausado não manda áudio e /continuar volta");
+    // Comando com espaço antes da barra (o celular põe um ao autocompletar): antes virava mensagem comum
+    say(a, " /pause");
+    const bool pausou_com_espaco = a.WaitBotChat("Pausado", 3000);
+    say(a, "/continuar");
+    CHECK(pausou_com_espaco && a.WaitBotChat("Voltando a tocar", 3000), "Bot: comando com espaço antes da barra também vale");
 
     say(c, "/pular");
     CHECK(c.WaitBotChat("canal de voz do bot", 3000), "Bot: quem está em outro canal não controla o bot");
@@ -5584,11 +5724,83 @@ void TestMusicBotServer() {
     CHECK(rep_on && replays >= 3 && rep_off && announces == 1, "Bot: /repetir toca de novo sem encher o chat e desliga");
     for (int i = 0; i < 40 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
+    // /repetir com a fila cheia: a música que volta não entra na fila (ela ia a 26) e um /pular enquanto ela
+    // termina de fechar vale (antes a repetição já estava na fila e tocava de novo)
+    {
+        a.DropBacklog();
+        solta_fim = false;
+        say(a, "/play musica fimlento");
+        say(a, "/repetir");
+        a.WaitBotChat("Vou repetir", 3000);
+        for (int i = 1; i <= static_cast<int>(kMusicBotMaxQueue); ++i) say(a, "/play musica fila " + std::to_string(i));
+        bool cheia = false;
+        for (int i = 0; i < 60 && !cheia; ++i) cheia = a.WaitBotChat("(#" + std::to_string(kMusicBotMaxQueue) + ")", 100);
+        // A música (0,4 s) acaba e o bot fica preso fechando ela
+        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        a.DropBacklog();
+        say(a, "/fila");
+        std::string fila;
+        const bool viu_fila = a.WaitBotChat("Na fila", 3000, &fila);
+        const bool fila_25 = fila.find("e mais " + std::to_string(kMusicBotMaxQueue - 10)) != std::string::npos;
+        const int fim_antes = opens_fim.load();
+        say(a, "/pular");
+        const bool pulou = a.WaitBotChat("Pulando", 3000);
+        solta_fim = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        const int voltas = opens_fim.load() - fim_antes;
+        std::printf("  /repetir com fila cheia: fila %s, /pular no fim %s (%d volta(s) depois)\n", fila_25 ? "25" : "diferente de 25",
+                    pulou ? "aceito" : "sem resposta", voltas);
+        CHECK(cheia && viu_fila && fila_25, "Bot: /repetir com a fila cheia não põe a 26ª música na fila");
+        CHECK(pulou && voltas == 0, "Bot: /pular enquanto a música repetida termina não deixa ela tocar de novo");
+        say(a, "/parar");
+        for (int i = 0; i < 80 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
     // Fonte que falha: mensagem amigável no chat
     a.DropBacklog();
     say(a, "/play falha total");
     CHECK(a.WaitBotChat("Fonte de teste falhou", 4000), "Bot: erro ao abrir a música vira mensagem no chat");
     for (int i = 0; i < 80 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // /pular colado no primeiro /play (a música ainda nem saiu da fila): respondia "Não tem nada tocando"
+    // (depende de quem chega primeiro, o /pular ou o bot pegando a música: 5 tentativas)
+    {
+        int pulos = 0, na_fila = 0;
+        for (int t = 0; t < 5; ++t) {
+            a.DropBacklog();
+            say(a, "/play musica pulada");
+            say(a, "/pular");
+            std::string resp;
+            const bool pulou = a.WaitBotChat("Pulando", 3000, &resp);
+            pulos += pulou ? 1 : 0;
+            na_fila += (pulou && resp.find("musica pulada") != std::string::npos) ? 1 : 0;
+            a.WaitBotChat("A fila acabou", 6000);
+            for (int i = 0; i < 80 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        std::printf("  /pular logo depois do /play: pulou %d de 5 (%d ainda na fila)\n", pulos, na_fila);
+        CHECK(pulos == 5 && server.ActiveMusicBotCount() == 0, "Bot: /pular logo depois do primeiro /play pula a música");
+    }
+
+    // Pausa enquanto a música ainda carrega: o tempo pausado contava como "o YouTube demorou" e, no /continuar, a
+    // música era pulada na hora
+    {
+        a.DropBacklog();
+        say(a, "/play musica muda");
+        const bool comecou = a.WaitBotChat("Tocando agora", 4000);
+        say(a, "/pause");
+        const bool pausou = a.WaitBotChat("Pausado", 3000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(4500)); // mais que o prazo do primeiro áudio (4 s)
+        say(a, "/continuar");
+        const bool voltou = a.WaitBotChat("Voltando a tocar", 3000);
+        const bool pulou = a.WaitBotChat("demorou demais", 1500);
+        if (!(comecou && pausou && voltou && !pulou)) {
+            std::printf("  (pausa no carregamento: começou=%d pausou=%d voltou=%d pulou=%d)\n", comecou, pausou, voltou, pulou);
+        }
+        CHECK(comecou && pausou && voltou && !pulou, "Bot: pausa durante o carregamento não faz a música ser pulada no /continuar");
+        say(a, "/parar");
+        a.WaitBotChat("Parei a música", 3000);
+        for (int i = 0; i < 80 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
 
     // Call sem humanos: o bot sai junto
     a.DropBacklog();
@@ -5599,6 +5811,29 @@ void TestMusicBotServer() {
     const bool empty_left = a.WaitBotChat("Todo mundo saiu", 4000);
     for (int i = 0; i < 40 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     CHECK(empty_left && server.ActiveMusicBotCount() == 0, "Bot: sai sozinho quando a call fica sem humanos");
+
+    // /play no instante em que o bot está saindo sozinho: respondia "Adicionado à fila" e a música sumia com ele
+    {
+        a.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", v1}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        a.DropBacklog();
+        say(a, "/play musica trava");
+        const bool tocou = a.WaitBotChat("Tocando agora", 4000);
+        a.tcp.SendJsonFrame({{"type", "leave_voice"}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(1200)); // o bot vê a call vazia e fica fechando a música
+        a.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", v1}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        a.DropBacklog();
+        say(a, "/play pedido na saida");
+        std::string resp;
+        const bool respondeu = a.WaitBotChat("", 3000, &resp);
+        solta_trava.store(true);
+        for (int i = 0; i < 80 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(tocou && respondeu && resp.find("Adicionado à fila") == std::string::npos && resp.find("saindo") != std::string::npos &&
+                  server.ActiveMusicBotCount() == 0,
+              "Bot: /play enquanto o bot sai sozinho avisa para mandar de novo, em vez de prometer a música");
+        a.tcp.SendJsonFrame({{"type", "leave_voice"}});
+    }
 
     // Servidor desligando com bot tocando não trava
     a.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", v1}});
@@ -5614,6 +5849,7 @@ void TestMusicBotServer() {
     const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     CHECK(stop_ms < 3000 && server.ActiveMusicBotCount() == 0, "Bot: servidor para limpo com o bot tocando");
     std::remove(st_file.c_str());
+    std::remove((st_file + ".diario").c_str()); // diário do chat que fica ao lado do estado
     std::remove((st_file + ".accounts.json").c_str());
 }
 
@@ -5838,6 +6074,7 @@ void TestSoundboard() {
     const std::string outbox = "velox_test_sb_outbox.json";
     auto cleanup = [&]() {
         std::remove(st_file.c_str());
+        std::remove((st_file + ".diario").c_str()); // diário do chat que fica ao lado do estado
         std::remove((st_file + ".accounts.json").c_str());
         std::remove((st_file + ".bak").c_str());
         std::remove((st_file + ".accounts.json.bak").c_str());
@@ -6118,6 +6355,59 @@ void TestServerReviewHardening() {
         c.DropBacklog();
         c.tcp.SendJsonFrame({{"type", "update_role"}, {"guild_id", gid}, {"role_id", everyone}, {"permissions", 0}});
         CHECK(everyone != 0 && c.WaitType("error", 2000), "Revisão: só dono/administrador edita o @everyone");
+        // O dono cria um cargo com tudo: ele entra abaixo do Gerente, que tentava dá-lo a si mesmo
+        own.tcp.SendJsonFrame({{"type", "create_role"}, {"guild_id", gid}, {"name", "Super"}, {"color", 0xFFD700},
+                               {"permissions", kAllRolePerms}});
+        uint64_t super_id = 0;
+        own.WaitFor([&](const nlohmann::json& m) {
+            if (m.value("type", std::string{}) != "state_sync" || !m.contains("guilds")) return false;
+            for (const auto& g : m["guilds"].get<std::vector<GuildInfo>>()) {
+                for (const auto& r : g.roles) if (r.name == "Super") super_id = r.id;
+            }
+            return super_id != 0;
+        }, 3000);
+        c.DropBacklog();
+        c.tcp.SendJsonFrame({{"type", "assign_role"}, {"guild_id", gid}, {"target_account_id", c_aid}, {"role_id", super_id},
+                             {"assign", true}});
+        const bool recusou = c.WaitType("error", 2000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        c.DropBacklog();
+        c.tcp.SendJsonFrame({{"type", "update_role"}, {"guild_id", gid}, {"role_id", everyone}, {"permissions", 0}});
+        CHECK(super_id != 0 && recusou && c.WaitType("error", 2000),
+              "Revisão: quem gerencia cargos não se dá um cargo com permissões que não tem");
+
+        // Cargo de um grupo não vale em outro: o Caio cria o próprio grupo e tenta silenciar e derrubar a Bia da call do hub
+        {
+            uint64_t vcid = 0, caio_gid = 0;
+            for (const auto& g : ss["guilds"].get<std::vector<GuildInfo>>()) {
+                if (g.id != gid) continue;
+                for (const auto& ch : g.channels) if (ch.type == ChannelType::Voice) { vcid = ch.id; break; }
+            }
+            b2.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+            c.DropBacklog();
+            c.tcp.SendJsonFrame({{"type", "create_guild"}, {"name", "Grupo do Caio"}, {"open_to_all", false}});
+            c.WaitFor([&](const nlohmann::json& m) {
+                if (m.value("type", std::string{}) != "state_sync" || !m.contains("guilds")) return false;
+                for (const auto& g : m["guilds"].get<std::vector<GuildInfo>>()) if (g.name == "Grupo do Caio") caio_gid = g.id;
+                return caio_gid != 0;
+            }, 3000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            b2.DropBacklog();
+            c.DropBacklog();
+            c.tcp.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", caio_gid}, {"target_peer_id", new_pid},
+                                 {"target_account_id", b_aid}, {"action", "server_mute"}});
+            const bool erro_mute = c.WaitType("error", 2000);
+            c.tcp.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", caio_gid}, {"target_peer_id", new_pid},
+                                 {"target_account_id", b_aid}, {"action", "kick_voice"}});
+            const bool erro_kick = c.WaitType("error", 2000);
+            const bool bia_mexida = b2.WaitFor([](const nlohmann::json& m) {
+                const std::string t = m.value("type", std::string{});
+                return t == "force_voice_disconnect" || (t == "error" && m.value("message", std::string{}).find("silenciad") != std::string::npos);
+            }, 800);
+            CHECK(vcid != 0 && caio_gid != 0 && erro_mute && erro_kick && !bia_mexida,
+                  "Revisão: dono de outro grupo não silencia nem tira da call quem está no hub");
+            b2.tcp.SendJsonFrame({{"type", "leave_voice"}});
+        }
 
         // Banido não manda mais mensagem
         own.tcp.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", gid}, {"target_peer_id", c.pid},
@@ -6178,6 +6468,7 @@ void TestRecursosServidor() {
     WinsockGuard wsa;
     const std::string st_file = "velox_test_recursos_state.json";
     std::remove(st_file.c_str());
+    std::remove((st_file + ".diario").c_str()); // diário do chat que fica ao lado do estado
     VeloxServer server;
     server.SetAllowGuestsForTesting(true);
     MusicBotBackend be;
@@ -6330,6 +6621,7 @@ void TestRecursosServidor() {
     c.tcp.Close();
     server.Stop();
     std::remove(st_file.c_str());
+    std::remove((st_file + ".diario").c_str()); // diário do chat que fica ao lado do estado
     std::remove((st_file + ".accounts.json").c_str());
 }
 
@@ -7275,6 +7567,7 @@ static std::string LeTextoDoTeste(const std::string& path) {
     return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
 
+static void TestServerQuedaFeia();
 void TestServerEstado() {
     std::printf("\n=== Estado salvo: volta para a 1.8.1 e arquivo estragado ===\n");
     namespace fs = std::filesystem;
@@ -7455,6 +7748,179 @@ void TestServerEstado() {
         put(st, no_record.dump());
         CHECK(open_close(true) && fs::exists(photo) && fs::exists(demo) && !fs::exists(orphan),
               "Estado: com o estado inteiro só sai o arquivo que nenhuma mensagem usa");
+    }
+    SetAppDataDirForTests(data_dir_before);
+    fs::remove_all(dir, ec);
+    TestServerQuedaFeia();
+}
+
+// Servidor num processo à parte, para o teste matar sem aviso (queda feia): --filho-servidor-queda <estado> <arquivo da porta>
+static int RunFilhoServidorQueda(const std::string& st, const std::string& port_file) {
+    WinsockGuard wsa;
+    VeloxServer server;
+    server.SetAuthConfig(AuthServerConfig{});
+    server.SetAllowGuestsForTesting(true);
+    server.SetSingleGuildMode(true);
+    if (!server.Start(0, st, "Queda")) return 1;
+    {
+        std::ofstream f(PathFromUtf8(port_file + ".tmp"), std::ios::binary | std::ios::trunc);
+        f << server.TcpPort();
+    }
+    std::error_code ec;
+    std::filesystem::rename(PathFromUtf8(port_file + ".tmp"), PathFromUtf8(port_file), ec);
+    for (;;) std::this_thread::sleep_for(std::chrono::seconds(1)); // até o teste matar
+}
+
+// O processo do servidor morre sem aviso no meio da conversa (VM reiniciada, falta de memória, kill -9). Na 1.8.1 isso
+// perdia até 1,5 s de chat; com o histórico grande, a espera para regravar o estado chegou a 10 s e ia tudo junto
+static void TestServerQuedaFeia() {
+    std::printf("\n=== Queda feia do servidor: o chat dos últimos segundos não some ===\n");
+    namespace fs = std::filesystem;
+    WinsockGuard wsa;
+    std::error_code ec;
+    const fs::path dir = fs::absolute("velox_test_srv_queda");
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    const std::string data_dir_before = GetAppDataDirUtf8();
+    SetAppDataDirForTests(dir.string());
+    const std::string st = (dir / "estado.json").string();
+    auto start_stop = [&] {
+        VeloxServer s;
+        s.SetAuthConfig(AuthServerConfig{});
+        s.SetAllowGuestsForTesting(true);
+        s.SetSingleGuildMode(true);
+        const bool ok = s.Start(0, st, "Queda");
+        s.Stop();
+        return ok;
+    };
+    // Histórico grande como o de um grupo com meses de conversa: 9 mil mensagens (~5 MB)
+    uint64_t text_cid = 0;
+    {
+        CHECK(start_stop(), "Queda: servidor sobe e cria o estado");
+        nlohmann::json root = LeJsonDoTeste(st);
+        for (const auto& ch : root["guilds"][0]["info"]["channels"]) {
+            if (ch.get<ChannelInfo>().type == ChannelType::Text) { text_cid = ch.value("id", uint64_t{0}); break; }
+        }
+        nlohmann::json list = nlohmann::json::array();
+        for (uint64_t i = 1; i <= 9000; ++i) {
+            ChatMessage m;
+            m.id = i;
+            m.channel_id = text_cid;
+            m.author_name = "Antigo";
+            m.timestamp_ms = 1700000000000ll + static_cast<int64_t>(i) * 1000;
+            m.content = "mensagem antiga " + std::to_string(i) + " " + std::string(300, 'x');
+            list.push_back(m);
+        }
+        root["messages"][std::to_string(text_cid)] = std::move(list);
+        root["next_message_id"] = 9001;
+        std::ofstream(PathFromUtf8(st), std::ios::binary | std::ios::trunc) << root.dump();
+    }
+    std::printf("  estado com %.1f MB\n", static_cast<double>(fs::file_size(PathFromUtf8(st), ec)) / 1048576.0);
+
+    const std::string port_file = (dir / "porta.txt").string();
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --filho-servidor-queda \"" + PathFromUtf8(st).wstring() + L"\" \"" +
+                       PathFromUtf8(port_file).wstring() + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    const bool spawned = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CHECK(spawned, "Queda: servidor sobe num processo à parte");
+    if (!spawned) { SetAppDataDirForTests(data_dir_before); return; }
+    uint16_t port = 0;
+    for (int i = 0; i < 300 && port == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::ifstream f(PathFromUtf8(port_file));
+        int p = 0;
+        if (f >> p) port = static_cast<uint16_t>(p);
+    }
+    AudioTestClient c;
+    const bool in = port != 0 && ConnectAudioTestClient(c, port, "Queda");
+    CHECK(in, "Queda: alguém entra no servidor do outro processo");
+    uint64_t gid = 0;
+    if (in && c.welcome.contains("guilds") && !c.welcome["guilds"].empty()) gid = c.welcome["guilds"][0].value("id", uint64_t{0});
+
+    // Conversa de 8 s: uma mensagem a cada 250 ms, cada uma confirmada pelo servidor (ela volta para quem mandou)
+    struct Enviada { std::string texto; uint64_t id; std::chrono::steady_clock::time_point quando; };
+    std::vector<Enviada> enviadas;
+    auto confirm = [&](const std::string& tipo, const std::function<bool(const nlohmann::json&)>& ok, nlohmann::json* out) {
+        return c.WaitFor([&](const nlohmann::json& m) { return m.value("type", std::string{}) == tipo && ok(m); }, 3000, out);
+    };
+    bool editou = false, apagou = false;
+    for (int i = 0; in && gid != 0 && i < 32; ++i) {
+        if (i == 20) {
+            // No meio da conversa, uma editada e uma apagada
+            c.tcp.SendJsonFrame({{"type", "edit_message"}, {"guild_id", gid}, {"channel_id", text_cid}, {"message_id", enviadas[3].id},
+                                 {"content", "queda #3 editada"}});
+            editou = confirm("message_updated", [&](const nlohmann::json& j) { return j["message"].value("id", uint64_t{0}) == enviadas[3].id; }, nullptr);
+            c.tcp.SendJsonFrame({{"type", "delete_message"}, {"guild_id", gid}, {"channel_id", text_cid}, {"message_id", enviadas[5].id}});
+            apagou = confirm("message_deleted", [&](const nlohmann::json& j) { return j.value("message_id", uint64_t{0}) == enviadas[5].id; }, nullptr);
+        }
+        const std::string texto = "queda #" + std::to_string(i);
+        c.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", text_cid}, {"content", texto}});
+        nlohmann::json m;
+        if (!confirm("chat_message", [&](const nlohmann::json& j) { return j["message"].value("content", std::string{}) == texto; }, &m)) break;
+        enviadas.push_back({texto, m["message"].value("id", uint64_t{0}), std::chrono::steady_clock::now()});
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    const auto morte = std::chrono::steady_clock::now();
+    TerminateProcess(pi.hProcess, 9); // sem aviso: nada de Stop() nem gravação final
+    WaitForSingleObject(pi.hProcess, 5000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    c.tcp.Close();
+    CHECK(enviadas.size() == 32 && editou && apagou, "Queda: 32 mensagens (8 s de conversa), uma edição e uma exclusão confirmadas antes da queda");
+
+    // Sobe de novo no mesmo arquivo e vê o que sobrou
+    CHECK(start_stop(), "Queda: servidor volta depois da queda");
+    const nlohmann::json now = LeJsonDoTeste(st);
+    std::map<std::string, int> vistas;
+    std::string conteudo3;
+    size_t antigas = 0;
+    if (now.contains("messages") && now["messages"].contains(std::to_string(text_cid))) {
+        for (const auto& m : now["messages"][std::to_string(text_cid)]) {
+            const std::string t = m.value("content", std::string{});
+            if (t.rfind("queda #", 0) == 0) {
+                vistas[t]++;
+                if (m.value("id", uint64_t{0}) == (enviadas.size() > 3 ? enviadas[3].id : 0)) conteudo3 = t;
+            } else {
+                ++antigas;
+            }
+        }
+    }
+    // Perda: tempo entre a última mensagem confirmada e a mais nova que voltou
+    int ultima_que_voltou = -1;
+    for (int i = 0; i < static_cast<int>(enviadas.size()); ++i) {
+        if (i == 5 || i == 3) continue;
+        if (vistas.count(enviadas[static_cast<size_t>(i)].texto)) ultima_que_voltou = i;
+    }
+    int perdeu_ms = 0;
+    if (!enviadas.empty()) {
+        const auto base = ultima_que_voltou >= 0 ? enviadas[static_cast<size_t>(ultima_que_voltou)].quando : enviadas.front().quando;
+        perdeu_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(morte - base).count());
+        if (ultima_que_voltou < 0) perdeu_ms += 250;
+    }
+    bool sem_repetir = true;
+    for (const auto& [t, n] : vistas) sem_repetir = sem_repetir && n == 1;
+    std::printf("  depois da queda: voltaram %zu de 32 mensagens; perdeu os últimos %d ms de chat; edição %s, exclusão %s\n",
+                vistas.size(), perdeu_ms, conteudo3 == "queda #3 editada" ? "voltou" : "perdida",
+                vistas.count("queda #5") ? "perdida" : "voltou");
+    CHECK(antigas == 9000 && sem_repetir, "Queda: o histórico antigo continua inteiro e nada volta repetido");
+    CHECK(perdeu_ms <= 1500, "Queda: uma queda feia perde no máximo 1,5 s de chat");
+    CHECK(conteudo3 == "queda #3 editada" && vistas.count("queda #5") == 0, "Queda: edição e exclusão de 3 s antes da queda não se perdem");
+
+    // Diário que não combina com o estado (cópia de segurança, sobra de outro servidor): não entra nada dele
+    {
+        const nlohmann::json fantasma{{"c", text_cid}, {"m", ChatMessage{}}};
+        nlohmann::json head{{"gabcord_diario", 1}, {"base", "0123456789abcdef"}, {"tamanho", 1}};
+        nlohmann::json fm = fantasma;
+        fm["m"]["id"] = 999999;
+        fm["m"]["content"] = "fantasma";
+        std::ofstream(PathFromUtf8(st + ".diario"), std::ios::binary | std::ios::trunc) << head.dump() << "\n" << fm.dump() << "\n";
+        start_stop();
+        const std::string txt = LeTextoDoTeste(st);
+        CHECK(txt.find("fantasma") == std::string::npos, "Queda: diário de outro estado é ignorado");
     }
     SetAppDataDirForTests(data_dir_before);
     fs::remove_all(dir, ec);
@@ -7902,6 +8368,128 @@ static bool LoginTestDevice(AudioTestClient& c, uint16_t tcp_port, const std::st
     return c.pid != 0;
 }
 
+// Conexão que fica para trás sem fechar (PC suspenso, troca de Wi-Fi, celular sem sinal): o servidor via o fim dela só
+// pelo TCP, até 15 min depois, e enquanto isso ela ocupava uma das 8 vagas do IP ("limite de conexões (8 deste IP)")
+static void TestServerSessaoMorta() {
+    std::printf("\n=== Conexão morta sem fechar: cai sozinha e não toma a vaga do IP ===\n");
+    WinsockGuard wsa;
+    const std::string st = "velox_test_sessao_morta.json";
+    auto cleanup = [&]() {
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(".", ec)) {
+            if (e.path().filename().string().rfind(st, 0) == 0) std::filesystem::remove_all(e.path(), ec);
+        }
+    };
+    cleanup();
+    auto enter = [](AudioTestClient& c, const std::string& host, uint16_t port, const std::string& name) {
+        if (!ConnectTls(c.tcp, host, port, 2000)) return false;
+        c.tcp.SendJsonFrame({{"type", "hello"}, {"username", name}, {"accent_color", 0x5865F2}});
+        if (!c.WaitType("welcome", 3000, &c.welcome)) return false;
+        c.pid = c.welcome.value("peer_id", 0u);
+        return c.pid != 0;
+    };
+    {
+        VeloxServer server;
+        server.SetAuthConfig(AuthServerConfig{});
+        server.SetAllowGuestsForTesting(true);
+        server.SetSingleGuildMode(true);
+        server.SetSessionSilenceForTesting(1500, 700); // no servidor de verdade: 45 s e 20 s (o app manda keepalive a cada 8 s)
+        CHECK(server.Start(0, st, "Morta"), "Sessão morta: servidor sobe");
+        AudioTestClient viva, morta;
+        const bool in = enter(viva, "127.0.0.1", server.TcpPort(), "Viva") && enter(morta, "127.0.0.1", server.TcpPort(), "Morta");
+        bool viva_caiu = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        while (in && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(3500)) {
+            viva.tcp.SendJsonFrame({{"type", "keepalive"}});
+            viva_caiu = viva_caiu || WaitClosed(viva, 300);
+        }
+        const bool morta_caiu = in && WaitClosed(morta, 500);
+        CHECK(in && !viva_caiu && morta_caiu, "Sessão morta: quem para de responder cai sozinho; quem manda keepalive fica");
+        server.Stop();
+    }
+    cleanup();
+    const std::string lan = GetPreferredLanIPv4();
+    if (lan.empty()) {
+        std::printf("  [PULADO] sem IP de rede local neste PC para testar as vagas por IP\n");
+        return;
+    }
+    {
+        VeloxServer server;
+        server.SetAuthConfig(AuthServerConfig{});
+        server.SetAllowGuestsForTesting(true);
+        server.SetSingleGuildMode(true);
+        server.SetSessionSilenceForTesting(60000, 700);
+        CHECK(server.Start(0, st, "Vagas"), "Vagas por IP: servidor sobe");
+        const uint16_t port = server.TcpPort();
+        std::vector<std::unique_ptr<AudioTestClient>> cs;
+        bool oito = true;
+        for (int i = 0; i < 8; ++i) {
+            cs.push_back(std::make_unique<AudioTestClient>());
+            oito = enter(*cs.back(), lan, port, "Casa" + std::to_string(i)) && oito;
+        }
+        // Todas vivas (acabaram de mandar algo): o limite continua valendo
+        for (auto& c : cs) c->tcp.SendJsonFrame({{"type", "keepalive"}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        AudioTestClient nona;
+        const bool nona_vivas = enter(nona, lan, port, "Nona");
+        nona.tcp.Close();
+        CHECK(oito && !nona_vivas, "Vagas por IP: com 8 conexões vivas do mesmo IP, a 9ª continua recusada");
+        // As 8 param de responder (o PC foi suspenso e voltou com conexões novas): a nova entra e a mais parada sai
+        std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+        AudioTestClient volta;
+        const bool entrou = enter(volta, lan, port, "Volta");
+        int fechadas = 0;
+        for (auto& c : cs) fechadas += WaitClosed(*c, 150) ? 1 : 0;
+        std::printf("  vagas por IP: conexão nova %s, %d das 8 paradas fechada(s)\n", entrou ? "entrou" : "recusada", fechadas);
+        CHECK(entrou && fechadas == 1, "Vagas por IP: a conexão parada há mais tempo cede a vaga para quem está chegando");
+        server.Stop();
+    }
+    cleanup();
+}
+
+// Pedido de página antiga barrado pelo limite de pedidos: o servidor só ignorava, e o app (PC e celular) ficava esperando a
+// resposta para sempre: "carregar mensagens antigas" parava de funcionar naquele canal até reconectar
+static void TestServerPaginaAntigaBarrada() {
+    std::printf("\n=== Página antiga do histórico pedida acima do limite: o app não fica esperando para sempre ===\n");
+    WinsockGuard wsa;
+    const std::string st = "velox_test_pagina_barrada.json";
+    auto cleanup = [&]() {
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(".", ec)) {
+            if (e.path().filename().string().rfind(st, 0) == 0) std::filesystem::remove_all(e.path(), ec);
+        }
+    };
+    cleanup();
+    {
+        VeloxServer server;
+        server.SetAuthConfig(AuthServerConfig{});
+        server.SetAllowGuestsForTesting(true);
+        server.SetSingleGuildMode(true);
+        CHECK(server.Start(0, st, "Pagina"), "Página barrada: servidor sobe");
+        AudioTestClient c;
+        const bool in = ConnectAudioTestClient(c, server.TcpPort(), "Rolando");
+        uint64_t gid = 0, cid = 0;
+        if (in && c.welcome.contains("guilds") && !c.welcome["guilds"].empty()) {
+            const auto& g = c.welcome["guilds"][0];
+            gid = g.value("id", uint64_t{0});
+            for (const auto& ch : g.value("channels", nlohmann::json::array())) {
+                if (ch.get<ChannelInfo>().type == ChannelType::Text) { cid = ch.value("id", uint64_t{0}); break; }
+            }
+        }
+        // Gasta o balde de pedidos (rolar o histórico depressa, digitar e reagir muito)
+        for (int i = 0; in && i < 460; ++i) c.tcp.SendJsonFrame({{"type", "typing_start"}, {"guild_id", gid}, {"channel_id", cid}});
+        c.tcp.SendJsonFrame({{"type", "fetch_history"}, {"guild_id", gid}, {"channel_id", cid}, {"before_id", 50}, {"limit", 200}});
+        nlohmann::json r;
+        const bool veio = in && cid != 0 && c.WaitFor([&](const nlohmann::json& m) {
+            return m.value("type", std::string{}) == "chat_history" && m.value("channel_id", uint64_t{0}) == cid;
+        }, 3000, &r);
+        CHECK(veio && r.value("append", false) && r.value("has_more", false) && r.value("done", false),
+              "Página barrada: volta uma página vazia que destrava o app e ainda deixa pedir de novo");
+        server.Stop();
+    }
+    cleanup();
+}
+
 void TestMobileDualSession() {
     std::printf("\n=== Celular + PC na mesma conta (sessão dupla) ===\n");
 
@@ -8230,6 +8818,7 @@ int main(int argc, char** argv) {
     RemoveLeftoverTestBackups();
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
+    if (argc >= 4 && std::string(argv[1]) == "--filho-servidor-queda") return RunFilhoServidorQueda(argv[2], argv[3]);
     if (const int rc = RunFilhoArgs(argc, argv); rc >= 0) {
         CoUninitialize();
         return rc;
@@ -8271,9 +8860,13 @@ int main(int argc, char** argv) {
     }
 
     if (argc >= 2 && std::string(argv[1]) == "--seguranca-only") {
+        // Os dois grupos de segurança: o do servidor (TLS, login, cargos, token de arquivo) e o de tests/seguranca_tests.cpp
+        TestV31SecurityHardening();
         const int f = RunSegurancaTests();
-        std::printf("%d FALHA(S)\n", f);
-        return f == 0 ? 0 : 1;
+        CoUninitialize();
+        std::printf("\n%s (%d falha(s))\n", g_failures + f == 0 ? "SEGURANÇA OK" : "SEGURANÇA COM FALHAS", g_failures + f);
+        std::printf("%d FALHA(S)\n", g_failures + f);
+        return (g_failures + f == 0) ? 0 : 1;
     }
     if (argc >= 2 && std::string(argv[1]) == "--fuzz-only") {
         const int n = argc >= 3 ? std::max(100, std::atoi(argv[2])) : 20000;
@@ -8347,6 +8940,8 @@ int main(int argc, char** argv) {
     }
     if (argc >= 2 && std::string(argv[1]) == "--server-review-only") {
         TestServerReviewHardening();
+        TestServerSessaoMorta();
+        TestServerPaginaAntigaBarrada();
         CoUninitialize();
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "REVISÃO DO SERVIDOR OK" : "REVISÃO DO SERVIDOR COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
@@ -8458,6 +9053,8 @@ int main(int argc, char** argv) {
     TestMusicBotServer();
     TestSoundboard();
     TestServerReviewHardening();
+    TestServerSessaoMorta();
+    TestServerPaginaAntigaBarrada();
     TestServerRev2();
     TestServerLeveza();
     TestServerEstado();

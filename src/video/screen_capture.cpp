@@ -1,10 +1,21 @@
 #include "video/screen_capture.hpp"
+#include "video/driver_thread_rescue.hpp"
 
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 
 namespace velox {
+
+namespace {
+std::atomic<int> g_simulated_device_lost{0};
+}
+
+void ScreenCapture::SimulateDeviceLostForTesting() { g_simulated_device_lost.fetch_add(1); }
+
+static bool IsDeviceGoneHr(HRESULT hr) { return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET; }
+
 
 namespace {
 std::string WideToUtf8Local(const wchar_t* ws) {
@@ -72,6 +83,7 @@ std::vector<MonitorInfo> ScreenCapture::EnumerateMonitors() {
 }
 
 bool ScreenCapture::Init(int monitor_index) {
+    const DriverThreadRescue rescue; // o D3D novo cria as threads do driver em prioridade ociosa
     Shutdown();
     auto monitors = EnumerateMonitors();
     if (monitors.empty()) {
@@ -163,6 +175,7 @@ bool ScreenCapture::InitDuplicationOnly() {
     hr = adapter->EnumOutputs(static_cast<UINT>(output_index_), &output);
     adapter->Release();
     if (FAILED(hr) || !output) {
+        if (hr == DXGI_ERROR_NOT_FOUND) needs_reopen_ = true; // o monitor saiu desta placa: procurar de novo
         last_error_ = "EnumOutputs falhou.";
         return false;
     }
@@ -184,6 +197,7 @@ bool ScreenCapture::InitDuplicationOnly() {
 
     hr = output1->DuplicateOutput(device_, &dupl_);
     output1->Release();
+    if (IsDeviceGoneHr(hr)) needs_reopen_ = true;
     if (FAILED(hr) || !dupl_) {
         char buf[128];
         std::snprintf(buf, sizeof(buf), "DuplicateOutput falhou (hr=0x%08lX).", (unsigned long)hr);
@@ -277,6 +291,7 @@ void ScreenCapture::ReleaseDuplication() {
 }
 
 void ScreenCapture::Shutdown() {
+    needs_reopen_ = false;
     ReleaseDuplication();
     if (cached_tex_) {
         cached_tex_->Release();
@@ -298,6 +313,9 @@ bool ScreenCapture::AcquireFrame(ID3D11Texture2D** out_tex, uint32_t timeout_ms,
     out_new_frame = false;
     if (!out_tex) return false;
     *out_tex = nullptr;
+    if (g_simulated_device_lost.load() > 0 && g_simulated_device_lost.fetch_sub(1) > 0) needs_reopen_ = true;
+    if (!device_) needs_reopen_ = true; // a última tentativa de reabrir falhou: continua pedindo
+    if (needs_reopen_) return false; // dispositivo perdido: nada volta até reabrir
 
     if (!dupl_) {
         // Sem duplicação (área de trabalho segura do UAC, tela de bloqueio, jogo trocando de modo): tenta recriar
@@ -306,7 +324,7 @@ bool ScreenCapture::AcquireFrame(ID3D11Texture2D** out_tex, uint32_t timeout_ms,
         const uint32_t now_ms = static_cast<uint32_t>(GetTickCount64());
         if (last_dupl_retry_ms_ == 0 || (now_ms - last_dupl_retry_ms_) >= 250u) {
             last_dupl_retry_ms_ = now_ms;
-            InitDuplicationOnly();
+            if (!InitDuplicationOnly() && device_ && device_->GetDeviceRemovedReason() != S_OK) needs_reopen_ = true;
         }
         if (!dupl_) {
             if (has_cached_frame_ && cached_tex_) {
@@ -321,6 +339,11 @@ bool ScreenCapture::AcquireFrame(ID3D11Texture2D** out_tex, uint32_t timeout_ms,
     DXGI_OUTDUPL_FRAME_INFO frame_info{};
     const uint32_t wait_ms = has_cached_frame_ ? timeout_ms : std::max<uint32_t>(timeout_ms, 50u);
     HRESULT hr = dupl_->AcquireNextFrame(wait_ms, &frame_info, &desktop_res);
+    if (IsDeviceGoneHr(hr)) {
+        // Antes caía no "falhou" e devolvia nada para sempre: a transmissão congelava sem aviso
+        needs_reopen_ = true;
+        return false;
+    }
 
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
         if (has_cached_frame_ && cached_tex_) {

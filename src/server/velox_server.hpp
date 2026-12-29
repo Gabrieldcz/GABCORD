@@ -92,6 +92,8 @@ public:
     // SÓ para os testes automatizados: permite sessões sem login (em produção fica sempre desligado)
     void SetAllowGuestsForTesting(bool allow) { allow_guests_for_testing_ = allow; }
     void SetOwnFilesDirForTesting(bool own) { own_files_dir_ = own; }
+    // Tempo sem nada chegando até a sessão ser dada como morta (cai) e até poder ceder a vaga do IP (testes encurtam)
+    void SetSessionSilenceForTesting(uint32_t drop_ms, uint32_t evict_ms) { silence_drop_ms_ = drop_ms; silence_evict_ms_ = evict_ms; }
     // Apaga da pasta de arquivos os envios interrompidos (.part parado há 1 h) e, se known_ids vier, os .bin que nenhuma
     // mensagem usa há mais de 7 dias. Só mexe em nomes gerados pelo servidor. Devolve quantos apagou
     static size_t CleanupOrphanUploads(const std::string& dir_utf8, const std::unordered_set<std::string>* known_ids);
@@ -171,6 +173,7 @@ private:
         uint32_t camera_viewers_sent = 0; // último número de quem vê a câmera avisado a esta sessão
         std::unordered_set<uint64_t> member_guilds;
         std::atomic<bool> alive{true};
+        std::atomic<uint32_t> last_rx_ms{0};     // último quadro que chegou dela (todo app manda keepalive a cada 8 s)
         std::atomic<bool> cleaned{false};        // HandleDisconnect já rodou (a limpeza acontece uma vez só)
         // Usados só pela thread da própria sessão (ClientLoop/HandleControlMessage)
         bool greeted = false;        // já mandou hello/login (senão cai em 20 s)
@@ -246,6 +249,7 @@ private:
         // robôs que abrem e ficam parados não tomam a vaga de quem já entrou (amigos atrás do mesmo IP/CGNAT)
         std::shared_ptr<std::atomic<bool>> authed = std::make_shared<std::atomic<bool>>(false);
         std::thread worker_thread;
+        std::weak_ptr<ClientSession> session; // canal de controle aberto por esta conexão (state_mtx_)
     };
 
     struct SfuPeerRoute {
@@ -348,6 +352,8 @@ private:
     }
     bool IsAccountAppOwnerLocked(uint64_t account_id) const;
     bool IsAccountBannedLocked(const StoredGuild& sg, uint64_t account_id) const;
+    // A conta ainda é membro do grupo (não foi expulsa nem banida): vale para quem já saiu da conexão de controle
+    bool AccountInGuildLocked(const StoredGuild& sg, uint64_t account_id) const;
     std::string MakeUniqueHandleLocked(const std::string& base) const;
     void EnsureDefaultRolesLocked(GuildInfo& g);
 
@@ -385,6 +391,13 @@ private:
     bool WriteStateFileToDisk(const std::string& path, const std::string& payload);
     void MarkStateDirtyLocked();
     void FlushDeferredStateIfNeeded(bool force = false);
+    // Diário do chat (velox_server_diario.cpp): o que muda no chat vai para <estado>.diario em até ~100 ms e a subida
+    // aplica por cima do estado. Uma queda feia perdia até 10 s de conversa (o estado inteiro só é regravado com folga)
+    std::string ChatJournalPath() const;
+    void JournalChatLocked(uint64_t channel_id, const ChatMessage& msg, bool deleted);
+    void FlushChatJournal();                                    // thread de manutenção, a cada volta
+    void ResetChatJournal(const std::string& snapshot_payload); // logo depois de gravar o estado inteiro
+    size_t ReplayChatJournalLocked();                           // na subida, só por cima do estado que abriu inteiro
     void StoreMediaBlobLocked(const std::string& hash, std::string data_b64);
     void LoadAccounts();
     bool ApplyAccountsJson(const nlohmann::json& root, bool salvage);
@@ -560,7 +573,12 @@ private:
     uint32_t state_dirty_since_ms_ = 0;
     std::atomic<uint32_t> udp_stall_ms_{0};
     mutable size_t last_state_bytes_ = 0;     // tamanho do último estado montado: reserva o texto de uma vez
+    uint32_t silence_drop_ms_ = 45000;        // sem nada chegando por isso: a conexão morreu (PC suspenso, troca de rede)
+    uint32_t silence_evict_ms_ = 20000;       // IP no limite de conexões: a mais quieta há mais que isso cede a vaga
     uint32_t state_flush_gap_ms_ = 1500;      // espera antes de gravar o chat; cresce quando a gravação fica cara
+    std::string chat_journal_pending_;        // linhas do diário ainda não escritas (state_mtx_)
+    size_t chat_journal_bytes_ = 0;           // tamanho do diário no disco (disk_io_mtx_)
+    bool chat_journal_ready_ = false;         // o diário no disco começa com o estado atual (disk_io_mtx_)
     // O que está no disco agora (tamanho e hash): conteúdo igual não é gravado de novo. Protegidos por disk_io_mtx_
     struct SavedFileMark { size_t size = 0; size_t hash = 0; };
     SavedFileMark saved_state_, saved_accounts_;

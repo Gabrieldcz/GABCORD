@@ -3,6 +3,8 @@
 
 #include "client/client_core.hpp"
 #include "server/velox_server.hpp"
+#include "video/driver_thread_rescue.hpp"
+#include "video/screen_capture.hpp"
 
 #include <windows.h>
 #include <psapi.h>
@@ -135,7 +137,8 @@ void TestPrimeiraImagemComCpuCheia(Chamada& c) {
         std::printf("  [PULADO] não deu para capturar a tela neste PC\n");
         return;
     }
-    std::printf("  primeira transmissão com todos os núcleos ocupados: %s em %d ms\n", viu ? "imagem" : "nada", ms);
+    std::printf("  primeira transmissão com todos os núcleos ocupados: %s em %d ms (%u thread(s) do driver socorrida(s))\n",
+                viu ? "imagem" : "nada", ms, DriverThreadRescue::RescuedCount());
     HCHECK(viu && ms < 4000, "Com a CPU toda ocupada, a transmissão abre e quem assiste vê a imagem logo");
     c.bob.WatchStream(0);
     c.alice.StopScreenShare();
@@ -282,6 +285,42 @@ void TestTransmissaoEscondida(Chamada& c) {
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
 }
 
+// Placa de vídeo reiniciada no meio da transmissão (driver atualizado, travou e voltou): antes a captura devolvia
+// "falhou" para sempre e a imagem congelava sem aviso; agora reabre sozinha e quem assiste volta a ver
+void TestPlacaDeVideoReiniciada(Chamada& c) {
+    StreamSettings s;
+    s.preset = ResolutionPreset::HD_720p;
+    s.fps = 30;
+    s.local_preview = false;
+    s.capture_system_audio = false;
+    if (!c.alice.StartScreenShare(s)) {
+        std::printf("  [PULADO] não deu para capturar a tela neste PC\n");
+        return;
+    }
+    Espera([&] {
+        for (const auto& p : c.bob.GetSnapshotPtr()->peers) {
+            if (p.id == c.alice_id && p.streaming) return true;
+        }
+        return false;
+    }, 3000);
+    c.bob.SetStreamVideoVisible(true);
+    c.bob.WatchStream(c.alice_id);
+    DecodedNv12Frame f;
+    const bool antes = Espera([&] { return c.bob.ConsumeLatestVideoFrame(f); }, 6000);
+    ScreenCapture::SimulateDeviceLostForTesting();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    while (c.bob.ConsumeLatestVideoFrame(f)) {}
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool depois = Espera([&] { return c.bob.ConsumeLatestVideoFrame(f); }, 8000);
+    const int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    const auto ta = c.alice.GetVideoTelemetry();
+    std::printf("  placa de vídeo reiniciada: imagem antes %s, depois %s (%d ms), erro '%s'\n", antes ? "sim" : "não",
+                depois ? "sim" : "não", ms, ta.stream_error.c_str());
+    HCHECK(antes && depois && ta.stream_error.empty(), "Placa de vídeo reiniciada no meio da transmissão: a imagem volta sozinha");
+    c.bob.WatchStream(0);
+    c.alice.StopScreenShare();
+}
+
 // Compartilhar e parar muitas vezes com alguém assistindo: nada pode sobrar nos dois lados
 void TestCompartilharMuitasVezes(Chamada& c) {
     const char* pedido = std::getenv("GABCORD_CICLOS"); // rodada longa à mão; na suíte são poucos
@@ -353,6 +392,7 @@ int RunChamadaTests() {
         HCHECK(c.ok, "Duas pessoas no mesmo canal de voz");
         if (c.ok) TestPrimeiraImagemComCpuCheia(c);
         if (c.ok) TestVoltarParaAJanela(c);
+        if (c.ok) TestPlacaDeVideoReiniciada(c);
         c.alice.StopScreenShare();
         if (c.ok) TestTransmissaoEscondida(c);
         TestCompartilharMuitasVezes(c);

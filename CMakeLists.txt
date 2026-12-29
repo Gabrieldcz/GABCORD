@@ -208,6 +208,7 @@ add_library(velox_server_core STATIC
     src/server/velox_server_bot.cpp
     src/server/velox_server_soundboard.cpp
     src/server/velox_server_extras.cpp
+    src/server/velox_server_diario.cpp
     src/server/music_bot.cpp
 )
 target_include_directories(velox_server_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -245,6 +246,7 @@ add_library(velox_video STATIC
     src/video/mf_decoder.cpp
     src/video/video_transport.cpp
     src/video/camera_capture.cpp
+    src/video/driver_thread_rescue.cpp
 )
 target_include_directories(velox_video PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(velox_video PUBLIC

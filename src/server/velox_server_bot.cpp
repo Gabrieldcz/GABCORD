@@ -43,6 +43,7 @@ struct VeloxServer::MusicBot {
     bool paused = false;
     bool skip = false;
     bool stop = false;
+    bool leaving = false;  // saiu sozinho do laço e está fechando a música: /play novo não entra mais na fila
     bool repeat = false; // /repetir: a música atual volta a tocar quando acaba
     int volume_pct = 100;
     bool speaking = false;
@@ -69,14 +70,6 @@ static PeerInfo BuildBotPeerInfo(uint32_t peer_id, uint64_t gid, uint64_t vcid, 
 }
 
 // Card "Tocando agora" do app: título, quem pediu, pausa, volume e tamanho da fila (chamar com b.mtx travado)
-// "3:07" / "1:02:15"
-static std::string BotClock(uint32_t s) {
-    char b[24];
-    if (s >= 3600) std::snprintf(b, sizeof(b), "%u:%02u:%02u", s / 3600, (s / 60) % 60, s % 60);
-    else std::snprintf(b, sizeof(b), "%u:%02u", s / 60, s % 60);
-    return b;
-}
-
 static void FillBotNowPlaying(PeerInfo& p, const VeloxServer::MusicBotView& b) {
     p.np_active = b.has_current;
     if (!b.has_current) return;
@@ -214,7 +207,7 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
             if (bot->has_current) {
                 txt = (bot->paused ? "Pausado: " : "Tocando: ") +
                       (bot->current_title.empty() ? std::string("(carregando...)") : bot->current_title) + "\nTempo: " +
-                      BotClock(bot->position_s) + (bot->duration_s > 0 ? " de " + BotClock(bot->duration_s) : std::string{}) +
+                      FormatBotTime(bot->position_s) + (bot->duration_s > 0 ? " de " + FormatBotTime(bot->duration_s) : std::string{}) +
                       "   Pedido por " + bot->current_by + "   Volume: " + std::to_string(bot->volume_pct) + "%";
             }
         }
@@ -230,7 +223,7 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
             if (bot->has_current) {
                 txt = std::string(bot->paused ? "Pausado: " : "Tocando agora: ") +
                       (bot->current_title.empty() ? std::string("(carregando...)") : bot->current_title);
-                if (bot->duration_s > bot->position_s) txt += "  (faltam " + BotClock(bot->duration_s - bot->position_s) + ")";
+                if (bot->duration_s > bot->position_s) txt += "  (faltam " + FormatBotTime(bot->duration_s - bot->position_s) + ")";
             } else {
                 txt = "Nada tocando agora.";
             }
@@ -282,7 +275,7 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
 
         if (bot) {
             std::lock_guard<std::mutex> lk(bot->mtx);
-            if (bot->stop) {
+            if (bot->stop || bot->leaving) {
                 reply("Estou saindo da call, manda o /play de novo daqui a um segundo.");
                 return;
             }
@@ -357,8 +350,14 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
             else { bot->paused = false; answer = "Voltando a tocar."; }
             break;
         case BotCmd::Skip:
-            if (!bot->has_current) answer = "Não tem nada tocando.";
-            else {
+            if (!bot->has_current && !bot->queue.empty()) {
+                // A próxima ainda não começou (logo depois do primeiro /play, ou entre uma música e outra): pula ela
+                answer = "Pulando: " + bot->queue.front().label;
+                bot->queue.pop_front();
+                bot->repeat = false;
+            } else if (!bot->has_current) {
+                answer = "Não tem nada tocando.";
+            } else {
                 bot->skip = true;
                 bot->paused = false;
                 bot->repeat = false;
@@ -480,6 +479,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
 
     std::unique_ptr<BotAudioSource> src;
     MusicBot::Track cur{};
+    bool replay = false; // /repetir: a música que acabou de tocar é a próxima (sem passar pela fila)
     bool announced = false;
     bool eof = false;
     uint64_t frames_sent = 0;
@@ -540,9 +540,16 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
             bot->skip = false;
             paused = bot->paused;
             vol = bot->volume_pct;
-            if (!stop && !src && !skip && !bot->queue.empty()) {
-                next = std::move(bot->queue.front());
-                bot->queue.pop_front();
+            if (skip || !bot->repeat) replay = false; // /pular ou /repetir desligado entre uma volta e outra
+            if (!stop && !src && !skip && (replay || !bot->queue.empty())) {
+                if (replay) {
+                    next = cur;
+                    next.again = true;
+                    replay = false;
+                } else {
+                    next = std::move(bot->queue.front());
+                    bot->queue.pop_front();
+                }
                 bot->has_current = true;
                 bot->current_title.clear();
                 bot->current_by = next.requested_by;
@@ -574,6 +581,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
             track_start = Clock::now();
             last_data = track_start;
             frames_sent = 0;
+            was_paused = false; // pausa da música anterior não desconta do prazo desta
             announced = false;
             eof = false;
             fifo.clear();
@@ -604,7 +612,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
                 break;
             }
             std::unique_lock<std::mutex> lk(bot->mtx);
-            bot->cv.wait_for(lk, milliseconds(200), [&] { return bot->stop || !bot->queue.empty(); });
+            bot->cv.wait_for(lk, milliseconds(200), [&] { return bot->stop || replay || !bot->queue.empty(); });
             continue;
         }
 
@@ -621,6 +629,8 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
             next_tick = Clock::now();
             continue;
         }
+        // A pausa não conta no prazo do primeiro áudio: pausar enquanto carregava fazia a música ser pulada no /continuar
+        if (was_paused) track_start += now - paused_since;
         was_paused = false;
 
         // Puxa o PCM disponível (não bloqueia) até ter ~1 s guardado
@@ -759,10 +769,9 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
             // Só repete o que tocou de verdade (pelo menos 0,2 s): música com erro não vira laço
             if (frames_sent >= 10) {
                 std::lock_guard<std::mutex> lk(bot->mtx);
-                if (bot->repeat && !bot->stop) {
-                    cur.again = true;
-                    bot->queue.push_front(cur);
-                }
+                // Não volta para a fila: com a fila cheia ela ia a 26, e um /pular enquanto o processo da música
+                // terminava de fechar era perdido (a repetição já estava na fila e tocava de novo)
+                if (bot->repeat && !bot->stop) replay = true;
             }
             end_track();
             continue;
@@ -790,6 +799,12 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
         std::this_thread::sleep_for(milliseconds(frames_sent == 0 ? 50 : 10));
     }
 
+    {
+        // Fechar o yt-dlp/ffmpeg pode demorar: até o bot sair da lista, quem der /play recebe "manda de novo" em vez
+        // de "Adicionado à fila" (a fila é apagada quando ele termina de sair)
+        std::lock_guard<std::mutex> lk(bot->mtx);
+        bot->leaving = true;
+    }
     if (src) src->Kill();
     src.reset();
     return exit_msg;

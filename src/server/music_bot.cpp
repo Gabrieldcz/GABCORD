@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -61,6 +62,16 @@ std::string SanitizeSearchText(const std::string& s, size_t max_len) {
         if (c < 0x20 || c == 0x7F) c = ' ';
         out.push_back(static_cast<char>(c));
         if (out.size() >= max_len) break;
+    }
+    // O corte é por byte: não deixa um acento ou emoji partido no fim (o yt-dlp recebia UTF-8 inválido)
+    if (out.size() >= max_len) {
+        size_t lead = out.size();
+        while (lead > 0 && (static_cast<unsigned char>(out[lead - 1]) & 0xC0) == 0x80) --lead;
+        if (lead > 0) {
+            const unsigned char b = static_cast<unsigned char>(out[lead - 1]);
+            const size_t need = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
+            if (out.size() - (lead - 1) < need) out.resize(lead - 1);
+        }
     }
     return Trim(out);
 }
@@ -199,6 +210,14 @@ std::string FirstYoutubeLinkIn(const std::string& text) {
         if (IsAllowedYoutubeUrl(link)) return link;
     }
     return {};
+}
+
+std::string FormatBotTime(uint32_t seconds) {
+    const uint32_t h = seconds / 3600u, m = (seconds / 60u) % 60u, s = seconds % 60u;
+    char buf[24];
+    if (h > 0) std::snprintf(buf, sizeof(buf), "%u:%02u:%02u", h, m, s);
+    else std::snprintf(buf, sizeof(buf), "%u:%02u", m, s);
+    return buf;
 }
 
 std::string MusicBotHelpText() {
