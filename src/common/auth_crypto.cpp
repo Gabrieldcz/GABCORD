@@ -1,5 +1,6 @@
 #include "common/auth_crypto.hpp"
 #include "common/app_paths.hpp"
+#include "common/external_launch.hpp"
 
 #ifndef SECURITY_WIN32
 #define SECURITY_WIN32
@@ -1081,7 +1082,7 @@ GoogleOAuthResult RunGoogleOAuthDesktopFlow(const AuthServerConfig& cfg,
 
     // 3. Abre o navegador padrão de verdade do usuário
     std::wstring wurl = Utf8ToWideLocal(auth_url);
-    ShellExecuteW(nullptr, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (AllowExternalLaunch(auth_url)) ShellExecuteW(nullptr, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 
     // 4. Espera o redirect do OAuth (cancelável)
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::max(15, timeout_seconds));

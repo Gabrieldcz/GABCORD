@@ -1,5 +1,6 @@
 #include "common/supabase_client.hpp"
 #include "common/protocol.hpp"
+#include "common/external_launch.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -984,7 +985,7 @@ SupabaseAuthResult SupabaseSignInWithGoogle(const AuthServerConfig& cfg,
     // 3. Abre o navegador padrão do usuário direto no seletor de contas do Google!
     if (g_http_mock) {
         g_http_mock("ABRIR", auth_url, ""); // teste: quem finge ser o navegador é ele
-    } else {
+    } else if (AllowExternalLaunch(auth_url)) {
         ShellExecuteW(nullptr, L"open", ToWide(auth_url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 

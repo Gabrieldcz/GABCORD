@@ -1637,7 +1637,7 @@ void TestRev3ClienteServidor() {
 }
 
 void TestYoutubeNoChat() {
-    RCHECK(FirstYoutubeLinkIn("ouve essa https://youtu.be/dQw4w9WgXcQ kkk") == "https://youtu.be/dQw4w9WgXcQ",
+    RCHECK(FirstYoutubeLinkIn("ouve essa https://youtu.be/exemploId01 kkk") == "https://youtu.be/exemploId01",
            "GABBOT no chat: acha o link do youtu.be no meio do texto");
     RCHECK(FirstYoutubeLinkIn("site https://exemplo.com e https://www.youtube.com/watch?v=abc123.") ==
                "https://www.youtube.com/watch?v=abc123",

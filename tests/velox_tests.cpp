@@ -1,4 +1,5 @@
 #include "supabase_local.hpp"
+#include "common/external_launch.hpp"
 
 #include "audio/audio_dsp.hpp"
 #include "audio/jitter_buffer.hpp"
@@ -5326,8 +5327,8 @@ void TestMusicBotServer() {
               ParseBotCommand("/volume 201").volume == -1,
               "Bot: /volume fora da faixa (201, -5, abc) é recusado");
 
-        CHECK(IsAllowedYoutubeUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ") &&
-              IsAllowedYoutubeUrl("https://youtu.be/dQw4w9WgXcQ") &&
+        CHECK(IsAllowedYoutubeUrl("https://www.youtube.com/watch?v=exemploId01") &&
+              IsAllowedYoutubeUrl("https://youtu.be/exemploId01") &&
               IsAllowedYoutubeUrl("https://music.youtube.com/watch?v=abc") &&
               IsAllowedYoutubeUrl("http://m.youtube.com/watch?v=abc") &&
               IsAllowedYoutubeUrl("HTTPS://YouTube.com/watch?v=abc"),
@@ -8201,6 +8202,9 @@ private:
 };
 
 int main(int argc, char** argv) {
+    // Primeira coisa: nenhum teste abre navegador, Explorer, arquivo ou programa no PC de quem roda
+    // (clique simulado em link do chat abria abas de verdade). As tentativas só são contadas.
+    BlockExternalLaunchesForTests(true);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     InstalaFiltroDeQueda();
     const PastaTempDaRodada temp;

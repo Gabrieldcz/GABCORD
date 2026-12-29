@@ -7,6 +7,7 @@
 #include "client/theme_icon_gen.hpp"
 #include "client/ui_icons.hpp"
 #include "common/app_paths.hpp"
+#include "common/external_launch.hpp"
 
 #include <windows.h>
 #include <dwmapi.h>
@@ -285,6 +286,7 @@ void PopDangerBtnStyle() {
 
 void OpenFileWithShell(const std::string& utf8_path, bool reveal_in_folder) {
     if (utf8_path.empty()) return;
+    if (!AllowExternalLaunch(utf8_path)) return; // testes: nunca abre o Explorer nem o arquivo de verdade
     std::filesystem::path p = PathFromUtf8(utf8_path);
     if (reveal_in_folder) {
         std::wstring args = L"/select,\"" + p.wstring() + L"\"";
@@ -3034,6 +3036,7 @@ void AppUI::RenderAssignRoleMenu(const GuildInfo& guild, const ClientSnapshot& s
 void AppUI::OpenExternalUrl(const std::string& url) {
     if (url.empty()) return;
     if (url.rfind("https://", 0) != 0 && url.rfind("http://", 0) != 0) return;
+    if (!AllowExternalLaunch(url)) return; // testes: nunca abre o navegador de verdade
     int wn = MultiByteToWideChar(CP_UTF8, 0, url.data(), static_cast<int>(url.size()), nullptr, 0);
     if (wn <= 0) return;
     std::wstring wurl(static_cast<size_t>(wn), L'\0');
