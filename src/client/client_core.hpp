@@ -551,6 +551,7 @@ private:
     void RefreshCloudFriendsAsync();
     void RecheckCloudFriendsPace();
     void PingFriendChange(const std::string& other_uuid); // avisa a outra pessoa pelo servidor
+    void SyncStreamVideoPause(); // conta ao servidor se a transmissão que assisto está à vista
     // Último perfil que a nuvem confirmou; salvar sem mudar nada não gera pedido
     struct CloudProfileSent {
         bool valid = false;
@@ -822,7 +823,10 @@ private:
     std::atomic<bool> local_preview_enabled_{false};
     std::atomic<bool> window_visible_{true};
     std::atomic<bool> stream_video_visible_{true};
-    std::atomic<uint32_t> remote_stream_viewers_{0};
+    std::atomic<uint32_t> remote_stream_viewers_{0};       // todos que assistem a minha transmissão (o som vai para todos)
+    std::atomic<uint32_t> remote_stream_video_viewers_{0}; // quem está vendo a imagem (servidor antigo: igual ao de cima)
+    std::atomic<bool> server_stream_pause_{false};         // o servidor entende stream_video (welcome.stream_video_pause)
+    std::atomic<bool> stream_video_paused_sent_{false};    // o servidor sabe que escondi a transmissão
     std::atomic<bool> force_keyframe_{false};
     std::atomic<bool> fallback_h264_requested_{false};
     std::atomic<uint32_t> pli_rx_count_{0};

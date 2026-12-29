@@ -648,6 +648,16 @@ void ClientCore::PingFriendChange(const std::string& other_uuid) {
     SendControl({{"type", "friend_ping"}, {"account_id", UuidToAccountId(other_uuid)}}); // servidor antigo ignora
 }
 
+void ClientCore::SyncStreamVideoPause() {
+    if (!server_stream_pause_.load(std::memory_order_relaxed)) return; // servidor antigo: manda o vídeo sempre
+    if (watching_streamer_id_.load(std::memory_order_relaxed) == 0) return;
+    const bool paused = !stream_video_visible_.load(std::memory_order_relaxed);
+    if (stream_video_paused_sent_.load(std::memory_order_relaxed) == paused) return;
+    if (SendControl({{"type", "stream_video"}, {"enabled", !paused}})) {
+        stream_video_paused_sent_.store(paused, std::memory_order_relaxed);
+    }
+}
+
 bool ClientCore::ApplyFriendsLocked(std::vector<FriendEntry> friends, std::vector<FriendRequestEntry> requests) {
     const bool changed = friends != friends_ || requests != friend_requests_;
     if (changed) {
@@ -4665,6 +4675,7 @@ bool ClientCore::StartScreenShare(const StreamSettings& settings, std::string* w
     }
 
     remote_stream_viewers_.store(0, std::memory_order_relaxed);
+        remote_stream_video_viewers_.store(0, std::memory_order_relaxed);
     stream_change_pending_.store(false);
     streaming_active_.store(true);
     local_preview_enabled_.store(resolved.local_preview);
@@ -4696,6 +4707,7 @@ void ClientCore::StopScreenShareLocked() {
     bool was_streaming = streaming_active_.exchange(false);
     local_preview_enabled_.store(false);
     remote_stream_viewers_.store(0, std::memory_order_relaxed);
+        remote_stream_video_viewers_.store(0, std::memory_order_relaxed);
     audio_.StopLoopbackCapture();
     WakeStreamThread();
     if (stream_thread_.joinable()) {
@@ -4760,6 +4772,7 @@ void ClientCore::WatchStream(uint32_t streamer_id) {
         telem_.stream_error.clear();
     }
 
+    SyncStreamVideoPause(); // escondida desde já: o servidor nem começa a mandar o vídeo
     SendControl({
         {"type", "watch_stream"},
         {"streamer_id", streamer_id}
@@ -4821,13 +4834,27 @@ void ClientCore::SetWindowVisible(bool visible) {
 void ClientCore::SetStreamVideoVisible(bool visible) {
     if (stream_video_visible_.exchange(visible, std::memory_order_relaxed) == visible) return;
     if (!visible) {
-        std::lock_guard<std::mutex> lk(decode_q_mtx_);
-        decode_queue_.clear();
-        decode_wait_keyframe_ = true;
+        {
+            std::lock_guard<std::mutex> lk(decode_q_mtx_);
+            decode_queue_.clear();
+            decode_wait_keyframe_ = true;
+        }
+        SyncStreamVideoPause(); // ninguém vê: o servidor para de mandar o vídeo (o som continua)
         return;
     }
-    // Voltou para a tela: sem os quadros pulados não dá para continuar do meio, então pede um quadro-chave
-    if (watching_streamer_id_.load(std::memory_order_relaxed) != 0) RequestStreamKeyframeThrottled();
+    // Voltou para a tela: sem os quadros pulados não dá para continuar do meio, então pede um quadro-chave. Se o
+    // vídeo estava parado no servidor, quem pede é ele, logo depois de liberar (pedido daqui podia chegar antes)
+    const bool server_asks = stream_video_paused_sent_.load(std::memory_order_relaxed);
+    SyncStreamVideoPause();
+    if (watching_streamer_id_.load(std::memory_order_relaxed) != 0) {
+        if (server_asks && !stream_video_paused_sent_.load(std::memory_order_relaxed)) {
+            const uint32_t now = std::max<uint32_t>(1u, NowSteadyMs());
+            last_decode_pli_ms_.store(now, std::memory_order_relaxed); // conta como pedido feito
+            last_video_rx_ms_.store(now, std::memory_order_relaxed);   // o vigia espera a imagem chegar
+        } else {
+            RequestStreamKeyframeThrottled();
+        }
+    }
     if (streaming_active_.load() && local_preview_enabled_.load()) {
         force_keyframe_.store(true);
         WakeStreamThread();
@@ -4905,6 +4932,7 @@ void ClientCore::TcpRecvLoop() {
         streaming_active_.store(false);
         local_preview_enabled_.store(false);
         remote_stream_viewers_.store(0, std::memory_order_relaxed);
+        remote_stream_video_viewers_.store(0, std::memory_order_relaxed);
         watch_gen_.fetch_add(1);
         audio_.StopLoopbackCapture();
         audio_.ClearRemoteStreamAudio();
@@ -5106,6 +5134,8 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
 
     if (type == "welcome") {
         server_friend_events_.store(msg.value("friend_events", false), std::memory_order_relaxed);
+        server_stream_pause_.store(msg.value("stream_video_pause", false), std::memory_order_relaxed);
+        stream_video_paused_sent_.store(false, std::memory_order_relaxed); // sessão nova no servidor: vídeo liberado
         uint32_t pid = msg.value("peer_id", 0u);
         uint32_t tok = msg.value("udp_token", 0u);
         {
@@ -5648,11 +5678,13 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
 
     if (type == "stream_viewers") {
         const uint32_t cnt = msg.value("count", 0u);
+        const uint32_t vcnt = std::min(cnt, msg.value("video_count", cnt)); // servidor antigo não manda
         const uint32_t prev = remote_stream_viewers_.exchange(cnt, std::memory_order_relaxed);
-        if (cnt > prev) {
-            force_keyframe_.store(true);
+        const uint32_t vprev = remote_stream_video_viewers_.exchange(vcnt, std::memory_order_relaxed);
+        if (cnt > prev || vcnt > vprev) {
+            force_keyframe_.store(true); // alguém começou a ver: precisa de um quadro-chave para abrir a imagem
         }
-        if (cnt != prev) WakeStreamThread();
+        if (cnt != prev || vcnt != vprev) WakeStreamThread();
         return;
     }
 
@@ -5913,10 +5945,14 @@ void ClientCore::UdpRecvLoop() {
             watch_id = watching_streamer_id_;
         }
         if (!connected) return;
+        // Depois de reconectar ou trocar de transmissão o servidor começa mandando o vídeo: acerta se está escondida
+        if (watch_id != 0) SyncStreamVideoPause();
 
         // Watchdog de espectador com vários peers: se está assistindo um stream e nenhum pacote nem quadro decodificado chegou em >1.3s,
         // renova o endpoint UDP de NAT (Hello) e pede um keyframe IDR novo, para NENHUM espectador ficar preso numa tela preta!
+        // Vídeo parado no servidor de propósito (transmissão escondida): não é travamento
         if (watch_id != 0 && !local_preview_enabled_.load(std::memory_order_relaxed) &&
+            !stream_video_paused_sent_.load(std::memory_order_relaxed) &&
             (last_watch_recovery_ms == 0 || (now_ms - last_watch_recovery_ms) >= 1300u)) {
             const uint32_t start_ms = watching_started_ms_.load(std::memory_order_relaxed);
             const uint32_t rx_ms = last_video_rx_ms_.load(std::memory_order_relaxed);
@@ -6130,6 +6166,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
         streaming_active_.store(false);
         local_preview_enabled_.store(false);
         remote_stream_viewers_.store(0, std::memory_order_relaxed);
+        remote_stream_video_viewers_.store(0, std::memory_order_relaxed);
         audio_.StopLoopbackCapture();
         if (net_running_.load()) {
             SendControl({{"type", "stop_stream"}});
@@ -6336,7 +6373,8 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
             }
         }
 
-        const bool has_viewers = (remote_stream_viewers_.load(std::memory_order_relaxed) > 0);
+        // Só codifica e manda vídeo se alguém está vendo a imagem; quem escondeu a transmissão recebe só o som
+        const bool has_viewers = (remote_stream_video_viewers_.load(std::memory_order_relaxed) > 0);
         const bool want_preview = local_preview_enabled_.load(std::memory_order_relaxed) &&
                                   window_visible_.load(std::memory_order_relaxed) &&
                                   stream_video_visible_.load(std::memory_order_relaxed);
@@ -6352,7 +6390,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
                 std::unique_lock<std::mutex> wlk(stream_wake_mtx_);
                 stream_wake_cv_.wait_for(wlk, std::chrono::milliseconds(1000), [&] {
                     return !streaming_active_.load() || stream_change_pending_.load() ||
-                           remote_stream_viewers_.load(std::memory_order_relaxed) > 0 ||
+                           remote_stream_video_viewers_.load(std::memory_order_relaxed) > 0 ||
                            (local_preview_enabled_.load(std::memory_order_relaxed) &&
                             window_visible_.load(std::memory_order_relaxed) &&
                             stream_video_visible_.load(std::memory_order_relaxed));
@@ -6548,7 +6586,7 @@ void ClientCore::StreamCaptureLoop(StreamSettings settings) {
                 // O servidor repassa o vídeo uma vez por espectador e a VM grátis tem ~50 Mbps de rede no total:
                 // divide um orçamento de 36 Mbps entre quem assiste (mínimo 2,5 Mbps, que ainda é 1080p decente)
                 {
-                    const uint32_t viewers = std::max<uint32_t>(1u, remote_stream_viewers_.load(std::memory_order_relaxed));
+                    const uint32_t viewers = std::max<uint32_t>(1u, remote_stream_video_viewers_.load(std::memory_order_relaxed));
                     const uint32_t share_kbps = std::max<uint32_t>(2500u, kServerVideoBudgetKbps / viewers);
                     effective_max_kbps = std::min(effective_max_kbps, share_kbps);
                 }
