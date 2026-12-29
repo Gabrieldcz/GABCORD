@@ -2747,7 +2747,7 @@ void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
 
     if (magic == kTcpFileMagic) {
         try {
-            HandleFileStreamConnection(cw->tcp);
+            HandleFileStreamConnection(cw->tcp, cw->authed.get());
         } catch (const std::exception& e) {
             Log(std::string("[Server] Exceção na transferência de arquivo: ") + e.what());
         } catch (...) {
@@ -2809,9 +2809,20 @@ void VeloxServer::PaceDownload(size_t bytes) {
     std::this_thread::sleep_until(until);
 }
 
-void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
+void VeloxServer::HandleFileStreamConnection(TcpSocket& sock, std::atomic<bool>* authed) {
     uint8_t hdr[72]{};
-    if (!sock.RecvExact(hdr, sizeof(hdr), 10000)) return;
+    {
+        // 10 s para o cabeçalho INTEIRO: antes o prazo era por leitura, e 1 byte a cada 9 s segurava a conexão 11 min
+        const uint32_t hdr_deadline_ms = NowSteadyMs() + 10000u;
+        size_t got = 0;
+        while (got < sizeof(hdr)) {
+            const int32_t left = static_cast<int32_t>(hdr_deadline_ms - NowSteadyMs());
+            if (left <= 0) return;
+            const int n = sock.RecvSome(hdr + got, sizeof(hdr) - got, std::min<int32_t>(left, 1000));
+            if (n < 0) return;
+            got += static_cast<size_t>(n);
+        }
+    }
     uint32_t magic = 0;
     std::memcpy(&magic, hdr, 4);
     if (magic != kTcpFileMagic) return;
@@ -2837,6 +2848,7 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
         sock.SendAll(&fail, 1);
         return;
     }
+    if (authed) authed->store(true); // token de quem já fez login: não conta mais como conexão sem login
 
     std::vector<uint8_t> buf(kFileStreamChunkBytes);
 
