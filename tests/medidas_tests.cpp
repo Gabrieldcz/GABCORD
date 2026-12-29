@@ -17,6 +17,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <intrin.h>
+#include <psapi.h>
 
 #include <algorithm>
 #include <chrono>
@@ -572,5 +573,55 @@ unsigned long TrocasDaThreadAtual() {
         }
         if (p->proximo == 0) return 0;
         off += p->proximo;
+    }
+}
+
+// Diagnóstico (GABCORD_MEDIDAS_MEMORIA=1): para onde vai a memória privada do processo. Soma o que está em uso nos
+// heaps do Windows (malloc/new caem aqui) e lista as maiores regiões privadas que não são heap (driver, pilhas, D3D)
+void MostraMemoriaPrivada() {
+    std::vector<HANDLE> heaps(64);
+    const DWORD nh = GetProcessHeaps(static_cast<DWORD>(heaps.size()), heaps.data());
+    double em_uso = 0, reservado_heap = 0;
+    std::vector<std::pair<uintptr_t, uintptr_t>> faixas_heap;
+    for (DWORD i = 0; i < nh && i < heaps.size(); ++i) {
+        if (!HeapLock(heaps[i])) continue;
+        PROCESS_HEAP_ENTRY e{};
+        while (HeapWalk(heaps[i], &e)) {
+            if (e.wFlags & PROCESS_HEAP_ENTRY_BUSY) em_uso += e.cbData;
+            if (e.wFlags & PROCESS_HEAP_REGION) {
+                reservado_heap += e.Region.dwCommittedSize;
+                faixas_heap.push_back({reinterpret_cast<uintptr_t>(e.Region.lpFirstBlock), reinterpret_cast<uintptr_t>(e.Region.lpLastBlock)});
+            }
+        }
+        HeapUnlock(heaps[i]);
+    }
+    std::map<uintptr_t, SIZE_T> por_base;
+    MEMORY_BASIC_INFORMATION mb{};
+    double privada_total = 0, mapeada = 0, mapeada_rw = 0;
+    for (uintptr_t p = 0; VirtualQuery(reinterpret_cast<void*>(p), &mb, sizeof(mb)) == sizeof(mb);
+         p = reinterpret_cast<uintptr_t>(mb.BaseAddress) + mb.RegionSize) {
+        if (mb.State == MEM_COMMIT && mb.Type == MEM_PRIVATE) {
+            privada_total += mb.RegionSize;
+            por_base[reinterpret_cast<uintptr_t>(mb.AllocationBase)] += mb.RegionSize;
+        }
+        if (mb.State == MEM_COMMIT && mb.Type == MEM_MAPPED) {
+            mapeada += mb.RegionSize;
+            if (mb.Protect & (PAGE_READWRITE | PAGE_WRITECOMBINE | PAGE_NOCACHE)) mapeada_rw += mb.RegionSize;
+        }
+        if (reinterpret_cast<uintptr_t>(mb.BaseAddress) + mb.RegionSize < p) break;
+    }
+    std::vector<std::pair<SIZE_T, uintptr_t>> ordem;
+    for (const auto& [b, t] : por_base) ordem.push_back({t, b});
+    std::sort(ordem.rbegin(), ordem.rend());
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof(pmc);
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
+    std::printf("MEMORIA privada %.1f MB (o Windows conta %.1f) | heaps: %.1f MB em uso de %.1f MB | mapeada %.1f MB (%.1f gravável) | %zu regiões\n",
+                privada_total / 1048576.0, pmc.PrivateUsage / 1048576.0, em_uso / 1048576.0, reservado_heap / 1048576.0,
+                mapeada / 1048576.0, mapeada_rw / 1048576.0, ordem.size());
+    for (size_t i = 0; i < ordem.size() && i < 14; ++i) {
+        const uintptr_t b = ordem[i].second;
+        const bool heap = std::any_of(faixas_heap.begin(), faixas_heap.end(), [&](const auto& f) { return b <= f.second && b + ordem[i].first >= f.first; });
+        std::printf("MEMORIA   %7.2f MB em 0x%llx%s\n", ordem[i].first / 1048576.0, static_cast<unsigned long long>(b), heap ? " (heap)" : "");
     }
 }

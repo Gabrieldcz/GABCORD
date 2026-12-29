@@ -87,6 +87,7 @@ VITRINE_SEM_INLINE void operator delete[](void* p, std::size_t) noexcept { std::
 
 void MostraPilhasDasThreadsQueMaisAcordam(int segundos); // tests/medidas_tests.cpp
 unsigned long TrocasDaThreadAtual();                        // tests/medidas_tests.cpp
+void MostraMemoriaPrivada();                                // tests/medidas_tests.cpp
 
 namespace velox {
 
@@ -851,6 +852,12 @@ struct UiVitrine {
             const float dt = ultimo_quadro ? std::clamp(static_cast<float>(agora - ultimo_quadro) / 1000.0f, 0.001f, 1.0f) : 0.03f;
             Quadro(a, *v, {"", nullptr, nullptr}, quadros++, dt, nullptr, nullptr);
             ultimo_quadro = ultimo_tick = NowSteadyMs();
+            // Como o client_main: com o atlas das letras já na placa, a cópia RGBA sai da RAM
+            ImGuiIO& io = ImGui::GetIO();
+            if (io.Fonts->TexPixelsRGBA32 && io.Fonts->TexID) {
+                IM_FREE(io.Fonts->TexPixelsRGBA32);
+                io.Fonts->TexPixelsRGBA32 = nullptr;
+            }
         }
         // Faz o que o laço do aplicativo faz com a janela parada (sem mouse nem teclado): só desenha quando alguém
         // pede. Volta quando não há mais nada pedido para os próximos 150 ms, ou no fim do prazo.
@@ -1738,6 +1745,16 @@ int UiVitrine::ClienteMedido(uint16_t porta, const std::string& nome, const std:
     std::printf("%s\n", ok ? "PRONTO" : "ERRO não chegou no estado pedido");
     if (!ok) std::printf("  estado: %s\n", c.GetSnapshotPtr()->status_message.c_str());
 
+    if (std::getenv("GABCORD_MEDIDAS_MEMORIA")) {
+        std::thread([] {
+            Sleep(6000);
+            MostraMemoriaPrivada();
+            const ImGuiIO& io = ImGui::GetIO();
+            std::printf("MEMORIA atlas das letras %dx%d (%.1f MB por byte de ponto), RGBA na RAM: %s\n", io.Fonts->TexWidth,
+                        io.Fonts->TexHeight, io.Fonts->TexWidth * io.Fonts->TexHeight / 1048576.0,
+                        io.Fonts->TexPixelsRGBA32 ? "sim" : "não");
+        }).detach();
+    }
     if (std::getenv("GABCORD_MEDIDAS_PILHAS")) {
         std::thread([] {
             Sleep(8000);
