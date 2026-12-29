@@ -714,8 +714,15 @@ public final class GabcordClient {
             voiceGuildId = guildId;
             voiceChannelId = channelId;
         }
+        // a perda mostrada na call conta só os pings da call (fora dela sai um a cada 20 s)
+        synchronized (rttHist) {
+            pingsInWindow = 0;
+            pongsInWindow = 0;
+            lossPct = 0;
+        }
         boolean ok = send(Json.o("type", "join_voice", "guild_id", id(guildId), "channel_id", id(channelId)));
         sendUdpHello();
+        sendPing();
         return ok;
     }
 
