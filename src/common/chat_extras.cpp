@@ -829,6 +829,10 @@ const std::vector<SlashCommandInfo>& SlashCommands() {
         {"/parar", "/parar", "Para a música e tira o GABBOT da call"},
         {"/volume", "/volume <0 a 200>", "Muda o volume do GABBOT para todos"},
         {"/fila", "/fila", "Mostra o que está tocando e a fila"},
+        {"/tocando", "/tocando", "Mostra a música atual, o tempo e quem pediu"},
+        {"/repetir", "/repetir", "Repete a música atual até desligar"},
+        {"/remover", "/remover <posição na fila>", "Tira uma música da fila"},
+        {"/limpar", "/limpar", "Esvazia a fila (a atual continua)"},
         {"/ajuda", "/ajuda", "Lista os comandos do GABBOT"},
         {"/enquete", "/enquete Pergunta | opção 1 | opção 2", "Cria uma enquete com votos por clique"},
     };

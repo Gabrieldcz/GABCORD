@@ -14,6 +14,7 @@
 #include "common/chat_extras.hpp"
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"
+#include "server/music_bot.hpp"
 #include "server/velox_server.hpp"
 #include "area_separada.hpp"
 
@@ -1529,8 +1530,24 @@ void TestReplyIsMention() {
     RCHECK(!ReplyIsToSelf(canal, r2, 77, 5, "Gabriel"), "Resposta: xará com outra conta não dispara para mim");
 }
 
+void TestSlashBotCommands() {
+    // Todo comando que o GABBOT entende aparece no autocompletar (o servidor da VM já tinha estes, o app não sugeria)
+    for (const char* c : {"/tocando", "/repetir", "/remover", "/limpar"}) {
+        const auto f = FilterSlashCommands(c);
+        RCHECK(!f.empty() && std::string(f[0].name) == c && ParseBotCommand(std::string(c) + " 1").cmd != BotCmd::None,
+               (std::string("Comandos: ") + c + " aparece no autocompletar e o bot entende").c_str());
+    }
+    for (const auto& c : SlashCommands()) {
+        const std::string n = c.name;
+        if (n == "/enquete") continue;
+        RCHECK(ParseBotCommand(n == "/play" ? n + " x" : n).cmd != BotCmd::None,
+               (std::string("Comandos: ") + n + " sugerido é um comando de verdade do GABBOT").c_str());
+    }
+}
+
 void RunRev3Recursos() {
     TestReplyIsMention();
+    TestSlashBotCommands();
 }
 
 int RunRecursosTests() {
