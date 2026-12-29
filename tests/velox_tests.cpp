@@ -8037,6 +8037,85 @@ static bool LoginTestDevice(AudioTestClient& c, uint16_t tcp_port, const std::st
     return c.pid != 0;
 }
 
+// Conexão que fica para trás sem fechar (PC suspenso, troca de Wi-Fi, celular sem sinal): o servidor via o fim dela só
+// pelo TCP, até 15 min depois, e enquanto isso ela ocupava uma das 8 vagas do IP ("limite de conexões (8 deste IP)")
+static void TestServerSessaoMorta() {
+    std::printf("\n=== Conexão morta sem fechar: cai sozinha e não toma a vaga do IP ===\n");
+    WinsockGuard wsa;
+    const std::string st = "velox_test_sessao_morta.json";
+    auto cleanup = [&]() {
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(".", ec)) {
+            if (e.path().filename().string().rfind(st, 0) == 0) std::filesystem::remove_all(e.path(), ec);
+        }
+    };
+    cleanup();
+    auto enter = [](AudioTestClient& c, const std::string& host, uint16_t port, const std::string& name) {
+        if (!ConnectTls(c.tcp, host, port, 2000)) return false;
+        c.tcp.SendJsonFrame({{"type", "hello"}, {"username", name}, {"accent_color", 0x5865F2}});
+        if (!c.WaitType("welcome", 3000, &c.welcome)) return false;
+        c.pid = c.welcome.value("peer_id", 0u);
+        return c.pid != 0;
+    };
+    {
+        VeloxServer server;
+        server.SetAuthConfig(AuthServerConfig{});
+        server.SetAllowGuestsForTesting(true);
+        server.SetSingleGuildMode(true);
+        server.SetSessionSilenceForTesting(1500, 700); // no servidor de verdade: 45 s e 20 s (o app manda keepalive a cada 8 s)
+        CHECK(server.Start(0, st, "Morta"), "Sessão morta: servidor sobe");
+        AudioTestClient viva, morta;
+        const bool in = enter(viva, "127.0.0.1", server.TcpPort(), "Viva") && enter(morta, "127.0.0.1", server.TcpPort(), "Morta");
+        bool viva_caiu = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        while (in && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(3500)) {
+            viva.tcp.SendJsonFrame({{"type", "keepalive"}});
+            viva_caiu = viva_caiu || WaitClosed(viva, 300);
+        }
+        const bool morta_caiu = in && WaitClosed(morta, 500);
+        CHECK(in && !viva_caiu && morta_caiu, "Sessão morta: quem para de responder cai sozinho; quem manda keepalive fica");
+        server.Stop();
+    }
+    cleanup();
+    const std::string lan = GetPreferredLanIPv4();
+    if (lan.empty()) {
+        std::printf("  [PULADO] sem IP de rede local neste PC para testar as vagas por IP\n");
+        return;
+    }
+    {
+        VeloxServer server;
+        server.SetAuthConfig(AuthServerConfig{});
+        server.SetAllowGuestsForTesting(true);
+        server.SetSingleGuildMode(true);
+        server.SetSessionSilenceForTesting(60000, 700);
+        CHECK(server.Start(0, st, "Vagas"), "Vagas por IP: servidor sobe");
+        const uint16_t port = server.TcpPort();
+        std::vector<std::unique_ptr<AudioTestClient>> cs;
+        bool oito = true;
+        for (int i = 0; i < 8; ++i) {
+            cs.push_back(std::make_unique<AudioTestClient>());
+            oito = enter(*cs.back(), lan, port, "Casa" + std::to_string(i)) && oito;
+        }
+        // Todas vivas (acabaram de mandar algo): o limite continua valendo
+        for (auto& c : cs) c->tcp.SendJsonFrame({{"type", "keepalive"}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        AudioTestClient nona;
+        const bool nona_vivas = enter(nona, lan, port, "Nona");
+        nona.tcp.Close();
+        CHECK(oito && !nona_vivas, "Vagas por IP: com 8 conexões vivas do mesmo IP, a 9ª continua recusada");
+        // As 8 param de responder (o PC foi suspenso e voltou com conexões novas): a nova entra e a mais parada sai
+        std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+        AudioTestClient volta;
+        const bool entrou = enter(volta, lan, port, "Volta");
+        int fechadas = 0;
+        for (auto& c : cs) fechadas += WaitClosed(*c, 150) ? 1 : 0;
+        std::printf("  vagas por IP: conexão nova %s, %d das 8 paradas fechada(s)\n", entrou ? "entrou" : "recusada", fechadas);
+        CHECK(entrou && fechadas == 1, "Vagas por IP: a conexão parada há mais tempo cede a vaga para quem está chegando");
+        server.Stop();
+    }
+    cleanup();
+}
+
 void TestMobileDualSession() {
     std::printf("\n=== Celular + PC na mesma conta (sessão dupla) ===\n");
 
@@ -8457,6 +8536,7 @@ int main(int argc, char** argv) {
     }
     if (argc >= 2 && std::string(argv[1]) == "--server-review-only") {
         TestServerReviewHardening();
+        TestServerSessaoMorta();
         CoUninitialize();
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "REVISÃO DO SERVIDOR OK" : "REVISÃO DO SERVIDOR COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
@@ -8568,6 +8648,7 @@ int main(int argc, char** argv) {
     TestMusicBotServer();
     TestSoundboard();
     TestServerReviewHardening();
+    TestServerSessaoMorta();
     TestServerRev2();
     TestServerLeveza();
     TestServerEstado();

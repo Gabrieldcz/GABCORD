@@ -2654,8 +2654,34 @@ void VeloxServer::AcceptLoop() {
                 if (w_local == local_ip) ++total;
                 if (w->peer_ip == peer_ip) ++same_ip;
             }
-            const bool over = local_ip ? (total >= kMaxLoopbackConnections)
-                                       : (total >= kMaxConnections || same_ip >= kMaxConnectionsPerIp);
+            bool over = local_ip ? (total >= kMaxLoopbackConnections)
+                                 : (total >= kMaxConnections || same_ip >= kMaxConnectionsPerIp);
+            if (over && !local_ip && total < kMaxConnections) {
+                // Vagas do IP tomadas: a sessão que não manda nada há mais tempo (o PC que voltou da suspensão ou trocou
+                // de rede e deixou a conexão velha para trás) cede a vaga, em vez de quem está chegando ser recusado
+                const uint32_t now_ms = NowSteadyMs();
+                std::shared_ptr<ClientSession> stale;
+                uint32_t stale_quiet = 0;
+                for (const auto& w : conn_workers_) {
+                    if (w->done.load() || w->peer_ip != peer_ip) continue;
+                    auto s = w->session.lock();
+                    if (!s || !s->alive.load()) continue;
+                    const uint32_t quiet = now_ms - s->last_rx_ms.load();
+                    if (quiet >= silence_evict_ms_ && quiet > stale_quiet) {
+                        stale = std::move(s);
+                        stale_quiet = quiet;
+                    }
+                }
+                if (stale) {
+                    stale->alive.store(false);
+                    stale->tcp.Shutdown(); // a thread dela faz a limpeza (HandleDisconnect)
+                    over = false;
+                    if (ShouldNotifyLegacyClient("log:conn-stale:" + peer_ip, 60u * 1000u)) {
+                        Log("[Server] " + peer_ip + " no limite de conexões: a mais parada (" + std::to_string(stale_quiet / 1000u) +
+                            " s sem resposta) foi encerrada para a nova entrar.");
+                    }
+                }
+            }
             if (over) {
                 if (ShouldNotifyLegacyClient("log:conn-limit:" + peer_ip, 60u * 1000u)) {
                     Log("[Server] Conexão recusada de " + peer_ip + ": limite de conexões (" + std::to_string(total) +
@@ -2771,7 +2797,9 @@ void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
         session->info.id = session->peer_id;
         session->info.username = "Jogador" + std::to_string(session->peer_id);
         session->info.online = true;
+        session->last_rx_ms.store(NowSteadyMs());
         sessions_[session->peer_id] = session;
+        cw->session = session;
         SyncSfuRoutesLocked();
     }
     session->writer_thread = std::thread(&VeloxServer::SessionWriterLoop, this, session);
@@ -3169,6 +3197,7 @@ void VeloxServer::HandleFileStreamConnection(TcpSocket& sock) {
 void VeloxServer::ClientLoop(std::shared_ptr<ClientSession> session) {
     const uint32_t login_deadline_ms = NowSteadyMs() + kLoginDeadlineMs;
     session->rate_last_ms = NowSteadyMs();
+    session->last_rx_ms.store(session->rate_last_ms);
     while (running_.load() && session->alive.load()) {
         nlohmann::json msg;
         // Não aumentar: com a máquina sem CPU, quem dorme muito entra no fim da fila quando a mensagem chega. Medido com
@@ -3178,9 +3207,20 @@ void VeloxServer::ClientLoop(std::shared_ptr<ClientSession> session) {
         if (r == 0) {
             // Conectou e não mandou hello/login em 20 s: cai (não segura vaga de conexão)
             if (!session->greeted && static_cast<int32_t>(NowSteadyMs() - login_deadline_ms) >= 0) break;
+            // O PC e o celular mandam keepalive a cada 8 s. Nada em 45 s: o outro lado sumiu sem fechar (PC suspenso,
+            // troca de Wi-Fi, celular sem sinal). O TCP do servidor só percebia isso depois de até 15 min, e enquanto
+            // isso a conexão morta ocupava uma das 8 vagas do IP ("limite de conexões")
+            if (NowSteadyMs() - session->last_rx_ms.load() >= silence_drop_ms_) {
+                if (ShouldNotifyLegacyClient("log:silent", 60u * 1000u)) {
+                    Log("[Server] Conexão de " + session->info.username + " sem resposta há " +
+                        std::to_string(silence_drop_ms_ / 1000u) + " s: encerrada.");
+                }
+                break;
+            }
             continue;
         }
         if (r < 0) break;
+        session->last_rx_ms.store(NowSteadyMs());
         if (!msg.is_object()) continue;
         try {
             HandleControlMessage(session, msg);
