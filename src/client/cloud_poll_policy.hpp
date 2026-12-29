@@ -21,6 +21,10 @@ inline uint32_t FriendsPollIntervalMs(bool window_visible, bool friends_open) {
     return friends_open ? 20000u : 60000u;
 }
 
+// Quem está online e o perfil completo dos amigos só aparecem na aba Amigos aberta, com a janela à vista. Fora
+// dela a consulta só procura pedido novo ou amizade aceita, e o resto é buscado na hora em que a aba abre.
+inline bool FriendsDetailsWanted(bool window_visible, bool friends_open) { return window_visible && friends_open; }
+
 // Depois de erros seguidos o intervalo dobra até 10 min, com ±20% de variação para os clientes não voltarem
 // todos no mesmo instante quando a nuvem cai. jitter_pct vem de um sorteio entre -20 e 20.
 inline uint32_t CloudBackoffMs(uint32_t interval_ms, uint32_t errors, int jitter_pct) {

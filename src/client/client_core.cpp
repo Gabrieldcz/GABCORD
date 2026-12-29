@@ -386,6 +386,7 @@ void ClientCore::StartCloudFriendsLoop() {
         std::mt19937 rng{std::random_device{}()};
         std::uniform_int_distribution<int> jitter(-20, 20);
         uint32_t last_srv_poll_ms = 0;
+        uint32_t last_details_ms = 0; // última consulta que trouxe quem está online e os perfis
         SupabaseFriendsCache friends_cache;
         CloudProfileSent profile_sent;
         while (cloud_friends_running_.load()) {
@@ -485,8 +486,12 @@ void ClientCore::StartCloudFriendsLoop() {
                                                             hb_errors > 1 ? hb_errors - 1 : 0, jitter(rng));
             }
 
-            // 2. Amigos, pedidos e servidores salvos
-            if (can_poll && (poll_now || last_poll_ms == 0 || (now_ms - last_poll_ms) >= poll_interval_ms)) {
+            // 2. Amigos, pedidos e servidores salvos. Com a aba Amigos aberta, também quem está online; ao abrir a
+            //    aba, o que estiver velho é buscado na hora
+            const bool details = FriendsDetailsWanted(window_visible_.load(std::memory_order_relaxed),
+                                                      friends_view_open_.load(std::memory_order_relaxed));
+            const bool details_stale = details && (last_details_ms == 0 || (now_ms - last_details_ms) >= poll_interval_ms);
+            if (can_poll && (poll_now || last_poll_ms == 0 || (now_ms - last_poll_ms) >= poll_interval_ms || details_stale)) {
                 std::vector<std::string> saved_codes;
                 // No modo de servidor oficial único a barra não mostra servidores salvos: nem pergunta por eles
                 if (!kSingleOfficialServerMode) {
@@ -500,7 +505,11 @@ void ClientCore::StartCloudFriendsLoop() {
                         }
                     }
                 }
-                SupabaseFriendsResult fr = SupabaseFetchFriends(cfg_copy, tok, uuid, &friends_cache);
+                SupabaseFriendsWant want;
+                want.online = details;
+                want.profiles = details;
+                SupabaseFriendsResult fr = SupabaseFetchFriends(cfg_copy, tok, uuid, &friends_cache, &want);
+                if (fr.ok && details) last_details_ms = now_ms;
                 poll_errors = fr.ok ? 0 : poll_errors + 1;
                 poll_jitter = jitter(rng);
                 // Token recusado (venceu com o PC dormindo, relógio mudado): renova já, em vez de insistir com o

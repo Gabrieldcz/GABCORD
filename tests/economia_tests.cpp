@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <map>
 #include <set>
 #include <string>
@@ -87,13 +88,19 @@ struct NuvemDeMentira {
     uint32_t agora_seg = 0;
 
     std::string LinhaPerfil(int i) const {
+        // Quem está usando o app deu sinal agora há pouco; os outros, ontem
+        const std::time_t visto = std::time(nullptr) - (UsandoOApp(i, agora_seg) ? 5 : 86400);
+        std::tm g{};
+        gmtime_s(&g, &visto);
+        char quando[40];
+        std::strftime(quando, sizeof(quando), "%Y-%m-%dT%H:%M:%S.123456+00:00", &g);
         char b[600];
         std::snprintf(b, sizeof(b),
                       R"({"id":"%s","handle":"jogador%02d","display_name":"Jogador %02d","accent_color":5793266,)"
                       R"("banner_color":5793266,"custom_status":"jogando","bio":"bio de exemplo com umas palavras a mais para ter o tamanho comum",)"
                       R"("avatar_hash":"4f308056a96d5e5df9824f308056a96d5e5df9824f308056a96d5e5df982aaaa","banner_hash":"",)"
-                      R"("is_app_owner":false,"last_seen_at":"2026-12-29T01:23:45.123456+00:00"})",
-                      UuidDe(i).c_str(), i, i);
+                      R"("is_app_owner":false,"last_seen_at":"%s"})",
+                      UuidDe(i).c_str(), i, i, quando);
         return b;
     }
 
@@ -180,7 +187,9 @@ struct Pessoa {
     uint32_t cache_virtual_ms = 0; // quando (no relógio de mentira) os perfis guardados foram baixados
     uint32_t prox_sinal_ms = 0;
     uint32_t ultima_consulta_ms = 0;
+    uint32_t ultimo_detalhe_ms = 0;
     bool consultou = false;
+    bool detalhou = false;
     uint32_t prox_renovacao_ms = 0;
     bool aberto = false;
 };
@@ -213,6 +222,7 @@ Contagem SimulaDia(Regra regra) {
                 p.prox_renovacao_ms = t + 2700u * 1000u;
                 p.prox_sinal_ms = t;
                 p.consultou = false;
+                p.detalhou = false;
             }
             const Momento m = MomentoDe(p.i, seg);
             // Renovação do login a cada 45 min
@@ -228,14 +238,27 @@ Contagem SimulaDia(Regra regra) {
             // Amigos
             const uint32_t intervalo = regra == Regra::Antes ? (!m.janela ? 180000u : (m.aba_amigos ? 20000u : 60000u))
                                                               : FriendsPollIntervalMs(m.janela, m.aba_amigos);
-            if (!p.consultou || t - p.ultima_consulta_ms >= intervalo) {
+            const bool detalhe = regra == Regra::Depois && FriendsDetailsWanted(m.janela, m.aba_amigos);
+            const bool detalhe_velho = detalhe && (!p.detalhou || t - p.ultimo_detalhe_ms >= intervalo);
+            if (!p.consultou || t - p.ultima_consulta_ms >= intervalo || detalhe_velho) {
                 // Os perfis guardados envelhecem no relógio de mentira
                 if (p.cache.valid) p.cache.fetched_ms = NowSteadyMs() - (t - p.cache_virtual_ms);
                 const uint32_t perfis_antes = conta.pedidos["perfis dos amigos"];
-                SupabaseFetchFriends(cfg, p.tok, p.uuid, &p.cache);
+                if (regra == Regra::Antes) {
+                    SupabaseFetchFriends(cfg, p.tok, p.uuid, &p.cache);
+                } else {
+                    SupabaseFriendsWant want;
+                    want.online = detalhe;
+                    want.profiles = detalhe;
+                    SupabaseFetchFriends(cfg, p.tok, p.uuid, &p.cache, &want);
+                }
                 if (conta.pedidos["perfis dos amigos"] != perfis_antes) p.cache_virtual_ms = t;
                 p.ultima_consulta_ms = t;
                 p.consultou = true;
+                if (detalhe) {
+                    p.ultimo_detalhe_ms = t;
+                    p.detalhou = true;
+                }
             }
         }
     }
@@ -278,11 +301,49 @@ void TestDiaSimulado() {
     ECHECK(depois.TotalBytes() <= antes.TotalBytes(), "Economia: nem baixa mais dados do Supabase");
 }
 
+// Aba Amigos fechada: só as amizades; o online e os perfis ficam como estavam até a aba abrir
+void TestConsultaSemDetalhe() {
+    Contagem conta;
+    g_nuvem.conta = &conta;
+    g_nuvem.quem = 0;
+    g_nuvem.agora_seg = 7000; // todos usando o app
+    SetSupabaseMockForTests([](const std::string& m, const std::string& p, const std::string& b) {
+        return g_nuvem.Responde(m, p, b);
+    });
+    AuthServerConfig cfg;
+    SupabaseFriendsCache cache;
+    SupabaseFriendsResult r = SupabaseFetchFriends(cfg, "tok", UuidDe(0), &cache);
+    const size_t online_antes = std::count_if(r.friends.begin(), r.friends.end(), [](const FriendEntry& f) { return f.online; });
+    SupabaseFriendsWant fechada;
+    fechada.online = false;
+    fechada.profiles = false;
+    g_nuvem.agora_seg = 99999; // agora ninguém mais está online
+    r = SupabaseFetchFriends(cfg, "tok", UuidDe(0), &cache, &fechada);
+    const size_t online_fechada = std::count_if(r.friends.begin(), r.friends.end(), [](const FriendEntry& f) { return f.online; });
+    ECHECK(r.ok && r.friends.size() == kPessoas - 1 && conta.pedidos["amizades"] == 2 &&
+               conta.pedidos["quem está online"] == 0 && conta.pedidos["perfis dos amigos"] == 1 &&
+               online_fechada == online_antes && online_antes > 0,
+           "Amigos com a aba fechada: um pedido só (as amizades), e o online fica como estava");
+    cache.fetched_ms -= SupabaseFriendsCache::kProfilesMaxAgeMs + 1000u;
+    r = SupabaseFetchFriends(cfg, "tok", UuidDe(0), &cache, &fechada);
+    ECHECK(r.ok && conta.pedidos["perfis dos amigos"] == 1, "Amigos com a aba fechada: perfis de 10 min ainda servem");
+    r = SupabaseFetchFriends(cfg, "tok", UuidDe(0), &cache);
+    const size_t online_aberta = std::count_if(r.friends.begin(), r.friends.end(), [](const FriendEntry& f) { return f.online; });
+    ECHECK(r.ok && conta.pedidos["perfis dos amigos"] == 2 && online_aberta == 0,
+           "Amigos ao abrir a aba: perfis vencidos e quem está online vêm na hora");
+    cache.fetched_ms -= SupabaseFriendsCache::kProfilesIdleMaxAgeMs + 1000u;
+    r = SupabaseFetchFriends(cfg, "tok", UuidDe(0), &cache, &fechada);
+    ECHECK(r.ok && conta.pedidos["perfis dos amigos"] == 3, "Amigos com a aba fechada: perfis de mais de 1 h são baixados de novo");
+    SetSupabaseMockForTests({});
+    g_nuvem.conta = nullptr;
+}
+
 } // namespace
 
 int RunEconomiaTests() {
     std::printf("\n=== Economia do plano grátis: pedidos ao Supabase num dia simulado ===\n");
     g_eco_failures = 0;
+    TestConsultaSemDetalhe();
     TestDiaSimulado();
     return g_eco_failures;
 }

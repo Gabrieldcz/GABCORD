@@ -163,18 +163,28 @@ bool SupabaseSendPresenceHeartbeat(const AuthServerConfig& cfg,
 // sempre. Com o perfil guardado, a consulta pede só os ids de quem deu sinal de vida há pouco.
 struct SupabaseFriendsCache {
     static constexpr uint32_t kProfilesMaxAgeMs = 10u * 60u * 1000u;
+    // Com ninguém olhando a lista (aba Amigos fechada, janela na bandeja) os perfis guardados valem 1 h
+    static constexpr uint32_t kProfilesIdleMaxAgeMs = 60u * 60u * 1000u;
     bool valid = false;
     uint32_t fetched_ms = 0;
     std::string self_uuid;
     std::vector<std::string> ids; // amizades e pedidos de quando os perfis foram baixados
     std::unordered_map<std::string, FriendEntry> profiles;
+    std::unordered_set<std::string> online; // quem estava online da última vez que perguntou
+};
+
+// O que a consulta de amigos precisa trazer. Sem isto, traz tudo, como na 1.9.1.
+struct SupabaseFriendsWant {
+    bool online = true;   // false: não pergunta quem está online e repete o que sabia
+    bool profiles = true; // false: os perfis guardados valem até kProfilesIdleMaxAgeMs
 };
 
 // Operações de amigos na nuvem (public.friendships + public.profiles)
 SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
                                            const std::string& access_token,
                                            const std::string& self_uuid,
-                                           SupabaseFriendsCache* cache = nullptr);
+                                           SupabaseFriendsCache* cache = nullptr,
+                                           const SupabaseFriendsWant* want = nullptr);
 
 bool SupabaseSendFriendRequest(const AuthServerConfig& cfg,
                                const std::string& access_token,
