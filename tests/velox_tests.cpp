@@ -5495,6 +5495,11 @@ void TestMusicBotServer() {
     BotRxStats sp = CollectBotAudio(b, 400);
     say(a, "/continuar");
     CHECK(sp.from_bot == 0 && a.WaitBotChat("Voltando a tocar", 3000), "Bot: pausado não manda áudio e /continuar volta");
+    // Comando com espaço antes da barra (o celular põe um ao autocompletar): antes virava mensagem comum
+    say(a, " /pause");
+    const bool pausou_com_espaco = a.WaitBotChat("Pausado", 3000);
+    say(a, "/continuar");
+    CHECK(pausou_com_espaco && a.WaitBotChat("Voltando a tocar", 3000), "Bot: comando com espaço antes da barra também vale");
 
     say(c, "/pular");
     CHECK(c.WaitBotChat("canal de voz do bot", 3000), "Bot: quem está em outro canal não controla o bot");

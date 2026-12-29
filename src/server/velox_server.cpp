@@ -5178,7 +5178,7 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             {"message", cm}
         });
         // Comandos do bot de música (/play, /pause...): a mensagem fica visível no chat e o GABBOT responde logo abaixo
-        if (content[0] == '/') {
+        if (const size_t lead = content.find_first_not_of(" \t\n"); lead != std::string::npos && content[lead] == '/') {
             const ParsedBotCommand bc = ParseBotCommand(content);
             if (bc.cmd != BotCmd::None) HandleMusicBotCommandLocked(session, gid, cid, bc);
         }
