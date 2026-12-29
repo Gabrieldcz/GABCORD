@@ -217,15 +217,20 @@ bool LeBgra(ID3D11Device* dev, ID3D11DeviceContext* ctx, const GpuNv12Renderer& 
 void TestQuadroNaPlaca() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     constexpr uint32_t W = 1280, H = 720;
-    ID3D11Device* dev = nullptr;
+    ID3D11Device* dev = nullptr; // o de quem transmite (codifica)
     ID3D11DeviceContext* ctx = nullptr;
+    ID3D11Device* ui = nullptr; // o da janela, com as mesmas opções do client_main (sem VIDEO_SUPPORT)
+    ID3D11DeviceContext* ui_ctx = nullptr;
     const D3D_FEATURE_LEVEL lv[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
-    // Como a interface do app: sem as threads do driver
     if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT |
-                                     D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
-                                 lv, 2, D3D11_SDK_VERSION, &dev, nullptr, &ctx)) || !dev) {
+                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                 lv, 2, D3D11_SDK_VERSION, &dev, nullptr, &ctx)) || !dev ||
+        FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+                                 lv, 2, D3D11_SDK_VERSION, &ui, nullptr, &ui_ctx)) || !ui) {
         std::printf("  [PULA] sem placa de vídeo: quadro na placa não testado\n");
+        if (ctx) ctx->Release();
+        if (dev) dev->Release();
         return;
     }
     // Imagem com detalhe (blocos, degradê e texto fino) para a diferença aparecer se algo sair torto
@@ -301,8 +306,8 @@ void TestQuadroNaPlaca() {
     const bool ok_placa = dec_placa.Init(VideoCodec::H264, W, H) && decodifica(dec_placa, true, pool_placa, n_placa, &texturas);
     LCHECK(ok_cpu && ok_placa, "os dois decodificadores entregam quadros");
     GpuNv12Renderer r_cpu, r_placa;
-    r_cpu.Init(dev, ctx);
-    r_placa.Init(dev, ctx);
+    r_cpu.Init(ui, ui_ctx);
+    r_placa.Init(ui, ui_ctx);
     if (ok_cpu && ok_placa && dec_placa.IsHardwareAccelerated() && r_placa.CanSampleNv12()) {
         const DecodedNv12Frame& fc = pool_cpu[0];
         const DecodedNv12Frame& fp = pool_placa[0];
@@ -313,7 +318,7 @@ void TestQuadroNaPlaca() {
         const bool up = r_cpu.UploadAndConvert(fc.y_plane.data(), fc.y_stride, fc.uv_plane.data(), fc.uv_stride, fc.width, fc.height);
         const bool sh = r_placa.ConvertShared(fp.gpu_shared, fp.gpu_gen, fp.width, fp.height);
         std::vector<uint8_t> a, b;
-        const bool lidos = up && sh && LeBgra(dev, ctx, r_cpu, a) && LeBgra(dev, ctx, r_placa, b) && a.size() == b.size();
+        const bool lidos = up && sh && LeBgra(ui, ui_ctx, r_cpu, a) && LeBgra(ui, ui_ctx, r_placa, b) && a.size() == b.size();
         double dif = 1e9, media = 0;
         if (lidos) {
             uint64_t soma = 0, soma_a = 0;
@@ -341,7 +346,7 @@ void TestQuadroNaPlaca() {
     }
     // Um handle que não abre: falha (para a interface voltar para a CPU), sem quebrar o renderizador
     GpuNv12Renderer r_ruim;
-    r_ruim.Init(dev, ctx);
+    r_ruim.Init(ui, ui_ctx);
     LCHECK(!r_ruim.ConvertShared(reinterpret_cast<void*>(static_cast<uintptr_t>(0x12345678)), 1, W, H), "textura que não abre é recusada");
     r_cpu.Shutdown();
     r_placa.Shutdown();
@@ -351,6 +356,8 @@ void TestQuadroNaPlaca() {
     enc.Shutdown();
     vp.Shutdown();
     if (bgra) bgra->Release();
+    ui_ctx->Release();
+    ui->Release();
     ctx->Release();
     dev->Release();
 }
