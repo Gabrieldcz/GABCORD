@@ -250,6 +250,10 @@ Contagem SimulaDia(Regra regra) {
                     SupabaseFriendsWant want;
                     want.online = detalhe;
                     want.profiles = detalhe;
+                    // Conectado ao servidor, vê pela lista de lá quem também está
+                    for (int j = 0; j < kPessoas && m.no_servidor; ++j) {
+                        if (UsandoOApp(j, seg)) want.live_accounts.insert(UuidToAccountId(UuidDe(j)));
+                    }
                     SupabaseFetchFriends(cfg, p.tok, p.uuid, &p.cache, &want);
                 }
                 if (conta.pedidos["perfis dos amigos"] != perfis_antes) p.cache_virtual_ms = t;
@@ -338,12 +342,44 @@ void TestConsultaSemDetalhe() {
     g_nuvem.conta = nullptr;
 }
 
+// Aba aberta: amigo conectado no servidor conta como online sem perguntar; só os outros vão ao Supabase
+void TestOnlineSoDeQuemNaoEstaNoServidor() {
+    Contagem conta;
+    g_nuvem.conta = &conta;
+    g_nuvem.quem = 0;
+    g_nuvem.agora_seg = 7000;
+    std::string ultimo;
+    static std::string* p_ultimo;
+    p_ultimo = &ultimo;
+    SetSupabaseMockForTests([](const std::string& m, const std::string& p, const std::string& b) {
+        *p_ultimo = p;
+        return g_nuvem.Responde(m, p, b);
+    });
+    AuthServerConfig cfg;
+    SupabaseFriendsCache cache;
+    SupabaseFetchFriends(cfg, "tok", UuidDe(0), &cache);
+    SupabaseFriendsWant want;
+    for (int j = 1; j <= 4; ++j) want.live_accounts.insert(UuidToAccountId(UuidDe(j)));
+    SupabaseFriendsResult r = SupabaseFetchFriends(cfg, "tok", UuidDe(0), &cache, &want);
+    const auto online = std::count_if(r.friends.begin(), r.friends.end(), [](const FriendEntry& f) { return f.online; });
+    ECHECK(r.ok && online == kPessoas - 1 && conta.pedidos["quem está online"] == 1 &&
+               ultimo.find(UuidDe(1)) == std::string::npos && ultimo.find(UuidDe(5)) != std::string::npos,
+           "Amigos online: quem está no servidor não entra na pergunta ao Supabase");
+    for (int j = 1; j < kPessoas; ++j) want.live_accounts.insert(UuidToAccountId(UuidDe(j)));
+    r = SupabaseFetchFriends(cfg, "tok", UuidDe(0), &cache, &want);
+    ECHECK(r.ok && conta.pedidos["quem está online"] == 1 && conta.pedidos["amizades"] == 3,
+           "Amigos online: todos no servidor, nenhuma pergunta de quem está online");
+    SetSupabaseMockForTests({});
+    g_nuvem.conta = nullptr;
+}
+
 } // namespace
 
 int RunEconomiaTests() {
     std::printf("\n=== Economia do plano grátis: pedidos ao Supabase num dia simulado ===\n");
     g_eco_failures = 0;
     TestConsultaSemDetalhe();
+    TestOnlineSoDeQuemNaoEstaNoServidor();
     TestDiaSimulado();
     return g_eco_failures;
 }

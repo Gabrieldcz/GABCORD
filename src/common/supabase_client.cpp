@@ -1096,7 +1096,7 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
         struct Edge { std::string other_uuid; std::string status; bool incoming; };
         std::vector<Edge> edges;
         std::vector<std::string> ids;
-        std::string all_list, friends_list;
+        std::string all_list;
         for (const auto& r : rows) {
             std::string req_id = r.value("requester_id", std::string{});
             std::string add_id = r.value("addressee_id", std::string{});
@@ -1105,10 +1105,6 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
             if (other.empty()) continue;
             if (!all_list.empty()) all_list += ",";
             all_list += other;
-            if (st == "accepted") {
-                if (!friends_list.empty()) friends_list += ",";
-                friends_list += other;
-            }
             ids.push_back(other);
             edges.push_back(Edge{other, st, add_id == self_uuid});
         }
@@ -1130,10 +1126,21 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
             // Ninguém está vendo quem está online: fica o que já sabia, sem perguntar
             online = store.online;
         } else if (fresh) {
+            // Amigo conectado no servidor já aparece online por lá; só pergunta pelos outros
+            std::string ask;
+            for (const auto& e : edges) {
+                if (e.status != "accepted") continue;
+                if (want && want->live_accounts.count(UuidToAccountId(e.other_uuid))) {
+                    online.insert(e.other_uuid);
+                    continue;
+                }
+                if (!ask.empty()) ask += ",";
+                ask += e.other_uuid;
+            }
             // Só quem deu sinal nos últimos 100 s volta na resposta; amigo offline não custa nada
-            if (!friends_list.empty()) {
+            if (!ask.empty()) {
                 SbHttpResp ohr = SupabaseHttp(cfg, "GET",
-                                              "/rest/v1/profiles?id=in.(" + UrlEnc(friends_list) +
+                                              "/rest/v1/profiles?id=in.(" + UrlEnc(ask) +
                                                   ")&last_seen_at=gte." + UrlEnc(Iso8601Utc(CloudNow() - kFriendOnlineSeconds)) +
                                                   "&select=id",
                                               "", access_token);
@@ -1170,7 +1177,10 @@ SupabaseFriendsResult SupabaseFetchFriends(const AuthServerConfig& cfg,
                 fe.avatar_hash = p.value("avatar_hash", std::string{});
                 fe.banner_hash = p.value("banner_hash", std::string{});
                 fe.is_app_owner = p.value("is_app_owner", false);
-                if (IsIsoTimestampRecent(p.value("last_seen_at", std::string{}), kFriendOnlineSeconds)) online.insert(pid);
+                if (IsIsoTimestampRecent(p.value("last_seen_at", std::string{}), kFriendOnlineSeconds) ||
+                    (want && want->live_accounts.count(fe.account_id))) {
+                    online.insert(pid);
+                }
                 store.profiles.emplace(pid, std::move(fe));
             }
             store.self_uuid = self_uuid;

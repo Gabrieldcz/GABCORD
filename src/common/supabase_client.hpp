@@ -177,6 +177,8 @@ struct SupabaseFriendsCache {
 struct SupabaseFriendsWant {
     bool online = true;   // false: não pergunta quem está online e repete o que sabia
     bool profiles = true; // false: os perfis guardados valem até kProfilesIdleMaxAgeMs
+    // Contas que já aparecem conectadas no servidor do GABCORD: contam como online sem perguntar ao Supabase
+    std::unordered_set<uint64_t> live_accounts;
 };
 
 // Operações de amigos na nuvem (public.friendships + public.profiles)

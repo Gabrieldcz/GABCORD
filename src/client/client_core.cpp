@@ -508,6 +508,12 @@ void ClientCore::StartCloudFriendsLoop() {
                 SupabaseFriendsWant want;
                 want.online = details;
                 want.profiles = details;
+                if (details) {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    if (conn_state_ == ConnectionState::Connected) {
+                        for (const auto& p : peers_) if (p.account_id != 0) want.live_accounts.insert(p.account_id);
+                    }
+                }
                 SupabaseFriendsResult fr = SupabaseFetchFriends(cfg_copy, tok, uuid, &friends_cache, &want);
                 if (fr.ok && details) last_details_ms = now_ms;
                 poll_errors = fr.ok ? 0 : poll_errors + 1;
