@@ -4835,6 +4835,20 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
             return;
         }
 
+        // Silenciar, ensurdecer e tirar da call só vale para quem está numa call DESTE grupo: o cargo é do grupo, e
+        // qualquer um criava um grupo próprio e silenciava ou derrubava da call gente de outro grupo
+        if (action == "server_mute" || action == "server_unmute" || action == "server_deafen" ||
+            action == "server_undeafen" || action == "kick_voice") {
+            targets.erase(std::remove_if(targets.begin(), targets.end(), [&](const std::shared_ptr<ClientSession>& t) {
+                return !t || t->info.voice_guild_id != gid;
+            }), targets.end());
+            if (target_sess && target_sess->info.voice_guild_id != gid) target_sess.reset();
+            if (targets.empty() && !target_sess) {
+                SendToClient(session, {{"type", "error"}, {"message", "Essa pessoa não está numa call deste grupo."}});
+                return;
+            }
+        }
+
         if (action == "server_mute" || action == "server_unmute") {
             if (targets.empty()) return;
             const bool on = (action == "server_mute");

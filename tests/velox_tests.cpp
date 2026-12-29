@@ -6190,6 +6190,39 @@ void TestServerReviewHardening() {
         CHECK(super_id != 0 && recusou && c.WaitType("error", 2000),
               "Revisão: quem gerencia cargos não se dá um cargo com permissões que não tem");
 
+        // Cargo de um grupo não vale em outro: o Caio cria o próprio grupo e tenta silenciar e derrubar a Bia da call do hub
+        {
+            uint64_t vcid = 0, caio_gid = 0;
+            for (const auto& g : ss["guilds"].get<std::vector<GuildInfo>>()) {
+                if (g.id != gid) continue;
+                for (const auto& ch : g.channels) if (ch.type == ChannelType::Voice) { vcid = ch.id; break; }
+            }
+            b2.tcp.SendJsonFrame({{"type", "join_voice"}, {"guild_id", gid}, {"channel_id", vcid}});
+            c.DropBacklog();
+            c.tcp.SendJsonFrame({{"type", "create_guild"}, {"name", "Grupo do Caio"}, {"open_to_all", false}});
+            c.WaitFor([&](const nlohmann::json& m) {
+                if (m.value("type", std::string{}) != "state_sync" || !m.contains("guilds")) return false;
+                for (const auto& g : m["guilds"].get<std::vector<GuildInfo>>()) if (g.name == "Grupo do Caio") caio_gid = g.id;
+                return caio_gid != 0;
+            }, 3000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            b2.DropBacklog();
+            c.DropBacklog();
+            c.tcp.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", caio_gid}, {"target_peer_id", new_pid},
+                                 {"target_account_id", b_aid}, {"action", "server_mute"}});
+            const bool erro_mute = c.WaitType("error", 2000);
+            c.tcp.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", caio_gid}, {"target_peer_id", new_pid},
+                                 {"target_account_id", b_aid}, {"action", "kick_voice"}});
+            const bool erro_kick = c.WaitType("error", 2000);
+            const bool bia_mexida = b2.WaitFor([](const nlohmann::json& m) {
+                const std::string t = m.value("type", std::string{});
+                return t == "force_voice_disconnect" || (t == "error" && m.value("message", std::string{}).find("silenciad") != std::string::npos);
+            }, 800);
+            CHECK(vcid != 0 && caio_gid != 0 && erro_mute && erro_kick && !bia_mexida,
+                  "Revisão: dono de outro grupo não silencia nem tira da call quem está no hub");
+            b2.tcp.SendJsonFrame({{"type", "leave_voice"}});
+        }
+
 
         // Banido não manda mais mensagem
         own.tcp.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", gid}, {"target_peer_id", c.pid},
