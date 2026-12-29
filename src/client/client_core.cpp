@@ -5382,7 +5382,9 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
                 if (nr.mark_unread && mentioned) ++mention_counts_[cm.channel_id];
                 play_msg_snd = nr.play_sound;
                 if (nr.flash) {
-                    pending_flash_title_ = "GABCORD — " + cm.author_name + " mencionou você";
+                    const bool by_reply = cm.reply_to_id != 0 &&
+                                          !MessageMentionsSelf(cm.content, self_account_.handle, config_.username);
+                    pending_flash_title_ = "GABCORD — " + cm.author_name + (by_reply ? " respondeu você" : " mencionou você");
                     pending_flash_body_ = NotificationBodyFor(cm);
                     has_pending_flash_ = true;
                 }

@@ -45,6 +45,11 @@
 
 namespace velox {
 
+// Resposta a uma mensagem sua (como no Discord, conta como menção: selo, som e balão).
+// Procura a mensagem respondida nas que estão na memória; se ela não está carregada, vale o nome do autor citado.
+bool ReplyIsToSelf(const std::vector<ChatMessage>& channel_msgs, const ChatMessage& reply, uint64_t self_account_id,
+                   uint32_t self_peer_id, const std::string& self_name);
+
 enum class ConnectionState {
     Disconnected = 0,
     Connecting   = 1,

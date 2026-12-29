@@ -89,6 +89,19 @@ bool ClientCore::IsStreamerMode() const {
     return extras_.streamer_mode;
 }
 
+bool ReplyIsToSelf(const std::vector<ChatMessage>& channel_msgs, const ChatMessage& reply, uint64_t self_account_id,
+                   uint32_t self_peer_id, const std::string& self_name) {
+    if (reply.reply_to_id == 0) return false;
+    if (self_account_id != 0 && reply.author_account_id == self_account_id) return false; // respondeu a si mesmo
+    for (auto it = channel_msgs.rbegin(); it != channel_msgs.rend(); ++it) {
+        if (it->id != reply.reply_to_id) continue;
+        if (self_account_id != 0) return it->author_account_id == self_account_id;
+        return self_peer_id != 0 && it->author_id == self_peer_id;
+    }
+    // A respondida é antiga e não está na memória: o servidor manda o nome de quem escreveu
+    return !self_name.empty() && reply.reply_author == self_name;
+}
+
 // Chamado com state_mtx_ travado (ordem dos locks: state_mtx_ -> extras_mtx_)
 ChatNotifyResult ClientCore::DecideIncomingChatNotifyLocked(const ChatMessage& cm, bool& out_mentioned) {
     ChatNotifyInput in;
@@ -98,6 +111,12 @@ ChatNotifyResult ClientCore::DecideIncomingChatNotifyLocked(const ChatMessage& c
     in.dnd = (config_.presence_status == PresenceStatus::Dnd);
     in.sounds_enabled = config_.chat_sounds_enabled;
     in.mentioned = !cm.is_system && MessageMentionsSelf(cm.content, self_account_.handle, config_.username);
+    if (!in.mentioned && !cm.is_system && cm.reply_to_id != 0) {
+        auto mit = messages_.find(cm.channel_id);
+        static const std::vector<ChatMessage> kNone;
+        in.mentioned = ReplyIsToSelf(mit != messages_.end() ? mit->second : kNone, cm, self_account_.account_id,
+                                     self_peer_id_, config_.username);
+    }
     out_mentioned = in.mentioned;
     const HWND hw = wake_hwnd_.load();
     const bool focused = hw && window_visible_.load(std::memory_order_relaxed) && GetForegroundWindow() == hw && !IsIconic(hw);

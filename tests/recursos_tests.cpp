@@ -1492,6 +1492,47 @@ static void TestPastedDir() {
     fs::remove_all(dir, ec);
 }
 
+// ---------------------------------------------------------------------------
+// Rodada 3 (29/12): recursos novos do app do PC
+// ---------------------------------------------------------------------------
+
+void TestReplyIsMention() {
+    std::vector<ChatMessage> canal;
+    ChatMessage minha;
+    minha.id = 10; minha.author_account_id = 77; minha.author_id = 5; minha.author_name = "Gabriel";
+    ChatMessage outra;
+    outra.id = 11; outra.author_account_id = 88; outra.author_id = 6; outra.author_name = "Joan";
+    canal.push_back(minha);
+    canal.push_back(outra);
+    ChatMessage resp;
+    resp.author_account_id = 88; resp.author_name = "Joan";
+    resp.reply_to_id = 10; resp.reply_author = "Gabriel";
+    RCHECK(ReplyIsToSelf(canal, resp, 77, 5, "Gabriel"), "Resposta: responder a minha mensagem conta como menção");
+    resp.reply_to_id = 11; resp.reply_author = "Joan"; resp.author_account_id = 99;
+    RCHECK(!ReplyIsToSelf(canal, resp, 77, 5, "Gabriel"), "Resposta: resposta à mensagem de outro não avisa");
+    ChatMessage eu_mesmo;
+    eu_mesmo.author_account_id = 77; eu_mesmo.reply_to_id = 10; eu_mesmo.reply_author = "Gabriel";
+    RCHECK(!ReplyIsToSelf(canal, eu_mesmo, 77, 5, "Gabriel"), "Resposta: responder a mim mesmo não avisa");
+    ChatMessage antiga;
+    antiga.author_account_id = 88; antiga.reply_to_id = 3; antiga.reply_author = "Gabriel";
+    RCHECK(ReplyIsToSelf(canal, antiga, 77, 5, "Gabriel") && !ReplyIsToSelf(canal, antiga, 77, 5, "Outro"),
+           "Resposta: mensagem antiga fora da memória vale pelo nome citado");
+    ChatMessage comum;
+    comum.author_account_id = 88;
+    RCHECK(!ReplyIsToSelf(canal, comum, 77, 5, "Gabriel"), "Resposta: mensagem comum não é resposta");
+    // Mesmo nome que o meu, mas a mensagem carregada é de outra conta: vale a conta, não o nome
+    ChatMessage xara;
+    xara.id = 12; xara.author_account_id = 55; xara.author_name = "Gabriel";
+    canal.push_back(xara);
+    ChatMessage r2;
+    r2.author_account_id = 88; r2.reply_to_id = 12; r2.reply_author = "Gabriel";
+    RCHECK(!ReplyIsToSelf(canal, r2, 77, 5, "Gabriel"), "Resposta: xará com outra conta não dispara para mim");
+}
+
+void RunRev3Recursos() {
+    TestReplyIsMention();
+}
+
 int RunRecursosTests() {
     std::printf("\n=== Recursos extras: menções, enquete, spoiler, jogo, CS2, notificações e preferências ===\n");
     g_rec_failures = 0;
@@ -1533,5 +1574,6 @@ int RunRecursosTests() {
     TestSlashAndNotify();
     TestExtrasConfig();
     TestEmojiAtlasGrowth();
+    RunRev3Recursos();
     return g_rec_failures;
 }
