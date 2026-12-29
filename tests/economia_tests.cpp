@@ -1,0 +1,288 @@
+// Economia do plano grátis: quantos pedidos o app faz ao Supabase num dia de uso, antes e depois dos cortes.
+// Roda sozinho com --economia-only e junto com a suíte toda. Nenhum pedido sai para a internet: um Supabase de
+// mentira responde com corpos do tamanho dos de verdade e conta tudo o que chega.
+//
+// O relógio é de mentira: 10 pessoas usam o app por 4 h, passo de 1 s. As decisões de quando pedir saem das
+// mesmas funções que a thread da nuvem usa (client/cloud_poll_policy.hpp) e os pedidos são montados pelas
+// funções de verdade (common/supabase_client.cpp). A regra "antes" é a da 1.9.1, escrita aqui à mão.
+
+#include "client/cloud_poll_policy.hpp"
+#include "common/protocol.hpp"
+#include "common/supabase_client.hpp"
+#include "common/types.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+using namespace velox;
+
+namespace {
+
+int g_eco_failures = 0;
+
+#define ECHECK(cond, msg)                                         \
+    do {                                                          \
+        if (cond) {                                               \
+            std::printf("  [PASS] %s\n", msg);                    \
+        } else {                                                  \
+            std::printf("  [FAIL] %s (%s:%d)\n", msg, __FILE__, __LINE__); \
+            ++g_eco_failures;                                     \
+        }                                                         \
+    } while (0)
+
+constexpr int kPessoas = 10;
+constexpr uint32_t kHorasDeUso = 4;
+// Cabeçalho de uma resposta do Supabase (Cloudflare + PostgREST), medido em respostas de verdade em 15/12
+constexpr size_t kCabecalhoResposta = 700;
+
+std::string UuidDe(int i) {
+    char b[40];
+    std::snprintf(b, sizeof(b), "00000000-0000-4000-8000-0000000000%02d", i);
+    return b;
+}
+
+int PessoaDoUuid(const std::string& texto, size_t pos) {
+    if (pos + 36 > texto.size()) return -1;
+    return std::atoi(texto.substr(pos + 34, 2).c_str());
+}
+
+// Cada pessoa usa o app 4 h seguidas, uma começando 12 min depois da outra (o uso real é das 22h às 4h)
+constexpr uint32_t kInicioEscalonadoSeg = 720;
+constexpr uint32_t kNoiteSeg = kHorasDeUso * 3600u + (kPessoas - 1) * kInicioEscalonadoSeg;
+bool UsandoOApp(int i, uint32_t seg) {
+    const uint32_t ini = static_cast<uint32_t>(i) * kInicioEscalonadoSeg;
+    return seg >= ini && seg < ini + kHorasDeUso * 3600u;
+}
+// O servidor reinicia uma vez no meio da noite (atualização) e fica 2 min fora: todos caem juntos
+bool ServidorNoAr(uint32_t seg) { return !(seg >= 7200u && seg < 7320u); }
+
+struct Contagem {
+    std::map<std::string, uint32_t> pedidos;
+    std::map<std::string, uint64_t> bytes;
+    void Soma(const std::string& tipo, size_t corpo) {
+        ++pedidos[tipo];
+        bytes[tipo] += corpo + kCabecalhoResposta;
+    }
+    uint32_t TotalPedidos() const {
+        uint32_t n = 0;
+        for (const auto& [k, v] : pedidos) n += v;
+        return n;
+    }
+    uint64_t TotalBytes() const {
+        uint64_t n = 0;
+        for (const auto& [k, v] : bytes) n += v;
+        return n;
+    }
+};
+
+// O Supabase de mentira. Responde como o de verdade para quem está pedindo agora (g_quem)
+struct NuvemDeMentira {
+    Contagem* conta = nullptr;
+    int quem = 0;
+    uint32_t agora_seg = 0;
+
+    std::string LinhaPerfil(int i) const {
+        char b[600];
+        std::snprintf(b, sizeof(b),
+                      R"({"id":"%s","handle":"jogador%02d","display_name":"Jogador %02d","accent_color":5793266,)"
+                      R"("banner_color":5793266,"custom_status":"jogando","bio":"bio de exemplo com umas palavras a mais para ter o tamanho comum",)"
+                      R"("avatar_hash":"4f308056a96d5e5df9824f308056a96d5e5df9824f308056a96d5e5df982aaaa","banner_hash":"",)"
+                      R"("is_app_owner":false,"last_seen_at":"2026-12-29T01:23:45.123456+00:00"})",
+                      UuidDe(i).c_str(), i, i);
+        return b;
+    }
+
+    SupabaseMockReply Responde(const std::string& metodo, const std::string& p, const std::string&) {
+        SupabaseMockReply r;
+        r.status = 200;
+        if (p.find("/auth/v1/token") != std::string::npos) {
+            // Sessão nova: o JWT, o refresh e o objeto do usuário
+            r.body = R"({"access_token":")" + std::string(1000, 'a') + R"(","token_type":"bearer","expires_in":3600,)"
+                     R"("expires_at":1767000000,"refresh_token":"abcdefghijkl","user":{"id":")" + UuidDe(quem) +
+                     R"(","aud":"authenticated","role":"authenticated","email":"x@y.com","email_confirmed_at":"2026-12-01T00:00:00Z",)" +
+                     std::string(650, ' ') + "}}";
+            conta->Soma("renovar login", r.body.size());
+        } else if (metodo == "PATCH" && p.find("/profiles") != std::string::npos) {
+            r.status = 204;
+            conta->Soma("sinal de presença", 0);
+        } else if (p.find("/friendships") != std::string::npos) {
+            r.body = "[";
+            for (int j = 0; j < kPessoas; ++j) {
+                if (j == quem) continue;
+                if (r.body.size() > 1) r.body += ",";
+                r.body += R"({"requester_id":")" + UuidDe(std::min(j, quem)) + R"(","addressee_id":")" +
+                          UuidDe(std::max(j, quem)) + R"(","status":"accepted"})";
+            }
+            r.body += "]";
+            conta->Soma("amizades", r.body.size());
+        } else if (p.find("last_seen_at=gte") != std::string::npos) {
+            r.body = "[";
+            for (size_t pos = p.find("00000000-0000"); pos != std::string::npos; pos = p.find("00000000-0000", pos + 36)) {
+                const int j = PessoaDoUuid(p, pos);
+                if (j >= 0 && UsandoOApp(j, agora_seg)) { // quem usa o app manda o sinal (antes) ou está no servidor
+                    if (r.body.size() > 1) r.body += ",";
+                    r.body += R"({"id":")" + UuidDe(j) + R"("})";
+                }
+            }
+            r.body += "]";
+            conta->Soma("quem está online", r.body.size());
+        } else if (p.find("/profiles?id=in.") != std::string::npos) {
+            r.body = "[";
+            for (size_t pos = p.find("00000000-0000"); pos != std::string::npos; pos = p.find("00000000-0000", pos + 36)) {
+                const int j = PessoaDoUuid(p, pos);
+                if (j < 0) continue;
+                if (r.body.size() > 1) r.body += ",";
+                r.body += LinhaPerfil(j);
+            }
+            r.body += "]";
+            conta->Soma("perfis dos amigos", r.body.size());
+        } else if (p.find("/profiles?id=eq.") != std::string::npos) {
+            r.body = "[" + LinhaPerfil(quem) + "]";
+            conta->Soma("perfil próprio", r.body.size());
+        } else {
+            r.body = "[]";
+            conta->Soma("outros", r.body.size());
+        }
+        return r;
+    }
+};
+
+NuvemDeMentira g_nuvem;
+
+enum class Regra { Antes, Depois };
+
+// Como a pessoa usa o app num ciclo de 30 min: 15 min com a janela aberta lendo o chat ou na call, 3 min na aba
+// Amigos e 12 min minimizado na bandeja (jogando). Cada pessoa começa num ponto diferente do ciclo.
+struct Momento {
+    bool janela = true;
+    bool aba_amigos = false;
+    bool no_servidor = true;
+};
+
+Momento MomentoDe(int pessoa, uint32_t seg) {
+    Momento m;
+    const uint32_t c = (seg + static_cast<uint32_t>(pessoa) * 170u) % 1800u;
+    m.janela = c < 1080u;
+    m.aba_amigos = c >= 900u && c < 1080u;
+    m.no_servidor = ServidorNoAr(seg);
+    return m;
+}
+
+struct Pessoa {
+    int i = 0;
+    std::string tok = "tok", uuid;
+    SupabaseFriendsCache cache;
+    uint32_t cache_virtual_ms = 0; // quando (no relógio de mentira) os perfis guardados foram baixados
+    uint32_t prox_sinal_ms = 0;
+    uint32_t ultima_consulta_ms = 0;
+    bool consultou = false;
+    uint32_t prox_renovacao_ms = 0;
+    bool aberto = false;
+};
+
+Contagem SimulaDia(Regra regra) {
+    Contagem conta;
+    g_nuvem.conta = &conta;
+    SetSupabaseMockForTests([](const std::string& m, const std::string& p, const std::string& b) {
+        return g_nuvem.Responde(m, p, b);
+    });
+    AuthServerConfig cfg;
+    std::vector<Pessoa> gente(kPessoas);
+    for (int i = 0; i < kPessoas; ++i) {
+        gente[i].i = i;
+        gente[i].uuid = UuidDe(i);
+    }
+    for (uint32_t seg = 0; seg < kNoiteSeg; ++seg) {
+        const uint32_t t = seg * 1000u;
+        g_nuvem.agora_seg = seg;
+        for (auto& p : gente) {
+            g_nuvem.quem = p.i;
+            if (!UsandoOApp(p.i, seg)) {
+                p.aberto = false;
+                continue;
+            }
+            if (!p.aberto) {
+                // Abrir o app: renova a sessão e baixa o próprio perfil (igual nas duas regras)
+                p.aberto = true;
+                SupabaseRefreshSession(cfg, "r", true);
+                p.prox_renovacao_ms = t + 2700u * 1000u;
+                p.prox_sinal_ms = t;
+                p.consultou = false;
+            }
+            const Momento m = MomentoDe(p.i, seg);
+            // Renovação do login a cada 45 min
+            if (t >= p.prox_renovacao_ms) {
+                SupabaseRefreshSession(cfg, "r", false);
+                p.prox_renovacao_ms = t + 2700u * 1000u;
+            }
+            // Sinal "estou online"
+            if (t >= p.prox_sinal_ms) {
+                SupabaseSendPresenceHeartbeat(cfg, p.tok, p.uuid);
+                p.prox_sinal_ms = t + (regra == Regra::Antes ? 70000u : PresenceHeartbeatDelayMs(true));
+            }
+            // Amigos
+            const uint32_t intervalo = regra == Regra::Antes ? (!m.janela ? 180000u : (m.aba_amigos ? 20000u : 60000u))
+                                                              : FriendsPollIntervalMs(m.janela, m.aba_amigos);
+            if (!p.consultou || t - p.ultima_consulta_ms >= intervalo) {
+                // Os perfis guardados envelhecem no relógio de mentira
+                if (p.cache.valid) p.cache.fetched_ms = NowSteadyMs() - (t - p.cache_virtual_ms);
+                const uint32_t perfis_antes = conta.pedidos["perfis dos amigos"];
+                SupabaseFetchFriends(cfg, p.tok, p.uuid, &p.cache);
+                if (conta.pedidos["perfis dos amigos"] != perfis_antes) p.cache_virtual_ms = t;
+                p.ultima_consulta_ms = t;
+                p.consultou = true;
+            }
+        }
+    }
+    SetSupabaseMockForTests({});
+    g_nuvem.conta = nullptr;
+    return conta;
+}
+
+std::string Kb(uint64_t b) {
+    char s[32];
+    if (b >= 1024u * 1024u) std::snprintf(s, sizeof(s), "%.1f MB", b / (1024.0 * 1024.0));
+    else std::snprintf(s, sizeof(s), "%.0f KB", b / 1024.0);
+    return s;
+}
+
+void ImprimeTabela(const Contagem& antes, const Contagem& depois) {
+    std::set<std::string> tipos;
+    for (const auto& [k, v] : antes.pedidos) tipos.insert(k);
+    for (const auto& [k, v] : depois.pedidos) tipos.insert(k);
+    std::printf("\n  Dia de uso: %d pessoas, %u h cada, começando uma 12 min depois da outra\n", kPessoas, kHorasDeUso);
+    std::printf("  | Tipo | Pedidos antes | Pedidos depois | Saída antes | Saída depois |\n");
+    std::printf("  |---|---|---|---|---|\n");
+    for (const auto& k : tipos) {
+        const auto pa = antes.pedidos.count(k) ? antes.pedidos.at(k) : 0u;
+        const auto pd = depois.pedidos.count(k) ? depois.pedidos.at(k) : 0u;
+        const auto ba = antes.bytes.count(k) ? antes.bytes.at(k) : 0u;
+        const auto bd = depois.bytes.count(k) ? depois.bytes.at(k) : 0u;
+        std::printf("  | %s | %u | %u | %s | %s |\n", k.c_str(), pa, pd, Kb(ba).c_str(), Kb(bd).c_str());
+    }
+    std::printf("  | **Total** | **%u** | **%u** | **%s** | **%s** |\n\n", antes.TotalPedidos(), depois.TotalPedidos(),
+                Kb(antes.TotalBytes()).c_str(), Kb(depois.TotalBytes()).c_str());
+}
+
+void TestDiaSimulado() {
+    const Contagem antes = SimulaDia(Regra::Antes);
+    const Contagem depois = SimulaDia(Regra::Depois);
+    ImprimeTabela(antes, depois);
+    ECHECK(antes.TotalPedidos() > 0 && depois.TotalPedidos() <= antes.TotalPedidos(),
+           "Economia: o app novo não faz mais pedidos ao Supabase que o da 1.9.1 num dia de uso");
+    ECHECK(depois.TotalBytes() <= antes.TotalBytes(), "Economia: nem baixa mais dados do Supabase");
+}
+
+} // namespace
+
+int RunEconomiaTests() {
+    std::printf("\n=== Economia do plano grátis: pedidos ao Supabase num dia simulado ===\n");
+    g_eco_failures = 0;
+    TestDiaSimulado();
+    return g_eco_failures;
+}

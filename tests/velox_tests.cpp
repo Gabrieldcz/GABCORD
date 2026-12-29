@@ -7679,6 +7679,7 @@ int RunFilhoTests();     // tests/filho_tests.cpp
 int RunLoginNoNavegador(); // tests/nucleo_tests.cpp
 int RunUiVitrine(int argc, char** argv); // tests/ui_vitrine.cpp
 int RunLevezaTests();   // tests/leveza_tests.cpp
+int RunEconomiaTests(); // tests/economia_tests.cpp
 int RunRedeArgs(int argc, char** argv);  // tests/rede_tests.cpp (-1 = argumento não é dele)
 // Revisão do app (rev-app): jitter buffer, drenagem, FEC do Opus e o resto das correções do cliente
 void TestAppRevisionFixes() {
@@ -8228,6 +8229,11 @@ int main(int argc, char** argv) {
         return f == 0 ? 0 : 1;
     }
 
+    if (argc >= 2 && std::string(argv[1]) == "--economia-only") {
+        const int f = RunEconomiaTests();
+        std::printf("\n%s (%d falha(s))\n", f == 0 ? "ECONOMIA OK" : "ECONOMIA COM FALHAS", f);
+        return f == 0 ? 0 : 1;
+    }
     if (argc >= 2 && std::string(argv[1]) == "--leveza-only") {
         const int f = RunLevezaTests();
         std::printf("%d FALHA(S)\n", f);
@@ -8405,6 +8411,7 @@ int main(int argc, char** argv) {
     g_failures += RunInterfaceTests();
     g_failures += RunFilhoTests();
     g_failures += RunLevezaTests();
+    g_failures += RunEconomiaTests();
     TestRecursosServidor();
     TestAppRevisionFixes();
 

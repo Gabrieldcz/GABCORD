@@ -300,6 +300,7 @@ add_executable(gabcord_tests
     tests/rede_tests.cpp
     tests/ui_vitrine.cpp
     tests/leveza_tests.cpp
+    tests/economia_tests.cpp
     src/client/app_ui.cpp
     src/client/app_ui_soundboard.cpp
     src/client/app_ui_extras.cpp
