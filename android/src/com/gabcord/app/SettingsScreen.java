@@ -31,7 +31,7 @@ public final class SettingsScreen extends Screen {
             levelBar.setBackgroundColor(v != null && v.selfSpeaking() ? Ui.GREEN : Ui.FAINT);
             levelBar.requestLayout();
         }
-        hub.main.postDelayed(meter, 80);
+        hub.main.postDelayed(meter, v != null ? 80 : 1000); // sem call a barra fica parada: confere 1 vez por segundo
     }
 
     public SettingsScreen(MainActivity a) { super(a); }
@@ -169,6 +169,7 @@ public final class SettingsScreen extends Screen {
     @Override
     public void onShow() {
         refresh();
+        hub.main.removeCallbacks(meter);
         hub.main.post(meter);
     }
 

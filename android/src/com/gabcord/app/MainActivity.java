@@ -94,16 +94,34 @@ public final class MainActivity extends Activity implements Hub.View {
         i.setAction(null);
     }
 
+    /** A tela do topo foi pausada no onStop (some do ar: sem relógios de interface rodando no fundo). */
+    private boolean topPaused, stopped;
+
     @Override
     protected void onStart() {
         super.onStart();
+        stopped = false;
         hub.onForeground();
+        Screen t = top();
+        if (topPaused && t != null) {
+            topPaused = false;
+            t.onShow();
+        }
     }
 
     @Override
     protected void onStop() {
         super.onStop();
-        if (!isChangingConfigurations()) hub.onBackground();
+        if (isChangingConfigurations()) return;
+        stopped = true;
+        // Sem isto, a tela da call redesenhava a cada 150 ms e o início a cada 2 s com o app no fundo (a call segura a
+        // CPU acordada): bateria gasta à toa com a tela apagada
+        Screen t = top();
+        if (t != null && !topPaused) {
+            topPaused = true;
+            t.onHide();
+        }
+        hub.onBackground();
     }
 
     @Override
@@ -138,7 +156,8 @@ public final class MainActivity extends Activity implements Hub.View {
             }
         }
         hub.addView(s);
-        s.onShow();
+        if (stopped) topPaused = true; // abriu com o app no fundo (ex.: pela notificação): mostra ao voltar
+        else s.onShow();
     }
 
     public void pop() {
@@ -156,7 +175,8 @@ public final class MainActivity extends Activity implements Hub.View {
         v.animate().translationX(getResources().getDisplayMetrics().widthPixels * 0.25f).alpha(0f).setDuration(150)
                 .withEndAction(() -> stackHost.removeView(v)).start();
         hub.addView(under);
-        under.onShow();
+        if (stopped) topPaused = true;
+        else under.onShow();
     }
 
     public void resetTo(Screen s) {

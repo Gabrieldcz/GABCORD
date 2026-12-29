@@ -127,6 +127,7 @@ public final class CallScreen extends Screen {
         GabcordClient c = hub.client;
         if (c != null) c.cameraView(true);
         refresh();
+        hub.main.removeCallbacks(ticker);
         hub.main.post(ticker);
     }
 

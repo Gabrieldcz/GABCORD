@@ -92,6 +92,47 @@ public final class Hub implements GabcordClient.Listener, GabcordClient.TokenSou
         speaker = prefs.getBoolean("speaker", true);
         mediaDir = new File(c.getCacheDir(), "midia");
         mediaDir.mkdirs();
+        watchNetwork();
+    }
+
+    // =====================================================================================
+    // Rede do celular: trocou de Wi-Fi para 4G (ou a rede voltou) -> reconecta na hora
+    // =====================================================================================
+    private android.net.Network currentNet;
+
+    /**
+     * Sem isto, ao trocar de rede o app ficava preso no socket velho até o keepalive desistir (26 s a 1 min) e ainda
+     * esperava a vez da próxima tentativa. Avisos do sistema, sem consulta periódica (não gasta bateria).
+     */
+    private void watchNetwork() {
+        try {
+            android.net.ConnectivityManager cm = ctx.getSystemService(android.net.ConnectivityManager.class);
+            if (cm == null) return;
+            cm.registerDefaultNetworkCallback(new android.net.ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(android.net.Network n) {
+                    main.post(() -> {
+                        android.net.Network prev = currentNet;
+                        currentNet = n;
+                        GabcordClient c = client;
+                        if (c == null || !c.isRunning()) return;
+                        // rede diferente: o socket velho morreu com a rede antiga. Mesma rede de volta: só se não está conectado
+                        if ((prev != null && !prev.equals(n)) || c.connection() != GabcordClient.Conn.CONNECTED) {
+                            c.kick();
+                        }
+                    });
+                }
+
+                @Override
+                public void onLost(android.net.Network n) {
+                    main.post(() -> {
+                        if (n.equals(currentNet)) currentNet = null;
+                    });
+                }
+            });
+        } catch (RuntimeException e) {
+            // aparelho sem o serviço: continua com o keepalive
+        }
     }
 
     public void addView(View v) { if (!views.contains(v)) views.add(v); }
