@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <random>
 
 namespace velox {
 
@@ -241,7 +242,8 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
         return;
     }
 
-    if (cmd.cmd == BotCmd::Play) {
+    if (cmd.cmd == BotCmd::Play || cmd.cmd == BotCmd::PlayNext) {
+        const bool to_front = cmd.cmd == BotCmd::PlayNext;
         if (!in_voice) {
             reply("Entre num canal de voz deste grupo primeiro, pra eu saber onde tocar.");
             return;
@@ -282,10 +284,12 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
                 return;
             }
             bot->text_channel_id = cid;
-            bot->queue.push_back(tr);
-            const size_t pos = bot->queue.size();
+            if (to_front) bot->queue.push_front(tr);
+            else bot->queue.push_back(tr);
+            const size_t pos = to_front ? 1 : bot->queue.size();
             if (bot->has_current) {
-                reply("Adicionado à fila (#" + std::to_string(pos) + "): " + tr.label);
+                reply(to_front ? "Furou a fila: toca logo depois da atual (#1): " + tr.label
+                               : "Adicionado à fila (#" + std::to_string(pos) + "): " + tr.label);
             }
             bot->cv.notify_all();
             return;
@@ -367,6 +371,15 @@ void VeloxServer::HandleMusicBotCommandLocked(const std::shared_ptr<ClientSessio
                 const auto it = bot->queue.begin() + (cmd.index - 1);
                 answer = "Tirei da fila: " + it->label;
                 bot->queue.erase(it);
+            }
+            break;
+        case BotCmd::Shuffle:
+            if (bot->queue.size() < 2) {
+                answer = bot->queue.empty() ? std::string("A fila está vazia.") : std::string("Só tem uma música na fila.");
+            } else {
+                std::shuffle(bot->queue.begin(), bot->queue.end(), std::mt19937(std::random_device{}()));
+                answer = "Fila embaralhada (" + std::to_string(bot->queue.size()) + " músicas). A próxima agora é: " +
+                         bot->queue.front().label;
             }
             break;
         case BotCmd::Clear:

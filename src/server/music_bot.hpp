@@ -29,7 +29,9 @@ enum class BotCmd : uint8_t {
     NowPlaying,
     Remove,
     Clear,
-    Repeat
+    Repeat,
+    PlayNext, // /furar <música>: entra logo depois da atual
+    Shuffle   // /embaralhar: mistura a fila
 };
 
 struct ParsedBotCommand {

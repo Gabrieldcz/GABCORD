@@ -481,7 +481,8 @@ void AppUI::UpdateComposerSuggestions(const ClientSnapshot& snap, const GuildInf
         }
         composer_sug_enter_ = true;
     } else {
-        for (const auto& c : FilterSlashCommands(text)) composer_sugs_.push_back({c.name, c.usage, c.desc, true});
+        for (const auto& c : FilterSlashCommands(text, core_->ServerFeatures()))
+            composer_sugs_.push_back({c.name, c.usage, c.desc, true});
         query = text;
         at = 0;
         composer_sug_enter_ = text.size() > 1;

@@ -99,11 +99,16 @@ ParsedBotCommand ParseBotCommand(const std::string& content) {
     else if (name == "remover" || name == "remove" || name == "tirar") out.cmd = BotCmd::Remove;
     else if (name == "limpar" || name == "clear") out.cmd = BotCmd::Clear;
     else if (name == "repetir" || name == "loop") out.cmd = BotCmd::Repeat;
+    else if (name == "furar" || name == "playnext" || name == "pn") out.cmd = BotCmd::PlayNext;
+    else if (name == "embaralhar" || name == "misturar" || name == "shuffle") out.cmd = BotCmd::Shuffle;
     else if (name == "ajuda" || name == "help" || name == "comandos") out.cmd = BotCmd::Help;
     else return ParsedBotCommand{}; // "/qualquercoisa" é só uma mensagem normal
 
     if (out.cmd == BotCmd::Play && out.arg.empty()) {
         out.error = "Use /play <link do YouTube ou nome da música>.";
+    }
+    if (out.cmd == BotCmd::PlayNext && out.arg.empty()) {
+        out.error = "Use /furar <link do YouTube ou nome da música> (entra logo depois da atual).";
     }
     if (out.cmd == BotCmd::Remove) {
         const bool digits = !out.arg.empty() && out.arg.size() <= 3 &&
@@ -195,7 +200,8 @@ std::string MusicBotHelpText() {
            "/volume <0-200> - volume do bot para todos   /fila - mostra a fila\n"
            "/tocando - que música é essa e em que ponto está\n"
            "/remover <número> - tira uma música da fila   /limpar - esvazia a fila\n"
-           "/repetir - liga ou desliga repetir a música atual";
+           "/repetir - liga ou desliga repetir a música atual\n"
+           "/furar <música> - entra logo depois da atual   /embaralhar - mistura a fila";
 }
 
 std::string FriendlyYtDlpError(const std::string& err) {

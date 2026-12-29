@@ -5516,6 +5516,31 @@ void TestMusicBotServer() {
     say(a, "/limpar");
     CHECK(a.WaitBotChat("Fila limpa (2", 3000) && server.ActiveMusicBotCount() == 1, "Bot: /limpar esvazia a fila e a atual segue");
 
+    // /furar entra na frente da fila; /embaralhar mistura (a atual continua tocando)
+    say(a, "/embaralhar");
+    CHECK(a.WaitBotChat("A fila está vazia", 3000), "Bot: /embaralhar com a fila vazia explica");
+    say(a, "/play musica A");
+    say(a, "/play musica B");
+    CHECK(a.WaitBotChat("Adicionado à fila (#2): musica B", 3000), "Bot: duas músicas na fila de novo");
+    say(a, "/furar musica urgente");
+    CHECK(a.WaitBotChat("Furou a fila", 3000), "Bot: /furar confirma no chat");
+    std::string fila_txt;
+    say(a, "/fila");
+    CHECK(a.WaitBotChat("Na fila:", 3000, &fila_txt) && fila_txt.find("1. musica urgente") != std::string::npos &&
+              fila_txt.find("2. musica A") != std::string::npos,
+          "Bot: /furar põe a música logo depois da atual");
+    say(c, "/embaralhar");
+    CHECK(c.WaitBotChat("canal de voz do bot", 3000), "Bot: quem está fora da call do bot não embaralha");
+    say(a, "/embaralhar");
+    std::string emb;
+    CHECK(a.WaitBotChat("Fila embaralhada (3 músicas)", 3000, &emb) && server.ActiveMusicBotCount() == 1,
+          "Bot: /embaralhar mistura as 3 e a atual continua");
+    say(a, "/limpar");
+    CHECK(a.WaitBotChat("Fila limpa (3", 3000), "Bot: /limpar depois do /embaralhar");
+    CHECK(a.welcome.contains("recursos") && a.welcome["recursos"].is_array() &&
+              a.welcome["recursos"].dump().find(kServerFeatureGabbot2) != std::string::npos,
+          "Bot: o servidor anuncia /furar e /embaralhar no welcome (o app 1.9 ignora o campo)");
+
     a.DropBacklog();
     say(a, "/parar");
     CHECK(a.WaitBotChat("Parei a música", 3000), "Bot: /parar confirmado no chat");

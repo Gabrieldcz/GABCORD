@@ -5047,6 +5047,17 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         uint32_t pid = msg.value("peer_id", 0u);
         uint32_t tok = msg.value("udp_token", 0u);
         {
+            // Recursos novos do servidor (o 1.9.1 não manda o campo: fica vazio e o app esconde o que ele não entende)
+            std::vector<std::string> feats;
+            if (msg.contains("recursos") && msg["recursos"].is_array()) {
+                for (const auto& f : msg["recursos"]) {
+                    if (f.is_string() && feats.size() < 32) feats.push_back(f.get<std::string>().substr(0, 32));
+                }
+            }
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            server_features_ = std::move(feats);
+        }
+        {
             auto cipher = UdpCipher::FromHex(msg.value("udp_key", std::string{}));
             std::lock_guard<std::mutex> clk(udp_cipher_mtx_);
             udp_cipher_ = std::move(cipher);
@@ -7176,6 +7187,16 @@ bool ClientCore::ConsumeHasUnread(uint64_t channel_id) {
         return true;
     }
     return false;
+}
+
+std::vector<std::string> ClientCore::ServerFeatures() const {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    return server_features_;
+}
+
+bool ClientCore::ServerHasFeature(const char* name) const {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    return name && std::find(server_features_.begin(), server_features_.end(), name) != server_features_.end();
 }
 
 bool ClientCore::HasUnread(uint64_t channel_id) const {

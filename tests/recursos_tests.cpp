@@ -1176,7 +1176,7 @@ void TestCs2Gsi() {
 }
 
 void TestSlashAndNotify() {
-    auto all = FilterSlashCommands("/");
+    auto all = FilterSlashCommands("/", {kServerFeatureGabbot2});
     auto pl = FilterSlashCommands("/pa");
     RCHECK(all.size() == SlashCommands().size() && pl.size() == 2, "Comandos: / lista tudo e /pa filtra (pause, parar)");
     RCHECK(FilterSlashCommands("/play musica").empty() && FilterSlashCommands("oi").empty(),
@@ -1540,9 +1540,22 @@ void TestSlashBotCommands() {
     for (const auto& c : SlashCommands()) {
         const std::string n = c.name;
         if (n == "/enquete") continue;
-        RCHECK(ParseBotCommand(n == "/play" ? n + " x" : n).cmd != BotCmd::None,
+        RCHECK(ParseBotCommand(n == "/play" || n == "/furar" ? n + " x" : n).cmd != BotCmd::None,
                (std::string("Comandos: ") + n + " sugerido é um comando de verdade do GABBOT").c_str());
     }
+    // /furar e /embaralhar só aparecem quando o servidor anuncia que entende (o da VM 1.9.1 não entende)
+    RCHECK(FilterSlashCommands("/fu").empty() && FilterSlashCommands("/emb").empty(),
+           "Comandos: servidor antigo não sugere /furar nem /embaralhar");
+    const auto fu = FilterSlashCommands("/fu", {kServerFeatureGabbot2});
+    const auto em = FilterSlashCommands("/emb", {"outro", kServerFeatureGabbot2});
+    RCHECK(fu.size() == 1 && std::string(fu[0].name) == "/furar" && em.size() == 1,
+           "Comandos: servidor novo sugere /furar e /embaralhar");
+    const auto pf = ParseBotCommand("/furar lofi");
+    RCHECK(pf.cmd == BotCmd::PlayNext && pf.arg == "lofi" && pf.error.empty() && !ParseBotCommand("/furar").error.empty() &&
+               ParseBotCommand("/embaralhar").cmd == BotCmd::Shuffle && ParseBotCommand("/shuffle").cmd == BotCmd::Shuffle,
+           "Bot: /furar <música> e /embaralhar reconhecidos (sem música o /furar explica)");
+    RCHECK(MusicBotHelpText().find("/furar") != std::string::npos && MusicBotHelpText().find("/embaralhar") != std::string::npos,
+           "Bot: /ajuda lista /furar e /embaralhar");
 }
 
 void RunRev3Recursos() {

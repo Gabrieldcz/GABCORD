@@ -833,17 +833,20 @@ const std::vector<SlashCommandInfo>& SlashCommands() {
         {"/repetir", "/repetir", "Repete a música atual até desligar"},
         {"/remover", "/remover <posição na fila>", "Tira uma música da fila"},
         {"/limpar", "/limpar", "Esvazia a fila (a atual continua)"},
+        {"/furar", "/furar <música ou link>", "Toca logo depois da atual, na frente da fila", kServerFeatureGabbot2},
+        {"/embaralhar", "/embaralhar", "Mistura a ordem da fila", kServerFeatureGabbot2},
         {"/ajuda", "/ajuda", "Lista os comandos do GABBOT"},
         {"/enquete", "/enquete Pergunta | opção 1 | opção 2", "Cria uma enquete com votos por clique"},
     };
     return kCmds;
 }
 
-std::vector<SlashCommandInfo> FilterSlashCommands(const std::string& typed) {
+std::vector<SlashCommandInfo> FilterSlashCommands(const std::string& typed, const std::vector<std::string>& server_features) {
     std::vector<SlashCommandInfo> out;
     if (typed.empty() || typed[0] != '/' || typed.find(' ') != std::string::npos || typed.size() > 16) return out;
     const std::string low = LowerAscii(typed);
     for (const auto& c : SlashCommands()) {
+        if (c.needs && std::find(server_features.begin(), server_features.end(), c.needs) == server_features.end()) continue;
         if (std::string(c.name).compare(0, low.size(), low) == 0) out.push_back(c);
     }
     return out;

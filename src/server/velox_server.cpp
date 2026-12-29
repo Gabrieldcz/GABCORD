@@ -843,7 +843,8 @@ void VeloxServer::CompleteAuthenticatedLoginLocked(const std::shared_ptr<ClientS
         {"server_name", server_name_},
         {"account", ap},
         {"guilds", VisibleGuildsForLocked(*session)},
-        {"peers", SnapshotPeersLocked()}
+        {"peers", SnapshotPeersLocked()},
+        {"recursos", nlohmann::json::array({kServerFeatureGabbot2})}
     });
     SendUpdateOfferLocked(session);
 
@@ -3890,7 +3891,8 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
         {"udp_port", udp_port_},
         {"server_name", server_name_},
         {"guilds", VisibleGuildsForLocked(*session)},
-        {"peers", SnapshotPeersLocked()}
+        {"peers", SnapshotPeersLocked()},
+        {"recursos", nlohmann::json::array({kServerFeatureGabbot2})}
     };
     SendToClient(session, welcome);
     SendUpdateOfferLocked(session);
