@@ -154,26 +154,88 @@ public final class Supabase {
         return null;
     }
 
-    // ---- Google (PKCE), com o mesmo retorno do PC: http://127.0.0.1:47891/callback
+    // ---- Google (PKCE). A volta é direto para o app (gabcord://login-callback): sem servidor HTTP no celular e sem
+    // depender de o Android manter o app vivo enquanto o navegador está aberto. Precisa estar na lista de Redirect
+    // URLs do Supabase (Authentication > URL Configuration)
+    public static final String MOBILE_REDIRECT = "gabcord://login-callback";
+    /** Quanto tempo um login começado vale (o código do Supabase também vence em poucos minutos). */
+    public static final long PKCE_MAX_AGE_MS = 10 * 60 * 1000L;
+
     public static final class Pkce {
         public final String verifier, challenge;
+
+        /** Verificador novo: 48 bytes aleatórios em base64url (64 caracteres, dentro dos 43 a 128 da RFC 7636). */
         public Pkce() {
+            this(randomVerifier());
+        }
+
+        /** Refaz o par a partir do verificador guardado (o app pode ter sido fechado enquanto o navegador estava aberto). */
+        public Pkce(String verifier) {
+            this.verifier = verifier;
+            this.challenge = challengeOf(verifier);
+        }
+
+        private static String randomVerifier() {
             byte[] r = new byte[48];
             new SecureRandom().nextBytes(r);
-            verifier = b64url(r);
-            String ch;
-            try {
-                ch = b64url(MessageDigest.getInstance("SHA-256").digest(Bytes.utf8(verifier)));
-            } catch (Exception e) {
-                throw new RuntimeException(e);
-            }
-            challenge = ch;
+            return b64url(r);
+        }
+    }
+
+    /** code_challenge = base64url(SHA-256(verificador)), sem '=' (método S256 da RFC 7636). */
+    public static String challengeOf(String verifier) {
+        try {
+            return b64url(MessageDigest.getInstance("SHA-256").digest(Bytes.utf8(verifier)));
+        } catch (Exception e) {
+            throw new RuntimeException(e);
         }
     }
 
     public static String googleUrl(Pkce p, String redirect) throws IOException {
         return URL_BASE + "/auth/v1/authorize?provider=google&redirect_to=" + URLEncoder.encode(redirect, "UTF-8")
                 + "&code_challenge=" + p.challenge + "&code_challenge_method=s256&prompt=select_account";
+    }
+
+    /** O que voltou do navegador em gabcord://login-callback. */
+    public static final class Callback {
+        public String code = "", error = "";
+    }
+
+    /**
+     * Lê a volta do login. Devolve null se o endereço não é a volta do login (outro link do app). O Supabase manda
+     * ?code=... no sucesso e ?error=...&error_description=... (às vezes no #) quando a pessoa cancela ou dá erro.
+     */
+    public static Callback parseCallback(String uri) {
+        if (uri == null || !uri.startsWith(MOBILE_REDIRECT)) return null;
+        String rest = uri.substring(MOBILE_REDIRECT.length());
+        if (!rest.isEmpty() && rest.charAt(0) != '?' && rest.charAt(0) != '#' && rest.charAt(0) != '/') return null;
+        Callback cb = new Callback();
+        for (String part : rest.split("[?#&]")) {
+            int e = part.indexOf('=');
+            if (e <= 0) continue;
+            String k = part.substring(0, e), v;
+            try {
+                v = java.net.URLDecoder.decode(part.substring(e + 1), "UTF-8");
+            } catch (Exception ex) {
+                continue;
+            }
+            if (k.equals("code") && cb.code.isEmpty()) cb.code = v;
+            else if (k.equals("error_description")) cb.error = v;
+            else if (k.equals("error") && cb.error.isEmpty()) cb.error = v;
+        }
+        if (cb.code.isEmpty() && cb.error.isEmpty()) cb.error = "O Google não devolveu a autorização.";
+        if (!cb.code.isEmpty()) cb.error = "";
+        // código fora do formato (só letras, números e - _ .): não manda para a nuvem
+        if (!cb.code.isEmpty() && !cb.code.matches("[A-Za-z0-9._~-]{8,512}")) {
+            cb.code = "";
+            cb.error = "Resposta do login fora do formato.";
+        }
+        return cb;
+    }
+
+    /** Login começado há pouco o bastante para aceitar a volta. */
+    public static boolean pkceStillValid(long startedAtMs, long nowMs) {
+        return startedAtMs > 0 && nowMs >= startedAtMs && nowMs - startedAtMs <= PKCE_MAX_AGE_MS;
     }
 
     public static Session exchangePkce(String authCode, Pkce p) throws IOException {

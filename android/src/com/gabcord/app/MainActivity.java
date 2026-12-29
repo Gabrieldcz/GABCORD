@@ -78,6 +78,15 @@ public final class MainActivity extends Activity implements Hub.View {
     private void handleIntent(Intent i) {
         if (i == null || i.getAction() == null) return;
         switch (i.getAction()) {
+            case Intent.ACTION_VIEW: {
+                Uri d = i.getData();
+                com.gabcord.core.Supabase.Callback cb = d == null ? null : com.gabcord.core.Supabase.parseCallback(d.toString());
+                if (cb == null) break; // outro link do app (ex.: gabcord://login, do 1.0.1): só abre
+                Screen t = top();
+                if (t instanceof LoginScreen) ((LoginScreen) t).finishGoogle(cb);
+                // já logado: volta atrasada de um login antigo, nada a fazer
+                break;
+            }
             case "gabcord.ENTRAR_CALL": {
                 long g = i.getLongExtra("guild", 0), ch = i.getLongExtra("channel", 0);
                 if (ch != 0) hub.main.postDelayed(() -> joinCall(g, ch), hub.connected() ? 0 : 2500);
@@ -289,6 +298,23 @@ public final class MainActivity extends Activity implements Hub.View {
             pendingFile.onFile(data.getData());
         }
         pendingFile = null;
+    }
+
+    /**
+     * Abre o login numa aba do Chrome por cima do app (Custom Tab, sem biblioteca: só o extra que o Chrome reconhece).
+     * Sem Chrome, abre no navegador padrão; a volta por gabcord:// funciona nos dois.
+     */
+    public void openLoginPage(String url) {
+        Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+        Bundle extras = new Bundle();
+        extras.putBinder("android.support.customtabs.extra.SESSION", null);
+        i.putExtras(extras);
+        i.putExtra("android.support.customtabs.extra.TOOLBAR_COLOR", Ui.PANEL);
+        try {
+            startActivity(i);
+        } catch (Exception e) {
+            toast("Não achei um navegador para abrir o login.");
+        }
     }
 
     public void openUrl(String url) {

@@ -42,7 +42,6 @@
             </intent-filter>
         </activity>
         <service android:name=".CallService" android:exported="false"/>
-        <service android:name=".LoginService" android:exported="false"/>
         <provider
             android:name=".FilesProvider"
             android:authorities="com.gabcord.app.arquivos"
