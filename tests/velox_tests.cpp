@@ -5105,6 +5105,13 @@ void TestV31SecurityHardening() {
         CHECK(up_old.value("version", std::string{}) == "9.9.9" && up_old.value("sha256", std::string{}) == sha &&
               up_new.empty(),
               "Server offers the update only to clients on an older version");
+        // A oferta sai igual ao update.json: a regra da 1.9.1 (só o começo do endereço) e a nova aceitam
+        CHECK(up_old.value("url", std::string{}) == std::string(kOfficialUpdateUrlPrefix) + "v9.9.9/GABCORD.exe" &&
+                  up_old.value("url", std::string{}).rfind(kOfficialUpdateUrlPrefix, 0) == 0 &&
+                  IsOfficialUpdateUrl(up_old.value("url", std::string{})),
+              "Atualização: o endereço chega ao app como está no update.json (o 1.9.1 aceita)");
+        write_manifest(std::string(kOfficialUpdateUrlPrefix) + "../../../outra/repo/releases/download/v9.9.9/GABCORD.exe");
+        CHECK(offer_for("1.0.0").empty(), "Atualização: update.json com '../' no endereço não vira oferta");
         write_manifest("https://site-falso.example/GABCORD.exe");
         CHECK(offer_for("1.0.0").empty(), "Server never offers an update from a non-official URL");
 

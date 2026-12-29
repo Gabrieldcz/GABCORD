@@ -358,6 +358,34 @@ void TestPecas() {
                !IsOfficialUpdateUrl(pre + "v1/a.exe#") && !IsOfficialUpdateUrl(pre + "v1/a@b.exe") &&
                !IsOfficialUpdateUrl(pre + std::string(400, 'a') + "/a.exe"),
            "Atualizador: '..', '%', '?', barra invertida, subpasta, ponto no começo, http e endereço gigante são recusados");
+    // As próximas releases, no formato do update.json real (".../releases/download/v1.9.1/GABCORD.exe")
+    {
+        const auto rel = [&](const std::string& v) { return pre + "v" + v + "/GABCORD.exe"; };
+        // Regra da 1.9.1 (a que os amigos ainda têm instalada): só o começo do endereço
+        const auto aceita_191 = [&](const std::string& u) { return u.rfind(pre, 0) == 0; };
+        bool proximas = true;
+        for (const char* v : {"1.9.2", "1.9.10", "1.10.0", "2.0.0", "10.0.0"}) {
+            proximas = proximas && IsOfficialUpdateUrl(rel(v)) && aceita_191(rel(v)) && IsPlainVersionString(v) &&
+                       CompareVersions(v, "1.9.1") > 0;
+        }
+        SCHECK(proximas && IsOfficialUpdateUrl(pre + "v1.9.2/GABCORD-Setup.exe") &&
+                   IsOfficialUpdateUrl(pre + "1.9.2/GABCORD.exe"),
+               "Atualizador: v1.9.2, v1.10.0 e v2.0.0 da release oficial passam (na regra nova e na da 1.9.1)");
+        SCHECK(!IsOfficialUpdateUrl("https://github.com/OutraPessoa/GABCORD/releases/download/v1.9.2/GABCORD.exe") &&
+                   !IsOfficialUpdateUrl("https://github.com/Gabrieldcz/OutroRepo/releases/download/v1.9.2/GABCORD.exe") &&
+                   !IsOfficialUpdateUrl("https://github.com/Gabrieldcz/GABCORD-fork/releases/download/v1.9.2/GABCORD.exe") &&
+                   !IsOfficialUpdateUrl("https://github.com:443/Gabrieldcz/GABCORD/releases/download/v1.9.2/GABCORD.exe") &&
+                   !IsOfficialUpdateUrl("https://github.com:8443/Gabrieldcz/GABCORD/releases/download/v1.9.2/GABCORD.exe") &&
+                   !IsOfficialUpdateUrl("https://evil@github.com/Gabrieldcz/GABCORD/releases/download/v1.9.2/GABCORD.exe") &&
+                   !IsOfficialUpdateUrl("https://github.com@evil.com/Gabrieldcz/GABCORD/releases/download/v1.9.2/GABCORD.exe") &&
+                   !IsOfficialUpdateUrl("http://github.com/Gabrieldcz/GABCORD/releases/download/v1.9.2/GABCORD.exe") &&
+                   !IsOfficialUpdateUrl(pre + "v1.9.2/..") && !IsOfficialUpdateUrl(pre + "../v1.9.2/GABCORD.exe") &&
+                   !IsOfficialUpdateUrl(pre + "v1.9.2/%2e%2e%2fGABCORD.exe") && !IsOfficialUpdateUrl(pre + "%2e%2e/GABCORD.exe") &&
+                   !IsOfficialUpdateUrl(pre + "v1.9.2/GABCORD.exe/") && !IsOfficialUpdateUrl(pre + "v1.9.2//GABCORD.exe") &&
+                   !IsOfficialUpdateUrl(pre + "v1.9.2/GABCORD.exe:443") && !IsOfficialUpdateUrl(pre + "v1.9.2/GAB CORD.exe") &&
+                   !IsOfficialUpdateUrl(pre + "v1.9.2/GABCORD.exe\r\n") && !IsOfficialUpdateUrl(pre),
+               "Atualizador: outro dono ou repo, porta, userinfo, http, '../' e '%2e' nas próximas versões são recusados");
+    }
     SCHECK(CompareVersions(kGabcordVersion, "1.0.0") > 0 && CompareVersions(kGabcordVersion, kGabcordVersion) == 0,
            "Atualizador: versão menor ou igual à instalada não conta como atualização (sem downgrade)");
 
