@@ -462,6 +462,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
 
     std::unique_ptr<BotAudioSource> src;
     MusicBot::Track cur{};
+    bool replay = false; // /repetir: a música que acabou de tocar é a próxima (sem passar pela fila)
     bool announced = false;
     bool eof = false;
     uint64_t frames_sent = 0;
@@ -521,9 +522,16 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
             bot->skip = false;
             paused = bot->paused;
             vol = bot->volume_pct;
-            if (!stop && !src && !skip && !bot->queue.empty()) {
-                next = std::move(bot->queue.front());
-                bot->queue.pop_front();
+            if (skip || !bot->repeat) replay = false; // /pular ou /repetir desligado entre uma volta e outra
+            if (!stop && !src && !skip && (replay || !bot->queue.empty())) {
+                if (replay) {
+                    next = cur;
+                    next.again = true;
+                    replay = false;
+                } else {
+                    next = std::move(bot->queue.front());
+                    bot->queue.pop_front();
+                }
                 bot->has_current = true;
                 bot->current_title.clear();
                 bot->current_by = next.requested_by;
@@ -585,7 +593,7 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
                 break;
             }
             std::unique_lock<std::mutex> lk(bot->mtx);
-            bot->cv.wait_for(lk, milliseconds(200), [&] { return bot->stop || !bot->queue.empty(); });
+            bot->cv.wait_for(lk, milliseconds(200), [&] { return bot->stop || replay || !bot->queue.empty(); });
             continue;
         }
 
@@ -731,10 +739,9 @@ std::string VeloxServer::MusicBotLoop(const std::shared_ptr<MusicBot>& bot) {
             // Só repete o que tocou de verdade (pelo menos 0,2 s): música com erro não vira laço
             if (frames_sent >= 10) {
                 std::lock_guard<std::mutex> lk(bot->mtx);
-                if (bot->repeat && !bot->stop) {
-                    cur.again = true;
-                    bot->queue.push_front(cur);
-                }
+                // Não volta para a fila: com a fila cheia ela ia a 26, e um /pular enquanto o processo da música
+                // terminava de fechar era perdido (a repetição já estava na fila e tocava de novo)
+                if (bot->repeat && !bot->stop) replay = true;
             }
             end_track();
             continue;

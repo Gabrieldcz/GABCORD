@@ -5005,6 +5005,7 @@ void TestV31SecurityHardening() {
         const bool bob_cant_move = wait_type(cb, "error", err3, 20);
         CHECK(starts_lowest && moved && bob_cant_move,
               "New roles start at the bottom and can be reordered only by role managers");
+
     }
 
     // 2d3. Reconexão leve: foto por hash (só manda a imagem se o servidor pedir) e histórico só das últimas mensagens
@@ -5403,8 +5404,29 @@ void TestMusicBotServer() {
             while (!solta->load()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
     };
-    be.open = [&opens, &solta_trava](const std::string& target, std::string& err) -> std::unique_ptr<BotAudioSource> {
+    // Música curta que demora a fechar no fim: segura o bot entre o fim da música e a próxima
+    std::atomic<bool> solta_fim{true};
+    std::atomic<int> opens_fim{0};
+    struct FonteFimLento : BotAudioSource {
+        std::unique_ptr<BotAudioSource> seno;
+        std::atomic<bool>* solta = nullptr;
+        int ReadAvailable(int16_t* out, int max) override { return seno->ReadAvailable(out, max); }
+        std::string Title() override { return seno->Title(); }
+        std::string ErrorText() override { return seno->ErrorText(); }
+        void Kill() override {
+            while (!solta->load()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            seno->Kill();
+        }
+    };
+    be.open = [&opens, &solta_trava, &solta_fim, &opens_fim](const std::string& target, std::string& err) -> std::unique_ptr<BotAudioSource> {
         ++opens;
+        if (target.find("fimlento") != std::string::npos) {
+            ++opens_fim;
+            auto f = std::make_unique<FonteFimLento>();
+            f->seno = MakeSineBotSource(440.0, 0.5f, 400u, "Fim lento");
+            f->solta = &solta_fim;
+            return f;
+        }
         if (target.find("trava") != std::string::npos) {
             auto f = std::make_unique<FonteTrava>();
             f->solta = &solta_trava;
@@ -5595,6 +5617,38 @@ void TestMusicBotServer() {
     while (a.WaitBotChat("Tocando agora", 0)) ++announces;
     CHECK(rep_on && replays >= 3 && rep_off && announces == 1, "Bot: /repetir toca de novo sem encher o chat e desliga");
     for (int i = 0; i < 40 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // /repetir com a fila cheia: a música que volta não entra na fila (ela ia a 26) e um /pular enquanto ela
+    // termina de fechar vale (antes a repetição já estava na fila e tocava de novo)
+    {
+        a.DropBacklog();
+        solta_fim = false;
+        say(a, "/play musica fimlento");
+        say(a, "/repetir");
+        a.WaitBotChat("Vou repetir", 3000);
+        for (int i = 1; i <= static_cast<int>(kMusicBotMaxQueue); ++i) say(a, "/play musica fila " + std::to_string(i));
+        bool cheia = false;
+        for (int i = 0; i < 60 && !cheia; ++i) cheia = a.WaitBotChat("(#" + std::to_string(kMusicBotMaxQueue) + ")", 100);
+        // A música (0,4 s) acaba e o bot fica preso fechando ela
+        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        a.DropBacklog();
+        say(a, "/fila");
+        std::string fila;
+        const bool viu_fila = a.WaitBotChat("Na fila", 3000, &fila);
+        const bool fila_25 = fila.find("e mais " + std::to_string(kMusicBotMaxQueue - 10)) != std::string::npos;
+        const int fim_antes = opens_fim.load();
+        say(a, "/pular");
+        const bool pulou = a.WaitBotChat("Pulando", 3000);
+        solta_fim = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        const int voltas = opens_fim.load() - fim_antes;
+        std::printf("  /repetir com fila cheia: fila %s, /pular no fim %s (%d volta(s) depois)\n", fila_25 ? "25" : "diferente de 25",
+                    pulou ? "aceito" : "sem resposta", voltas);
+        CHECK(cheia && viu_fila && fila_25, "Bot: /repetir com a fila cheia não põe a 26ª música na fila");
+        CHECK(pulou && voltas == 0, "Bot: /pular enquanto a música repetida termina não deixa ela tocar de novo");
+        say(a, "/parar");
+        for (int i = 0; i < 80 && server.ActiveMusicBotCount() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
 
     // Fonte que falha: mensagem amigável no chat
     a.DropBacklog();
