@@ -729,10 +729,34 @@ const std::vector<GameDef>& DefaultGameList() {
         {"overwatch.exe", "Overwatch 2"},
         {"rainbowsix.exe", "Rainbow Six Siege"},
         {"tslgame.exe", "PUBG"},
+        // FiveM antes do GTA V: o servidor de RP roda por cima do jogo e é isso que a galera quer ver
+        {"fivem.exe", "FiveM"},
         {"gta5.exe", "GTA V"},
         {"gta5_enhanced.exe", "GTA V"},
         {"deadlock.exe", "Deadlock"},
         {"marvel-win64-shipping.exe", "Marvel Rivals"},
+        {"forzahorizon5.exe", "Forza Horizon 5"},
+        {"forzahorizon4.exe", "Forza Horizon 4"},
+        {"robloxplayerbeta.exe", "Roblox"},
+        {"minecraft.windows.exe", "Minecraft"},
+        {"cod.exe", "Call of Duty"},
+        {"rustclient.exe", "Rust"},
+        {"fc26.exe", "EA SPORTS FC 26"},
+        {"fc25.exe", "EA SPORTS FC 25"},
+        {"rdr2.exe", "Red Dead Redemption 2"},
+        {"eldenring.exe", "Elden Ring"},
+        {"destiny2.exe", "Destiny 2"},
+        {"deadbydaylight-win64-shipping.exe", "Dead by Daylight"},
+        {"helldivers2.exe", "Helldivers 2"},
+        {"palworld-win64-shipping.exe", "Palworld"},
+        {"warframe.x64.exe", "Warframe"},
+        {"eurotrucks2.exe", "Euro Truck Simulator 2"},
+        {"lethal company.exe", "Lethal Company"},
+        {"repo.exe", "R.E.P.O."},
+        {"fallguys_client_game.exe", "Fall Guys"},
+        {"among us.exe", "Among Us"},
+        {"terraria.exe", "Terraria"},
+        {"brawlhalla.exe", "Brawlhalla"},
     };
     return kGames;
 }
@@ -829,17 +853,24 @@ const std::vector<SlashCommandInfo>& SlashCommands() {
         {"/parar", "/parar", "Para a música e tira o GABBOT da call"},
         {"/volume", "/volume <0 a 200>", "Muda o volume do GABBOT para todos"},
         {"/fila", "/fila", "Mostra o que está tocando e a fila"},
+        {"/tocando", "/tocando", "Mostra a música atual, o tempo e quem pediu"},
+        {"/repetir", "/repetir", "Repete a música atual até desligar"},
+        {"/remover", "/remover <posição na fila>", "Tira uma música da fila"},
+        {"/limpar", "/limpar", "Esvazia a fila (a atual continua)"},
+        {"/furar", "/furar <música ou link>", "Toca logo depois da atual, na frente da fila", kServerFeatureGabbot2},
+        {"/embaralhar", "/embaralhar", "Mistura a ordem da fila", kServerFeatureGabbot2},
         {"/ajuda", "/ajuda", "Lista os comandos do GABBOT"},
         {"/enquete", "/enquete Pergunta | opção 1 | opção 2", "Cria uma enquete com votos por clique"},
     };
     return kCmds;
 }
 
-std::vector<SlashCommandInfo> FilterSlashCommands(const std::string& typed) {
+std::vector<SlashCommandInfo> FilterSlashCommands(const std::string& typed, const std::vector<std::string>& server_features) {
     std::vector<SlashCommandInfo> out;
     if (typed.empty() || typed[0] != '/' || typed.find(' ') != std::string::npos || typed.size() > 16) return out;
     const std::string low = LowerAscii(typed);
     for (const auto& c : SlashCommands()) {
+        if (c.needs && std::find(server_features.begin(), server_features.end(), c.needs) == server_features.end()) continue;
         if (std::string(c.name).compare(0, low.size(), low) == 0) out.push_back(c);
     }
     return out;

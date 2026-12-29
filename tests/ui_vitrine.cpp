@@ -18,6 +18,7 @@
 #include "client/frame_pacing.hpp"
 #include "client/media_cache.hpp"
 #include "common/app_paths.hpp"
+#include "common/external_launch.hpp"
 #include "common/auth_crypto.hpp"
 #include "common/nat_traversal.hpp"
 #include "common/net_socket.hpp"
@@ -392,7 +393,7 @@ struct UiVitrine {
         for (int i = 0; i < 160; ++i) {
             msg(static_cast<uint32_t>(12 + (i / 3) % 6), papo[static_cast<size_t>(i) % std::size(papo)], i % 3 == 0 ? 9 : 0);
         }
-        msg(12, "**Resumo do treino:** hoje é às *21h*, sem atraso. Regras em https://exemplo.com/regras e o mapa é `mirage`.", 12);
+        msg(12, "**Resumo do treino:** hoje é às *21h*, sem atraso. Regras em https://exemplo.invalid/regras e o mapa é `mirage`.", 12);
         {
             auto& m = msg(13, "fechado! @voce confirma aí", 1);
             m.reply_to_id = m.id - 1;
@@ -432,11 +433,11 @@ struct UiVitrine {
         auto& ms = core.messages_[kCanalGeral];
         const char* textos[] = {
             "**negrito**, *itálico*, ***os dois***, ~~riscado~~ e `código`, com **emoji 🔥 no negrito**.",
-            "> citação de uma linha\n> e a segunda, com *itálico* e https://exemplo.com\nresposta embaixo, fora da citação",
+            "> citação de uma linha\n> e a segunda, com *itálico* e https://exemplo.invalid\nresposta embaixo, fora da citação",
             "```cpp\nint main() {\n    return 0; // **aqui nada muda**\n}\n```",
             "antes ||o **assassino** é o mordomo|| depois",
             "aberto: ||o **assassino** é o mordomo|| depois",
-            "@everyone link comprido: https://exemplo.com/um/caminho/bem/comprido/que/nao/cabe/em/uma/linha/so/de/jeito/nenhum/mesmo?com=parametros&e=mais 2*3*4 = 24",
+            "@everyone link comprido: https://exemplo.invalid/um/caminho/bem/comprido/que/nao/cabe/em/uma/linha/so/de/jeito/nenhum/mesmo?com=parametros&e=mais 2*3*4 = 24",
         };
         for (const char* s : textos) {
             ChatMessage m = ms.back();
@@ -504,6 +505,9 @@ struct UiVitrine {
             b.np_title = "Uma música com nome bem comprido para cortar";
             b.np_by = "Bia";
             b.np_queue = 3;
+            b.np_pos_s = 84;
+            b.np_dur_s = 212;
+            b.np_rx_ms = NowSteadyMs();
             core.peers_.push_back(b);
         }
         core.BumpStateVersion();
@@ -959,6 +963,24 @@ int UiVitrine::Testa() {
     confere(fechou, "Soundboard: clicar fora fecha o painel");
     confere(solto, "Soundboard: envio sem resposta não trava o botão de enviar na abertura seguinte");
     confere(botao_fecha, "Soundboard: o botão também fecha o painel");
+
+    // Clicar num link do chat não abre o navegador de verdade nos testes: só conta a tentativa
+    const uint32_t antes = BlockedExternalLaunchCount();
+    UiVitrine::Roda(alvo, {"link-bloqueado", [](UiVitrine& v) {
+        v.MontaLogado();
+        auto& ms = v.core.messages_[kCanalGeral];
+        ChatMessage m = ms.back();
+        m.id += 1;
+        m.content = "https://exemplo.invalid/clique-de-teste";
+        ms.push_back(m);
+        v.core.cached_channel_msgs_.clear();
+    }, [](UiVitrine&, int q) {
+        if (q == 3) UiVitrine::Mouse(470.0f, 679.0f);
+        if (q == 4 || q == 5) ImGui::GetIO().AddMouseButtonEvent(0, q == 4);
+    }}, 1.0f, 0, nullptr, nullptr);
+    confere(ExternalLaunchesBlocked() && BlockedExternalLaunchCount() == antes + 1 &&
+                LastBlockedExternalLaunch() == "https://exemplo.invalid/clique-de-teste",
+            "Link no chat: o clique chega até abrir o link, mas nos testes nada abre de verdade (só conta)");
 
     std::string inquietas;
     for (const auto& cena : Cenas()) {
@@ -1798,6 +1820,7 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         v.NinguemFala();
     }, nullptr});
     cs.push_back({"chat-janela-pequena", em_call, nullptr, 840.0f, 560.0f});
+    cs.push_back({"gabbot-card", em_call, nullptr, 1320.0f, 1180.0f}); // janela alta: o card do GABBOT na lista da call
     cs.push_back({"chat-dica", logado, [](UiVitrine&, int) { Mouse(38.0f, 112.0f); }});
     cs.push_back({"call", em_call, [](UiVitrine& v, int) { v.ui.viewing_voice_stage_ = true; }});
     cs.push_back({"call-cameras", [](UiVitrine& v) {
@@ -1864,6 +1887,12 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         v.ui.viewing_voice_stage_ = true;
         if (q == 2) v.ui.sb_panel_open_ = true;
     }});
+    cs.push_back({"soundboard-menu", em_call, [](UiVitrine& v, int q) { // clique direito num som: som de entrada
+        v.ui.viewing_voice_stage_ = true;
+        if (q == 2) v.ui.sb_panel_open_ = true;
+        Mouse(918.0f, 360.0f);
+        if (q == 5 || q == 6) ImGui::GetIO().AddMouseButtonEvent(1, q == 5);
+    }});
     cs.push_back({"amigos", logado, [](UiVitrine& v, int) { v.ui.viewing_friends_ = true; }});
     cs.push_back({"amigos-muitos", logado, [](UiVitrine& v, int q) {
         v.ui.viewing_friends_ = true;
@@ -1883,6 +1912,30 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
     cs.push_back({"amigos-menu", logado, [](UiVitrine& v, int q) { // clique direito num amigo
         v.ui.viewing_friends_ = true;
         Mouse(600.0f, 208.0f);
+        if (q == 2 || q == 3) ImGui::GetIO().AddMouseButtonEvent(1, q == 2);
+    }});
+    cs.push_back({"canal-menu", logado, [](UiVitrine&, int q) { // clique direito num canal com mensagem não lida
+        Mouse(200.0f, 251.0f);
+        if (q == 2 || q == 3) ImGui::GetIO().AddMouseButtonEvent(1, q == 2);
+    }});
+    // Clique direito numa mensagem com link. Link de site que não existe (.invalid): nenhum clique de teste pode
+    // abrir site de verdade. Sem link do YouTube, o menu não oferece o GABBOT
+    cs.push_back({"chat-link-menu", [](UiVitrine& v) {
+        v.MontaLogado();
+        v.EntraNaCall(true);
+        auto& ms = v.core.messages_[kCanalGeral];
+        ChatMessage m = ms.back();
+        m.id += 1;
+        m.content = "ouve essa aqui https://exemplo.invalid/musica";
+        ms.push_back(m);
+        v.core.server_features_ = {kServerFeatureGabbot2};
+        v.core.cached_channel_msgs_.clear();
+    }, [](UiVitrine&, int q) {
+        Mouse(560.0f, 680.0f);
+        if (q == 4 || q == 5) ImGui::GetIO().AddMouseButtonEvent(1, q == 4);
+    }});
+    cs.push_back({"servidor-menu", logado, [](UiVitrine&, int q) { // clique direito no ícone do servidor
+        Mouse(38.0f, 106.0f);
         if (q == 2 || q == 3) ImGui::GetIO().AddMouseButtonEvent(1, q == 2);
     }});
     cs.push_back({"amigos-busca", [logado](UiVitrine& v) {

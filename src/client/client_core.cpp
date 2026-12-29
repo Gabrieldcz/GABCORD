@@ -5157,6 +5157,17 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         uint32_t pid = msg.value("peer_id", 0u);
         uint32_t tok = msg.value("udp_token", 0u);
         {
+            // Recursos novos do servidor (o 1.9.1 não manda o campo: fica vazio e o app esconde o que ele não entende)
+            std::vector<std::string> feats;
+            if (msg.contains("recursos") && msg["recursos"].is_array()) {
+                for (const auto& f : msg["recursos"]) {
+                    if (f.is_string() && feats.size() < 32) feats.push_back(f.get<std::string>().substr(0, 32));
+                }
+            }
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            server_features_ = std::move(feats);
+        }
+        {
             auto cipher = UdpCipher::FromHex(msg.value("udp_key", std::string{}));
             std::lock_guard<std::mutex> clk(udp_cipher_mtx_);
             udp_cipher_ = std::move(cipher);
@@ -5492,7 +5503,9 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
                 if (nr.mark_unread && mentioned) ++mention_counts_[cm.channel_id];
                 play_msg_snd = nr.play_sound;
                 if (nr.flash) {
-                    pending_flash_title_ = "GABCORD — " + cm.author_name + " mencionou você";
+                    const bool by_reply = cm.reply_to_id != 0 &&
+                                          !MessageMentionsSelf(cm.content, self_account_.handle, config_.username);
+                    pending_flash_title_ = "GABCORD — " + cm.author_name + (by_reply ? " respondeu você" : " mencionou você");
                     pending_flash_body_ = NotificationBodyFor(cm);
                     has_pending_flash_ = true;
                 }
@@ -7295,6 +7308,36 @@ bool ClientCore::ConsumeHasUnread(uint64_t channel_id) {
         return true;
     }
     return false;
+}
+
+int ClientCore::MarkChannelsRead(const std::vector<uint64_t>& channel_ids) {
+    int had = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> last_ids; // canal -> última mensagem na memória
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        for (const uint64_t cid : channel_ids) {
+            auto uit = unread_channels_.find(cid);
+            const bool unread = uit != unread_channels_.end() && uit->second;
+            if (unread || mention_counts_.count(cid)) ++had;
+            if (uit != unread_channels_.end()) uit->second = false;
+            mention_counts_.erase(cid);
+            auto mit = messages_.find(cid);
+            if (mit != messages_.end() && !mit->second.empty()) last_ids.emplace_back(cid, mit->second.back().id);
+        }
+        if (had > 0) BumpStateVersion();
+    }
+    for (const auto& [cid, mid] : last_ids) SetLastReadId(cid, mid); // extras_mtx_ fora da trava do estado
+    return had;
+}
+
+std::vector<std::string> ClientCore::ServerFeatures() const {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    return server_features_;
+}
+
+bool ClientCore::ServerHasFeature(const char* name) const {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    return name && std::find(server_features_.begin(), server_features_.end(), name) != server_features_.end();
 }
 
 bool ClientCore::HasUnread(uint64_t channel_id) const {

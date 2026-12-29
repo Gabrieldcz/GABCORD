@@ -157,6 +157,32 @@ void AppUI::RenderBotNowPlayingCard(const PeerInfo& bot, const ClientSnapshot& s
     std::string sub = bot.np_by.empty() ? std::string{} : ("pedido por " + bot.np_by);
     if (bot.np_queue > 0) sub += (sub.empty() ? "" : " · ") + std::to_string(bot.np_queue) + " na fila";
     if (!sub.empty()) ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_muted), "%s", TruncateToWidth(sub, inner).c_str());
+    // Barra de tempo: o servidor manda onde estava e a duração; daqui em diante o app conta sozinho
+    if (bot.np_dur_s > 0) {
+        const uint32_t pos = BotCardPosition(bot, NowSteadyMs());
+        const auto clock = [](uint32_t s) {
+            char b[24];
+            if (s >= 3600) std::snprintf(b, sizeof(b), "%u:%02u:%02u", s / 3600, (s / 60) % 60, s % 60);
+            else std::snprintf(b, sizeof(b), "%u:%02u", s / 60, s % 60);
+            return std::string(b);
+        };
+        const std::string lt = clock(pos), rt = clock(bot.np_dur_s);
+        const float lw = ImGui::CalcTextSize(lt.c_str()).x, rw = ImGui::CalcTextSize(rt.c_str()).x;
+        const float row_h = ImGui::GetTextLineHeight();
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddText(p0, pal.text_muted, lt.c_str());
+        dl->AddText(ImVec2(p0.x + inner - rw, p0.y), pal.text_muted, rt.c_str());
+        const float bx0 = p0.x + lw + S(8.0f), bx1 = p0.x + inner - rw - S(8.0f);
+        if (bx1 > bx0 + S(10.0f)) {
+            const float by = std::round(p0.y + row_h * 0.5f);
+            const float frac = std::clamp(static_cast<float>(pos) / static_cast<float>(bot.np_dur_s), 0.0f, 1.0f);
+            dl->AddRectFilled(ImVec2(bx0, by - S(2.0f)), ImVec2(bx1, by + S(2.0f)), pal.border_elev, S(2.0f));
+            dl->AddRectFilled(ImVec2(bx0, by - S(2.0f)), ImVec2(bx0 + (bx1 - bx0) * frac, by + S(2.0f)),
+                              bot.np_paused ? pal.amber : pal.green, S(2.0f));
+        }
+        ImGui::Dummy(ImVec2(inner, row_h));
+    }
     if (font_small_) ImGui::PopFont();
 
     ImGui::BeginDisabled(!can_ctl);
@@ -286,7 +312,7 @@ void AppUI::RenderExtrasSettings() {
 
     section("JOGO");
     changed |= ImGui::Checkbox("Mostrar \"Jogando ...\" para os amigos", &e.game_detect);
-    hint("O GABCORD olha os programas abertos a cada 15 segundos (CS2, VALORANT, LoL, Fortnite...). Só o nome do jogo é enviado.");
+    hint("O GABCORD olha os programas abertos a cada 15 segundos (CS2, VALORANT, FiveM, LoL, Fortnite, Forza, Roblox...). Só o nome do jogo é enviado.");
     {
         const std::string game = core_->CurrentGameName();
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(game.empty() ? pal.text_muted : pal.green), "Agora: %s",
@@ -294,6 +320,24 @@ void AppUI::RenderExtrasSettings() {
     }
     changed |= ImGui::Checkbox("Modo partida", &e.match_mode);
     hint("Com um jogo aberto, as mensagens do chat chegam sem som e sem balão do Windows. Quem chamar você pra call continua aparecendo.");
+
+    section("SOM DE ENTRADA NA CALL");
+    if (e.join_sound_key.empty()) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.text_muted), "Nenhum");
+    } else {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pal.green), "%s", e.join_sound_label.c_str());
+        ImGui::SameLine(0.0f, S(12.0f));
+        if (ImGui::Button("Tirar##join_snd")) {
+            core_->UpdateExtras([](ExtrasConfig& x) {
+                x.join_sound_key.clear();
+                x.join_sound_label.clear();
+                x.join_sound_guild = 0;
+            });
+        }
+    }
+    hint("Toca para todos da call quando você entra num canal de voz. Para escolher: abra o soundboard na call, clique "
+         "direito num som e \"Usar como som de entrada\". Não toca se você entrar mutado.");
 
     section("STATUS");
     changed |= ImGui::Checkbox("Ficar \"Ausente\" sozinho quando eu sair do PC", &e.auto_away);
@@ -481,7 +525,8 @@ void AppUI::UpdateComposerSuggestions(const ClientSnapshot& snap, const GuildInf
         }
         composer_sug_enter_ = true;
     } else {
-        for (const auto& c : FilterSlashCommands(text)) composer_sugs_.push_back({c.name, c.usage, c.desc, true});
+        for (const auto& c : FilterSlashCommands(text, core_->ServerFeatures()))
+            composer_sugs_.push_back({c.name, c.usage, c.desc, true});
         query = text;
         at = 0;
         composer_sug_enter_ = text.size() > 1;

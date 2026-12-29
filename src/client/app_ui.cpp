@@ -2,10 +2,12 @@
 #include "client/app_ui_shared.hpp"
 #include "client/app_updater.hpp"
 #include "common/app_version.hpp"
+#include "server/music_bot.hpp"
 #include "client/gabcord_logo_data.hpp"
 #include "client/theme_icon_gen.hpp"
 #include "client/ui_icons.hpp"
 #include "common/app_paths.hpp"
+#include "common/external_launch.hpp"
 
 #include <windows.h>
 #include <dwmapi.h>
@@ -284,6 +286,7 @@ void PopDangerBtnStyle() {
 
 void OpenFileWithShell(const std::string& utf8_path, bool reveal_in_folder) {
     if (utf8_path.empty()) return;
+    if (!AllowExternalLaunch(utf8_path)) return; // testes: nunca abre o Explorer nem o arquivo de verdade
     std::filesystem::path p = PathFromUtf8(utf8_path);
     if (reveal_in_folder) {
         std::wstring args = L"/select,\"" + p.wstring() + L"\"";
@@ -3033,6 +3036,7 @@ void AppUI::RenderAssignRoleMenu(const GuildInfo& guild, const ClientSnapshot& s
 void AppUI::OpenExternalUrl(const std::string& url) {
     if (url.empty()) return;
     if (url.rfind("https://", 0) != 0 && url.rfind("http://", 0) != 0) return;
+    if (!AllowExternalLaunch(url)) return; // testes: nunca abre o navegador de verdade
     int wn = MultiByteToWideChar(CP_UTF8, 0, url.data(), static_cast<int>(url.size()), nullptr, 0);
     if (wn <= 0) return;
     std::wstring wurl(static_cast<size_t>(wn), L'\0');
@@ -3602,6 +3606,21 @@ void AppUI::RenderServerRail(const ClientSnapshot& snap) {
         }
 
         if (BeginMenuPopup("##guild_ctx", 0)) {
+            {
+                std::vector<uint64_t> text_ids;
+                bool any_unread = false;
+                for (const auto& ch : g.channels) {
+                    if (ch.type != ChannelType::Text) continue;
+                    text_ids.push_back(ch.id);
+                    any_unread = any_unread || core_->HasUnread(ch.id);
+                }
+                if (ImGui::MenuItem("Marcar tudo como lido", nullptr, false, any_unread)) {
+                    const int n = core_->MarkChannelsRead(text_ids);
+                    if (n > 0) ShowToast(n == 1 ? "1 canal marcado como lido" : std::to_string(n) + " canais marcados como lidos",
+                                         ToastKind::Success, 1600);
+                }
+                ImGui::Separator();
+            }
             if (ImGui::MenuItem("Cargos e moderação")) {
                 viewing_friends_ = false;
                 selected_guild_id_ = g.id;
@@ -4175,6 +4194,7 @@ void AppUI::RenderLeftSidebar(const ClientSnapshot& snap, const GuildInfo* activ
             if (selected || unread) { if (font_semibold_) ImGui::PopFont(); }
 
             if (BeginMenuPopup("##tch_ctx", 0)) {
+                if (unread && ImGui::MenuItem("Marcar como lido")) core_->MarkChannelsRead({ch.id});
                 RenderChannelNotifyMenuItems(ch.id);
                 bool can_manage_ch = snap.self_account.is_app_owner ||
                                      GuildMemberHasPermission(*active_guild, snap.self_account.account_id,
@@ -7352,6 +7372,20 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             if (can_pin && ImGui::MenuItem(cm->pinned ? "Desafixar mensagem" : "Fixar mensagem")) {
                 if (core_->PinChatMessage(active_guild->id, active_text_ch->id, cm->id))
                     ShowToast(cm->pinned ? "Mensagem desafixada!" : "Mensagem fixada!", ToastKind::Success, 1800);
+            }
+            // Link do YouTube: manda o mesmo /play que a pessoa digitaria (o servidor confere se ela está na call)
+            if (const std::string yt = FirstYoutubeLinkIn(cm->content); !yt.empty()) {
+                const auto bot_cmd = [&](const char* cmd) {
+                    if (snap.active_voice_channel_id == 0 || snap.active_voice_guild_id != active_guild->id) {
+                        ShowToast("Entre numa call deste servidor para o GABBOT tocar.", ToastKind::Error);
+                        return;
+                    }
+                    core_->SendChatMessage(active_guild->id, active_text_ch->id, std::string(cmd) + yt);
+                };
+                if (ImGui::MenuItem("Tocar no GABBOT")) bot_cmd("/play ");
+                if (core_->ServerHasFeature(kServerFeatureGabbot2) && ImGui::MenuItem("Tocar logo depois da atual")) {
+                    bot_cmd("/furar ");
+                }
             }
             if (!ctx_menu_link_.empty() && ImGui::MenuItem("Copiar link")) {
                 ImGui::SetClipboardText(ctx_menu_link_.c_str());

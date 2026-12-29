@@ -334,6 +334,7 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
     }
     std::string pending_delete;
     std::string pending_delete_label;
+    const std::string join_key = core_->JoinSoundKey();
     auto draw_grid = [&](const std::vector<SbTile>& tiles, const char* idp) {
         for (size_t i = 0; i < tiles.size(); ++i) {
             const SbTile& t = tiles[i];
@@ -364,14 +365,15 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
             if (hov) {
                 ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                 const std::string sub = (t.tooltip.empty() ? std::string{} : t.tooltip + "\n") +
-                                        "Clique direito: ouvir só pra você ou criar atalho";
+                                        (join_key == t.key ? "Seu som de entrada na call\n" : "") +
+                                        "Clique direito: ouvir só pra você, criar atalho ou usar como som de entrada";
                 icons::ShowItemTooltip(t.label.c_str(), sub.c_str(), hk_vk > 0 ? VirtualKeyName(hk_vk).c_str() : nullptr);
             }
             if (clicked) {
                 const std::string why = core_->PlaySoundboard(gid, t.key);
                 if (!why.empty()) ShowToast(why, ToastKind::Error);
             }
-            if (ImGui::BeginPopupContextItem("##ctx")) {
+            if (BeginMenuPopup("##ctx", 0)) {
                 if (ImGui::MenuItem("Ouvir só pra mim")) {
                     const std::string why = core_->PreviewSoundboard(gid, t.key);
                     if (!why.empty()) ShowToast(why, ToastKind::Info);
@@ -381,6 +383,18 @@ void AppUI::RenderSoundboardButton(ImVec2 screen_pos, float size, const ClientSn
                     sb_capture_label_ = t.label;
                     sb_capture_gid_ = t.key.rfind("builtin:", 0) == 0 ? 0 : gid;
                     sb_capture_ignore_until_ = static_cast<uint32_t>(ImGui::GetTime() * 1000.0) + 250;
+                }
+                const bool is_join = join_key == t.key;
+                if (ImGui::MenuItem(is_join ? "Tirar do som de entrada" : "Usar como som de entrada")) {
+                    const std::string k = t.key, lbl = t.label;
+                    const uint64_t g = t.key.rfind("builtin:", 0) == 0 ? 0 : gid;
+                    core_->UpdateExtras([&](ExtrasConfig& e) {
+                        e.join_sound_key = is_join ? std::string{} : k;
+                        e.join_sound_label = is_join ? std::string{} : lbl;
+                        e.join_sound_guild = is_join ? 0 : g;
+                    });
+                    ShowToast(is_join ? "Sem som de entrada." : "\"" + lbl + "\" toca quando você entrar numa call.",
+                              ToastKind::Success, 2200);
                 }
                 if (hk_vk > 0 && ImGui::MenuItem("Tirar atalho")) {
                     const std::string k = t.key;

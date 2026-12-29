@@ -1,6 +1,7 @@
 #include "client/app_updater.hpp"
 #include "common/app_version.hpp"
 #include "common/auth_crypto.hpp"
+#include "common/external_launch.hpp"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -67,6 +68,10 @@ bool ElevatedSwap(const std::wstring& cur, const std::wstring& old, const std::w
     // cmd /c "move /y "cur" "old" && (move /y "neu" "cur" || move /y "old" "cur")"
     std::wstring params = L"/c \"move /y \"" + cur + L"\" \"" + old + L"\" && (move /y \"" + neu + L"\" \"" + cur +
                           L"\" || move /y \"" + old + L"\" \"" + cur + L"\")\"";
+    if (!AllowExternalLaunch("cmd.exe (troca do exe)")) {
+        err = "Modo de teste: a troca do exe não roda.";
+        return false;
+    }
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NO_CONSOLE | SEE_MASK_FLAG_NO_UI;
@@ -332,7 +337,8 @@ bool InstallUpdateAndRelaunch(const std::string& new_exe_utf8, std::string& err)
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(cur.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+    if (!AllowExternalLaunch("versão nova do GABCORD") ||
+        !CreateProcessW(cur.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
         MoveFileExW(cur.c_str(), neu.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED);
         MoveFileExW(old.c_str(), cur.c_str(), MOVEFILE_REPLACE_EXISTING);
         err = "Não foi possível abrir a versão nova.";

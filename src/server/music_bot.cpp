@@ -1,4 +1,5 @@
 #include "server/music_bot.hpp"
+#include "common/chat_extras.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -99,11 +100,16 @@ ParsedBotCommand ParseBotCommand(const std::string& content) {
     else if (name == "remover" || name == "remove" || name == "tirar") out.cmd = BotCmd::Remove;
     else if (name == "limpar" || name == "clear") out.cmd = BotCmd::Clear;
     else if (name == "repetir" || name == "loop") out.cmd = BotCmd::Repeat;
+    else if (name == "furar" || name == "playnext" || name == "pn") out.cmd = BotCmd::PlayNext;
+    else if (name == "embaralhar" || name == "misturar" || name == "shuffle") out.cmd = BotCmd::Shuffle;
     else if (name == "ajuda" || name == "help" || name == "comandos") out.cmd = BotCmd::Help;
     else return ParsedBotCommand{}; // "/qualquercoisa" é só uma mensagem normal
 
     if (out.cmd == BotCmd::Play && out.arg.empty()) {
         out.error = "Use /play <link do YouTube ou nome da música>.";
+    }
+    if (out.cmd == BotCmd::PlayNext && out.arg.empty()) {
+        out.error = "Use /furar <link do YouTube ou nome da música> (entra logo depois da atual).";
     }
     if (out.cmd == BotCmd::Remove) {
         const bool digits = !out.arg.empty() && out.arg.size() <= 3 &&
@@ -187,6 +193,14 @@ bool ResolvePlayTarget(const std::string& arg, std::string& out_target, std::str
     return true;
 }
 
+std::string FirstYoutubeLinkIn(const std::string& text) {
+    if (text.find("you") == std::string::npos) return {}; // youtube.com / youtu.be: nada a procurar
+    for (const auto& link : ExtractChatLinks(text, 8)) {
+        if (IsAllowedYoutubeUrl(link)) return link;
+    }
+    return {};
+}
+
 std::string MusicBotHelpText() {
     return "Comandos do GABBOT (precisa estar num canal de voz):\n"
            "/play <link do YouTube ou nome> - toca ou põe na fila\n"
@@ -195,7 +209,8 @@ std::string MusicBotHelpText() {
            "/volume <0-200> - volume do bot para todos   /fila - mostra a fila\n"
            "/tocando - que música é essa e em que ponto está\n"
            "/remover <número> - tira uma música da fila   /limpar - esvazia a fila\n"
-           "/repetir - liga ou desliga repetir a música atual";
+           "/repetir - liga ou desliga repetir a música atual\n"
+           "/furar <música> - entra logo depois da atual   /embaralhar - mistura a fila";
 }
 
 std::string FriendlyYtDlpError(const std::string& err) {
@@ -248,6 +263,7 @@ public:
         return n;
     }
     std::string Title() override { return title_; }
+    uint32_t DurationS() override { return static_cast<uint32_t>((total_frames_ + 47999u) / 48000u); }
     std::string ErrorText() override { return {}; }
     void Kill() override { killed_ = true; }
 
@@ -379,6 +395,8 @@ public:
         cookie_copy_ = tag + "_cookies.txt";
         title_file_ = tag + "_title.txt";
         ::unlink(title_file_.c_str());
+        dur_file_ = tag + "_dur.txt";
+        ::unlink(dur_file_.c_str());
         // O yt-dlp reescreve o arquivo de cookies no fim: ele recebe uma CÓPIA, o original nunca é tocado
         if (!CopyFileTo(cfg.cookies_path, cookie_copy_)) {
             err = "Não consegui ler o arquivo de cookies do YouTube no servidor.";
@@ -422,6 +440,7 @@ public:
             cfg.ytdlp_path,
             "--no-playlist", "--no-part", "--quiet", "--no-warnings", "--no-progress",
             "--no-simulate", "--print-to-file", "%(title)s", title_file_,
+            "--print-to-file", "%(duration)s", dur_file_,
             "--match-filters", filter,
             "-f", "bestaudio/best",
             "--socket-timeout", "15",
@@ -523,6 +542,23 @@ public:
         return title_;
     }
 
+    // Escrita pelo yt-dlp junto com o título ("212" ou "NA" quando o vídeo não informa)
+    uint32_t DurationS() override {
+        if (duration_s_ == 0 && !dur_file_.empty()) {
+            const int fd = ::open(dur_file_.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                char buf[32] = {};
+                const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+                ::close(fd);
+                if (n > 0 && std::memchr(buf, '\n', static_cast<size_t>(n)) != nullptr) {
+                    const double d = std::strtod(buf, nullptr);
+                    if (d >= 1.0 && d <= 6.0 * 3600.0) duration_s_ = static_cast<uint32_t>(std::lround(d));
+                }
+            }
+        }
+        return duration_s_;
+    }
+
     std::string ErrorText() override {
         DrainStderr();
         return stderr_.empty() ? std::string{} : FriendlyYtDlpError(stderr_);
@@ -548,6 +584,7 @@ public:
         if (err_fd_ >= 0) { DrainStderr(); ::close(err_fd_); err_fd_ = -1; }
         if (!cookie_copy_.empty()) { ::unlink(cookie_copy_.c_str()); cookie_copy_.clear(); }
         if (!title_file_.empty()) { Title(); ::unlink(title_file_.c_str()); title_file_.clear(); }
+        if (!dur_file_.empty()) { DurationS(); ::unlink(dur_file_.c_str()); dur_file_.clear(); }
     }
 
 private:
@@ -576,6 +613,8 @@ private:
     std::string title_;
     std::string cookie_copy_;
     std::string title_file_;
+    std::string dur_file_;
+    uint32_t duration_s_ = 0;
 };
 
 // Resolve links no YouTube em segundo plano (um por vez, prioridade baixa) e guarda o resultado (info.json).

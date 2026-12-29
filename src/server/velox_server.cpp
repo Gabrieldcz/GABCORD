@@ -857,7 +857,8 @@ void VeloxServer::CompleteAuthenticatedLoginLocked(const std::shared_ptr<ClientS
         {"account", ap},
         {"guilds", VisibleGuildsForLocked(*session)},
         {"peers", SnapshotPeersLocked()},
-        {"stream_video_pause", true}
+        {"stream_video_pause", true},
+        {"recursos", nlohmann::json::array({kServerFeatureGabbot2})}
     });
     SendUpdateOfferLocked(session);
 
@@ -3949,7 +3950,8 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
         {"guilds", VisibleGuildsForLocked(*session)},
         {"peers", SnapshotPeersLocked()},
         {"friend_events", true}, // avisa na hora de amizade mudada (friend_ping): o app consulta menos o Supabase
-        {"stream_video_pause", true} // entende stream_video: não manda o vídeo de transmissão a quem a escondeu
+        {"stream_video_pause", true}, // entende stream_video: não manda o vídeo de transmissão a quem a escondeu
+        {"recursos", nlohmann::json::array({kServerFeatureGabbot2})}
     };
     SendToClient(session, welcome);
     SendUpdateOfferLocked(session);

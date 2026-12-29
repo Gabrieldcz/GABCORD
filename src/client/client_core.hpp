@@ -45,6 +45,31 @@
 
 namespace velox {
 
+// Resposta a uma mensagem sua (como no Discord, conta como menção: selo, som e balão).
+// Procura a mensagem respondida nas que estão na memória; se ela não está carregada, vale o nome do autor citado.
+bool ReplyIsToSelf(const std::vector<ChatMessage>& channel_msgs, const ChatMessage& reply, uint64_t self_account_id,
+                   uint32_t self_peer_id, const std::string& self_name);
+
+// Som de entrada: quando tocar depois de entrar num canal de voz. Espera ~1,2 s (a voz ficar pronta), tenta por até
+// 8 s e não repete se a pessoa caiu e voltou para o mesmo canal em menos de 1 min (reconexão não toca de novo)
+struct JoinSoundState {
+    uint64_t last_vc = 0;
+    bool armed = false;
+    uint32_t due_ms = 0;
+    uint32_t joined_ms = 0;
+    uint64_t played_vc = 0;
+    uint32_t played_ms = 0;
+};
+// true = toque agora (vc = canal de voz atual, 0 fora da call)
+bool JoinSoundTick(JoinSoundState& st, uint64_t vc, uint32_t now_ms, bool call_ready);
+
+// Card do GABBOT: segundos tocados agora, contados a partir do que o servidor mandou (pausado não anda)
+inline uint32_t BotCardPosition(const PeerInfo& bot, uint32_t now_ms) {
+    if (bot.np_dur_s == 0) return 0;
+    const uint32_t elapsed = bot.np_paused ? 0u : (now_ms - bot.np_rx_ms) / 1000u;
+    return std::min(bot.np_dur_s, bot.np_pos_s + elapsed);
+}
+
 enum class ConnectionState {
     Disconnected = 0,
     Connecting   = 1,
@@ -375,6 +400,12 @@ public:
     void ClearUiWakePending();
     bool ConsumeHasUnread(uint64_t channel_id);
     bool HasUnread(uint64_t channel_id) const;
+    // "Marcar como lido": apaga a bolinha e o selo de menções e lembra a última mensagem como lida (a linha
+    // "NOVAS MENSAGENS" não volta ao abrir). Devolve quantos canais tinham algo não lido
+    int MarkChannelsRead(const std::vector<uint64_t>& channel_ids);
+    // Recursos que o servidor anunciou no welcome (kServerFeature...); servidor 1.9.1 não anuncia nenhum
+    std::vector<std::string> ServerFeatures() const;
+    bool ServerHasFeature(const char* name) const;
     uint32_t MentionCount(uint64_t channel_id) const; // menções a você ainda não vistas no canal
 
     bool ConsumeLatestVideoFrame(DecodedNv12Frame& out_frame);
@@ -389,6 +420,7 @@ public:
 
     // ---- Recursos extras (client_core_extras.cpp) ----
     ExtrasConfig ExtrasSnapshot() const;
+    std::string JoinSoundKey() const; // sem copiar o resto das preferências (o painel do soundboard pede a cada quadro)
     // Muda as preferências extras; save_now = false só marca para salvar depois (FlushExtrasIfDirty)
     void UpdateExtras(const std::function<void(ExtrasConfig&)>& fn, bool save_now = true);
     void FlushExtrasIfDirty();
@@ -470,6 +502,7 @@ private:
     // Mensagens novas do servidor (call_invite, call_ping_result); true = tratou
     bool HandleExtrasMessage(const std::string& type, const nlohmann::json& msg);
     uint32_t extras_next_game_check_ms_ = 0;
+    JoinSoundState extras_join_sound_;
     std::future<std::string> extras_game_scan_;
     uint32_t extras_next_ping_ms_ = 0;
     uint32_t extras_next_idle_check_ms_ = 0;
@@ -659,6 +692,7 @@ private:
     std::vector<GuildInfo> guilds_;
     std::vector<PeerInfo> peers_;
     std::unordered_map<uint64_t, std::vector<ChatMessage>> messages_;
+    std::vector<std::string> server_features_; // do welcome (state_mtx_)
     std::unordered_map<uint64_t, bool> unread_channels_;
     std::unordered_map<uint64_t, uint32_t> mention_counts_;
     std::deque<std::string> pending_notifications_;

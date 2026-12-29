@@ -184,14 +184,21 @@ std::string BuildCs2GsiConfig(uint16_t port, const std::string& token);
 // ---------------------------------------------------------------------------
 // Comandos com "/" (autocompletar do chat)
 // ---------------------------------------------------------------------------
+// Recursos que o servidor anuncia no "welcome" (campo "recursos"). Servidor antigo não manda nada: o app esconde o que
+// ele não entende (o app antigo ignora o campo)
+inline constexpr const char* kServerFeatureGabbot2 = "gabbot2"; // /furar, /embaralhar e duração das músicas
+
 struct SlashCommandInfo {
     const char* name;  // "/play"
     const char* usage; // "/play <música ou link>"
     const char* desc;  // descrição curta
+    const char* needs = nullptr; // recurso do servidor exigido (nullptr = qualquer servidor)
 };
 const std::vector<SlashCommandInfo>& SlashCommands();
-// Comandos que começam com o que foi digitado (o texto inteiro do campo, só enquanto não tem espaço)
-std::vector<SlashCommandInfo> FilterSlashCommands(const std::string& typed);
+// Comandos que começam com o que foi digitado (o texto inteiro do campo, só enquanto não tem espaço).
+// Os que pedem um recurso só aparecem se o servidor anunciou esse recurso
+std::vector<SlashCommandInfo> FilterSlashCommands(const std::string& typed,
+                                                  const std::vector<std::string>& server_features = {});
 
 // ---------------------------------------------------------------------------
 // "Fulano está digitando"

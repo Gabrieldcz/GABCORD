@@ -29,7 +29,9 @@ enum class BotCmd : uint8_t {
     NowPlaying,
     Remove,
     Clear,
-    Repeat
+    Repeat,
+    PlayNext, // /furar <música>: entra logo depois da atual
+    Shuffle   // /embaralhar: mistura a fila
 };
 
 struct ParsedBotCommand {
@@ -46,6 +48,9 @@ ParsedBotCommand ParseBotCommand(const std::string& content);
 // Só aceita http(s) em youtube.com, www.youtube.com, m.youtube.com, music.youtube.com e youtu.be (sem porta nem usuário)
 bool IsAllowedYoutubeUrl(const std::string& url);
 
+// Primeiro link do YouTube que o GABBOT aceita dentro de uma mensagem ("" se não tiver): menu "Tocar no GABBOT"
+std::string FirstYoutubeLinkIn(const std::string& text);
+
 // Converte o argumento do /play no alvo do yt-dlp: link do YouTube (validado) ou "ytsearch1:<texto>".
 // Devolve false com a mensagem amigável em out_error (link de outro site, vazio...).
 bool ResolvePlayTarget(const std::string& arg, std::string& out_target, std::string& out_error);
@@ -61,6 +66,7 @@ public:
     // Devolve quantos quadros leu (0 = nada ainda) ou -1 quando a música acabou / falhou.
     virtual int ReadAvailable(int16_t* out_stereo, int max_frames) = 0;
     virtual std::string Title() = 0;      // "" enquanto ainda não souber
+    virtual uint32_t DurationS() { return 0; } // duração em segundos (0 = ainda não sabe)
     virtual std::string ErrorText() = 0;  // motivo amigável se acabou sem tocar nada
     virtual void Kill() = 0;              // mata processos / libera recursos (idempotente)
 };

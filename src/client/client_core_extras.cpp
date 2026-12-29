@@ -31,6 +31,11 @@ void ClientCore::ShutdownExtras() {
     }
 }
 
+std::string ClientCore::JoinSoundKey() const {
+    std::lock_guard<std::mutex> lk(extras_mtx_);
+    return extras_.join_sound_key;
+}
+
 ExtrasConfig ClientCore::ExtrasSnapshot() const {
     std::lock_guard<std::mutex> lk(extras_mtx_);
     return extras_;
@@ -89,6 +94,19 @@ bool ClientCore::IsStreamerMode() const {
     return extras_.streamer_mode;
 }
 
+bool ReplyIsToSelf(const std::vector<ChatMessage>& channel_msgs, const ChatMessage& reply, uint64_t self_account_id,
+                   uint32_t self_peer_id, const std::string& self_name) {
+    if (reply.reply_to_id == 0) return false;
+    if (self_account_id != 0 && reply.author_account_id == self_account_id) return false; // respondeu a si mesmo
+    for (auto it = channel_msgs.rbegin(); it != channel_msgs.rend(); ++it) {
+        if (it->id != reply.reply_to_id) continue;
+        if (self_account_id != 0) return it->author_account_id == self_account_id;
+        return self_peer_id != 0 && it->author_id == self_peer_id;
+    }
+    // A respondida é antiga e não está na memória: o servidor manda o nome de quem escreveu
+    return !self_name.empty() && reply.reply_author == self_name;
+}
+
 // Chamado com state_mtx_ travado (ordem dos locks: state_mtx_ -> extras_mtx_)
 ChatNotifyResult ClientCore::DecideIncomingChatNotifyLocked(const ChatMessage& cm, bool& out_mentioned) {
     ChatNotifyInput in;
@@ -98,6 +116,12 @@ ChatNotifyResult ClientCore::DecideIncomingChatNotifyLocked(const ChatMessage& c
     in.dnd = (config_.presence_status == PresenceStatus::Dnd);
     in.sounds_enabled = config_.chat_sounds_enabled;
     in.mentioned = !cm.is_system && MessageMentionsSelf(cm.content, self_account_.handle, config_.username);
+    if (!in.mentioned && !cm.is_system && cm.reply_to_id != 0) {
+        auto mit = messages_.find(cm.channel_id);
+        static const std::vector<ChatMessage> kNone;
+        in.mentioned = ReplyIsToSelf(mit != messages_.end() ? mit->second : kNone, cm, self_account_.account_id,
+                                     self_peer_id_, config_.username);
+    }
     out_mentioned = in.mentioned;
     const HWND hw = wake_hwnd_.load();
     const bool focused = hw && window_visible_.load(std::memory_order_relaxed) && GetForegroundWindow() == hw && !IsIconic(hw);
@@ -206,13 +230,14 @@ void ClientCore::TickExtras(uint32_t now_ms) {
     }
 
     bool connected = false, authed = false;
-    uint64_t vch = 0;
+    uint64_t vch = 0, vguild = 0;
     PresenceStatus presence = PresenceStatus::Online;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         connected = conn_state_ == ConnectionState::Connected;
         authed = authenticated_;
         vch = active_voice_channel_id_;
+        vguild = active_voice_guild_id_;
         std::lock_guard<std::recursive_mutex> ck(config_mtx_);
         presence = config_.presence_status;
     }
@@ -268,6 +293,40 @@ void ClientCore::TickExtras(uint32_t now_ms) {
 
     // 6) Atalhos de som do soundboard
     TickSoundboardHotkeys(authed);
+
+    // 7) Som de entrada: mixado na sua voz como um som do soundboard (não passa pelo servidor)
+    if (JoinSoundTick(extras_join_sound_, connected ? vch : 0, now_ms,
+                      audio_.IsCallActive() && !audio_.IsMuted() && !audio_.IsDeafened())) {
+        std::string key;
+        uint64_t sgid = 0;
+        {
+            std::lock_guard<std::mutex> lk(extras_mtx_);
+            key = extras_.join_sound_key;
+            sgid = extras_.join_sound_guild;
+        }
+        // Som do grupo só toca nas calls daquele grupo; os padrão servem em qualquer uma
+        if (!key.empty() && (key.rfind("builtin:", 0) == 0 || sgid == vguild)) PlaySoundboard(vguild, key);
+    }
+}
+
+bool JoinSoundTick(JoinSoundState& st, uint64_t vc, uint32_t now_ms, bool call_ready) {
+    if (vc != st.last_vc) {
+        st.last_vc = vc;
+        const bool reconnect = vc != 0 && vc == st.played_vc && now_ms - st.played_ms < 60000u;
+        st.armed = vc != 0 && !reconnect;
+        st.joined_ms = now_ms;
+        st.due_ms = now_ms + 1200u;
+    }
+    if (!st.armed || static_cast<int32_t>(now_ms - st.due_ms) < 0) return false;
+    if (call_ready) {
+        st.armed = false;
+        st.played_vc = vc;
+        st.played_ms = now_ms;
+        return true;
+    }
+    if (now_ms - st.joined_ms > 8000u) st.armed = false; // mutado ou a voz não ficou pronta: deixa pra lá
+    else st.due_ms = now_ms + 300u;
+    return false;
 }
 
 // ============================================================================

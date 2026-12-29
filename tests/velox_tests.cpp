@@ -1,4 +1,5 @@
 #include "supabase_local.hpp"
+#include "common/external_launch.hpp"
 
 #include "audio/audio_dsp.hpp"
 #include "audio/jitter_buffer.hpp"
@@ -5326,8 +5327,8 @@ void TestMusicBotServer() {
               ParseBotCommand("/volume 201").volume == -1,
               "Bot: /volume fora da faixa (201, -5, abc) é recusado");
 
-        CHECK(IsAllowedYoutubeUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ") &&
-              IsAllowedYoutubeUrl("https://youtu.be/dQw4w9WgXcQ") &&
+        CHECK(IsAllowedYoutubeUrl("https://www.youtube.com/watch?v=exemploId01") &&
+              IsAllowedYoutubeUrl("https://youtu.be/exemploId01") &&
               IsAllowedYoutubeUrl("https://music.youtube.com/watch?v=abc") &&
               IsAllowedYoutubeUrl("http://m.youtube.com/watch?v=abc") &&
               IsAllowedYoutubeUrl("HTTPS://YouTube.com/watch?v=abc"),
@@ -5494,10 +5495,13 @@ void TestMusicBotServer() {
     say(a, "/play segunda musica");
     CHECK(a.WaitBotChat("Adicionado à fila (#1)", 3000), "Bot: /play com música tocando entra na fila");
     say(a, "/fila");
-    CHECK(a.WaitBotChat("segunda musica", 3000), "Bot: /fila mostra a música esperando");
+    std::string fila0;
+    CHECK(a.WaitBotChat("segunda musica", 3000, &fila0), "Bot: /fila mostra a música esperando");
+    CHECK(fila0.find("(faltam 0:") != std::string::npos, "Bot: /fila mostra quanto falta da música atual");
     std::string np;
     say(c, "/tocando");
     CHECK(a.WaitBotChat("Tempo: 0:0", 3000, &np) && np.find("Tempo: 0:00") == std::string::npos &&
+              np.find(" de 0:30") != std::string::npos &&
               np.find("Seno de teste 440 Hz") != std::string::npos && np.find("Pedido por Ana") != std::string::npos,
           "Bot: /tocando mostra a música, o tempo e quem pediu (de qualquer canal)");
     say(a, "/play terceira musica");
@@ -5515,6 +5519,31 @@ void TestMusicBotServer() {
     CHECK(a.WaitBotChat("A fila só tem 2", 3000), "Bot: /remover com número que não existe explica");
     say(a, "/limpar");
     CHECK(a.WaitBotChat("Fila limpa (2", 3000) && server.ActiveMusicBotCount() == 1, "Bot: /limpar esvazia a fila e a atual segue");
+
+    // /furar entra na frente da fila; /embaralhar mistura (a atual continua tocando)
+    say(a, "/embaralhar");
+    CHECK(a.WaitBotChat("A fila está vazia", 3000), "Bot: /embaralhar com a fila vazia explica");
+    say(a, "/play musica A");
+    say(a, "/play musica B");
+    CHECK(a.WaitBotChat("Adicionado à fila (#2): musica B", 3000), "Bot: duas músicas na fila de novo");
+    say(a, "/furar musica urgente");
+    CHECK(a.WaitBotChat("Furou a fila", 3000), "Bot: /furar confirma no chat");
+    std::string fila_txt;
+    say(a, "/fila");
+    CHECK(a.WaitBotChat("Na fila:", 3000, &fila_txt) && fila_txt.find("1. musica urgente") != std::string::npos &&
+              fila_txt.find("2. musica A") != std::string::npos,
+          "Bot: /furar põe a música logo depois da atual");
+    say(c, "/embaralhar");
+    CHECK(c.WaitBotChat("canal de voz do bot", 3000), "Bot: quem está fora da call do bot não embaralha");
+    say(a, "/embaralhar");
+    std::string emb;
+    CHECK(a.WaitBotChat("Fila embaralhada (3 músicas)", 3000, &emb) && server.ActiveMusicBotCount() == 1,
+          "Bot: /embaralhar mistura as 3 e a atual continua");
+    say(a, "/limpar");
+    CHECK(a.WaitBotChat("Fila limpa (3", 3000), "Bot: /limpar depois do /embaralhar");
+    CHECK(a.welcome.contains("recursos") && a.welcome["recursos"].is_array() &&
+              a.welcome["recursos"].dump().find(kServerFeatureGabbot2) != std::string::npos,
+          "Bot: o servidor anuncia /furar e /embaralhar no welcome (o app 1.9 ignora o campo)");
 
     a.DropBacklog();
     say(a, "/parar");
@@ -6268,9 +6297,9 @@ void TestRecursosServidor() {
     const uint32_t bot_id = BotPeerIdForGuild(gid);
     const bool np = b.WaitFor(peer_upd(bot_id, [](const nlohmann::json& p) {
         return p.contains("np") && p["np"].value("title", std::string{}) == "Seno de teste 440 Hz" &&
-               p["np"].value("by", std::string{}) == "Ana";
+               p["np"].value("by", std::string{}) == "Ana" && p["np"].value("dur", 0) == 30;
     }), 8000);
-    CHECK(np, "Recursos: card do GABBOT recebe o título e quem pediu");
+    CHECK(np, "Recursos: card do GABBOT recebe o título, quem pediu e a duração (barra de tempo)");
     a.tcp.SendJsonFrame({{"type", "bot_control"}, {"guild_id", gid}, {"action", "pause"}});
     const bool paused = b.WaitFor(peer_upd(bot_id, [](const nlohmann::json& p) {
         return p.contains("np") && p["np"].value("paused", false); }), 3000);
@@ -8176,6 +8205,9 @@ private:
 };
 
 int main(int argc, char** argv) {
+    // Primeira coisa: nenhum teste abre navegador, Explorer, arquivo ou programa no PC de quem roda
+    // (clique simulado em link do chat abria abas de verdade). As tentativas só são contadas.
+    BlockExternalLaunchesForTests(true);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     InstalaFiltroDeQueda();
     const PastaTempDaRodada temp;

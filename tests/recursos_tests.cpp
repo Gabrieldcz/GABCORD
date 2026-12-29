@@ -2,6 +2,7 @@
 // e as mensagens novas do servidor). Rodam junto com a suíte toda ou sozinhos com --recursos-only.
 
 #include "audio/audio_dsp.hpp"
+#include "audio/soundboard.hpp"
 #include "client/chat_rows.hpp"
 #include "client/friend_list.hpp"
 #include "client/voice_note_cache.hpp"
@@ -14,6 +15,7 @@
 #include "common/chat_extras.hpp"
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"
+#include "server/music_bot.hpp"
 #include "server/velox_server.hpp"
 #include "area_separada.hpp"
 
@@ -1175,7 +1177,7 @@ void TestCs2Gsi() {
 }
 
 void TestSlashAndNotify() {
-    auto all = FilterSlashCommands("/");
+    auto all = FilterSlashCommands("/", {kServerFeatureGabbot2});
     auto pl = FilterSlashCommands("/pa");
     RCHECK(all.size() == SlashCommands().size() && pl.size() == 2, "Comandos: / lista tudo e /pa filtra (pause, parar)");
     RCHECK(FilterSlashCommands("/play musica").empty() && FilterSlashCommands("oi").empty(),
@@ -1492,6 +1494,247 @@ static void TestPastedDir() {
     fs::remove_all(dir, ec);
 }
 
+// ---------------------------------------------------------------------------
+// Rodada 3 (29/12): recursos novos do app do PC
+// ---------------------------------------------------------------------------
+
+void TestReplyIsMention() {
+    std::vector<ChatMessage> canal;
+    ChatMessage minha;
+    minha.id = 10; minha.author_account_id = 77; minha.author_id = 5; minha.author_name = "Gabriel";
+    ChatMessage outra;
+    outra.id = 11; outra.author_account_id = 88; outra.author_id = 6; outra.author_name = "Joan";
+    canal.push_back(minha);
+    canal.push_back(outra);
+    ChatMessage resp;
+    resp.author_account_id = 88; resp.author_name = "Joan";
+    resp.reply_to_id = 10; resp.reply_author = "Gabriel";
+    RCHECK(ReplyIsToSelf(canal, resp, 77, 5, "Gabriel"), "Resposta: responder a minha mensagem conta como menção");
+    resp.reply_to_id = 11; resp.reply_author = "Joan"; resp.author_account_id = 99;
+    RCHECK(!ReplyIsToSelf(canal, resp, 77, 5, "Gabriel"), "Resposta: resposta à mensagem de outro não avisa");
+    ChatMessage eu_mesmo;
+    eu_mesmo.author_account_id = 77; eu_mesmo.reply_to_id = 10; eu_mesmo.reply_author = "Gabriel";
+    RCHECK(!ReplyIsToSelf(canal, eu_mesmo, 77, 5, "Gabriel"), "Resposta: responder a mim mesmo não avisa");
+    ChatMessage antiga;
+    antiga.author_account_id = 88; antiga.reply_to_id = 3; antiga.reply_author = "Gabriel";
+    RCHECK(ReplyIsToSelf(canal, antiga, 77, 5, "Gabriel") && !ReplyIsToSelf(canal, antiga, 77, 5, "Outro"),
+           "Resposta: mensagem antiga fora da memória vale pelo nome citado");
+    ChatMessage comum;
+    comum.author_account_id = 88;
+    RCHECK(!ReplyIsToSelf(canal, comum, 77, 5, "Gabriel"), "Resposta: mensagem comum não é resposta");
+    // Mesmo nome que o meu, mas a mensagem carregada é de outra conta: vale a conta, não o nome
+    ChatMessage xara;
+    xara.id = 12; xara.author_account_id = 55; xara.author_name = "Gabriel";
+    canal.push_back(xara);
+    ChatMessage r2;
+    r2.author_account_id = 88; r2.reply_to_id = 12; r2.reply_author = "Gabriel";
+    RCHECK(!ReplyIsToSelf(canal, r2, 77, 5, "Gabriel"), "Resposta: xará com outra conta não dispara para mim");
+}
+
+void TestSlashBotCommands() {
+    // Todo comando que o GABBOT entende aparece no autocompletar (o servidor da VM já tinha estes, o app não sugeria)
+    for (const char* c : {"/tocando", "/repetir", "/remover", "/limpar"}) {
+        const auto f = FilterSlashCommands(c);
+        RCHECK(!f.empty() && std::string(f[0].name) == c && ParseBotCommand(std::string(c) + " 1").cmd != BotCmd::None,
+               (std::string("Comandos: ") + c + " aparece no autocompletar e o bot entende").c_str());
+    }
+    for (const auto& c : SlashCommands()) {
+        const std::string n = c.name;
+        if (n == "/enquete") continue;
+        RCHECK(ParseBotCommand(n == "/play" || n == "/furar" ? n + " x" : n).cmd != BotCmd::None,
+               (std::string("Comandos: ") + n + " sugerido é um comando de verdade do GABBOT").c_str());
+    }
+    // /furar e /embaralhar só aparecem quando o servidor anuncia que entende (o da VM 1.9.1 não entende)
+    RCHECK(FilterSlashCommands("/fu").empty() && FilterSlashCommands("/emb").empty(),
+           "Comandos: servidor antigo não sugere /furar nem /embaralhar");
+    const auto fu = FilterSlashCommands("/fu", {kServerFeatureGabbot2});
+    const auto em = FilterSlashCommands("/emb", {"outro", kServerFeatureGabbot2});
+    RCHECK(fu.size() == 1 && std::string(fu[0].name) == "/furar" && em.size() == 1,
+           "Comandos: servidor novo sugere /furar e /embaralhar");
+    const auto pf = ParseBotCommand("/furar lofi");
+    RCHECK(pf.cmd == BotCmd::PlayNext && pf.arg == "lofi" && pf.error.empty() && !ParseBotCommand("/furar").error.empty() &&
+               ParseBotCommand("/embaralhar").cmd == BotCmd::Shuffle && ParseBotCommand("/shuffle").cmd == BotCmd::Shuffle,
+           "Bot: /furar <música> e /embaralhar reconhecidos (sem música o /furar explica)");
+    RCHECK(MusicBotHelpText().find("/furar") != std::string::npos && MusicBotHelpText().find("/embaralhar") != std::string::npos,
+           "Bot: /ajuda lista /furar e /embaralhar");
+}
+
+// Dois apps de verdade num servidor local: recurso anunciado, resposta que avisa e "Marcar como lido"
+void TestRev3ClienteServidor() {
+    const auto until = [](auto pred, int ms) {
+        for (int t = 0; t < ms && !pred(); t += 10) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return static_cast<bool>(pred());
+    };
+    const std::string st = (std::filesystem::temp_directory_path() /
+                            ("gabcord-rev3-" + std::to_string(GetCurrentProcessId()) + ".json")).string();
+    VeloxServer srv;
+    srv.SetAllowGuestsForTesting(true);
+    srv.SetSingleGuildMode(true);
+    RCHECK(srv.Start(0, st, "Rodada 3", 0x5865F2, true), "Rodada 3: servidor de teste");
+    ClientCore ana, beto;
+    ana.Config().username = "AnaRev3";
+    beto.Config().username = "BetoRev3";
+    ana.ConnectAsync("127.0.0.1", srv.TcpPort(), "");
+    beto.ConnectAsync("127.0.0.1", srv.TcpPort(), "");
+    uint64_t gid = 0, cid = 0;
+    const bool online = until([&] {
+        for (auto* c : {&ana, &beto}) {
+            const auto s = c->GetSnapshotPtr();
+            if (s->conn_state != ConnectionState::Connected || s->guilds.empty()) return false;
+            gid = s->guilds[0].id;
+            for (const auto& ch : s->guilds[0].channels) if (ch.type == ChannelType::Text && cid == 0) cid = ch.id;
+        }
+        return cid != 0;
+    }, 6000);
+    RCHECK(online, "Rodada 3: dois apps conectados");
+    RCHECK(ana.ServerHasFeature(kServerFeatureGabbot2) && !ana.ServerHasFeature("inventado"),
+           "Rodada 3: o app guarda os recursos que o servidor anunciou");
+    const auto find_msg = [&](ClientCore& c, const std::string& text) -> uint64_t {
+        for (const auto& m : c.GetChannelMessagesPtr(cid)->messages) if (m.content == text) return m.id;
+        return 0;
+    };
+    beto.SendChatMessage(gid, cid, "bora de cs?");
+    uint64_t beto_msg = 0;
+    RCHECK(until([&] { return (beto_msg = find_msg(ana, "bora de cs?")) != 0; }, 4000), "Rodada 3: mensagem do Beto chega");
+    ana.SendChatMessage(gid, cid, "bora sim", beto_msg);
+    RCHECK(until([&] { return beto.MentionCount(cid) == 1 && beto.HasUnread(cid); }, 4000),
+           "Rodada 3: responder a mensagem do Beto acende o selo de menção dele");
+    RCHECK(ana.MentionCount(cid) == 0, "Rodada 3: quem respondeu não recebe selo");
+    ana.SendChatMessage(gid, cid, "vou pegar água");
+    uint64_t last = 0;
+    RCHECK(until([&] { return (last = find_msg(beto, "vou pegar água")) != 0; }, 4000) && beto.MentionCount(cid) == 1,
+           "Rodada 3: mensagem comum não conta como menção");
+    RCHECK(beto.MarkChannelsRead({cid, 999999}) == 1 && !beto.HasUnread(cid) && beto.MentionCount(cid) == 0 &&
+               beto.LastReadId(cid) == last,
+           "Rodada 3: Marcar como lido apaga a bolinha e o selo e guarda a última como lida");
+    RCHECK(beto.MarkChannelsRead({cid}) == 0, "Rodada 3: marcar de novo não conta nada");
+
+    // Som de entrada de verdade: entrar no canal de voz toca o som escolhido (o soundboard entra em espera de 2,5 s)
+    uint64_t vch = 0;
+    for (const auto& ch : ana.GetSnapshotPtr()->guilds[0].channels) if (ch.type == ChannelType::Voice && vch == 0) vch = ch.id;
+    ana.Config().audio.master_output_volume = 0.0f;
+    ana.UpdateExtras([](ExtrasConfig& x) {
+        x.join_sound_key = BuiltinSounds()[0].id;
+        x.join_sound_label = BuiltinSounds()[0].name;
+        x.join_sound_guild = 0;
+    }, false);
+    ana.JoinVoiceChannel(gid, vch);
+    const bool entrou = until([&] {
+        ana.TickUi();
+        return ana.Audio().SoundboardCooldownRemainingMs() > 0;
+    }, 6000);
+    RCHECK(entrou || !ana.Audio().IsCallActive(), "Rodada 3: entrar na call toca o som de entrada escolhido");
+    if (!ana.Audio().IsCallActive()) std::printf("    (sem aparelho de áudio neste PC: som de entrada não conferido)\n");
+    ana.LeaveVoiceChannel();
+    ana.UpdateExtras([](ExtrasConfig& x) { x.join_sound_key.clear(); x.join_sound_label.clear(); }, false);
+    ana.Shutdown();
+    beto.Shutdown();
+    srv.Stop();
+    std::error_code ec;
+    std::filesystem::remove(st, ec);
+    std::filesystem::remove(st + ".accounts.json", ec);
+    std::filesystem::remove(st + ".bak", ec);
+}
+
+void TestYoutubeNoChat() {
+    RCHECK(FirstYoutubeLinkIn("ouve essa https://youtu.be/exemploId01 kkk") == "https://youtu.be/exemploId01",
+           "GABBOT no chat: acha o link do youtu.be no meio do texto");
+    RCHECK(FirstYoutubeLinkIn("site https://exemplo.com e https://www.youtube.com/watch?v=abc123.") ==
+               "https://www.youtube.com/watch?v=abc123",
+           "GABBOT no chat: pula o link de outro site e tira o ponto final");
+    RCHECK(FirstYoutubeLinkIn("https://youtube.com.golpe.ru/watch?v=x").empty() && FirstYoutubeLinkIn("sem link").empty() &&
+               FirstYoutubeLinkIn("http://user@youtube.com/watch?v=x").empty(),
+           "GABBOT no chat: site que só imita o YouTube não vira opção de tocar");
+}
+
+void TestMaisJogos() {
+    const auto& g = DefaultGameList();
+    RCHECK(DetectGameFromProcesses({"explorer.exe", "FiveM.exe", "FiveM_b3258_GTAProcess.exe"}, g) == "FiveM",
+           "Jogo: FiveM aparece como FiveM, não como GTA V");
+    RCHECK(DetectGameFromProcesses({"ForzaHorizon5.exe"}, g) == "Forza Horizon 5" &&
+               DetectGameFromProcesses({"RobloxPlayerBeta.exe"}, g) == "Roblox" &&
+               DetectGameFromProcesses({"cod.exe"}, g) == "Call of Duty",
+           "Jogo: Forza, Roblox e Call of Duty reconhecidos");
+    bool minusculo = true, unico = true;
+    std::vector<std::string> vistos;
+    for (const auto& d : g) {
+        const std::string e = d.exe_lower;
+        for (char ch : e) if (ch >= 'A' && ch <= 'Z') minusculo = false;
+        if (std::find(vistos.begin(), vistos.end(), e) != vistos.end()) unico = false;
+        vistos.push_back(e);
+    }
+    RCHECK(minusculo && unico && g.size() >= 35, "Jogo: lista com 35+ jogos, nomes em minúsculas e sem repetir");
+}
+
+void TestJoinSound() {
+    JoinSoundState st;
+    RCHECK(!JoinSoundTick(st, 0, 1000, true), "Som de entrada: fora da call não toca");
+    RCHECK(!JoinSoundTick(st, 7, 2000, true) && !JoinSoundTick(st, 7, 3100, true),
+           "Som de entrada: espera ~1,2 s depois de entrar (a voz ficar pronta)");
+    RCHECK(JoinSoundTick(st, 7, 3250, true) && !JoinSoundTick(st, 7, 3600, true), "Som de entrada: toca uma vez só");
+    // Caiu e voltou para o mesmo canal em menos de 1 min: reconexão não toca de novo
+    JoinSoundTick(st, 0, 20000, true);
+    JoinSoundTick(st, 7, 21000, true);
+    RCHECK(!JoinSoundTick(st, 7, 23000, true), "Som de entrada: voltar da queda para o mesmo canal não repete");
+    JoinSoundTick(st, 9, 30000, true);
+    RCHECK(JoinSoundTick(st, 9, 31300, true), "Som de entrada: trocar de canal toca de novo");
+    // Mutado (voz não pronta) por mais de 8 s: desiste em vez de tocar quando desmutar muito depois
+    JoinSoundState m;
+    JoinSoundTick(m, 5, 0, false);
+    bool tocou = false;
+    for (uint32_t t = 0; t <= 9000; t += 100) tocou |= JoinSoundTick(m, 5, t, false);
+    RCHECK(!tocou && !JoinSoundTick(m, 5, 9500, true), "Som de entrada: entrou mutado e desmutou bem depois, não toca");
+    JoinSoundState r;
+    JoinSoundTick(r, 5, 0, false);
+    RCHECK(!JoinSoundTick(r, 5, 1300, false) && JoinSoundTick(r, 5, 1700, true),
+           "Som de entrada: voz que demora um pouco a ficar pronta ainda toca");
+
+    const std::string path = "velox_test_entrada.json";
+    ExtrasConfig e;
+    e.join_sound_key = "builtin:airhorn";
+    e.join_sound_label = "Buzina";
+    e.join_sound_guild = 0;
+    ExtrasConfig l;
+    RCHECK(e.Save(path) && l.Load(path) && l.join_sound_key == "builtin:airhorn" && l.join_sound_label == "Buzina",
+           "Som de entrada: escolha fica salva no recursos.json");
+    std::remove(path.c_str());
+}
+
+void TestBotTempo() {
+    PeerInfo b;
+    b.np_active = true;
+    b.np_title = "lofi";
+    b.np_pos_s = 30;
+    b.np_dur_s = 200;
+    nlohmann::json j = b;
+    PeerInfo r = j.get<PeerInfo>();
+    RCHECK(j["np"].value("dur", 0) == 200 && r.np_dur_s == 200 && r.np_pos_s == 30 && r.np_rx_ms != 0,
+           "GABBOT tempo: posição e duração vão e voltam no peer do bot");
+    PeerInfo velho; // servidor 1.9.1: sem "pos" e "dur"
+    velho.np_active = true;
+    nlohmann::json jv = velho;
+    RCHECK(!jv["np"].contains("dur") && jv.get<PeerInfo>().np_dur_s == 0, "GABBOT tempo: servidor antigo não manda e o card fica sem barra");
+    nlohmann::json lixo = j;
+    lixo["np"]["pos"] = 999999;
+    lixo["np"]["dur"] = "x";
+    RCHECK(lixo.get<PeerInfo>().np_dur_s == 0 && lixo.get<PeerInfo>().np_pos_s == 0, "GABBOT tempo: valor estranho é ignorado");
+    r.np_rx_ms = 1000;
+    RCHECK(BotCardPosition(r, 1000) == 30 && BotCardPosition(r, 11500) == 40 && BotCardPosition(r, 1000 + 999000) == 200,
+           "GABBOT tempo: o app conta o tempo sozinho e para no fim da música");
+    r.np_paused = true;
+    RCHECK(BotCardPosition(r, 61000) == 30, "GABBOT tempo: pausado não anda");
+}
+
+void RunRev3Recursos() {
+    TestBotTempo();
+    TestJoinSound();
+    TestMaisJogos();
+    TestYoutubeNoChat();
+    TestRev3ClienteServidor();
+    TestReplyIsMention();
+    TestSlashBotCommands();
+}
+
 int RunRecursosTests() {
     std::printf("\n=== Recursos extras: menções, enquete, spoiler, jogo, CS2, notificações e preferências ===\n");
     g_rec_failures = 0;
@@ -1533,5 +1776,6 @@ int RunRecursosTests() {
     TestSlashAndNotify();
     TestExtrasConfig();
     TestEmojiAtlasGrowth();
+    RunRev3Recursos();
     return g_rec_failures;
 }
