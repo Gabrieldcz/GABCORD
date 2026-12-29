@@ -1,6 +1,7 @@
 #pragma once
 
 #include <d3d11.h>
+#include <dxgi.h>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -63,12 +64,18 @@ public:
 
     bool Init(ID3D11Device* ui_device, ID3D11DeviceContext* ui_ctx);
     void Shutdown();
-    void Clear() { ReleaseTextures(); }
+    void Clear() { ReleaseTextures(); ReleaseShared(); }
 
     // Envia os planos NV12 decodificados e executa a conversão BT.709 na GPU para dentro de BgraSrv()
     bool UploadAndConvert(const uint8_t* y_data, uint32_t y_stride,
                           const uint8_t* uv_data, uint32_t uv_stride,
                           uint32_t width, uint32_t height);
+
+    // O mesmo, com o quadro já na placa de vídeo: textura NV12 compartilhada pelo decodificador (DecodedNv12Frame::
+    // gpu_shared). Falso se esta placa não abre a textura; aí quem chama volta para o caminho pela CPU
+    bool ConvertShared(void* shared_handle, uint32_t gen, uint32_t width, uint32_t height);
+    // A placa da interface consegue ler NV12 direto (condição para pedir os quadros compartilhados)
+    bool CanSampleNv12() const;
 
     ID3D11ShaderResourceView* BgraSrv() const { return bgra_srv_; }
     uint32_t Width() const { return width_; }
@@ -78,7 +85,10 @@ public:
 private:
     bool EnsureShaders();
     bool EnsureTextures(uint32_t width, uint32_t height);
+    bool EnsureOutput(uint32_t width, uint32_t height);
     void ReleaseTextures();
+    void ReleaseShared();
+    bool Convert(ID3D11ShaderResourceView* y_srv, ID3D11ShaderResourceView* uv_srv, uint32_t width, uint32_t height);
 
     ID3D11Device* device_ = nullptr;
     ID3D11DeviceContext* ctx_ = nullptr;
@@ -92,6 +102,17 @@ private:
     ID3D11ShaderResourceView* y_srv_ = nullptr;
     ID3D11Texture2D* uv_tex_ = nullptr;
     ID3D11ShaderResourceView* uv_srv_ = nullptr;
+
+    // Texturas compartilhadas já abertas nesta placa (o decodificador usa um anel de 3)
+    struct SharedIn {
+        void* handle = nullptr;
+        ID3D11Texture2D* tex = nullptr;
+        IDXGIKeyedMutex* key = nullptr;
+        ID3D11ShaderResourceView* y = nullptr;
+        ID3D11ShaderResourceView* uv = nullptr;
+    };
+    SharedIn shared_in_[4];
+    uint32_t shared_gen_ = 0;
 
     ID3D11Texture2D* bgra_tex_ = nullptr;
     ID3D11RenderTargetView* bgra_rtv_ = nullptr;

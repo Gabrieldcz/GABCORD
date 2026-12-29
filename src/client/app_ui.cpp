@@ -510,6 +510,7 @@ bool AppUI::Init(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* ctx, Clie
     ctx_ = ctx;
     core_ = core;
     if (!nv12_renderer_.Init(device, ctx)) return false;
+    if (core_) core_->SetGpuFrameSharing(nv12_renderer_.CanSampleNv12());
     CreateLogoTexture(device, core_ ? core_->Config().ui_theme : 0);
     media_cache_.Init(device);
     media_cache_.SetLoader([core](const std::string& hash, std::vector<uint8_t>& out) { // roda na thread que abre as imagens
@@ -546,6 +547,7 @@ bool AppUI::OnDeviceRestored(ID3D11Device* device, ID3D11DeviceContext* ctx) {
     device_ = device;
     ctx_ = ctx;
     if (!nv12_renderer_.Init(device, ctx)) return false;
+    if (core_) core_->SetGpuFrameSharing(nv12_renderer_.CanSampleNv12());
     CreateLogoTexture(device, core_ ? core_->Config().ui_theme : 0);
     media_cache_.Init(device);
     return true;
@@ -3285,9 +3287,16 @@ void AppUI::Render() {
     core_->SetStreamVideoVisible(stream_on_screen);
     static DecodedNv12Frame new_frame; // fica entre quadros: os buffers vão e voltam do decodificador por troca
     if (core_->ConsumeLatestVideoFrame(new_frame) && stream_on_screen) {
-        nv12_renderer_.UploadAndConvert(new_frame.y_plane.data(), new_frame.y_stride,
-                                        new_frame.uv_plane.data(), new_frame.uv_stride,
-                                        new_frame.width, new_frame.height);
+        if (new_frame.gpu_shared) { // o quadro não saiu da placa de vídeo
+            if (!nv12_renderer_.ConvertShared(new_frame.gpu_shared, new_frame.gpu_gen, new_frame.width, new_frame.height)) {
+                core_->SetGpuFrameSharing(false); // esta placa não lê: os próximos quadros vêm pela CPU
+                AppendAppLog("[Video] Quadro direto da placa recusado (" + nv12_renderer_.LastError() + "); seguindo pela CPU.");
+            }
+        } else {
+            nv12_renderer_.UploadAndConvert(new_frame.y_plane.data(), new_frame.y_stride,
+                                            new_frame.uv_plane.data(), new_frame.uv_stride,
+                                            new_frame.width, new_frame.height);
+        }
     }
 
     wants_high_fps_ = stream_on_screen;

@@ -6642,6 +6642,7 @@ void ClientCore::VideoDecodeLoop() {
             continue;
         }
 
+        decoder.SetSharedOutput(gpu_frame_sharing_.load(std::memory_order_relaxed));
         auto t0 = std::chrono::steady_clock::now();
         size_t n_dec = 0;
         // Pool reaproveitado: os planos Y/UV voltam da interface por troca (sem ~3 MB novos por quadro)

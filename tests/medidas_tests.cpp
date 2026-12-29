@@ -322,7 +322,7 @@ void MostraPilhasDasThreadsQueMaisAcordam(int segundos) {
     static const auto query = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation")));
     const DWORD eu = GetCurrentProcessId();
     const auto le = [&] {
-        std::map<DWORD, ULONG> r;
+        std::map<DWORD, std::pair<ULONG, int64_t>> r; // trocas e tempo de CPU (100 ns)
         std::vector<uint8_t> buf(8u << 20);
         ULONG precisa = 0;
         if (query(5, buf.data(), static_cast<ULONG>(buf.size()), &precisa) < 0) return r;
@@ -330,7 +330,8 @@ void MostraPilhasDasThreadsQueMaisAcordam(int segundos) {
             const auto* p = reinterpret_cast<const ProcessoDoSistema*>(buf.data() + off);
             if (static_cast<DWORD>(reinterpret_cast<uintptr_t>(p->pid)) == eu) {
                 const auto* t = reinterpret_cast<const ThreadDoSistema*>(p + 1);
-                for (ULONG i = 0; i < p->n_threads; ++i) r[static_cast<DWORD>(reinterpret_cast<uintptr_t>(t[i].id.t))] = t[i].trocas;
+                for (ULONG i = 0; i < p->n_threads; ++i)
+                    r[static_cast<DWORD>(reinterpret_cast<uintptr_t>(t[i].id.t))] = {t[i].trocas, t[i].kernel.QuadPart + t[i].user.QuadPart};
             }
             if (p->proximo == 0) break;
             off += p->proximo;
@@ -341,13 +342,27 @@ void MostraPilhasDasThreadsQueMaisAcordam(int segundos) {
     Sleep(static_cast<DWORD>(segundos) * 1000u);
     const auto b = le();
     std::vector<std::pair<double, DWORD>> ordem;
+    std::map<DWORD, double> cpu; // % de um núcleo
     for (const auto& [tid, n] : b) {
         const auto it = a.find(tid);
-        ordem.push_back({static_cast<double>(n - (it == a.end() ? 0u : it->second)) / segundos, tid});
+        ordem.push_back({static_cast<double>(n.first - (it == a.end() ? 0u : it->second.first)) / segundos, tid});
+        cpu[tid] = static_cast<double>(n.second - (it == a.end() ? 0 : it->second.second)) / 1e5 / segundos;
     }
     std::sort(ordem.rbegin(), ordem.rend());
     const auto base_exe = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    for (size_t i = 0; i < ordem.size() && i < 12; ++i) {
+    // As que mais acordam e, depois, as que mais gastam CPU
+    std::vector<std::pair<double, DWORD>> por_cpu;
+    for (const auto& [tid, c] : cpu) por_cpu.push_back({c, tid});
+    std::sort(por_cpu.rbegin(), por_cpu.rend());
+    ordem.resize(std::min<size_t>(ordem.size(), 12));
+    for (size_t i = 0; i < por_cpu.size() && i < 6; ++i) {
+        if (std::none_of(ordem.begin(), ordem.end(), [&](const auto& o) { return o.second == por_cpu[i].second; })) {
+            const auto it = std::find_if(b.begin(), b.end(), [&](const auto& kv) { return kv.first == por_cpu[i].second; });
+            const auto ia = a.find(por_cpu[i].second);
+            ordem.push_back({static_cast<double>(it->second.first - (ia == a.end() ? 0u : ia->second.first)) / segundos, por_cpu[i].second});
+        }
+    }
+    for (size_t i = 0; i < ordem.size(); ++i) {
         const DWORD tid = ordem[i].second;
         std::string pilha;
         if (tid != GetCurrentThreadId()) {
@@ -387,7 +402,7 @@ void MostraPilhasDasThreadsQueMaisAcordam(int segundos) {
             }
             if (h) CloseHandle(h);
         }
-        std::printf("PILHA tid %lu acorda %.0f/s:%s\n", static_cast<unsigned long>(tid), ordem[i].first, pilha.c_str());
+        std::printf("PILHA tid %lu acorda %.0f/s CPU %.1f%%:%s\n", static_cast<unsigned long>(tid), ordem[i].first, cpu[tid], pilha.c_str());
     }
 }
 
