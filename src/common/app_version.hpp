@@ -48,6 +48,29 @@ inline bool IsPlainVersionString(const std::string& v) {
     return true;
 }
 
+// Endereço de atualização aceito: o prefixo oficial seguido só de "tag/arquivo" (letras, números, ponto, traço e
+// sublinhado). Só o prefixo não bastava: ".../releases/download/../../../outra-conta/repo/releases/download/x/a.exe"
+// começa igual e, com "%2e%2e", "?" ou "\\", o caminho podia sair da release oficial
+inline bool IsOfficialUpdateUrl(const std::string& url) {
+    const std::string prefix = kOfficialUpdateUrlPrefix;
+    if (url.size() <= prefix.size() || url.size() > 300 || url.compare(0, prefix.size(), prefix) != 0) return false;
+    const std::string rest = url.substr(prefix.size());
+    size_t slash = std::string::npos;
+    for (size_t i = 0; i < rest.size(); ++i) {
+        const char c = rest[i];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
+                        c == '-' || c == '_' || c == '/';
+        if (!ok) return false;
+        if (c == '/') {
+            if (slash != std::string::npos) return false; // só um nível: tag/arquivo
+            slash = i;
+        }
+    }
+    if (slash == std::string::npos || slash == 0 || slash + 1 >= rest.size()) return false;
+    // Nenhum pedaço começa com ponto ("..", ".git"...)
+    return rest[0] != '.' && rest[slash + 1] != '.';
+}
+
 inline bool IsSha256Hex(const std::string& s) {
     if (s.size() != 64) return false;
     for (char c : s) {

@@ -3623,7 +3623,7 @@ bool VeloxServer::BlockOutdatedClient(const std::shared_ptr<ClientSession>& sess
     const std::string ver = m.value("version", std::string{});
     const std::string url = m.value("url", std::string{});
     const std::string sha = m.value("sha256", std::string{});
-    if (ver.empty() || url.rfind(kOfficialUpdateUrlPrefix, 0) != 0 || !IsSha256Hex(sha)) return false;
+    if (ver.empty() || !IsOfficialUpdateUrl(url) || !IsSha256Hex(sha)) return false;
     std::string app_ver;
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
@@ -3667,7 +3667,7 @@ void VeloxServer::SendUpdateOfferLocked(const std::shared_ptr<ClientSession>& se
     const std::string ver = m.value("version", std::string{});
     const std::string url = m.value("url", std::string{});
     const std::string sha = m.value("sha256", std::string{});
-    if (ver.empty() || url.rfind(kOfficialUpdateUrlPrefix, 0) != 0 || !IsSha256Hex(sha)) return;
+    if (ver.empty() || !IsOfficialUpdateUrl(url) || !IsSha256Hex(sha)) return;
     if (CompareVersions(session->app_version, ver) >= 0) return;
     if (session->app_version.empty()) {
         // v1.1 e anteriores não têm o atualizador: mostram "error" como aviso na tela (no máximo a cada 10 min)

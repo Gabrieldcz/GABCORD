@@ -5601,12 +5601,15 @@ void ClientCore::HandleControlMessage(const nlohmann::json& msg) {
         // Só aceita versão mais nova, da release oficial no GitHub, com SHA-256 para conferir o arquivo
         // A versão vira o nome do arquivo baixado: só dígitos e pontos, nada de ".." escapando da pasta
         if (!IsPlainVersionString(ver) || CompareVersions(kGabcordVersion, ver) >= 0 ||
-            url.rfind(kOfficialUpdateUrlPrefix, 0) != 0 || !IsSha256Hex(sha)) {
+            !IsOfficialUpdateUrl(url) || !IsSha256Hex(sha)) {
             return;
         }
         bool start = false;
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
+            // Só o servidor oficial (chave conferida pelo pin) manda atualizar. Um servidor de amigo, ou alguém no meio
+            // da conexão sem pin, não escolhe qual exe da release o app baixa e instala
+            if (tls_pin_for_session_.empty()) return;
             if (type == "update_required") update_required_ = true;
             if (update_state_.load() == 1 || update_state_.load() == 2) { BumpStateVersion(); return; }
             if (update_version_ != ver) update_dismissed_ = false;
