@@ -3193,7 +3193,11 @@ void VeloxServer::ClientLoop(std::shared_ptr<ClientSession> session) {
         // Não aumentar: com a máquina sem CPU, quem dorme muito entra no fim da fila quando a mensagem chega. Medido com
         // o núcleo tomado por 2 a 6 s: 1 resposta atrasada (> 3 s) em 130 rodadas com 150 ms, 7 em 70 com 500 ms e 23 em
         // 126 com 2 s. Os ~7 despertares por segundo por pessoa custam bem menos que isso
-        int r = session->tcp.RecvJsonFrame(msg, 150);
+        // Antes do login: quadro pequeno e com prazo para chegar inteiro (robô que manda o cabeçalho e para no meio cai)
+        const bool pre_login = !session->authenticated && !allow_guests_for_testing_;
+        int r = session->tcp.RecvJsonFrame(msg, 150, pre_login ? kMaxPreLoginFrameBytes : kMaxTcpFrameBytes,
+                                           pre_login ? kPreLoginFrameDeadlineMs : 0);
+        if (pre_login && static_cast<int32_t>(NowSteadyMs() - session->connected_ms - kUnauthenticatedMaxMs) >= 0) break;
         if (r == 0) {
             // Conectou e não mandou hello/login em 20 s: cai (não segura vaga de conexão)
             if (!session->greeted && static_cast<int32_t>(NowSteadyMs() - login_deadline_ms) >= 0) break;
