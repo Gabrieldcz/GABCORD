@@ -162,6 +162,7 @@ private:
     ID3D11Device* device_ = nullptr;
     ClientCore* core_ = nullptr;
     GpuNv12Renderer nv12_renderer_;
+    SharedFrameFailures shared_frame_failures_; // quadros direto da placa que não abriram seguidos
     ID3D11DeviceContext* ctx_ = nullptr;
     std::unordered_map<uint32_t, std::unique_ptr<GpuNv12Renderer>> cam_renderers_; // id do peer -> textura da câmera
     std::vector<std::pair<uint32_t, DecodedNv12Frame>> cam_frames_scratch_;

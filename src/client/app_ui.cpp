@@ -3292,7 +3292,11 @@ void AppUI::Render() {
     static DecodedNv12Frame new_frame; // fica entre quadros: os buffers vão e voltam do decodificador por troca
     if (core_->ConsumeLatestVideoFrame(new_frame) && stream_on_screen) {
         if (new_frame.gpu_shared) { // o quadro não saiu da placa de vídeo
-            if (!nv12_renderer_.ConvertShared(new_frame.gpu_shared, new_frame.gpu_gen, new_frame.width, new_frame.height)) {
+            const bool ok = nv12_renderer_.ConvertShared(new_frame.gpu_shared, new_frame.gpu_gen, new_frame.width, new_frame.height);
+            // Um quadro de um anel que acabou de ser refeito não abre: só falhas seguidas desligam (antes uma bastava,
+            // e depois de reiniciar a placa ou trocar o tamanho da transmissão tudo seguia pela CPU até fechar o app)
+            if (shared_frame_failures_.OnResult(ok)) {
+                shared_frame_failures_ = {};
                 core_->SetGpuFrameSharing(false); // esta placa não lê: os próximos quadros vêm pela CPU
                 AppendAppLog("[Video] Quadro direto da placa recusado (" + nv12_renderer_.LastError() + "); seguindo pela CPU.");
             }

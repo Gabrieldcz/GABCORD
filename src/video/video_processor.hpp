@@ -53,6 +53,19 @@ private:
     std::string last_error_;
 };
 
+// Quando desistir do quadro direto da placa. Um quadro que ficou na fila de um anel que o decodificador acabou de
+// refazer (placa reiniciada, troca de codec ou de tamanho) não abre mais: isso é uma falha só, e o próximo quadro já
+// vem do anel novo. Só falhas seguidas querem dizer que esta placa não lê o anel; aí os quadros vêm pela CPU
+struct SharedFrameFailures {
+    static constexpr int kGiveUpAfter = 3;
+    int seguidas = 0;
+    // true = desista (passe a pedir os quadros pela CPU)
+    bool OnResult(bool ok) {
+        seguidas = ok ? 0 : seguidas + 1;
+        return seguidas >= kGiveUpAfter;
+    }
+};
+
 // Renderizador NV12 -> BGRA na GPU do lado de quem recebe via shader HLSL (renderiza direto no SRV do ImGui, no dispositivo D3D11 da interface)
 class GpuNv12Renderer {
 public:

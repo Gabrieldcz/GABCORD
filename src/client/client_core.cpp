@@ -6865,6 +6865,11 @@ void ClientCore::VideoDecodeLoop() {
                 AppendAppLog("[Video] Placa de vídeo reiniciada no decodificador: abrindo de novo.");
                 decoder.Shutdown();
                 dec_ready = false;
+                std::lock_guard<std::mutex> flk(latest_frame_mtx_); // o quadro na fila é do anel que acabou de sair
+                if (latest_frame_.gpu_shared) {
+                    latest_frame_ = DecodedNv12Frame{};
+                    has_new_frame_ = false;
+                }
             }
             // Quadro quebrado: não decodifica mais nada até o próximo quadro-chave
             {

@@ -17,6 +17,7 @@
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"
 #include "common/supabase_client.hpp"
+#include "video/video_processor.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -425,6 +426,17 @@ void TestHalfSentFrameClosesLink() {
 
 // Quadro grande chegando devagar (upload lento): cada pedaço que chega atualiza o "último sinal de vida" da conexão.
 // Antes só o quadro inteiro contava, e o servidor via a sessão como parada no meio do envio (podia ceder a vaga dela)
+// Quadro direto da placa que não abre: um só (de um anel que acabou de ser refeito) não desliga o caminho pela placa
+void TestSharedFrameFailures() {
+    SharedFrameFailures f;
+    const bool uma = f.OnResult(false);
+    const bool voltou = f.OnResult(true);
+    const bool duas = f.OnResult(false) || f.OnResult(false);
+    const bool tres = f.OnResult(false);
+    NCHECK(!uma && !voltou && !duas && tres,
+           "Quadro direto da placa: uma falha (anel refeito) não manda tudo para a CPU; três seguidas, sim");
+}
+
 void TestSlowFrameCountsAsAlive() {
     WinsockGuard wsa;
     TcpSocket lis, cli, srv;
@@ -1007,6 +1019,7 @@ int RunNucleoTests() {
     TestLinkWatchdog();
     TestHalfSentFrameClosesLink();
     TestSlowFrameCountsAsAlive();
+    TestSharedFrameFailures();
     TestUdpBatchDrainsQueue();
     TestBackgroundWriter();
     TestControlSender();
