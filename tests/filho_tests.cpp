@@ -7,6 +7,7 @@
 #include "client/client_config.hpp"
 #include "client/client_extras_config.hpp"
 #include "common/app_paths.hpp"
+#include "common/external_launch.hpp"
 
 #include <windows.h>
 
@@ -143,6 +144,9 @@ bool Desvia(const char* funcao, void* nova, void*& original) {
 
 // Faz o papel do app se atualizando: grava o "download", confere, troca o próprio exe e abre a versão nova
 int FilhoAtualiza() {
+    // Único teste que abre programa de propósito: a "versão nova" é a cópia deste exe de teste numa pasta temporária
+    // (ela liga a trava de novo no main dela). Nada do PC de quem roda é aberto
+    BlockExternalLaunchesForTests(false);
     const fs::path dir = EsteExe().parent_path();
     std::string sha, err;
     if (!Desvia("FlushFileBuffers", reinterpret_cast<void*>(&AnotaFlush), g_flush_original) ||
