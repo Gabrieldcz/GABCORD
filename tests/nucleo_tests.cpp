@@ -20,6 +20,9 @@
 
 #include <nlohmann/json.hpp>
 
+#include <atomic>
+#include <cstring>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -418,6 +421,43 @@ void TestHalfSentFrameClosesLink() {
     for (int i = 0; i < 40 && sent; ++i) sent = cli.SendJsonFrame(big);
     nlohmann::json j;
     NCHECK(!sent && cli.RecvJsonFrame(j, 500) < 0, "Quadro pela metade: a conexão é encerrada em vez de seguir estragada");
+}
+
+// Quadro grande chegando devagar (upload lento): cada pedaço que chega atualiza o "último sinal de vida" da conexão.
+// Antes só o quadro inteiro contava, e o servidor via a sessão como parada no meio do envio (podia ceder a vaga dela)
+void TestSlowFrameCountsAsAlive() {
+    WinsockGuard wsa;
+    TcpSocket lis, cli, srv;
+    if (!lis.Listen(0, "127.0.0.1") || !cli.Connect("127.0.0.1", lis.BoundPort(), 1000) || !lis.Accept(srv, nullptr, 1000)) {
+        NCHECK(false, "Quadro lento: conexão local de teste");
+        return;
+    }
+    const std::string body = nlohmann::json{{"type", "x"}, {"d", std::string(256 * 1024, 'a')}}.dump();
+    std::string wire(8, '\0');
+    const uint32_t hdr[2] = {kTcpFrameMagic, static_cast<uint32_t>(body.size())};
+    std::memcpy(wire.data(), hdr, sizeof(hdr));
+    wire += body;
+    std::atomic<uint32_t> progress{0};
+    std::atomic<int> result{-2};
+    std::thread rx([&] {
+        nlohmann::json j;
+        result.store(srv.RecvJsonFrame(j, 2000, kMaxTcpFrameBytes, 0, &progress));
+    });
+    // 4 pedaços com 400 ms entre eles (1,2 s para o quadro inteiro)
+    const size_t piece = wire.size() / 4 + 1;
+    int advanced = 0;
+    uint32_t last = 0;
+    for (size_t off = 0; off < wire.size(); off += piece) {
+        cli.SendAll(wire.data() + off, std::min(piece, wire.size() - off));
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        const uint32_t p = progress.load();
+        if (result.load() == -2 && p != 0 && p != last) ++advanced; // mudou com o quadro ainda pela metade
+        last = p;
+    }
+    rx.join();
+    std::printf("  quadro lento: o sinal de vida andou %d vez(es) antes do fim do quadro\n", advanced);
+    NCHECK(result.load() == 1 && advanced >= 2,
+           "Quadro grande chegando devagar: cada pedaço conta como sinal de vida, não só o quadro inteiro");
 }
 
 void TestUdpBatchDrainsQueue() {
@@ -966,6 +1006,7 @@ int RunNucleoTests() {
     TestNewIncomingRequest();
     TestLinkWatchdog();
     TestHalfSentFrameClosesLink();
+    TestSlowFrameCountsAsAlive();
     TestUdpBatchDrainsQueue();
     TestBackgroundWriter();
     TestControlSender();

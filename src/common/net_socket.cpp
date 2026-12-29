@@ -929,7 +929,8 @@ bool JsonNestingTooDeep(const std::string& text, int max_depth) {
     return false;
 }
 
-int TcpSocket::RecvJsonFrame(nlohmann::json& out, int timeout_ms, uint32_t max_bytes, int frame_deadline_ms) {
+int TcpSocket::RecvJsonFrame(nlohmann::json& out, int timeout_ms, uint32_t max_bytes, int frame_deadline_ms,
+                              std::atomic<uint32_t>* rx_progress_ms) {
     if (sock_ == INVALID_SOCKET) return -1;
     if (timeout_ms > 0 && !WaitReadable(timeout_ms)) {
         return aborted_.load() ? -1 : 0;
@@ -950,6 +951,7 @@ int TcpSocket::RecvJsonFrame(nlohmann::json& out, int timeout_ms, uint32_t max_b
             const int n = ReadSome(dst + got, len - got, std::max(1, wait_ms));
             if (n <= 0) return false;
             got += static_cast<size_t>(n);
+            if (rx_progress_ms) rx_progress_ms->store(NowSteadyMs());
         }
         return true;
     };

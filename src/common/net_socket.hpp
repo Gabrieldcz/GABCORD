@@ -107,8 +107,10 @@ public:
     // max_bytes: maior quadro aceito (o servidor usa um teto pequeno antes do login). frame_deadline_ms > 0: o quadro
     // inteiro, do cabeçalho ao último byte, precisa chegar nesse prazo (quem manda 1 byte a cada 4 s não segura a
     // conexão para sempre). JSON aninhado demais é recusado antes de virar objeto.
+    // rx_progress_ms: se vier, recebe NowSteadyMs() a cada pedaço que chega (um quadro grande num upload lento conta
+    // como conexão viva enquanto os bytes estão chegando, e não só quando ele termina)
     int RecvJsonFrame(nlohmann::json& out, int timeout_ms = 100, uint32_t max_bytes = kMaxTcpFrameBytes,
-                      int frame_deadline_ms = 0);
+                      int frame_deadline_ms = 0, std::atomic<uint32_t>* rx_progress_ms = nullptr);
 
     // TLS 1.2 sobre o socket já conectado. pin_hex vazio = criptografa sem fixar a chave do servidor.
     bool StartTlsClient(const std::string& pin_hex, int timeout_ms = 8000, std::string* out_error = nullptr);

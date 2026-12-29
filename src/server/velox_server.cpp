@@ -3277,8 +3277,10 @@ void VeloxServer::ClientLoop(std::shared_ptr<ClientSession> session) {
         // 126 com 2 s. Os ~7 despertares por segundo por pessoa custam bem menos que isso
         // Antes do login: quadro pequeno e com prazo para chegar inteiro (robô que manda o cabeçalho e para no meio cai)
         const bool pre_login = !session->authenticated && !allow_guests_for_testing_;
+        // Cada pedaço que chega já conta como sinal de vida (last_rx_ms): um quadro grande num upload lento não deixa
+        // a sessão parecer parada no meio dele
         int r = session->tcp.RecvJsonFrame(msg, 150, pre_login ? kMaxPreLoginFrameBytes : kMaxTcpFrameBytes,
-                                           pre_login ? kPreLoginFrameDeadlineMs : 0);
+                                           pre_login ? kPreLoginFrameDeadlineMs : 0, &session->last_rx_ms);
         if (pre_login && static_cast<int32_t>(NowSteadyMs() - session->connected_ms - kUnauthenticatedMaxMs) >= 0) break;
         if (r == 0) {
             // Conectou e não mandou hello/login em 20 s: cai (não segura vaga de conexão)
