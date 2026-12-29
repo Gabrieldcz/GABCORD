@@ -1616,7 +1616,19 @@ void TestRev3ClienteServidor() {
     std::filesystem::remove(st + ".bak", ec);
 }
 
+void TestYoutubeNoChat() {
+    RCHECK(FirstYoutubeLinkIn("ouve essa https://youtu.be/dQw4w9WgXcQ kkk") == "https://youtu.be/dQw4w9WgXcQ",
+           "GABBOT no chat: acha o link do youtu.be no meio do texto");
+    RCHECK(FirstYoutubeLinkIn("site https://exemplo.com e https://www.youtube.com/watch?v=abc123.") ==
+               "https://www.youtube.com/watch?v=abc123",
+           "GABBOT no chat: pula o link de outro site e tira o ponto final");
+    RCHECK(FirstYoutubeLinkIn("https://youtube.com.golpe.ru/watch?v=x").empty() && FirstYoutubeLinkIn("sem link").empty() &&
+               FirstYoutubeLinkIn("http://user@youtube.com/watch?v=x").empty(),
+           "GABBOT no chat: site que só imita o YouTube não vira opção de tocar");
+}
+
 void RunRev3Recursos() {
+    TestYoutubeNoChat();
     TestRev3ClienteServidor();
     TestReplyIsMention();
     TestSlashBotCommands();

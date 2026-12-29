@@ -2,6 +2,7 @@
 #include "client/app_ui_shared.hpp"
 #include "client/app_updater.hpp"
 #include "common/app_version.hpp"
+#include "server/music_bot.hpp"
 #include "client/gabcord_logo_data.hpp"
 #include "client/theme_icon_gen.hpp"
 #include "client/ui_icons.hpp"
@@ -7368,6 +7369,20 @@ void AppUI::RenderChatView(const ClientSnapshot& snap, const GuildInfo* active_g
             if (can_pin && ImGui::MenuItem(cm->pinned ? "Desafixar mensagem" : "Fixar mensagem")) {
                 if (core_->PinChatMessage(active_guild->id, active_text_ch->id, cm->id))
                     ShowToast(cm->pinned ? "Mensagem desafixada!" : "Mensagem fixada!", ToastKind::Success, 1800);
+            }
+            // Link do YouTube: manda o mesmo /play que a pessoa digitaria (o servidor confere se ela está na call)
+            if (const std::string yt = FirstYoutubeLinkIn(cm->content); !yt.empty()) {
+                const auto bot_cmd = [&](const char* cmd) {
+                    if (snap.active_voice_channel_id == 0 || snap.active_voice_guild_id != active_guild->id) {
+                        ShowToast("Entre numa call deste servidor para o GABBOT tocar.", ToastKind::Error);
+                        return;
+                    }
+                    core_->SendChatMessage(active_guild->id, active_text_ch->id, std::string(cmd) + yt);
+                };
+                if (ImGui::MenuItem("Tocar no GABBOT")) bot_cmd("/play ");
+                if (core_->ServerHasFeature(kServerFeatureGabbot2) && ImGui::MenuItem("Tocar logo depois da atual")) {
+                    bot_cmd("/furar ");
+                }
             }
             if (!ctx_menu_link_.empty() && ImGui::MenuItem("Copiar link")) {
                 ImGui::SetClipboardText(ctx_menu_link_.c_str());

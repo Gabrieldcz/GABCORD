@@ -1,4 +1,5 @@
 #include "server/music_bot.hpp"
+#include "common/chat_extras.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -190,6 +191,14 @@ bool ResolvePlayTarget(const std::string& arg, std::string& out_target, std::str
     }
     out_target = "ytsearch1:" + text;
     return true;
+}
+
+std::string FirstYoutubeLinkIn(const std::string& text) {
+    if (text.find("you") == std::string::npos) return {}; // youtube.com / youtu.be: nada a procurar
+    for (const auto& link : ExtractChatLinks(text, 8)) {
+        if (IsAllowedYoutubeUrl(link)) return link;
+    }
+    return {};
 }
 
 std::string MusicBotHelpText() {

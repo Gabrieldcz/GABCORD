@@ -48,6 +48,9 @@ ParsedBotCommand ParseBotCommand(const std::string& content);
 // Só aceita http(s) em youtube.com, www.youtube.com, m.youtube.com, music.youtube.com e youtu.be (sem porta nem usuário)
 bool IsAllowedYoutubeUrl(const std::string& url);
 
+// Primeiro link do YouTube que o GABBOT aceita dentro de uma mensagem ("" se não tiver): menu "Tocar no GABBOT"
+std::string FirstYoutubeLinkIn(const std::string& text);
+
 // Converte o argumento do /play no alvo do yt-dlp: link do YouTube (validado) ou "ytsearch1:<texto>".
 // Devolve false com a mensagem amigável em out_error (link de outro site, vazio...).
 bool ResolvePlayTarget(const std::string& arg, std::string& out_target, std::string& out_error);

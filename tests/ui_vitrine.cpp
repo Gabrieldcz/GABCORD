@@ -1889,6 +1889,20 @@ std::vector<UiVitrine::Cena> UiVitrine::Cenas() {
         Mouse(200.0f, 251.0f);
         if (q == 2 || q == 3) ImGui::GetIO().AddMouseButtonEvent(1, q == 2);
     }});
+    cs.push_back({"chat-youtube-menu", [](UiVitrine& v) { // clique direito numa mensagem com link do YouTube
+        v.MontaLogado();
+        v.EntraNaCall(true);
+        auto& ms = v.core.messages_[kCanalGeral];
+        ChatMessage m = ms.back();
+        m.id += 1;
+        m.content = "ouve essa aqui https://youtu.be/dQw4w9WgXcQ";
+        ms.push_back(m);
+        v.core.server_features_ = {kServerFeatureGabbot2};
+        v.core.cached_channel_msgs_.clear();
+    }, [](UiVitrine&, int q) {
+        Mouse(560.0f, 680.0f);
+        if (q == 4 || q == 5) ImGui::GetIO().AddMouseButtonEvent(1, q == 4);
+    }});
     cs.push_back({"servidor-menu", logado, [](UiVitrine&, int q) { // clique direito no ícone do servidor
         Mouse(38.0f, 106.0f);
         if (q == 2 || q == 3) ImGui::GetIO().AddMouseButtonEvent(1, q == 2);
