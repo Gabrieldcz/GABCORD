@@ -5416,7 +5416,7 @@ void TestMusicBotServer() {
         return MakeSineBotSource(440.0, 0.5f, dur, "Seno de teste 440 Hz");
     };
     be.idle_timeout_ms = 1500;
-    be.first_audio_timeout_ms = 1500;
+    be.first_audio_timeout_ms = 4000;
     std::mutex pre_mtx;
     std::vector<std::string> prefetched;
     be.prefetch = [&](const std::string& t) {
@@ -5629,10 +5629,13 @@ void TestMusicBotServer() {
         const bool comecou = a.WaitBotChat("Tocando agora", 4000);
         say(a, "/pause");
         const bool pausou = a.WaitBotChat("Pausado", 3000);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2000)); // mais que o prazo do primeiro áudio (1,5 s)
+        std::this_thread::sleep_for(std::chrono::milliseconds(4500)); // mais que o prazo do primeiro áudio (4 s)
         say(a, "/continuar");
         const bool voltou = a.WaitBotChat("Voltando a tocar", 3000);
-        const bool pulou = a.WaitBotChat("demorou demais", 700);
+        const bool pulou = a.WaitBotChat("demorou demais", 1500);
+        if (!(comecou && pausou && voltou && !pulou)) {
+            std::printf("  (pausa no carregamento: começou=%d pausou=%d voltou=%d pulou=%d)\n", comecou, pausou, voltou, pulou);
+        }
         CHECK(comecou && pausou && voltou && !pulou, "Bot: pausa durante o carregamento não faz a música ser pulada no /continuar");
         say(a, "/parar");
         a.WaitBotChat("Parei a música", 3000);
@@ -6245,7 +6248,6 @@ void TestServerReviewHardening() {
                   "Revisão: dono de outro grupo não silencia nem tira da call quem está no hub");
             b2.tcp.SendJsonFrame({{"type", "leave_voice"}});
         }
-
 
         // Banido não manda mais mensagem
         own.tcp.SendJsonFrame({{"type", "moderate_member"}, {"guild_id", gid}, {"target_peer_id", c.pid},
