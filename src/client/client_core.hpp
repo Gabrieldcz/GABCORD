@@ -456,6 +456,7 @@ private:
     };
     VoiceRoute voice_route_; // só a thread do microfone usa
     friend struct UiVitrine; // tests/ui_vitrine.cpp: monta o estado inventado para desenhar a interface sem servidor
+    friend struct SegurancaTeste; // tests/seguranca_tests.cpp: joga mensagens mutadas no leitor do app (fuzz)
     void InitExtras();
     void ShutdownExtras();
     ChatNotifyResult DecideIncomingChatNotifyLocked(const ChatMessage& cm, bool& out_mentioned);
