@@ -286,7 +286,7 @@ void AppUI::RenderExtrasSettings() {
 
     section("JOGO");
     changed |= ImGui::Checkbox("Mostrar \"Jogando ...\" para os amigos", &e.game_detect);
-    hint("O GABCORD olha os programas abertos a cada 15 segundos (CS2, VALORANT, LoL, Fortnite...). Só o nome do jogo é enviado.");
+    hint("O GABCORD olha os programas abertos a cada 15 segundos (CS2, VALORANT, FiveM, LoL, Fortnite, Forza, Roblox...). Só o nome do jogo é enviado.");
     {
         const std::string game = core_->CurrentGameName();
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(game.empty() ? pal.text_muted : pal.green), "Agora: %s",

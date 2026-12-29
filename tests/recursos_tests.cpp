@@ -1627,7 +1627,27 @@ void TestYoutubeNoChat() {
            "GABBOT no chat: site que só imita o YouTube não vira opção de tocar");
 }
 
+void TestMaisJogos() {
+    const auto& g = DefaultGameList();
+    RCHECK(DetectGameFromProcesses({"explorer.exe", "FiveM.exe", "FiveM_b3258_GTAProcess.exe"}, g) == "FiveM",
+           "Jogo: FiveM aparece como FiveM, não como GTA V");
+    RCHECK(DetectGameFromProcesses({"ForzaHorizon5.exe"}, g) == "Forza Horizon 5" &&
+               DetectGameFromProcesses({"RobloxPlayerBeta.exe"}, g) == "Roblox" &&
+               DetectGameFromProcesses({"cod.exe"}, g) == "Call of Duty",
+           "Jogo: Forza, Roblox e Call of Duty reconhecidos");
+    bool minusculo = true, unico = true;
+    std::vector<std::string> vistos;
+    for (const auto& d : g) {
+        const std::string e = d.exe_lower;
+        for (char ch : e) if (ch >= 'A' && ch <= 'Z') minusculo = false;
+        if (std::find(vistos.begin(), vistos.end(), e) != vistos.end()) unico = false;
+        vistos.push_back(e);
+    }
+    RCHECK(minusculo && unico && g.size() >= 35, "Jogo: lista com 35+ jogos, nomes em minúsculas e sem repetir");
+}
+
 void RunRev3Recursos() {
+    TestMaisJogos();
     TestYoutubeNoChat();
     TestRev3ClienteServidor();
     TestReplyIsMention();
