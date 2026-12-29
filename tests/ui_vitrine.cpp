@@ -40,6 +40,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -1535,7 +1536,36 @@ int UiVitrine::DiaDeUso(int segundos) {
         confere(ana.GetFileTransfers().empty() && bia.GetFileTransfers().empty() && r->typing_users.empty() && r->active_voice_channel_id == 0 &&
                     r->watching_streamer_id == 0 && !r->local_streaming && !ana.CameraThreadRunning() && !v.ui.media_cache_.Busy(),
                 "No fim nada ficou preso: envio, digitando, call, tela, câmera, foto");
-        confere(!v.ui.WantsHighFps() && !v.ui.WantsActiveAnimation() && s.EmDia(), "No fim a janela descansa, com a tela em dia");
+        // As três condições em separado: quando falha, diz qual foi e o que estava pedindo quadro
+        const bool alta = v.ui.WantsHighFps(), anima = v.ui.WantsActiveAnimation();
+        const uint32_t agora_fim = NowSteadyMs();
+        const auto tela1 = s.Tela();
+        for (int i = 0; i < 4; ++i) s.Desenha();
+        const auto tela2 = s.Tela();
+        const bool em_dia = tela1 == tela2;
+        if (alta || anima || !em_dia) {
+            const auto r2 = ana.GetSnapshotPtr();
+            const int aviso_ms = static_cast<int>(v.ui.toast_until_ms_ - agora_fim);
+            std::printf("    [detalhe] vídeo=%d animação=%d tela_em_dia=%d | fala=%d aviso='%s' (%d ms) conexão=%d config=%d "
+                        "câmera_teste=%d gravando=%d tocando_nota=%d\n",
+                        alta, anima, em_dia, v.ui.AnyoneSpeaking(*r2), v.ui.toast_text_.c_str(), aviso_ms,
+                        static_cast<int>(r2->conn_state), v.ui.settings_was_open_, v.ui.camera_test_open_,
+                        ana.Audio().IsVoiceNoteRecording(), ana.Audio().GetVoiceNotePlaybackState().playing);
+            if (!em_dia && tela1.size() == tela2.size() && !tela1.empty()) {
+                const int w = 1320, h = 780, bpp = static_cast<int>(tela1.size() / (static_cast<size_t>(w) * h));
+                int x0 = w, y0 = h, x1 = -1, y1 = -1;
+                for (int y = 0; bpp > 0 && y < h; ++y) {
+                    for (int x = 0; x < w; ++x) {
+                        const size_t o = (static_cast<size_t>(y) * w + x) * bpp;
+                        if (std::memcmp(&tela1[o], &tela2[o], bpp) != 0) {
+                            x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
+                        }
+                    }
+                }
+                std::printf("    [detalhe] a tela mudou sem pedir quadro em x %d..%d, y %d..%d\n", x0, x1, y0, y1);
+            }
+        }
+        confere(!alta && !anima && em_dia, "No fim a janela descansa, com a tela em dia");
     }
     s.Laco(4500, false);
     const Gasto depois = mede();
