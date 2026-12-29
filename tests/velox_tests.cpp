@@ -606,16 +606,15 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
     WinsockGuard wsa;
 
     // 1. Verificação do local de armazenamento no AppData + PBKDF2-HMAC-SHA256 via CNG e CSPRNG de 6 dígitos
-    const std::string dir_da_rodada = GetAppDataDirUtf8();
-    SetAppDataDirForTests(""); // só aqui: a pasta de verdade, sem gravar nada nela
-    std::string app_dir = GetAppDataDirUtf8();
-    CHECK(!app_dir.empty() && app_dir.find("GABCORD") != std::string::npos &&
+    // A pasta de verdade só é calculada para comparar: o modo de teste não deixa usar (tests/seguranca_tests.cpp)
+    const std::string app_dir = GetAppDataDirUtf8();
+    const std::string real_dir = RealAppDataDirUtf8NoCreate();
+    CHECK(!real_dir.empty() && real_dir.find("GABCORD") != std::string::npos && app_dir.rfind(real_dir, 0) != 0 &&
           GetClientConfigPath().rfind(app_dir, 0) == 0 &&
           GetServerStatePath().rfind(app_dir, 0) == 0 &&
           GetAccountsPath().rfind(app_dir, 0) == 0 &&
           GetAuthConfigPath().rfind(app_dir, 0) == 0,
-          "All app storage paths resolve cleanly inside %LOCALAPPDATA%\\GABCORD");
-    SetAppDataDirForTests(dir_da_rodada);
+          "All app storage paths resolve inside the data folder (%LOCALAPPDATA%\\GABCORD in the app, a test folder here)");
 
     std::string pwhash;
     CHECK(HashPasswordPbkdf2("SenhaForte123!", pwhash) &&
@@ -8182,6 +8181,8 @@ int RunLoginNoNavegador(); // tests/nucleo_tests.cpp
 int RunUiVitrine(int argc, char** argv); // tests/ui_vitrine.cpp
 int RunLevezaTests();   // tests/leveza_tests.cpp
 int RunSegurancaTests(); // tests/seguranca_tests.cpp
+int RunFilhoModoTeste();
+extern bool g_modo_teste_herdado;
 int RunFuzzTests(int mensagens);
 int RunEconomiaTests(); // tests/economia_tests.cpp
 int RunMedidas(int rodadas, const std::string& filtro); // tests/medidas_tests.cpp
@@ -8826,6 +8827,10 @@ int main(int argc, char** argv) {
     // Primeira coisa: nenhum teste abre navegador, Explorer, arquivo ou programa no PC de quem roda
     // (clique simulado em link do chat abria abas de verdade). As tentativas só são contadas.
     BlockExternalLaunchesForTests(true);
+    // Junto: modo de teste. Nenhum cliente daqui (nem dos processos que este cria, pelo ambiente) alcança o servidor
+    // oficial ou lê/grava a pasta de dados de quem usa o PC. Ver common/external_launch.hpp
+    g_modo_teste_herdado = std::getenv(kTestModeEnvVar) != nullptr;
+    EnterTestModeForTests();
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     InstalaFiltroDeQueda();
     const PastaTempDaRodada temp;
@@ -8842,6 +8847,11 @@ int main(int argc, char** argv) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     if (argc >= 4 && std::string(argv[1]) == "--filho-servidor-queda") return RunFilhoServidorQueda(argv[2], argv[3]);
+    if (argc >= 2 && std::string(argv[1]) == "--filho-modo-teste") {
+        const int rc = RunFilhoModoTeste();
+        CoUninitialize();
+        return rc;
+    }
     if (const int rc = RunFilhoArgs(argc, argv); rc >= 0) {
         CoUninitialize();
         return rc;

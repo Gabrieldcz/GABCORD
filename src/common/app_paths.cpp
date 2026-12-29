@@ -1,4 +1,5 @@
 #include "common/app_paths.hpp"
+#include "common/external_launch.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -16,6 +17,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <fstream>
 #include <mutex>
 
@@ -100,8 +102,71 @@ std::filesystem::path PathFromUtf8(const std::string& utf8) {
 static std::mutex g_data_dir_mtx;
 static std::string g_data_dir_cached;
 
+std::string RealAppDataDirUtf8NoCreate() {
+#ifdef _WIN32
+    return WideToUtf8Paths((std::filesystem::path(ResolveLocalAppDataWide()) / L"GABCORD").wstring());
+#else
+    return ResolveLinuxDataDir();
+#endif
+}
+
+namespace {
+// Mesmo caminho? (sem diferença de maiúsculas no Windows, com / ou \, com ou sem barra no fim)
+std::wstring NormalizedForCompare(const std::string& utf8) {
+    std::error_code ec;
+    std::filesystem::path p = PathFromUtf8(utf8);
+    std::filesystem::path abs = std::filesystem::weakly_canonical(p, ec);
+    if (ec || abs.empty()) abs = std::filesystem::absolute(p, ec);
+    std::wstring s = (ec || abs.empty() ? p : abs).lexically_normal().wstring();
+    for (auto& ch : s) {
+        if (ch == L'/') ch = L'\\';
+#ifdef _WIN32
+        ch = static_cast<wchar_t>(towlower(ch));
+#endif
+    }
+    while (!s.empty() && s.back() == L'\\') s.pop_back();
+    return s;
+}
+
+bool IsInsideRealAppData(const std::string& utf8_path) {
+    if (utf8_path.empty()) return false;
+    const std::wstring real = NormalizedForCompare(RealAppDataDirUtf8NoCreate());
+    const std::wstring p = NormalizedForCompare(utf8_path);
+    if (real.empty() || p.size() < real.size() || p.compare(0, real.size(), real) != 0) return false;
+    return p.size() == real.size() || p[real.size()] == L'\\';
+}
+
+// Pasta só deste processo, para quando um teste não definiu a dele
+std::string TestModeFallbackDir() {
+    std::error_code ec;
+#ifdef _WIN32
+    const auto pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    const auto pid = static_cast<unsigned long>(getpid());
+#endif
+    std::filesystem::path d = std::filesystem::temp_directory_path(ec) / ("gabcord_teste_dados_" + std::to_string(pid));
+    std::filesystem::create_directories(d, ec);
+#ifdef _WIN32
+    return WideToUtf8Paths(d.wstring());
+#else
+    return d.string();
+#endif
+}
+} // namespace
+
+bool RefuseRealUserDataInTestMode(const std::string& utf8_path) {
+    if (!TestModeActive() || !IsInsideRealAppData(utf8_path)) return false;
+    TestModeState().real_data_refused.fetch_add(1);
+    return true;
+}
+
 void SetAppDataDirForTests(const std::string& utf8_dir) {
     std::lock_guard<std::mutex> lk(g_data_dir_mtx);
+    if (TestModeActive() && IsInsideRealAppData(utf8_dir)) { // nem por engano um teste aponta para a pasta de verdade
+        TestModeState().real_data_refused.fetch_add(1);
+        g_data_dir_cached.clear();
+        return;
+    }
     EnsureDir(PathFromUtf8(utf8_dir));
     g_data_dir_cached = utf8_dir;
 }
@@ -110,6 +175,10 @@ std::string GetAppDataDirUtf8() {
     std::string& cached = g_data_dir_cached;
     std::lock_guard<std::mutex> lk(g_data_dir_mtx);
     if (!cached.empty()) return cached;
+    if (TestModeActive()) { // modo de teste sem pasta definida: nunca a de quem usa o PC
+        TestModeState().real_data_refused.fetch_add(1);
+        return TestModeFallbackDir(); // sem guardar: um SetAppDataDirForTests depois ainda vale
+    }
 
 #ifdef _WIN32
     std::filesystem::path base(ResolveLocalAppDataWide());
@@ -421,6 +490,7 @@ std::string FormatHumanBytes(uint64_t bytes) {
 }
 
 bool WriteFileAtomicUtf8(const std::string& utf8_path, const void* data, size_t len, [[maybe_unused]] bool durable) {
+    if (RefuseRealUserDataInTestMode(utf8_path)) return false;
     if (utf8_path.empty()) return false;
     std::filesystem::path dst = PathFromUtf8(utf8_path);
     if (dst.has_parent_path()) {

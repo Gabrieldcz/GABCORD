@@ -1,4 +1,6 @@
 #include "common/net_socket.hpp"
+#include "common/auth_crypto.hpp"
+#include "common/external_launch.hpp"
 #include "common/protocol.hpp"
 #include "common/secure_channel.hpp"
 
@@ -230,6 +232,13 @@ bool ResolveEndpoint(const std::string& host, uint16_t port, Endpoint& out, int 
     out.addr_len = static_cast<int>(res->ai_addrlen);
     out.valid = true;
     freeaddrinfo(res);
+    // Modo de teste (gabcord_tests.exe e os filhos dele): o servidor oficial não é alcançável por nenhum caminho,
+    // seja o endereço direto, um nome que leve a ele, o convite ou a lista de servidores da nuvem
+    if (TestModeActive() && kCompiledDedicatedServerHost[0] != '\0' && out.IpString() == kCompiledDedicatedServerHost) {
+        TestModeState().official_refused.fetch_add(1);
+        out = Endpoint{};
+        return false;
+    }
     return true;
 }
 

@@ -232,6 +232,7 @@ void DropNullFields(nlohmann::json& j) {
 
 bool ClientConfig::Load(const std::string& path) {
     const std::string resolved = path.empty() ? GetClientConfigPath() : path;
+    if (RefuseRealUserDataInTestMode(resolved)) return false; // modo de teste: o client.json de quem usa o PC, nunca
     std::ifstream f(PathFromUtf8(resolved), std::ios::binary);
     if (!f.is_open()) {
         // client.json novo, mas se o usuário já tem um server_state.json local salvo, ativa a retomada automática!
@@ -403,6 +404,7 @@ bool ClientConfig::Load(const std::string& path) {
 }
 
 bool ClientConfig::Save(const std::string& path) const {
+    if (RefuseRealUserDataInTestMode(path.empty() ? GetClientConfigPath() : path)) return false;
     const std::string text = ToText();
     return !text.empty() && WriteFileAtomicUtf8(path.empty() ? GetClientConfigPath() : path, text);
 }

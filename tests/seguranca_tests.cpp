@@ -5,10 +5,12 @@
 
 #include "client/client_config.hpp"
 #include "client/client_core.hpp"
+#include "client/client_extras_config.hpp"
 #include "client/media_cache.hpp"
 #include "common/app_paths.hpp"
 #include "common/app_version.hpp"
 #include "common/auth_crypto.hpp"
+#include "common/external_launch.hpp"
 #include "common/nat_traversal.hpp"
 #include "common/net_socket.hpp"
 #include "common/protocol.hpp"
@@ -64,9 +66,14 @@ struct SegurancaTeste {
         std::lock_guard<std::mutex> lk(c.state_mtx_);
         return c.authenticated_;
     }
+    // O que fez o medidor da primeira versão chegar no servidor oficial: com a configuração "carregada", todo convite
+    // vira o do servidor oficial
+    static void ConfigCarregada(ClientCore& c) { c.config_loaded_ = true; }
 };
 
 } // namespace velox
+
+bool g_modo_teste_herdado = false; // tests/velox_tests.cpp: o ambiente já trazia o modo de teste antes do main ligar
 
 using namespace velox;
 
@@ -1066,9 +1073,129 @@ void TestServidorExposto() {
 
 } // namespace
 
+// Processo filho (--filho-modo-teste): devolve 15 se nasceu com o modo de teste herdado, ligado, sem alcançar o
+// servidor oficial e sem a pasta de dados de verdade
+int RunFilhoModoTeste() {
+    Winsock wsa;
+    int r = 0;
+    if (g_modo_teste_herdado) r |= 1;
+    if (TestModeActive()) r |= 2;
+    TcpSocket t;
+    if (!t.Connect(kCompiledDedicatedServerHost, kCompiledDedicatedServerPort, 3000) && RefusedOfficialServerCount() > 0) r |= 4;
+    const std::string real = RealAppDataDirUtf8NoCreate();
+    if (!real.empty() && !RefuseRealUserDataInTestMode(GetClientConfigPath()) && RefuseRealUserDataInTestMode(real + "\\client.json")) r |= 8;
+    return r;
+}
+
+namespace {
+// Trava do modo de teste (common/external_launch.hpp): nenhum cliente dentro do gabcord_tests.exe nem dos filhos
+// dele fala com o servidor oficial ou lê/grava a pasta de dados de quem usa o PC
+void TestModoDeTeste() {
+    std::printf("\n=== Modo de teste: nada de servidor oficial nem da pasta de dados de quem usa o PC ===\n");
+    namespace fs = std::filesystem;
+    const char* env = std::getenv(kTestModeEnvVar);
+    SCHECK(TestModeActive() && env && std::string(env) == "1",
+           "Modo de teste ligado no gabcord_tests.exe e no ambiente (os processos filhos já nascem com ele)");
+
+    // Servidor oficial: nem o socket é aberto (o endereço é recusado na resolução)
+    const uint32_t r0 = RefusedOfficialServerCount();
+    const auto t0 = std::chrono::steady_clock::now();
+    TcpSocket t1, t2;
+    const bool direto = t1.Connect(kCompiledDedicatedServerHost, kCompiledDedicatedServerPort, 3000);
+    std::string qual;
+    const bool lista = t2.ConnectBestCandidate({{kCompiledDedicatedServerHost, kCompiledDedicatedServerPort},
+                                                {kCompiledDedicatedServerHost, 443}}, qual, 3000);
+    Endpoint ep;
+    const bool resolveu = ResolveEndpoint(kCompiledDedicatedServerHost, kCompiledDedicatedServerPort, ep, AF_UNSPEC);
+    const int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    Endpoint local;
+    const bool local_ok = ResolveEndpoint("127.0.0.1", 47890, local, AF_UNSPEC);
+    std::printf("  servidor oficial: %u tentativa(s) recusada(s) em %d ms\n", RefusedOfficialServerCount() - r0, ms);
+    SCHECK(!direto && !lista && !resolveu && ms < 1000 && RefusedOfficialServerCount() >= r0 + 4 && local_ok,
+           "Servidor oficial recusado antes de abrir o socket: direto, na lista de candidatos e na resolução (127.0.0.1 continua)");
+
+    // O cenário do medidor da primeira versão: cliente com a configuração "carregada", que troca qualquer convite
+    // pelo do servidor oficial
+    {
+        ClientCore c;
+        SegurancaTeste::ConfigCarregada(c);
+        const uint32_t r1 = RefusedOfficialServerCount();
+        c.JoinByInviteLink("127.0.0.1:1");
+        bool conectou = false;
+        const auto ini = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - ini < std::chrono::milliseconds(4000)) {
+            if (c.GetSnapshotPtr()->conn_state == ConnectionState::Connected) conectou = true;
+            if (RefusedOfficialServerCount() > r1 && std::chrono::steady_clock::now() - ini > std::chrono::milliseconds(1500)) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        const uint32_t recusas = RefusedOfficialServerCount() - r1;
+        c.Shutdown();
+        std::printf("  cliente com a configuração carregada: %u tentativa(s) no oficial recusada(s), conectou: %s\n", recusas,
+                    conectou ? "sim" : "não");
+        SCHECK(recusas > 0 && !conectou,
+               "Cliente com a configuração carregada (como o medidor da primeira versão): o convite vira o oficial e é recusado");
+    }
+
+    // Pasta de dados de verdade (%LOCALAPPDATA%\GABCORD): nada é lido nem gravado nela
+    const std::string real = RealAppDataDirUtf8NoCreate();
+    const std::string atual = GetAppDataDirUtf8();
+    const uint32_t d0 = RefusedRealUserDataCount();
+    SCHECK(!real.empty() && real.find("GABCORD") != std::string::npos && !RefuseRealUserDataInTestMode(atual) &&
+               GetClientConfigPath().rfind(atual, 0) == 0 && GetAuthConfigPath().rfind(atual, 0) == 0 &&
+               GetAppLogPath().rfind(atual, 0) == 0 && RefuseRealUserDataInTestMode(real + "\\client.json"),
+           "Pasta de dados: a desta rodada é outra; client.json, conta e log ficam nela, e a de verdade é recusada");
+    std::error_code ec;
+    const fs::path real_cfg = PathFromUtf8(real) / "client.json";
+    const bool existia = fs::exists(real_cfg, ec);
+    const auto antes = existia ? fs::last_write_time(real_cfg, ec) : fs::file_time_type{};
+    const auto u8 = real_cfg.u8string();
+    const std::string real_cfg_u8(u8.begin(), u8.end());
+    ClientConfig cfg;
+    const bool leu = cfg.Load(real_cfg_u8);
+    ClientConfig outro;
+    outro.username = "teste-nao-pode-gravar";
+    const bool gravou = outro.Save(real_cfg_u8);
+    const bool gravou_arq = WriteFileAtomicUtf8(real + "\\gabcord_teste_nao_pode.txt", std::string("x"));
+    ExtrasConfig ex;
+    const bool leu_ex = ex.Load(real + "\\recursos.json");
+    AuthServerConfig ac;
+    const bool leu_ac = ac.Load(real + "\\auth_config.json");
+    SetAppDataDirForTests(real); // nem de propósito
+    const std::string trocada = GetAppDataDirUtf8();
+    SetAppDataDirForTests(atual);
+    const bool intacto = existia ? (fs::exists(real_cfg, ec) && fs::last_write_time(real_cfg, ec) == antes) : !fs::exists(real_cfg, ec);
+    const bool sem_lixo = !fs::exists(PathFromUtf8(real) / "gabcord_teste_nao_pode.txt", ec);
+    std::printf("  pasta de verdade: %u tentativa(s) recusada(s); client.json %s\n", RefusedRealUserDataCount() - d0,
+                existia ? "existe e não mudou" : "não existe e não foi criado");
+    SCHECK(!leu && !gravou && !gravou_arq && !leu_ex && !leu_ac && intacto && sem_lixo &&
+               !RefuseRealUserDataInTestMode(trocada) && GetAppDataDirUtf8() == atual,
+           "Pasta de dados de verdade: client.json, recursos.json e auth_config.json não são lidos nem gravados, nem trocando a pasta de propósito");
+    if (trocada.find("gabcord_teste_dados_") != std::string::npos) fs::remove_all(PathFromUtf8(trocada), ec);
+
+    // Processo filho: herda o modo pelo ambiente
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --filho-modo-teste";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    DWORD rc = 0xFFFFu;
+    if (CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        if (WaitForSingleObject(pi.hProcess, 30000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &rc);
+        else TerminateProcess(pi.hProcess, 99);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    std::printf("  processo filho: código %lu (15 = herdou, ligado, oficial recusado, pasta de verdade fora)\n",
+                static_cast<unsigned long>(rc));
+    SCHECK(rc == 15, "Processo filho do gabcord_tests.exe: nasce com o modo de teste, sem servidor oficial nem pasta de verdade");
+}
+} // namespace
+
 int RunSegurancaTests() {
     g_seg_falhas = 0;
     Winsock wsa;
+    TestModoDeTeste();
     TestPecas();
     TestFuzzServidor(12000);
     TestFuzzCliente(20000);

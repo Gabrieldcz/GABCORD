@@ -22,6 +22,7 @@ int ExtrasConfig::NotifyModeFor(uint64_t channel_id) const {
 
 bool ExtrasConfig::Load(const std::string& path_in) {
     const std::string path = path_in.empty() ? DefaultPath() : path_in;
+    if (RefuseRealUserDataInTestMode(path)) return false;
     std::ifstream f(PathFromUtf8(path), std::ios::binary);
     if (!f) return false;
     std::stringstream ss;

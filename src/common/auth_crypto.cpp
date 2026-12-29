@@ -567,6 +567,7 @@ EmailSendResult SendViaResendHttps(const AuthServerConfig& cfg,
 
 bool AuthServerConfig::Load(const std::string& path) {
     const std::string resolved = path.empty() ? GetAuthConfigPath() : path;
+    if (RefuseRealUserDataInTestMode(resolved)) return false; // modo de teste
     std::ifstream f(PathFromUtf8(resolved), std::ios::binary);
     if (!f.is_open()) return false;
     try {

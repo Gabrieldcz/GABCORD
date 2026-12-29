@@ -15,6 +15,11 @@ std::string GetAppDataDirUtf8();
 // Troca a pasta de dados do app inteiro (configuração, mídia, log) por outra. Só as ferramentas de teste usam,
 // antes de qualquer outra chamada, para nunca ler nem gravar a configuração de quem está usando o PC.
 void SetAppDataDirForTests(const std::string& utf8_dir);
+// A pasta de dados de verdade de quem usa o PC (%LOCALAPPDATA%\GABCORD), sem criar nem guardar. Só para comparar
+std::string RealAppDataDirUtf8NoCreate();
+// Modo de teste (common/external_launch.hpp): true = o caminho fica na pasta de dados de verdade e não pode ser lido
+// nem gravado (a tentativa é contada). Fora do modo de teste, sempre false
+bool RefuseRealUserDataInTestMode(const std::string& utf8_path);
 
 // Retorna o caminho UTF-8 completo dentro de %LOCALAPPDATA%\GABCORD\ (criando subdiretórios se precisar)
 std::string GetClientConfigPath();   // %LOCALAPPDATA%\GABCORD\client.json
