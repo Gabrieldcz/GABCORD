@@ -26,10 +26,19 @@ namespace {
 constexpr size_t kMaxMessagesPerChannel = 10000;
 constexpr size_t kHistoryChunkSize = 250;
 constexpr size_t kMaxHistoryPerRequest = 500; // fetch_history manda no máximo isso por pedido (o resto com before_id)
-constexpr size_t kMaxConnections = 64;          // conexões vindas da internet ao mesmo tempo (controle + arquivos)
-constexpr size_t kMaxConnectionsPerIp = 8;      // por IP (dá para uma casa com 2-3 pessoas baixando arquivos)
+constexpr size_t kMaxConnections = 128;         // conexões vindas da internet ao mesmo tempo (controle + arquivos)
+constexpr size_t kMaxConnectionsPerIp = 24;     // por IP: amigos atrás do mesmo IP (CGNAT da operadora) baixando arquivos
+// Conexões que ainda não mostraram quem são (sem login nem token de arquivo): robôs da internet ficam todos aqui.
+// Teto separado para não tomarem a vaga de quem já entrou. Antes eram 8 por IP contando todo mundo: 4 amigos no
+// mesmo CGNAT, cada um com o app e 1 download, já não entravam
+constexpr size_t kMaxPendingConnections = 48;
+constexpr size_t kMaxPendingPerIp = 8;
+constexpr uint32_t kMaxNewConnectionsPerIp = 40;      // conexões novas por IP a cada 10 s (abre-e-fecha em laço)
 constexpr size_t kMaxLoopbackConnections = 256; // 127.0.0.1: relay/ponte RUDP e testes (vários usuários no mesmo IP)
 constexpr uint32_t kLoginDeadlineMs = 20000;    // quem conecta e não se identifica (hello/login) em 20 s cai
+constexpr uint32_t kUnauthenticatedMaxMs = 10u * 60u * 1000u; // mandou hello mas não entrou na conta: cai em 10 min
+constexpr uint32_t kMaxPreLoginFrameBytes = 64u * 1024u;  // antes do login: hello/auth_* têm ~2 KB (token do Supabase)
+constexpr int kPreLoginFrameDeadlineMs = 10000;           // antes do login, o quadro inteiro chega em 10 s
 constexpr double kRateBucketMax = 400.0;        // balde de fichas por sessão (pico)
 constexpr double kRateBucketPerSec = 40.0;      // reposição contínua
 
@@ -778,6 +787,7 @@ void VeloxServer::CompleteAuthenticatedLoginLocked(const std::shared_ptr<ClientS
                                                    StoredAccount& acc,
                                                    const std::string& raw_session_token) {
     session->authenticated = true;
+    if (session->conn_authed) session->conn_authed->store(true);
     session->account_id = acc.id;
     session->info.account_id = acc.id;
     // Sessão antiga do mesmo aparelho cai (reconexão); a do outro aparelho (PC + celular) continua
@@ -2627,19 +2637,34 @@ void VeloxServer::AcceptLoop() {
             ReapRetiredWorkersLocked();
             // Teto de conexões: no total e por IP (127.0.0.1 tem teto próprio: relay e ponte chegam todos por ele)
             const bool local_ip = (peer_ip == "127.0.0.1" || peer_ip == "::1" || peer_ip == "::ffff:127.0.0.1");
-            size_t total = 0, same_ip = 0;
+            size_t total = 0, same_ip = 0, pending = 0, pending_ip = 0;
             for (const auto& w : conn_workers_) {
                 if (w->done.load()) continue;
                 const bool w_local = (w->peer_ip == "127.0.0.1" || w->peer_ip == "::1" || w->peer_ip == "::ffff:127.0.0.1");
-                if (w_local == local_ip) ++total;
-                if (w->peer_ip == peer_ip) ++same_ip;
+                const bool w_pending = !w->authed->load();
+                if (w_local == local_ip) {
+                    ++total;
+                    if (w_pending) ++pending;
+                }
+                if (w->peer_ip == peer_ip) {
+                    ++same_ip;
+                    if (w_pending) ++pending_ip;
+                }
+            }
+            bool flood = false;
+            if (!local_ip) {
+                if (accept_rate_.size() > 4096) accept_rate_.clear();
+                flood = !accept_rate_.try_emplace(peer_ip, kMaxNewConnectionsPerIp, 10000u).first->second.Allow(NowSteadyMs());
             }
             const bool over = local_ip ? (total >= kMaxLoopbackConnections)
-                                       : (total >= kMaxConnections || same_ip >= kMaxConnectionsPerIp);
+                                       : (flood || total >= kMaxConnections || same_ip >= kMaxConnectionsPerIp ||
+                                          pending >= kMaxPendingConnections || pending_ip >= kMaxPendingPerIp);
             if (over) {
                 if (ShouldNotifyLegacyClient("log:conn-limit:" + peer_ip, 60u * 1000u)) {
-                    Log("[Server] Conexão recusada de " + peer_ip + ": limite de conexões (" + std::to_string(total) +
-                        " no total, " + std::to_string(same_ip) + " deste IP).");
+                    Log("[Server] Conexão recusada de " + peer_ip + ": " +
+                        (flood ? std::string("conexões novas demais em 10 s")
+                               : "limite de conexões (" + std::to_string(total) + " no total, " + std::to_string(same_ip) +
+                                     " deste IP, " + std::to_string(pending_ip) + " sem login deste IP)") + ".");
                 }
                 cw->tcp.Close();
                 continue;
@@ -2737,6 +2762,8 @@ void VeloxServer::ConnectionDispatchLoop(std::shared_ptr<ConnectionWorker> cw) {
     auto session = std::make_shared<ClientSession>();
     session->tcp = std::move(cw->tcp);
     session->is_loopback = cw->is_loopback;
+    session->conn_authed = cw->authed;
+    session->connected_ms = NowSteadyMs();
     session->udp_token = GenerateRandomToken();
     session->udp_key_hex = SecureRandomHex(32);
     session->udp_cipher = UdpCipher::FromHex(session->udp_key_hex);
@@ -3804,6 +3831,7 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
         // Dono do app vem do perfil no Supabase (is_app_owner, calculado no banco), nunca de e-mail no código
         bool is_owner = sb_ver.is_app_owner;
         session->authenticated = true;
+        if (session->conn_authed) session->conn_authed->store(true);
         session->account_id = aid;
         session->info.account_id = aid;
         session->info.handle = !sb_ver.handle.empty() ? sb_ver.handle : NormalizeHandle(msg.value("handle", std::string{}));

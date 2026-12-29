@@ -170,6 +170,9 @@ private:
         std::atomic<bool> cleaned{false};        // HandleDisconnect já rodou (a limpeza acontece uma vez só)
         // Usados só pela thread da própria sessão (ClientLoop/HandleControlMessage)
         bool greeted = false;        // já mandou hello/login (senão cai em 20 s)
+        uint32_t connected_ms = 0;   // quando a conexão abriu (sem login em 10 min, cai)
+        // Marca da conexão que trouxe a sessão: vira true no login e tira a conexão da conta de "sem login" por IP
+        std::shared_ptr<std::atomic<bool>> conn_authed;
         double rate_tokens = 400.0;  // balde de fichas (kRateBucketMax)
         uint32_t rate_last_ms = 0;
         uint32_t rate_warn_ms = 0;
@@ -235,6 +238,9 @@ private:
         std::string peer_ip;
         bool is_loopback = false;
         std::atomic<bool> done{false};
+        // Já mostrou quem é (login ou token de arquivo válido). Quem não mostrou tem teto próprio por IP e no total:
+        // robôs que abrem e ficam parados não tomam a vaga de quem já entrou (amigos atrás do mesmo IP/CGNAT)
+        std::shared_ptr<std::atomic<bool>> authed = std::make_shared<std::atomic<bool>>(false);
         std::thread worker_thread;
     };
 
@@ -459,6 +465,7 @@ private:
     bool update_manifest_loaded_ = false;
     std::mutex legacy_notice_mtx_;
     std::unordered_map<std::string, uint32_t> legacy_notice_ms_;
+    std::unordered_map<std::string, SlidingRateLimit> accept_rate_; // conexões novas por IP (só a AcceptLoop mexe)
     std::atomic<bool> running_{false};
     bool is_failover_host_ = false;
     uint16_t tcp_port_ = 0;
