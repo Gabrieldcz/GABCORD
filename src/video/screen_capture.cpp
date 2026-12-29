@@ -2,11 +2,16 @@
 
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <vector>
 
 namespace velox {
 
 namespace {
+std::atomic<bool> g_synthetic_source{false};
+constexpr UINT kSynthW = 1920, kSynthH = 1080, kSynthSrcW = 2048, kSynthSrcH = 1152;
+
 std::string WideToUtf8Local(const wchar_t* ws) {
     if (!ws || !*ws) return {};
     int len = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
@@ -16,6 +21,10 @@ std::string WideToUtf8Local(const wchar_t* ws) {
     return out;
 }
 } // namespace
+
+void ScreenCapture::UseSyntheticSourceForTests(bool on) {
+    g_synthetic_source.store(on, std::memory_order_relaxed);
+}
 
 ScreenCapture::~ScreenCapture() {
     Shutdown();
@@ -134,11 +143,73 @@ bool ScreenCapture::Init(int monitor_index) {
         gpu_dev->Release();
     }
 
+    if (g_synthetic_source.load(std::memory_order_relaxed)) {
+        if (!InitSynthetic()) {
+            Shutdown();
+            return false;
+        }
+        return true;
+    }
+
     if (!InitDuplicationOnly()) {
         Shutdown();
         return false;
     }
 
+    return true;
+}
+
+bool ScreenCapture::InitSynthetic() {
+    width_ = kSynthW;
+    height_ = kSynthH;
+    if (!CreateCachedTexture(DXGI_FORMAT_B8G8R8A8_UNORM)) {
+        last_error_ = "Textura da tela sintética falhou.";
+        return false;
+    }
+    // Blocos de 16 pontos com cor sorteada e um degradê por cima: parecido com um jogo, nada que o encoder comprima à toa
+    std::vector<uint32_t> px(static_cast<size_t>(kSynthSrcW) * kSynthSrcH);
+    uint32_t rng = 0x9E3779B9u;
+    for (int k = 0; k < 4; ++k) {
+        for (UINT by = 0; by < kSynthSrcH; by += 16) {
+            for (UINT bx = 0; bx < kSynthSrcW; bx += 16) {
+                rng = rng * 1664525u + 1013904223u;
+                const uint32_t base = rng >> 8;
+                for (UINT y = by; y < by + 16; ++y) {
+                    for (UINT x = bx; x < bx + 16; ++x) {
+                        const uint32_t g = (x * 255u / kSynthSrcW + y * 255u / kSynthSrcH + static_cast<uint32_t>(k) * 60u) & 0xFFu;
+                        px[static_cast<size_t>(y) * kSynthSrcW + x] = 0xFF000000u | ((base ^ (g * 0x010101u)) & 0x00FFFFFFu);
+                    }
+                }
+            }
+        }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = kSynthSrcW;
+        td.Height = kSynthSrcH;
+        td.MipLevels = td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA init{px.data(), kSynthSrcW * 4u, 0};
+        if (FAILED(device_->CreateTexture2D(&td, &init, &synth_src_[k])) || !synth_src_[k]) {
+            last_error_ = "Textura da tela sintética falhou.";
+            return false;
+        }
+    }
+    synth_frame_ = 0;
+    return true;
+}
+
+bool ScreenCapture::AcquireSynthetic(ID3D11Texture2D** out_tex, bool& out_new_frame) {
+    // Cada quadro anda a imagem e a cada 8 troca a imagem de baixo: tudo muda, como numa partida
+    const UINT ox = (synth_frame_ * 6u) % (kSynthSrcW - kSynthW);
+    const UINT oy = (synth_frame_ * 2u) % (kSynthSrcH - kSynthH);
+    const D3D11_BOX box{ox, oy, 0, ox + kSynthW, oy + kSynthH, 1};
+    context_->CopySubresourceRegion(cached_tex_, 0, 0, 0, 0, synth_src_[(synth_frame_ / 8u) % 4u], 0, &box);
+    ++synth_frame_;
+    has_cached_frame_ = true;
+    out_new_frame = true;
+    *out_tex = cached_tex_;
     return true;
 }
 
@@ -278,6 +349,10 @@ void ScreenCapture::ReleaseDuplication() {
 
 void ScreenCapture::Shutdown() {
     ReleaseDuplication();
+    for (auto*& t : synth_src_) {
+        if (t) t->Release();
+        t = nullptr;
+    }
     if (cached_tex_) {
         cached_tex_->Release();
         cached_tex_ = nullptr;
@@ -298,6 +373,7 @@ bool ScreenCapture::AcquireFrame(ID3D11Texture2D** out_tex, uint32_t timeout_ms,
     out_new_frame = false;
     if (!out_tex) return false;
     *out_tex = nullptr;
+    if (synth_src_[0]) return AcquireSynthetic(out_tex, out_new_frame);
 
     if (!dupl_) {
         // Sem duplicação (área de trabalho segura do UAC, tela de bloqueio, jogo trocando de modo): tenta recriar

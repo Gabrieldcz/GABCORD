@@ -58,6 +58,8 @@ public:
     AudioEngine& operator=(const AudioEngine&) = delete;
 
     static std::vector<AudioDeviceInfo> EnumerateDevices(bool capture);
+    // Só os testes ligam: no lugar do que o microfone captou entra uma voz sintética (o resto do caminho é o mesmo)
+    static void UseTestVoiceForTests(bool on);
 
     bool Start(const AudioEngineSettings& settings, PacketCallback on_voice_packet);
     void Stop();

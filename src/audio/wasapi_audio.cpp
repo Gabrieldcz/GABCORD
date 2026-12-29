@@ -111,6 +111,32 @@ WAVEFORMATEX MakePcm16Format(int sample_rate, int channels) {
     return wf;
 }
 
+// Voz sintética dos testes: 1 s de vogais com formantes e sílabas a 4 Hz, tocada em círculo
+std::atomic<bool> g_test_voice{false};
+const std::vector<float>& TestVoice() {
+    static const std::vector<float> v = [] {
+        std::vector<float> o(48000);
+        uint32_t rng = 12345u;
+        for (size_t i = 0; i < o.size(); ++i) {
+            const double t = static_cast<double>(i) / 48000.0;
+            const double f0 = 140.0 + 25.0 * std::sin(6.2831853 * 1.3 * t);
+            double x = 0.0;
+            for (int h = 1; h <= 24; ++h) {
+                const double f = f0 * h;
+                const double formante = std::exp(-std::pow((f - 700.0) / 250.0, 2.0)) + 0.6 * std::exp(-std::pow((f - 1200.0) / 300.0, 2.0)) +
+                                        0.3 * std::exp(-std::pow((f - 2600.0) / 400.0, 2.0));
+                x += (0.05 + formante) / h * std::sin(6.2831853 * f * t);
+            }
+            rng = rng * 1664525u + 1013904223u;
+            const double ruido = (static_cast<double>(rng >> 8) / 16777216.0 - 0.5) * 0.02;
+            const double silaba = 0.35 + 0.65 * std::pow(std::sin(3.1415926 * 4.0 * t), 2.0);
+            o[i] = static_cast<float>(0.18 * x * silaba + ruido);
+        }
+        return o;
+    }();
+    return v;
+}
+
 // API de ativação de Process Loopback do Windows 10 2004+ / Windows 11 (exclui as vozes da própria call do GABCORD!)
 constexpr wchar_t kVirtualAudioDeviceProcessLoopback[] = L"VAD\\Process_Loopback";
 constexpr DWORD kActivationTypeProcessLoopback = 1;
@@ -392,6 +418,11 @@ AudioEngine::AudioEngine() = default;
 
 AudioEngine::~AudioEngine() {
     Stop();
+}
+
+void AudioEngine::UseTestVoiceForTests(bool on) {
+    if (on) TestVoice();
+    g_test_voice.store(on, std::memory_order_relaxed);
 }
 
 std::vector<AudioDeviceInfo> AudioEngine::EnumerateDevices(bool capture) {
@@ -1199,6 +1230,12 @@ void AudioEngine::CaptureLoop() {
                 while (pcm_accum.size() - rd >= static_cast<size_t>(kAudioFrameSamples)) {
                     const auto cost_t0 = std::chrono::steady_clock::now();
                     float* frame = pcm_accum.data() + rd;
+                    if (g_test_voice.load(std::memory_order_relaxed)) {
+                        static thread_local size_t test_pos = 0;
+                        const auto& tv = TestVoice();
+                        std::copy_n(tv.begin() + static_cast<std::ptrdiff_t>(test_pos), kAudioFrameSamples, frame);
+                        test_pos = (test_pos + kAudioFrameSamples) % tv.size();
+                    }
                     const uint32_t sv = settings_version_.load(std::memory_order_acquire);
                     if (sv != cfg_version) {
                         const RealtimeLock lk(settings_mtx_);
