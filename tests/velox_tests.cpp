@@ -8116,6 +8116,49 @@ static void TestServerSessaoMorta() {
     cleanup();
 }
 
+// Pedido de página antiga barrado pelo limite de pedidos: o servidor só ignorava, e o app (PC e celular) ficava esperando a
+// resposta para sempre: "carregar mensagens antigas" parava de funcionar naquele canal até reconectar
+static void TestServerPaginaAntigaBarrada() {
+    std::printf("\n=== Página antiga do histórico pedida acima do limite: o app não fica esperando para sempre ===\n");
+    WinsockGuard wsa;
+    const std::string st = "velox_test_pagina_barrada.json";
+    auto cleanup = [&]() {
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(".", ec)) {
+            if (e.path().filename().string().rfind(st, 0) == 0) std::filesystem::remove_all(e.path(), ec);
+        }
+    };
+    cleanup();
+    {
+        VeloxServer server;
+        server.SetAuthConfig(AuthServerConfig{});
+        server.SetAllowGuestsForTesting(true);
+        server.SetSingleGuildMode(true);
+        CHECK(server.Start(0, st, "Pagina"), "Página barrada: servidor sobe");
+        AudioTestClient c;
+        const bool in = ConnectAudioTestClient(c, server.TcpPort(), "Rolando");
+        uint64_t gid = 0, cid = 0;
+        if (in && c.welcome.contains("guilds") && !c.welcome["guilds"].empty()) {
+            const auto& g = c.welcome["guilds"][0];
+            gid = g.value("id", uint64_t{0});
+            for (const auto& ch : g.value("channels", nlohmann::json::array())) {
+                if (ch.get<ChannelInfo>().type == ChannelType::Text) { cid = ch.value("id", uint64_t{0}); break; }
+            }
+        }
+        // Gasta o balde de pedidos (rolar o histórico depressa, digitar e reagir muito)
+        for (int i = 0; in && i < 460; ++i) c.tcp.SendJsonFrame({{"type", "typing_start"}, {"guild_id", gid}, {"channel_id", cid}});
+        c.tcp.SendJsonFrame({{"type", "fetch_history"}, {"guild_id", gid}, {"channel_id", cid}, {"before_id", 50}, {"limit", 200}});
+        nlohmann::json r;
+        const bool veio = in && cid != 0 && c.WaitFor([&](const nlohmann::json& m) {
+            return m.value("type", std::string{}) == "chat_history" && m.value("channel_id", uint64_t{0}) == cid;
+        }, 3000, &r);
+        CHECK(veio && r.value("append", false) && r.value("has_more", false) && r.value("done", false),
+              "Página barrada: volta uma página vazia que destrava o app e ainda deixa pedir de novo");
+        server.Stop();
+    }
+    cleanup();
+}
+
 void TestMobileDualSession() {
     std::printf("\n=== Celular + PC na mesma conta (sessão dupla) ===\n");
 
@@ -8537,6 +8580,7 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::string(argv[1]) == "--server-review-only") {
         TestServerReviewHardening();
         TestServerSessaoMorta();
+        TestServerPaginaAntigaBarrada();
         CoUninitialize();
         std::printf("\n%s (%d falha(s))\n", g_failures == 0 ? "REVISÃO DO SERVIDOR OK" : "REVISÃO DO SERVIDOR COM FALHAS", g_failures);
         return (g_failures == 0) ? 0 : 1;
@@ -8649,6 +8693,7 @@ int main(int argc, char** argv) {
     TestSoundboard();
     TestServerReviewHardening();
     TestServerSessaoMorta();
+    TestServerPaginaAntigaBarrada();
     TestServerRev2();
     TestServerLeveza();
     TestServerEstado();

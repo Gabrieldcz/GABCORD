@@ -4003,6 +4003,15 @@ void VeloxServer::HandleControlMessage(const std::shared_ptr<ClientSession>& ses
                     {"client_req_id", rid != msg.end() && rid->is_primitive() ? *rid : nlohmann::json("")},
                     {"error", "Muitos arquivos de uma vez. Espere um pouco e tente de novo."}});
             }
+            // Página antiga sem resposta: o app (PC e celular) espera por ela e não pede mais nenhuma naquele canal até
+            // reconectar ("carregar mensagens antigas" parava de vez). Volta uma página vazia que ainda deixa pedir de novo
+            if (type == "fetch_history" && msg.value("before_id", uint64_t{0}) != 0) {
+                SendToClient(session, nlohmann::json{
+                    {"type", "chat_history"}, {"guild_id", msg.value("guild_id", uint64_t{0})},
+                    {"channel_id", msg.value("channel_id", uint64_t{0})}, {"append", true}, {"merge", false},
+                    {"chunk_index", 0}, {"total_count", 0}, {"done", true}, {"has_more", true},
+                    {"messages", nlohmann::json::array()}});
+            }
             return;
         }
         session->rate_tokens -= cost;
