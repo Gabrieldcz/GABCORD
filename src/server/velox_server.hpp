@@ -374,6 +374,13 @@ private:
     bool WriteStateFileToDisk(const std::string& path, const std::string& payload);
     void MarkStateDirtyLocked();
     void FlushDeferredStateIfNeeded(bool force = false);
+    // Diário do chat (velox_server_diario.cpp): o que muda no chat vai para <estado>.diario em até ~100 ms e a subida
+    // aplica por cima do estado. Uma queda feia perdia até 10 s de conversa (o estado inteiro só é regravado com folga)
+    std::string ChatJournalPath() const;
+    void JournalChatLocked(uint64_t channel_id, const ChatMessage& msg, bool deleted);
+    void FlushChatJournal();                                    // thread de manutenção, a cada volta
+    void ResetChatJournal(const std::string& snapshot_payload); // logo depois de gravar o estado inteiro
+    size_t ReplayChatJournalLocked();                           // na subida, só por cima do estado que abriu inteiro
     void StoreMediaBlobLocked(const std::string& hash, std::string data_b64);
     void LoadAccounts();
     bool ApplyAccountsJson(const nlohmann::json& root, bool salvage);
@@ -543,6 +550,9 @@ private:
     std::atomic<uint32_t> udp_stall_ms_{0};
     mutable size_t last_state_bytes_ = 0;     // tamanho do último estado montado: reserva o texto de uma vez
     uint32_t state_flush_gap_ms_ = 1500;      // espera antes de gravar o chat; cresce quando a gravação fica cara
+    std::string chat_journal_pending_;        // linhas do diário ainda não escritas (state_mtx_)
+    size_t chat_journal_bytes_ = 0;           // tamanho do diário no disco (disk_io_mtx_)
+    bool chat_journal_ready_ = false;         // o diário no disco começa com o estado atual (disk_io_mtx_)
     // O que está no disco agora (tamanho e hash): conteúdo igual não é gravado de novo. Protegidos por disk_io_mtx_
     struct SavedFileMark { size_t size = 0; size_t hash = 0; };
     SavedFileMark saved_state_, saved_accounts_;

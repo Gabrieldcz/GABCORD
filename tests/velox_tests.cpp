@@ -7239,6 +7239,7 @@ static std::string LeTextoDoTeste(const std::string& path) {
     return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
 
+static void TestServerQuedaFeia();
 void TestServerEstado() {
     std::printf("\n=== Estado salvo: volta para a 1.8.1 e arquivo estragado ===\n");
     namespace fs = std::filesystem;
@@ -7419,6 +7420,179 @@ void TestServerEstado() {
         put(st, no_record.dump());
         CHECK(open_close(true) && fs::exists(photo) && fs::exists(demo) && !fs::exists(orphan),
               "Estado: com o estado inteiro só sai o arquivo que nenhuma mensagem usa");
+    }
+    SetAppDataDirForTests(data_dir_before);
+    fs::remove_all(dir, ec);
+    TestServerQuedaFeia();
+}
+
+// Servidor num processo à parte, para o teste matar sem aviso (queda feia): --filho-servidor-queda <estado> <arquivo da porta>
+static int RunFilhoServidorQueda(const std::string& st, const std::string& port_file) {
+    WinsockGuard wsa;
+    VeloxServer server;
+    server.SetAuthConfig(AuthServerConfig{});
+    server.SetAllowGuestsForTesting(true);
+    server.SetSingleGuildMode(true);
+    if (!server.Start(0, st, "Queda")) return 1;
+    {
+        std::ofstream f(PathFromUtf8(port_file + ".tmp"), std::ios::binary | std::ios::trunc);
+        f << server.TcpPort();
+    }
+    std::error_code ec;
+    std::filesystem::rename(PathFromUtf8(port_file + ".tmp"), PathFromUtf8(port_file), ec);
+    for (;;) std::this_thread::sleep_for(std::chrono::seconds(1)); // até o teste matar
+}
+
+// O processo do servidor morre sem aviso no meio da conversa (VM reiniciada, falta de memória, kill -9). Na 1.8.1 isso
+// perdia até 1,5 s de chat; com o histórico grande, a espera para regravar o estado chegou a 10 s e ia tudo junto
+static void TestServerQuedaFeia() {
+    std::printf("\n=== Queda feia do servidor: o chat dos últimos segundos não some ===\n");
+    namespace fs = std::filesystem;
+    WinsockGuard wsa;
+    std::error_code ec;
+    const fs::path dir = fs::absolute("velox_test_srv_queda");
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    const std::string data_dir_before = GetAppDataDirUtf8();
+    SetAppDataDirForTests(dir.string());
+    const std::string st = (dir / "estado.json").string();
+    auto start_stop = [&] {
+        VeloxServer s;
+        s.SetAuthConfig(AuthServerConfig{});
+        s.SetAllowGuestsForTesting(true);
+        s.SetSingleGuildMode(true);
+        const bool ok = s.Start(0, st, "Queda");
+        s.Stop();
+        return ok;
+    };
+    // Histórico grande como o de um grupo com meses de conversa: 9 mil mensagens (~5 MB)
+    uint64_t text_cid = 0;
+    {
+        CHECK(start_stop(), "Queda: servidor sobe e cria o estado");
+        nlohmann::json root = LeJsonDoTeste(st);
+        for (const auto& ch : root["guilds"][0]["info"]["channels"]) {
+            if (ch.get<ChannelInfo>().type == ChannelType::Text) { text_cid = ch.value("id", uint64_t{0}); break; }
+        }
+        nlohmann::json list = nlohmann::json::array();
+        for (uint64_t i = 1; i <= 9000; ++i) {
+            ChatMessage m;
+            m.id = i;
+            m.channel_id = text_cid;
+            m.author_name = "Antigo";
+            m.timestamp_ms = 1700000000000ll + static_cast<int64_t>(i) * 1000;
+            m.content = "mensagem antiga " + std::to_string(i) + " " + std::string(300, 'x');
+            list.push_back(m);
+        }
+        root["messages"][std::to_string(text_cid)] = std::move(list);
+        root["next_message_id"] = 9001;
+        std::ofstream(PathFromUtf8(st), std::ios::binary | std::ios::trunc) << root.dump();
+    }
+    std::printf("  estado com %.1f MB\n", static_cast<double>(fs::file_size(PathFromUtf8(st), ec)) / 1048576.0);
+
+    const std::string port_file = (dir / "porta.txt").string();
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --filho-servidor-queda \"" + PathFromUtf8(st).wstring() + L"\" \"" +
+                       PathFromUtf8(port_file).wstring() + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    const bool spawned = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CHECK(spawned, "Queda: servidor sobe num processo à parte");
+    if (!spawned) { SetAppDataDirForTests(data_dir_before); return; }
+    uint16_t port = 0;
+    for (int i = 0; i < 300 && port == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::ifstream f(PathFromUtf8(port_file));
+        int p = 0;
+        if (f >> p) port = static_cast<uint16_t>(p);
+    }
+    AudioTestClient c;
+    const bool in = port != 0 && ConnectAudioTestClient(c, port, "Queda");
+    CHECK(in, "Queda: alguém entra no servidor do outro processo");
+    uint64_t gid = 0;
+    if (in && c.welcome.contains("guilds") && !c.welcome["guilds"].empty()) gid = c.welcome["guilds"][0].value("id", uint64_t{0});
+
+    // Conversa de 8 s: uma mensagem a cada 250 ms, cada uma confirmada pelo servidor (ela volta para quem mandou)
+    struct Enviada { std::string texto; uint64_t id; std::chrono::steady_clock::time_point quando; };
+    std::vector<Enviada> enviadas;
+    auto confirm = [&](const std::string& tipo, const std::function<bool(const nlohmann::json&)>& ok, nlohmann::json* out) {
+        return c.WaitFor([&](const nlohmann::json& m) { return m.value("type", std::string{}) == tipo && ok(m); }, 3000, out);
+    };
+    bool editou = false, apagou = false;
+    for (int i = 0; in && gid != 0 && i < 32; ++i) {
+        if (i == 20) {
+            // No meio da conversa, uma editada e uma apagada
+            c.tcp.SendJsonFrame({{"type", "edit_message"}, {"guild_id", gid}, {"channel_id", text_cid}, {"message_id", enviadas[3].id},
+                                 {"content", "queda #3 editada"}});
+            editou = confirm("message_updated", [&](const nlohmann::json& j) { return j["message"].value("id", uint64_t{0}) == enviadas[3].id; }, nullptr);
+            c.tcp.SendJsonFrame({{"type", "delete_message"}, {"guild_id", gid}, {"channel_id", text_cid}, {"message_id", enviadas[5].id}});
+            apagou = confirm("message_deleted", [&](const nlohmann::json& j) { return j.value("message_id", uint64_t{0}) == enviadas[5].id; }, nullptr);
+        }
+        const std::string texto = "queda #" + std::to_string(i);
+        c.tcp.SendJsonFrame({{"type", "send_message"}, {"guild_id", gid}, {"channel_id", text_cid}, {"content", texto}});
+        nlohmann::json m;
+        if (!confirm("chat_message", [&](const nlohmann::json& j) { return j["message"].value("content", std::string{}) == texto; }, &m)) break;
+        enviadas.push_back({texto, m["message"].value("id", uint64_t{0}), std::chrono::steady_clock::now()});
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    const auto morte = std::chrono::steady_clock::now();
+    TerminateProcess(pi.hProcess, 9); // sem aviso: nada de Stop() nem gravação final
+    WaitForSingleObject(pi.hProcess, 5000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    c.tcp.Close();
+    CHECK(enviadas.size() == 32 && editou && apagou, "Queda: 32 mensagens (8 s de conversa), uma edição e uma exclusão confirmadas antes da queda");
+
+    // Sobe de novo no mesmo arquivo e vê o que sobrou
+    CHECK(start_stop(), "Queda: servidor volta depois da queda");
+    const nlohmann::json now = LeJsonDoTeste(st);
+    std::map<std::string, int> vistas;
+    std::string conteudo3;
+    size_t antigas = 0;
+    if (now.contains("messages") && now["messages"].contains(std::to_string(text_cid))) {
+        for (const auto& m : now["messages"][std::to_string(text_cid)]) {
+            const std::string t = m.value("content", std::string{});
+            if (t.rfind("queda #", 0) == 0) {
+                vistas[t]++;
+                if (m.value("id", uint64_t{0}) == (enviadas.size() > 3 ? enviadas[3].id : 0)) conteudo3 = t;
+            } else {
+                ++antigas;
+            }
+        }
+    }
+    // Perda: tempo entre a última mensagem confirmada e a mais nova que voltou
+    int ultima_que_voltou = -1;
+    for (int i = 0; i < static_cast<int>(enviadas.size()); ++i) {
+        if (i == 5 || i == 3) continue;
+        if (vistas.count(enviadas[static_cast<size_t>(i)].texto)) ultima_que_voltou = i;
+    }
+    int perdeu_ms = 0;
+    if (!enviadas.empty()) {
+        const auto base = ultima_que_voltou >= 0 ? enviadas[static_cast<size_t>(ultima_que_voltou)].quando : enviadas.front().quando;
+        perdeu_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(morte - base).count());
+        if (ultima_que_voltou < 0) perdeu_ms += 250;
+    }
+    bool sem_repetir = true;
+    for (const auto& [t, n] : vistas) sem_repetir = sem_repetir && n == 1;
+    std::printf("  depois da queda: voltaram %zu de 32 mensagens; perdeu os últimos %d ms de chat; edição %s, exclusão %s\n",
+                vistas.size(), perdeu_ms, conteudo3 == "queda #3 editada" ? "voltou" : "perdida",
+                vistas.count("queda #5") ? "perdida" : "voltou");
+    CHECK(antigas == 9000 && sem_repetir, "Queda: o histórico antigo continua inteiro e nada volta repetido");
+    CHECK(perdeu_ms <= 1500, "Queda: uma queda feia perde no máximo 1,5 s de chat");
+    CHECK(conteudo3 == "queda #3 editada" && vistas.count("queda #5") == 0, "Queda: edição e exclusão de 3 s antes da queda não se perdem");
+
+    // Diário que não combina com o estado (cópia de segurança, sobra de outro servidor): não entra nada dele
+    {
+        const nlohmann::json fantasma{{"c", text_cid}, {"m", ChatMessage{}}};
+        nlohmann::json head{{"gabcord_diario", 1}, {"base", "0123456789abcdef"}, {"tamanho", 1}};
+        nlohmann::json fm = fantasma;
+        fm["m"]["id"] = 999999;
+        fm["m"]["content"] = "fantasma";
+        std::ofstream(PathFromUtf8(st + ".diario"), std::ios::binary | std::ios::trunc) << head.dump() << "\n" << fm.dump() << "\n";
+        start_stop();
+        const std::string txt = LeTextoDoTeste(st);
+        CHECK(txt.find("fantasma") == std::string::npos, "Queda: diário de outro estado é ignorado");
     }
     SetAppDataDirForTests(data_dir_before);
     fs::remove_all(dir, ec);
@@ -8188,6 +8362,7 @@ int main(int argc, char** argv) {
     RemoveLeftoverTestBackups();
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
+    if (argc >= 4 && std::string(argv[1]) == "--filho-servidor-queda") return RunFilhoServidorQueda(argv[2], argv[3]);
     if (const int rc = RunFilhoArgs(argc, argv); rc >= 0) {
         CoUninitialize();
         return rc;

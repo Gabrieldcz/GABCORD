@@ -1260,6 +1260,9 @@ void VeloxServer::SaveStateNowLocked() {
         if (!WriteStateFileToDisk(state_file_, payload)) {
             state_dirty_ = true;
             Log("[Server] ERRO: não consegui gravar o estado em disco (" + state_file_ + ").");
+        } else {
+            ResetChatJournal(payload); // o estado gravado já tem tudo que estava no diário
+            chat_journal_pending_.clear();
         }
     } catch (const std::exception& e) {
         Log(std::string("[Server] ERRO ao montar o estado: ") + e.what());
@@ -1292,6 +1295,7 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
     if (state_file_.empty()) return;
     std::string payload, target_file;
     uint32_t t0 = 0;
+    size_t journal_cut = 0; // linhas do diário que este estado já leva
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
         if (!state_dirty_) return;
@@ -1300,6 +1304,7 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
         try {
             payload = BuildStateTextLocked();
             target_file = state_file_;
+            journal_cut = chat_journal_pending_.size();
             state_dirty_ = false;
             state_flush_asap_ = false;
         } catch (const std::exception& e) {
@@ -1317,6 +1322,12 @@ void VeloxServer::FlushDeferredStateIfNeeded(bool force) {
         if (ShouldNotifyLegacyClient("log:state-write", 60u * 1000u)) {
             Log("[Server] ERRO: não consegui gravar o estado em disco (" + target_file + "); vou tentar de novo.");
         }
+    } else {
+        // O diário recomeça sobre o estado novo. O que chegou depois de o estado ser montado continua na fila e
+        // vai para o diário novo na próxima volta
+        ResetChatJournal(payload);
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        chat_journal_pending_.erase(0, std::min(journal_cut, chat_journal_pending_.size()));
     }
     // O arquivo tem o histórico inteiro e era regravado a cada 1,5 s de conversa. A espera passa a ser 20x o que a
     // gravação custou (ela nunca ocupa mais que ~5% do tempo) ou o tamanho a 400 KB/s, o que for maior, até 10 s.
@@ -1452,6 +1463,7 @@ void VeloxServer::MarkGuildCloudDirtyLocked(uint64_t guild_id) {
 
 void VeloxServer::QueueCloudMessageDirtyLocked(uint64_t guild_id, uint64_t channel_id,
                                                const ChatMessage& msg, bool deleted) {
+    JournalChatLocked(channel_id, msg, deleted); // toda mudança de mensagem passa por aqui
     // A fila da nuvem é esvaziada pelo app do PC que hospeda o grupo (PopDirtyCloudWork). O servidor dedicado
     // (modo de grupo único) não tem quem esvazie: cada mensagem ficava na memória para sempre
     if (single_guild_mode_) return;
@@ -1762,6 +1774,8 @@ bool VeloxServer::Start(uint16_t port, const std::string& state_file, const std:
         std::lock_guard<std::mutex> dlk(disk_io_mtx_);
         saved_state_ = {};
         saved_accounts_ = {};
+        chat_journal_ready_ = false;
+        chat_journal_bytes_ = 0;
     }
     {
         std::lock_guard<std::mutex> lk(state_mtx_);
@@ -1778,6 +1792,11 @@ bool VeloxServer::Start(uint16_t port, const std::string& state_file, const std:
         LoadAccounts();
         const bool intact = LoadState();
         std::lock_guard<std::mutex> lk(state_mtx_);
+        chat_journal_pending_.clear();
+        // O chat dos últimos instantes antes de uma queda feia está no diário (só vale por cima do estado inteiro)
+        if (const size_t n = intact ? ReplayChatJournalLocked() : 0; n > 0) {
+            Log("[Server] " + std::to_string(n) + " mudança(s) do chat recuperada(s) do diário depois de uma queda.");
+        }
         {
             const auto ids = KnownUploadsLocked(intact);
             const size_t n = CleanupOrphanUploads(GetServerFilesDirUtf8(), own_files_dir_ && !ids.empty() ? &ids : nullptr);
@@ -2550,6 +2569,7 @@ void VeloxServer::SaveLoop() {
     // avisos de estado para todos. Pedidos "já" saem em até ~100 ms; o resto com 1,5 s de atraso
     while (running_.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        FlushChatJournal();
         FlushDeferredStateIfNeeded(false);
         FlushAccountsIfNeeded();
     }
