@@ -32,6 +32,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <d3d11.h>
+#include <dxgi1_3.h>
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
 #include <psapi.h>
@@ -85,6 +86,7 @@ VITRINE_SEM_INLINE void operator delete(void* p, std::size_t) noexcept { std::fr
 VITRINE_SEM_INLINE void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 void MostraPilhasDasThreadsQueMaisAcordam(int segundos); // tests/medidas_tests.cpp
+unsigned long TrocasDaThreadAtual();                        // tests/medidas_tests.cpp
 
 namespace velox {
 
@@ -620,10 +622,12 @@ struct UiVitrine {
             Solta(rtv);
             Solta(tex);
         }
-        bool Cria() {
+        // como_app: as mesmas opções do CreateDeviceD3D do client_main (sem as threads do driver)
+        bool Cria(bool como_app = false) {
             const D3D_FEATURE_LEVEL lv[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+            const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | (como_app ? static_cast<UINT>(D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS) : 0u);
             for (D3D_DRIVER_TYPE t : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
-                if (SUCCEEDED(D3D11CreateDevice(nullptr, t, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, lv, 2,
+                if (SUCCEEDED(D3D11CreateDevice(nullptr, t, nullptr, flags, lv, 2,
                                                 D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
                     return true;
                 }
@@ -1557,7 +1561,7 @@ int UiVitrine::ClienteMedido(uint16_t porta, const std::string& nome, const std:
     if (envia) ScreenCapture::UseSyntheticSourceForTests(true);
     if (fala) AudioEngine::UseTestVoiceForTests(true); // fala de verdade, sem depender do microfone do PC
     Alvo alvo;
-    if (!alvo.Cria()) {
+    if (!alvo.Cria(true)) {
         std::printf("ERRO sem placa de vídeo\n");
         return 1;
     }
@@ -1583,25 +1587,88 @@ int UiVitrine::ClienteMedido(uint16_t porta, const std::string& nome, const std:
         global_keys::InjectForTest(c.config_.audio.ptt_virtual_key, true);
     }
     std::atomic<bool> fim{false};
+    std::atomic<HWND> caixa_fim{nullptr};
     std::thread leitor([&] {
         char l[64];
         while (std::fgets(l, sizeof(l), stdin)) {
             if (std::string(l).rfind("fim", 0) == 0) break;
         }
         fim = true;
+        if (HWND h = caixa_fim.load()) PostMessageW(h, WM_NULL, 0, 0); // acorda o laço, que não fica olhando
     });
     leitor.detach();
 
+    // O laço do client_main.cpp, sem a janela de verdade: o ClientCore acorda a interface por uma mensagem, a ronda do
+    // TickUi e o ritmo dos quadros são os mesmos, e a espera é a mesma (sem o teto de 10 ms do Laco dos outros testes)
+    constexpr UINT kAcorda = WM_APP + 102;
+    const HWND caixa = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+    c.SetUiWakeWindow(caixa, kAcorda);
+    caixa_fim = caixa;
+    uint32_t ultimo_tick = NowSteadyMs();
+    bool mudou = false;
+    int n_acorda = 0, n_outras = 0, n_ticks = 0; // por que o laço acordou (sai na linha FIM)
     const auto passa = [&](uint32_t ms) {
-        if (bandeja) { // o laço do app com a janela escondida: só a ronda do TickUi
-            const uint32_t ini = NowSteadyMs();
-            while (NowSteadyMs() - ini < ms) {
-                c.TickUi();
-                Sleep(UiTickMs(c.active_voice_channel_id_ != 0, false));
+        const uint32_t ini = NowSteadyMs();
+        while (NowSteadyMs() - ini < ms && !fim) {
+            MSG m;
+            while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+                if (m.message != kAcorda) ++n_outras;
+                if (m.message == kAcorda) {
+                    ++n_acorda;
+                    mudou = true;
+                    c.ClearUiWakePending();
+                }
             }
-            return;
+            const bool conectado = c.GetSnapshotPtr()->conn_state == ConnectionState::Connected;
+            const uint32_t tick_ms = UiTickMs(c.active_voice_channel_id_ != 0, !conectado); // atalhos pelo Raw Input
+            const uint32_t agora = NowSteadyMs();
+            const uint32_t desde = agora - ultimo_tick;
+            const uint32_t falta_tick = desde >= tick_ms ? 1u : tick_ms - desde;
+            const uint32_t resto = ms - std::min(ms, agora - ini);
+            if (bandeja) { // escondida: só a ronda do TickUi, ou na hora quando o estado muda
+                if (mudou || desde + 16u >= tick_ms) {
+                    mudou = false;
+                    ultimo_tick = NowSteadyMs();
+                    c.TickUi();
+                    ++n_ticks;
+                    continue;
+                }
+                MsgWaitForMultipleObjects(0, nullptr, FALSE, std::min(falta_tick, resto), QS_ALLINPUT);
+                continue;
+            }
+            FramePace p;
+            p.changed = v.ui.HasUndrawnChange();
+            p.video = v.ui.WantsHighFps();
+            p.animating = v.ui.WantsActiveAnimation();
+            p.fluid = v.ui.WantsFluidMotion();
+            p.game_open = c.GameIsOpen();
+            p.due_in_ms = v.ui.MsUntilRedrawDue();
+            p.focused = assiste;
+            p.low_power = c.ModoLeveAtivo(p.focused);
+            p.since_input_ms = 60000;
+            p.since_draw_ms = agora - s.ultimo_quadro;
+            const uint32_t espera = MsUntilNextFrame(p);
+            if (espera == 0) {
+                s.Desenha(); // o Render também faz a ronda do TickUi
+                ultimo_tick = NowSteadyMs();
+                mudou = false;
+                continue;
+            }
+            if (desde >= tick_ms) {
+                ultimo_tick = NowSteadyMs();
+                mudou = false;
+                c.TickUi();
+                ++n_ticks;
+                continue;
+            }
+            HANDLE vev = p.video ? c.VideoFrameEvent() : nullptr;
+            const DWORD wr = MsgWaitForMultipleObjects(vev ? 1u : 0u, vev ? &vev : nullptr, FALSE,
+                                                       std::min({espera, falta_tick, resto}), QS_ALLINPUT);
+            if (vev && wr == WAIT_OBJECT_0) {
+                s.Desenha(); // quadro novo da transmissão sai na hora
+                ultimo_tick = NowSteadyMs();
+            }
         }
-        s.Laco(ms, false, assiste);
     };
     const auto ate = [&](auto pred, uint32_t ms) {
         const uint32_t ini = NowSteadyMs();
@@ -1657,8 +1724,14 @@ int UiVitrine::ClienteMedido(uint16_t porta, const std::string& nome, const std:
         c.WatchStream(quem);
         ok = ok && ate([&] { return v.ui.nv12_renderer_.Width() > 0 && v.ui.WantsHighFps(); }, 30000);
     }
-    if (bandeja) {
+    if (bandeja) { // o que o client_main faz ao ir para a bandeja
         v.ui.OnEnterBackground();
+        IDXGIDevice3* dxgi3 = nullptr;
+        if (SUCCEEDED(alvo.dev->QueryInterface(__uuidof(IDXGIDevice3), reinterpret_cast<void**>(&dxgi3))) && dxgi3) {
+            dxgi3->Trim();
+            dxgi3->Release();
+        }
+        SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0);
         c.SetWindowVisible(false);
     }
     ApplyPowerMode(em_call ? PowerMode::Call : bandeja ? PowerMode::Economy : PowerMode::Normal);
@@ -1670,12 +1743,24 @@ int UiVitrine::ClienteMedido(uint16_t porta, const std::string& nome, const std:
             Sleep(8000);
             MostraPilhasDasThreadsQueMaisAcordam(10);
         }).detach();
+        // E quanto custa uma ronda do TickUi e um quadro em trocas de contexto da thread da interface
+        const unsigned long t0 = TrocasDaThreadAtual();
+        for (int i = 0; i < 200; ++i) c.TickUi();
+        const unsigned long t1 = TrocasDaThreadAtual();
+        unsigned long t2 = t1;
+        if (!bandeja) {
+            for (int i = 0; i < 50; ++i) s.Desenha();
+            t2 = TrocasDaThreadAtual();
+        }
+        std::printf("  | TROCAS por TickUi %.2f, por quadro %.2f\n", (t1 - t0) / 200.0, bandeja ? 0.0 : (t2 - t1) / 50.0);
     }
     const uint32_t ini = NowSteadyMs();
     const int q0 = s.quadros;
     bool foto_solta = false;
     while (!fim) {
-        passa(100);
+        // O laço só volta aqui para a tecla do "jogo" (modo voz) e para a hora da bandeja: sem acordar à toa, que
+        // isso entraria na conta do app
+        passa(fala ? 250u : 5000u);
         if (fala) { // o "jogo" não solta a tecla: renova antes de o app achar que ela ficou presa
             global_keys::InjectForTest(c.config_.audio.ptt_virtual_key, false);
             global_keys::InjectForTest(c.config_.audio.ptt_virtual_key, true);
@@ -1686,8 +1771,9 @@ int UiVitrine::ClienteMedido(uint16_t porta, const std::string& nome, const std:
         }
     }
     const auto tv = c.GetVideoTelemetry();
-    std::printf("FIM quadros=%d segundos=%.1f decode_fps=%.1f encode_fps=%.1f tx=%.2f rx=%.2f\n", s.quadros - q0,
-                (NowSteadyMs() - ini) / 1000.0, tv.decode_fps, tv.encode_fps, tv.tx_bitrate_mbps, tv.rx_bitrate_mbps);
+    std::printf("FIM quadros=%d segundos=%.1f decode_fps=%.1f encode_fps=%.1f tx=%.2f rx=%.2f avisos=%d outras=%d rondas=%d\n",
+                s.quadros - q0, (NowSteadyMs() - ini) / 1000.0, tv.decode_fps, tv.encode_fps, tv.tx_bitrate_mbps,
+                tv.rx_bitrate_mbps, n_acorda, n_outras, n_ticks);
     std::fflush(stdout);
     TerminateProcess(GetCurrentProcess(), 0); // sem esperar a despedida: quem mede já terminou
     return 0;

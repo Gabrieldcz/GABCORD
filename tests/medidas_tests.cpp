@@ -484,3 +484,24 @@ int RunMedidas(int rodadas, const std::string& filtro) {
     t.Mostra();
     return 0;
 }
+
+// Diagnóstico: quantas vezes a thread atual já parou e voltou (troca de contexto), pelo mesmo contador do medidor
+unsigned long TrocasDaThreadAtual() {
+    using Fn = LONG(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
+    static const auto query = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation")));
+    static std::vector<uint8_t> buf(8u << 20);
+    ULONG precisa = 0;
+    if (query(5, buf.data(), static_cast<ULONG>(buf.size()), &precisa) < 0) return 0;
+    const DWORD eu = GetCurrentProcessId(), minha = GetCurrentThreadId();
+    for (size_t off = 0;;) {
+        const auto* p = reinterpret_cast<const ProcessoDoSistema*>(buf.data() + off);
+        if (static_cast<DWORD>(reinterpret_cast<uintptr_t>(p->pid)) == eu) {
+            const auto* t = reinterpret_cast<const ThreadDoSistema*>(p + 1);
+            for (ULONG i = 0; i < p->n_threads; ++i)
+                if (static_cast<DWORD>(reinterpret_cast<uintptr_t>(t[i].id.t)) == minha) return t[i].trocas;
+            return 0;
+        }
+        if (p->proximo == 0) return 0;
+        off += p->proximo;
+    }
+}
