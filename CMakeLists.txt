@@ -22,6 +22,30 @@ if(MINGW)
     add_compile_options(-ffunction-sections -fdata-sections)
 endif()
 
+# Nenhum caminho da máquina de quem compila vai para dentro do exe: o __FILE__ do nosso código e das dependências
+# (Opus e Mbed TLS deixavam "C:/Users/<nome>/..." nos textos de erro). Vale para tudo que vem depois, deps incluídas.
+# O último mapa que casa é o que vale: primeiro a pasta do usuário, depois as pastas do projeto e das dependências.
+if(NOT MSVC)
+    set(gabcord_prefix_maps "")
+    foreach(gabcord_home_var USERPROFILE HOME)
+        if(DEFINED ENV{${gabcord_home_var}} AND NOT "$ENV{${gabcord_home_var}}" STREQUAL "")
+            file(TO_CMAKE_PATH "$ENV{${gabcord_home_var}}" gabcord_home)
+            list(APPEND gabcord_prefix_maps "-ffile-prefix-map=${gabcord_home}=~")
+        endif()
+    endforeach()
+    foreach(gabcord_dep IMGUI MBEDTLS NLOHMANN_JSON OPUS RNNOISE)
+        if(FETCHCONTENT_SOURCE_DIR_${gabcord_dep})
+            file(TO_CMAKE_PATH "${FETCHCONTENT_SOURCE_DIR_${gabcord_dep}}" gabcord_dep_dir)
+            string(TOLOWER "${gabcord_dep}" gabcord_dep_name)
+            list(APPEND gabcord_prefix_maps "-ffile-prefix-map=${gabcord_dep_dir}=deps/${gabcord_dep_name}")
+        endif()
+    endforeach()
+    list(APPEND gabcord_prefix_maps
+        "-ffile-prefix-map=${CMAKE_BINARY_DIR}=build"
+        "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=gabcord")
+    add_compile_options(${gabcord_prefix_maps})
+endif()
+
 include(FetchContent)
 
 # nlohmann/json (compartilhado entre o desktop Windows e o servidor dedicado Linux)
