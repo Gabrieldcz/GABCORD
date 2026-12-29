@@ -627,6 +627,7 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
     const std::string acc_file = st_file + ".accounts.json";
     const std::string outbox_file = "velox_test_outbox.json";
     std::remove(st_file.c_str());
+    std::remove((st_file + ".diario").c_str()); // diário do chat que fica ao lado do estado
     std::remove(acc_file.c_str());
     std::remove(outbox_file.c_str());
 
@@ -877,6 +878,7 @@ void TestAuthFriendsRolesAndOwnerImmunity() {
     s_member.Close();
     server.Stop();
     std::remove(st_file.c_str());
+    std::remove((st_file + ".diario").c_str()); // diário do chat que fica ao lado do estado
     std::remove(acc_file.c_str());
     std::remove(outbox_file.c_str());
 }
@@ -2167,6 +2169,7 @@ void TestV2OptimizationsRosterAndChatFeatures() {
     const std::string outbox_file = (temp_dir / "gabcord_test_v2_outbox.json").string();
     const std::string cfg_file = (temp_dir / "gabcord_test_v2_client.json").string();
     std::remove(st_file.c_str());
+    std::remove((st_file + ".diario").c_str()); // diário do chat que fica ao lado do estado
     std::remove(acc_file.c_str());
     std::remove(outbox_file.c_str());
     std::remove(cfg_file.c_str());
@@ -2595,6 +2598,7 @@ void TestV23FullHistoryInstantLoginAndThemeIcons() {
     const std::string cfg_file = (temp_dir / "gabcord_v23_cfg.json").string();
     const std::string ico_file = (temp_dir / "gabcord_v23_crimson.ico").string();
     std::remove(st_file.c_str());
+    std::remove((st_file + ".diario").c_str()); // diário do chat que fica ao lado do estado
     std::remove(cfg_file.c_str());
     std::remove(ico_file.c_str());
 
@@ -5370,6 +5374,7 @@ void TestMusicBotServer() {
     // 2. Servidor com fonte de seno injetada (sem yt-dlp)
     const std::string st_file = "velox_test_musicbot_state.json";
     std::remove(st_file.c_str());
+    std::remove((st_file + ".diario").c_str()); // diário do chat que fica ao lado do estado
     VeloxServer server;
     server.SetAllowGuestsForTesting(true);
     MusicBotBackend be;
@@ -5654,6 +5659,7 @@ void TestMusicBotServer() {
     const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     CHECK(stop_ms < 3000 && server.ActiveMusicBotCount() == 0, "Bot: servidor para limpo com o bot tocando");
     std::remove(st_file.c_str());
+    std::remove((st_file + ".diario").c_str()); // diário do chat que fica ao lado do estado
     std::remove((st_file + ".accounts.json").c_str());
 }
 
@@ -5878,6 +5884,7 @@ void TestSoundboard() {
     const std::string outbox = "velox_test_sb_outbox.json";
     auto cleanup = [&]() {
         std::remove(st_file.c_str());
+        std::remove((st_file + ".diario").c_str()); // diário do chat que fica ao lado do estado
         std::remove((st_file + ".accounts.json").c_str());
         std::remove((st_file + ".bak").c_str());
         std::remove((st_file + ".accounts.json.bak").c_str());
@@ -6218,6 +6225,7 @@ void TestRecursosServidor() {
     WinsockGuard wsa;
     const std::string st_file = "velox_test_recursos_state.json";
     std::remove(st_file.c_str());
+    std::remove((st_file + ".diario").c_str()); // diário do chat que fica ao lado do estado
     VeloxServer server;
     server.SetAllowGuestsForTesting(true);
     MusicBotBackend be;
@@ -6370,6 +6378,7 @@ void TestRecursosServidor() {
     c.tcp.Close();
     server.Stop();
     std::remove(st_file.c_str());
+    std::remove((st_file + ".diario").c_str()); // diário do chat que fica ao lado do estado
     std::remove((st_file + ".accounts.json").c_str());
 }
 
