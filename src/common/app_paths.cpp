@@ -320,6 +320,11 @@ std::string SanitizeAttachmentFilename(const std::string& raw) {
                 continue;
             }
         }
+        // U+061C (marca de letra árabe) também vira a ordem do texto
+        if (c == 0xD8 && i + 1 < base.size() && static_cast<unsigned char>(base[i + 1]) == 0x9C) {
+            ++i;
+            continue;
+        }
         if (c < 32 || c == '<' || c == '>' || c == ':' || c == '"' ||
             c == '/' || c == '\\' || c == '|' || c == '?' || c == '*') {
             out.push_back('_');
@@ -343,8 +348,14 @@ std::string SanitizeAttachmentFilename(const std::string& raw) {
     std::string stem = out.substr(0, out.find('.'));
     for (char& ch : stem) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     while (!stem.empty() && stem.back() == ' ') stem.pop_back();
-    const bool port = stem.size() == 4 && (stem.rfind("com", 0) == 0 || stem.rfind("lpt", 0) == 0) && stem[3] >= '1' && stem[3] <= '9';
-    if (port || stem == "con" || stem == "prn" || stem == "aux" || stem == "nul") out.insert(out.begin(), '_');
+    const bool port_prefix = stem.size() >= 4 && (stem.rfind("com", 0) == 0 || stem.rfind("lpt", 0) == 0);
+    // COM1-9/LPT1-9 e também COM¹ COM² COM³ (o Windows reserva os números sobrescritos)
+    const bool port = port_prefix && ((stem.size() == 4 && stem[3] >= '1' && stem[3] <= '9') ||
+                                      stem == stem.substr(0, 3) + "\xC2\xB9" || stem == stem.substr(0, 3) + "\xC2\xB2" ||
+                                      stem == stem.substr(0, 3) + "\xC2\xB3");
+    if (port || stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" || stem == "conin$" || stem == "conout$") {
+        out.insert(out.begin(), '_');
+    }
     return out;
 }
 
@@ -357,7 +368,11 @@ bool IsProgramFilename(const std::string& filename) {
     for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     static const char* const kExts[] = {"exe", "com", "scr", "pif", "bat", "cmd", "msi", "msp", "msix", "appx", "ps1", "vbs", "vbe", "js", "jse",
                                         "wsf", "wsh", "hta", "lnk", "url", "reg", "cpl", "jar", "chm", "msc", "dll", "scf", "inf", "application",
-                                        "iso", "img", "vhd", "vhdx"};
+                                        "iso", "img", "vhd", "vhdx",
+                                        // Também rodam código ao abrir com dois cliques no Windows
+                                        "psm1", "psd1", "ps1xml", "ps2", "psc1", "vb", "ws", "wsc", "sct", "shb", "shs", "gadget",
+                                        "msh", "msh1", "msh2", "mshxml", "appref-ms", "settingcontent-ms", "library-ms",
+                                        "searchconnector-ms", "diagcab", "appinstaller", "xll", "mst", "jnlp", "website"};
     return std::any_of(std::begin(kExts), std::end(kExts), [&](const char* e) { return ext == e; });
 }
 
