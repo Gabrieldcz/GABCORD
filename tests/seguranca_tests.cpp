@@ -26,6 +26,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <map>
+#include <set>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -1192,6 +1194,119 @@ void TestModoDeTeste() {
 }
 } // namespace
 
+// ---------------------------------------------------------------------------------------------------------------
+// 5. Servidor oficial com grupo privado: o oficial continua aberto a todos, o privado só para quem está nele
+// ---------------------------------------------------------------------------------------------------------------
+
+void TestGrupoPrivadoNoOficial() {
+    std::printf("\n=== Segurança: grupo privado no servidor oficial ===\n");
+    const std::string st = "velox_test_privado_state.json";
+    const std::string outbox = "velox_test_privado_outbox.json";
+    ApagaEstado(st);
+    std::remove(outbox.c_str());
+    AuthServerConfig acfg{};
+    acfg.owner_email = "dono@privado.test";
+    acfg.dev_local_outbox_path = outbox;
+    const ContaLocal ana{"ana@privado.test", "ana_priv"}, bia{"bia@privado.test", "bia_priv"}, caio{"caio@privado.test", "caio_priv"};
+    const auto grupos = [](const nlohmann::json& w) {
+        std::set<std::string> nomes;
+        for (const auto& g : w.value("guilds", nlohmann::json::array())) {
+            if (g.is_object()) nomes.insert(g.value("name", std::string{}));
+        }
+        return nomes;
+    };
+    // 1) Sobe como o oficial e cria as três contas (todas caem no grupo oficial)
+    {
+        VeloxServer server;
+        server.SetSingleGuildMode(true);
+        server.SetAuthConfig(acfg);
+        SCHECK(server.Start(0, st, "Oficial"), "Privado: servidor oficial de teste sobe");
+        const uint16_t porta = server.TcpPort();
+        bool ok = true;
+        for (const auto* c : {&ana, &bia, &caio}) {
+            ok = ok && Registra(porta, outbox, *c);
+            TcpSocket s;
+            ok = ok && EntraNaConta(s, "127.0.0.1", porta, *c, "aparelho-" + c->handle);
+        }
+        SCHECK(ok, "Privado: três contas criadas e logadas uma vez");
+        server.Stop();
+    }
+    // 2) Com o servidor parado, um grupo privado é posto no estado (como o dono fez para ele e um amigo).
+    //    Vem marcado como aberto de propósito: o servidor oficial tem de fechá-lo sozinho.
+    bool montou = false;
+    {
+        nlohmann::json root;
+        {
+            std::ifstream f(st, std::ios::binary);
+            try { f >> root; } catch (...) {}
+        }
+        if (root.contains("guilds") && root["guilds"].is_array() && !root["guilds"].empty()) {
+            nlohmann::json g = root["guilds"][0];
+            std::map<std::string, uint64_t> conta;
+            for (const auto& m : g["info"].value("members", nlohmann::json::array())) {
+                conta[m.value("username", std::string{})] = m.value("account_id", uint64_t{0});
+            }
+            uint64_t gid = root.value("next_guild_id", uint64_t{0}), cid = root.value("next_channel_id", uint64_t{0});
+            if (conta.count("ana_priv") && conta.count("bia_priv") && gid > 0 && cid > 0) {
+                g["info"]["id"] = gid;
+                g["info"]["name"] = "Só nós dois";
+                g["info"]["invite_code"] = "GAB-PRIVA1";
+                g["info"]["members"] = nlohmann::json::array();
+                g["info"]["member_roles"] = nlohmann::json::object();
+                g["info"]["roles"] = nlohmann::json::array();
+                g["info"]["bans"] = nlohmann::json::array();
+                for (auto& ch : g["info"]["channels"]) {
+                    ch["id"] = cid++;
+                    ch["guild_id"] = gid;
+                }
+                g["allowed_accounts"] = nlohmann::json::array({conta["ana_priv"], conta["bia_priv"]});
+                g["allowed_usernames"] = nlohmann::json::array();
+                g["open_to_all"] = true;
+                root["guilds"].push_back(g);
+                root["next_guild_id"] = gid + 1;
+                root["next_channel_id"] = cid;
+                std::ofstream o(st, std::ios::binary | std::ios::trunc);
+                o << root.dump();
+                montou = o.good();
+                std::remove((st + ".bak").c_str());
+            }
+        }
+    }
+    SCHECK(montou, "Privado: grupo privado posto no estado com o servidor parado");
+    // 3) Sobe de novo: o privado não some, fica fechado, e só a Ana e a Bia veem; o Caio só vê o oficial
+    for (int volta = 1; volta <= 2; ++volta) {
+        VeloxServer server;
+        server.SetSingleGuildMode(true);
+        server.SetAuthConfig(acfg);
+        SCHECK(server.Start(0, st, "Oficial"), (std::string("Privado: servidor sobe de novo (volta ") + std::to_string(volta) + ")").c_str());
+        const uint16_t porta = server.TcpPort();
+        nlohmann::json wa, wb, wc;
+        TcpSocket sa, sb, sc;
+        const bool entrou = EntraNaConta(sa, "127.0.0.1", porta, ana, "aparelho-ana_priv", &wa) &&
+                            EntraNaConta(sb, "127.0.0.1", porta, bia, "aparelho-bia_priv", &wb) &&
+                            EntraNaConta(sc, "127.0.0.1", porta, caio, "aparelho-caio_priv", &wc);
+        const auto ga = grupos(wa), gb = grupos(wb), gc = grupos(wc);
+        SCHECK(entrou && ga.count("Só nós dois") && gb.count("Só nós dois") && ga.size() == 2 && gb.size() == 2,
+               (std::string("Privado: os dois do grupo veem o oficial e o privado (volta ") + std::to_string(volta) + ")").c_str());
+        SCHECK(entrou && gc.size() == 1 && !gc.count("Só nós dois"),
+               (std::string("Privado: quem não está no grupo só vê o oficial (volta ") + std::to_string(volta) + ")").c_str());
+        server.Stop();
+    }
+    {
+        nlohmann::json root;
+        std::ifstream f(st, std::ios::binary);
+        try { f >> root; } catch (...) {}
+        bool fechado = false, oficial_aberto = false;
+        for (const auto& g : root.value("guilds", nlohmann::json::array())) {
+            if (g["info"].value("name", std::string{}) == "Só nós dois") fechado = !g.value("open_to_all", true);
+            else oficial_aberto = g.value("open_to_all", false);
+        }
+        SCHECK(fechado && oficial_aberto, "Privado: no arquivo o privado ficou fechado e o oficial aberto a todos");
+    }
+    ApagaEstado(st);
+    std::remove(outbox.c_str());
+}
+
 int RunSegurancaTests() {
     g_seg_falhas = 0;
     Winsock wsa;
@@ -1200,6 +1315,7 @@ int RunSegurancaTests() {
     TestFuzzServidor(12000);
     TestFuzzCliente(20000);
     TestServidorExposto();
+    TestGrupoPrivadoNoOficial();
     std::printf("\nSegurança: %d falha(s)\n", g_seg_falhas);
     return g_seg_falhas;
 }

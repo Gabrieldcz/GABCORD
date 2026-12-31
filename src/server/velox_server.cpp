@@ -1831,13 +1831,10 @@ bool VeloxServer::Start(uint16_t port, const std::string& state_file, const std:
             for (const auto& [gid, sg] : guilds_) {
                 if (gid < keep_id) keep_id = gid;
             }
-            for (auto it = guilds_.begin(); it != guilds_.end(); ) {
-                if (it->first != keep_id) it = guilds_.erase(it);
-                else {
-                    it->second.open_to_all = true;
-                    ++it;
-                }
-            }
+            // O grupo mais antigo é o oficial, aberto a todos. Os outros ficam, mas sempre privados: só quem
+            // está na lista do grupo (allowed_accounts) vê e entra. Antes eram apagados a cada subida.
+            official_guild_id_ = keep_id;
+            for (auto& [gid, sg] : guilds_) sg.open_to_all = (gid == keep_id);
         }
         SaveStateNowLocked();
     } else {
@@ -4008,10 +4005,10 @@ void VeloxServer::HandleHello(const std::shared_ptr<ClientSession>& session, con
             if (UpsertGuildMemberLocked(sg, session->info)) roster_changed = true;
             PruneAllowedUsernames(sg);
         } else if (!IsAccountBannedLocked(sg, session->account_id) &&
-                   (single_guild_mode_ || sg.open_to_all ||
+                   ((single_guild_mode_ && gid == official_guild_id_) || sg.open_to_all ||
                     (session->account_id != 0 && sg.allowed_accounts.count(session->account_id) > 0))) {
             session->member_guilds.insert(gid);
-            if (single_guild_mode_) {
+            if (single_guild_mode_ && gid == official_guild_id_) {
                 if (session->account_id != 0) sg.allowed_accounts.insert(session->account_id);
                 sg.allowed_usernames.insert(session->info.username);
             }

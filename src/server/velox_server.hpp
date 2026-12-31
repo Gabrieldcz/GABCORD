@@ -534,6 +534,7 @@ private:
 
     mutable std::mutex state_mtx_;
     bool single_guild_mode_ = false;
+    uint64_t official_guild_id_ = 0; // no modo do servidor oficial: o grupo aberto a todos (os outros são privados)
     uint32_t next_peer_id_ = 1;
     uint32_t last_state_sync_ms_ = 0;              // último state_sync mandado para todos
     std::atomic<bool> state_sync_pending_{false};  // há um state_sync adiado (várias mudanças seguidas viram um só)
