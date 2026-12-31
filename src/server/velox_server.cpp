@@ -2053,6 +2053,8 @@ std::vector<GuildInfo> VeloxServer::GetHostedGuildSummaries() const {
     for (const auto& [gid, sg] : guilds_) {
         out.push_back(sg.info);
     }
+    // Em ordem de id: o primeiro é o grupo mais antigo (o oficial), o que a subida mostra como convite
+    std::sort(out.begin(), out.end(), [](const GuildInfo& x, const GuildInfo& y) { return x.id < y.id; });
     return out;
 }
 
